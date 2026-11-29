@@ -316,7 +316,7 @@ public class TelegramAutomationService {
             String requestId = run.getId() + ":" + channel.id() + ":FOLLOW";
             ObjectNode body = followBody(config.target(), channel, requestId);
             body.put("dryRun", true);
-            results.add(channel.forwardsRestricted() ? skippedRestrictedChannel(channel) : channelResult(channel,
+            results.add(channelResult(channel,
                     callWorker(run, channel, requestId, () -> workerClient.forwardUnread(body))));
             persist(run, results);
         }
@@ -339,7 +339,7 @@ public class TelegramAutomationService {
                 ObjectNode body = followBody(config.target(), channel, requestId);
                 body.put("dryRun", false);
                 putIfText(body, "reuseRequestId", reusableRequests.get(channel.sourceId()));
-                results.add(channel.forwardsRestricted() ? skippedRestrictedChannel(channel) : channelResult(channel,
+                results.add(channelResult(channel,
                         callWorker(run, channel, requestId, () -> workerClient.forwardUnread(body))));
                 persist(run, results);
             }
@@ -362,7 +362,7 @@ public class TelegramAutomationService {
         String requestId = run.getId() + ":" + channel.id() + ":BACKFILL";
         ObjectNode body = backfillBody(config.target(), channel, request, requestId);
         body.put("dryRun", true);
-        results.add(channel.forwardsRestricted() ? skippedRestrictedChannel(channel) : channelResult(channel,
+        results.add(channelResult(channel,
                 callWorker(run, channel, requestId, () -> workerClient.backfill(body))));
         finish(run, results);
     }
@@ -383,7 +383,7 @@ public class TelegramAutomationService {
             ObjectNode body = backfillBody(config.target(), channel, request, requestId);
             body.put("dryRun", false);
             putIfText(body, "reuseRequestId", reusableRequest);
-            results.add(channel.forwardsRestricted() ? skippedRestrictedChannel(channel) : channelResult(channel,
+            results.add(channelResult(channel,
                     callWorker(run, channel, requestId, () -> workerClient.backfill(body))));
             persist(run, results);
             completeMediaDelivery(run, results);
@@ -559,11 +559,6 @@ public class TelegramAutomationService {
                         : null,
                 response, outcome.errorMessage()
         );
-    }
-
-    private ChannelRunResponse skippedRestrictedChannel(ChannelConfig channel) {
-        return new ChannelRunResponse(channel.id(), channel.sourceId(), channel.sourceTitle(), "SUCCEEDED", 0,
-                0, 0, 0, 0, null, null, "频道禁止转发，已按成功跳过");
     }
 
     private ObjectNode followBody(String target, ChannelConfig channel, String requestId) {

@@ -49,6 +49,7 @@ class TelegramAutomationServiceTest {
                     "id": "channel-1",
                     "source_id": -100123,
                     "source_title": "测试频道",
+                    "forwards_restricted": true,
                     "enabled": true,
                     "percentile": 0.9,
                     "resource_mode": "group",
@@ -110,6 +111,7 @@ class TelegramAutomationServiceTest {
                     "source_id": -100123,
                     "source_title": "测试频道",
                     "source_username": "test_channel",
+                    "forwards_restricted": true,
                     "enabled": true,
                     "percentile": 0.9,
                     "resource_mode": "group",
@@ -203,6 +205,7 @@ class TelegramAutomationServiceTest {
                     "source_id": -100123,
                     "source_title": "测试频道",
                     "source_username": "test_channel",
+                    "forwards_restricted": true,
                     "enabled": true,
                     "percentile": 0.85,
                     "resource_mode": "group",
@@ -253,6 +256,18 @@ class TelegramAutomationServiceTest {
         assertEquals(-100123, body.getValue().path("source").asLong());
         assertEquals(0.85, body.getValue().path("percentile").asDouble());
         assertEquals(true, body.getValue().path("dryRun").asBoolean());
+
+        when(workerClient.forwardUnread(any())).thenThrow(new TelegramWorkerClientException(
+                "来源频道禁止转发，Worker 不会绕过此限制", false, null
+        ));
+        service.requestFollowDryRun();
+        for (int attempt = 0; attempt < 100 && !"FAILED".equals(persisted.get().getStatus()); attempt++) {
+            Thread.sleep(10);
+        }
+        assertEquals("FAILED", persisted.get().getStatus());
+        assertEquals(0, persisted.get().getSucceededChannelCount());
+        assertEquals(1, persisted.get().getFailedChannelCount());
+        assertEquals("测试频道：来源频道禁止转发，Worker 不会绕过此限制", persisted.get().getErrorMessage());
     }
     @Test
     void dailyRunDrainsInboxEvenWhenNoChannelsAreScheduled() throws Exception {
