@@ -38,12 +38,22 @@ public record JavdbAutomationConfigUpdateRequest(
         @JsonProperty("excluded_tags")
         @NotNull(message = "排除标签不能为空")
         String excludedTags,
+        @Schema(description = "命中后改用单独最低评分的 JAVDB 标签，多个标签使用逗号分隔")
+        @JsonProperty("included_tags")
+        @NotNull(message = "包含标签不能为空")
+        String includedTags,
         @Schema(description = "允许入库的最低 JAVDB 评分")
         @JsonProperty("minimum_rating")
         @NotNull(message = "最低评分不能为空")
         @DecimalMin(value = "0.0", message = "最低评分不能小于 0")
         @DecimalMax(value = "5.0", message = "最低评分不能大于 5")
         Double minimumRating,
+        @Schema(description = "命中包含标签时使用的最低评分")
+        @JsonProperty("included_tag_minimum_rating")
+        @NotNull(message = "包含标签最低评分不能为空")
+        @DecimalMin(value = "0.0", message = "包含标签最低评分不能小于 0")
+        @DecimalMax(value = "5.0", message = "包含标签最低评分不能大于 5")
+        Double includedTagMinimumRating,
         @Schema(description = "最低评价人数")
         @JsonProperty("minimum_review_count")
         @NotNull(message = "最低评价人数不能为空")

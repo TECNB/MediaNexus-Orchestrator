@@ -230,6 +230,77 @@ class JavdbFollowedActorTest {
         verify(client, never()).detail(anyString(), anyString(), anyString());
     }
 
+    @Test void includedTagAtFourBecomesReadyWhenRegularMinimumIsHigher() {
+        actors.setFollowed(Map.of());
+        rank(4.1, 200);
+        detail(4.1, 200, List.of("多P"), List.of());
+        executeDryRun();
+        assertThat(saved).singleElement().satisfies(item -> {
+            assertThat(item.getStatus()).isEqualTo("READY_TO_SUBMIT");
+            assertThat(item.getSelectedReason()).contains("命中包含标签「多P」", "4.0");
+        });
+    }
+
+    @Test void includedTagBelowItsFloorIsDroppedBeforeDetail() {
+        actors.setFollowed(Map.of());
+        rank(3.9, 200);
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("NO_MAGNET");
+        verify(client, never()).detail(anyString(), anyString(), anyString());
+    }
+
+    @Test void includedTagStillLosesToExcludedTagReviewCountAndMissingLabel() {
+        actors.setFollowed(Map.of());
+        rank(4.2, 200);
+        detail(4.2, 200, List.of("多P", "熟女"), List.of());
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("NO_MAGNET");
+        saved.clear();
+        rank(4.2, 50);
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("NO_MAGNET");
+        saved.clear();
+        rank(4.2, 200);
+        detail(4.2, 200, List.of("剧情"), List.of());
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("NO_MAGNET");
+    }
+
+    @Test void spacedIncludedTagMatchesSiteLabelAndSubtitleSwitchStillApplies() {
+        actors.setFollowed(Map.of());
+        when(settings.selectSettingValue("javdb_automation_config")).thenReturn("""
+                {"dailyEnabled":true,"weeklyEnabled":false,"monthlyEnabled":false,"minimumRating":4.5,
+                 "minimumReviewCount":100,"excludedTags":"","includedTags":"多 P","includedTagMinimumRating":4,
+                 "subtitleOnly":true,"limitPerRanking":60}
+                """);
+        rank(4.1, 200);
+        detail(4.1, 200, List.of("多P"), List.of());
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("NO_MAGNET");
+        saved.clear();
+        when(settings.selectSettingValue("javdb_automation_config")).thenReturn("""
+                {"dailyEnabled":true,"weeklyEnabled":false,"monthlyEnabled":false,"minimumRating":4.5,
+                 "minimumReviewCount":100,"excludedTags":"","includedTags":"多 P","includedTagMinimumRating":4,
+                 "limitPerRanking":60}
+                """);
+        executeDryRun();
+        assertThat(saved).singleElement().extracting(JavdbAutomationRunItem::getStatus).isEqualTo("READY_TO_SUBMIT");
+    }
+
+    @Test void oldSnapshotWithoutIncludedTagsIsNotCurrentPolicy() throws Exception {
+        Object current = ReflectionTestUtils.invokeMethod(service, "loadConfig");
+        var old = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(current);
+        old.remove("includedTags");
+        old.remove("includedTagMinimumRating");
+        Object historical = ReflectionTestUtils.invokeMethod(service, "readConfigSnapshot", json.writeValueAsString(old));
+        assertThat(historical).isNotEqualTo(current);
+    }
+
+    private void rank(double rating, int reviews) {
+        when(client.ranking("daily", "cookie")).thenReturn(List.of(
+                new JavdbRankingMovie("ABC-123", "ordinary title", "https://javdb.com/v/one", "2026-01-01", "daily", 1, true, rating, reviews)));
+    }
+
     private void detail(Double rating, int reviews, List<String> tags, List<String> names) {
         var magnet = new JavdbMagnet("magnet:?xt=urn:btih:abcdef&dn=ABC-123", "ABC-123", "abcdef", 1000L, false, false, List.of(), "filename_rule");
         when(client.detail("https://javdb.com/v/one", "ABC-123", "cookie"))

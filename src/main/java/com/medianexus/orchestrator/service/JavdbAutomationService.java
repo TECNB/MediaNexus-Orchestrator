@@ -103,6 +103,8 @@ public class JavdbAutomationService {
     private static final String DEFAULT_SCHEDULE_TIME = "03:00";
     private static final int DEFAULT_LIMIT = 60;
     private static final String DEFAULT_EXCLUDED_TAGS = "熟女";
+    private static final String DEFAULT_INCLUDED_TAGS = "多P,滥交,淫乱真实";
+    private static final double DEFAULT_INCLUDED_TAG_MINIMUM_RATING = 4.0D;
     private static final double DEFAULT_MINIMUM_RATING = 4.5D;
     private static final int DEFAULT_MINIMUM_REVIEW_COUNT = 100;
     private static final int MAX_LIMIT = 60;
@@ -293,7 +295,9 @@ public class JavdbAutomationService {
                 request.minimumReviewCount() == null ? DEFAULT_MINIMUM_REVIEW_COUNT : request.minimumReviewCount(),
                 request.limitPerRanking() == null ? DEFAULT_LIMIT : request.limitPerRanking(),
                 StringUtils.hasText(request.scheduleTime()) ? request.scheduleTime() : DEFAULT_SCHEDULE_TIME,
-                TIMEZONE, "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(), "LTX_ED2K_V1"
+                TIMEZONE, "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(),
+                normalizeExcludedTags(request.includedTags()),
+                request.includedTagMinimumRating(), "LTX_ED2K_V1"
         );
         validateConfig(config);
         if (config.enabled()) {
@@ -373,7 +377,9 @@ public class JavdbAutomationService {
                 request.limitPerRanking(), request.scheduleTime(), TIMEZONE,
                 StringUtils.hasText(request.rankingSource()) ? request.rankingSource().trim().toUpperCase(Locale.ROOT) : "STANDARD",
                 request.topYear() == null ? Year.now().getValue() : request.topYear(),
-                request.topLimit() == null ? DEFAULT_TOP_LIMIT : request.topLimit(), followedActorSnapshot(), "LTX_ED2K_V1"
+                request.topLimit() == null ? DEFAULT_TOP_LIMIT : request.topLimit(), followedActorSnapshot(),
+                normalizeExcludedTags(request.includedTags()),
+                request.includedTagMinimumRating(), "LTX_ED2K_V1"
         );
     }
 
@@ -579,7 +585,8 @@ public class JavdbAutomationService {
                 run.setHistoryDuplicates(safeCount(run.getHistoryDuplicates()) + 1);
                 continue;
             }
-            if ((config.isTop() || config.followedActors().isEmpty()) && !matchesRankingFilters(movie, config)) {
+            if ((config.isTop() || config.followedActors().isEmpty())
+                    && !matchesRankingFilters(movie, config, rankingPrefetchFloor(config))) {
                 saveItem(run, movie, "NO_MAGNET", crossRankReason, null, null, null, null);
                 continue;
             }
@@ -608,8 +615,10 @@ public class JavdbAutomationService {
                     throw exception;
                 }
                 List<String> followedActors = config.isTop() ? List.of() : matchedActors(detail.actors(), config.followedActors());
-                if (followedActors.isEmpty() && !matchesRankingFilters(movie, config)
-                        || !matchesMovieFilters(detail, config, followedActors)) {
+                List<String> includedTags = matchedIncludedTags(detail.tags(), config.includedTags());
+                double ratingFloor = includedTags.isEmpty() ? config.minimumRating() : config.includedTagMinimumRating();
+                if (followedActors.isEmpty() && !matchesRankingFilters(movie, config, ratingFloor)
+                        || !matchesMovieFilters(detail, config, followedActors, ratingFloor)) {
                     saveItem(run, movie, "NO_MAGNET", reasonFor(movie), detail.magnets(), null, null, null);
                     continue;
                 }
@@ -619,7 +628,10 @@ public class JavdbAutomationService {
                     continue;
                 }
                 String selectionReason = (followedActors.isEmpty() ? "" : "命中关注演员「" + String.join("、", followedActors)
-                        + "」；允许低于最低评分；") + selectionReason(selected);
+                        + "」；允许低于最低评分；")
+                        + (includedTags.isEmpty() ? "" : "命中包含标签「" + String.join("、", includedTags)
+                        + "」；按包含标签最低评分 " + ratingFloor + "；")
+                        + selectionReason(selected);
                 saveItem(run, movie, "READY_TO_SUBMIT", reasonFor(movie), detail.magnets(), selected,
                         selectionReason, null);
                 pendingSubmissions.add(new PendingSubmission(movie, detail.magnets(), selected, selectionReason));
@@ -972,8 +984,9 @@ public class JavdbAutomationService {
         return magnet.sizeBytes() == null ? 0L : magnet.sizeBytes();
     }
 
-    private boolean matchesMovieFilters(JavdbMovieDetail detail, Config config, List<String> followedActors) {
-        if (followedActors.isEmpty() && (detail.rating() == null || detail.rating() < config.minimumRating())
+    private boolean matchesMovieFilters(
+            JavdbMovieDetail detail, Config config, List<String> followedActors, double ratingFloor) {
+        if (followedActors.isEmpty() && (detail.rating() == null || detail.rating() < ratingFloor)
                 || detail.reviewCount() == null || detail.reviewCount() < config.minimumReviewCount()) {
             return false;
         }
@@ -1000,12 +1013,34 @@ public class JavdbAutomationService {
         return Normalizer.normalize(name, Normalizer.Form.NFKC).replaceAll("[\\s\\p{Z}]+", "").toLowerCase(Locale.ROOT);
     }
 
-    private boolean matchesRankingFilters(MergedMovie movie, Config config) {
+    private boolean matchesRankingFilters(MergedMovie movie, Config config, double minimumRating) {
         return movie.appearances().stream().anyMatch(appearance ->
                 appearance.rating() != null
-                        && appearance.rating() >= config.minimumRating()
+                        && appearance.rating() >= minimumRating
                         && appearance.reviewCount() != null
                         && appearance.reviewCount() >= config.minimumReviewCount());
+    }
+
+    private double rankingPrefetchFloor(Config config) {
+        return StringUtils.hasText(config.includedTags())
+                ? Math.min(config.minimumRating(), config.includedTagMinimumRating())
+                : config.minimumRating();
+    }
+
+    private List<String> matchedIncludedTags(List<String> tags, String configured) {
+        if (tags == null || tags.isEmpty() || !StringUtils.hasText(configured)) {
+            return List.of();
+        }
+        Set<String> actual = tags.stream().map(this::normalizeTag).collect(java.util.stream.Collectors.toSet());
+        List<String> matched = new ArrayList<>();
+        for (String raw : configured.split("[,，]")) {
+            String label = raw.trim();
+            String key = normalizeTag(label);
+            if (StringUtils.hasText(key) && actual.contains(key) && !matched.contains(label)) {
+                matched.add(label);
+            }
+        }
+        return matched;
     }
 
     private Set<String> excludedTags(String value) {
@@ -1023,12 +1058,24 @@ public class JavdbAutomationService {
     }
 
     private String normalizeExcludedTags(String value) {
-        return excludedTags(value).stream().sorted().collect(java.util.stream.Collectors.joining(","));
+        if (!StringUtils.hasText(value)) {
+            return "";
+        }
+        Map<String, String> labels = new LinkedHashMap<>();
+        for (String raw : value.split("[,，]")) {
+            String label = raw.trim();
+            String key = normalizeTag(label);
+            if (StringUtils.hasText(key)) {
+                labels.putIfAbsent(key, label);
+            }
+        }
+        return labels.entrySet().stream().sorted(Map.Entry.comparingByKey()).map(Map.Entry::getValue)
+                .collect(java.util.stream.Collectors.joining(","));
     }
 
     private String normalizeTag(String value) {
         return StringUtils.hasText(value)
-                ? Normalizer.normalize(value, Normalizer.Form.NFKC).trim().toLowerCase(Locale.ROOT)
+                ? Normalizer.normalize(value, Normalizer.Form.NFKC).replaceAll("[\\s\\p{Z}]+", "").toLowerCase(Locale.ROOT)
                 : "";
     }
 
@@ -1660,8 +1707,8 @@ public class JavdbAutomationService {
         boolean configured = StringUtils.hasText(loadCookie());
         return new JavdbAutomationConfigResponse(
                 config.enabled(), config.dailyEnabled(), config.weeklyEnabled(), config.monthlyEnabled(),
-                config.crackedOnly(), config.subtitleOnly(), config.excludedTags(), config.minimumRating(),
-                config.minimumReviewCount(),
+                config.crackedOnly(), config.subtitleOnly(), config.excludedTags(), config.includedTags(),
+                config.minimumRating(), config.includedTagMinimumRating(), config.minimumReviewCount(),
                 config.limitPerRanking(), config.scheduleTime(),
                 TIMEZONE, configured, validation.valid(),
                 validation.validatedAt() == null ? null : validation.validatedAt().toString(),
@@ -1704,7 +1751,14 @@ public class JavdbAutomationService {
                     legacyConfig ? DEFAULT_LIMIT
                             : node.path("limitPerRanking").asInt(node.path("limit_per_ranking").asInt(DEFAULT_LIMIT)),
                     node.path("scheduleTime").asText(node.path("schedule_time").asText(DEFAULT_SCHEDULE_TIME)),
-                    TIMEZONE, "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(), "LTX_ED2K_V1"
+                    TIMEZONE, "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(),
+                    node.has("includedTags") || node.has("included_tags")
+                            ? normalizeExcludedTags(node.path("includedTags").asText(node.path("included_tags").asText("")))
+                            : DEFAULT_INCLUDED_TAGS,
+                    node.has("includedTagMinimumRating") || node.has("included_tag_minimum_rating")
+                            ? node.path("includedTagMinimumRating").asDouble(
+                                    node.path("included_tag_minimum_rating").asDouble(DEFAULT_INCLUDED_TAG_MINIMUM_RATING))
+                            : DEFAULT_INCLUDED_TAG_MINIMUM_RATING, "LTX_ED2K_V1"
             );
         } catch (JsonProcessingException exception) {
             log.warn("Invalid JAVDB automation config, using defaults");
@@ -1716,7 +1770,8 @@ public class JavdbAutomationService {
         return new Config(false, true, true, true, false, false, DEFAULT_EXCLUDED_TAGS,
                 DEFAULT_MINIMUM_RATING, DEFAULT_MINIMUM_REVIEW_COUNT,
                 DEFAULT_LIMIT, DEFAULT_SCHEDULE_TIME, TIMEZONE,
-                "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(), "LTX_ED2K_V1");
+                "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, followedActorSnapshot(),
+                DEFAULT_INCLUDED_TAGS, DEFAULT_INCLUDED_TAG_MINIMUM_RATING, "LTX_ED2K_V1");
     }
 
     private Config readConfigSnapshot(String raw) {
@@ -1816,7 +1871,8 @@ public class JavdbAutomationService {
                 config.excludedTags(), config.minimumRating(),
                 config.minimumReviewCount(),
                 config.limitPerRanking(), config.scheduleTime(), TIMEZONE,
-                "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, config.followedActors(), "LTX_ED2K_V1"));
+                "STANDARD", Year.now().getValue(), DEFAULT_TOP_LIMIT, config.followedActors(),
+                config.includedTags(), config.includedTagMinimumRating(), "LTX_ED2K_V1"));
     }
 
     private void ensureCanEnable() {
@@ -1854,6 +1910,9 @@ public class JavdbAutomationService {
         }
         if (config.minimumRating() < 0 || config.minimumRating() > 5) {
             throw badRequest("最低评分必须为 0-5");
+        }
+        if (config.includedTagMinimumRating() < 0 || config.includedTagMinimumRating() > 5) {
+            throw badRequest("包含标签最低评分必须为 0-5");
         }
         if (!config.isTop() && !config.dailyEnabled() && !config.weeklyEnabled() && !config.monthlyEnabled()) {
             throw badRequest("至少选择一个 JAVDB 榜单");
@@ -1977,11 +2036,14 @@ public class JavdbAutomationService {
             int topYear,
             int topLimit,
             Map<String, List<String>> followedActors,
+            String includedTags,
+            double includedTagMinimumRating,
             String linkSelectionPolicy
     ) {
         private Config {
             // Historical snapshots predate actor selection and must not be reused as the current policy.
             followedActors = followedActors == null ? Map.of() : Map.copyOf(followedActors);
+            includedTags = includedTags == null ? "" : includedTags;
         }
 
         private boolean isTop() {
