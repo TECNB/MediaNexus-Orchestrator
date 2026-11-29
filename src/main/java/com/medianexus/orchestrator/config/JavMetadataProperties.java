@@ -15,6 +15,7 @@ import org.springframework.validation.annotation.Validated;
 public class JavMetadataProperties {
     private boolean enabled;
     @NotBlank private String imageBaseUrl;
+    private String badgeBaseUrl = "";
     @NotBlank private String legacyIngestRoot;
     @NotBlank private String legacyStrmRoot;
     @NotNull @DurationMin(seconds = 1) private Duration requestTimeout;
@@ -26,6 +27,8 @@ public class JavMetadataProperties {
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
     public String getImageBaseUrl() { return imageBaseUrl; }
     public void setImageBaseUrl(String imageBaseUrl) { this.imageBaseUrl = imageBaseUrl; }
+    public String getBadgeBaseUrl() { return badgeBaseUrl; }
+    public void setBadgeBaseUrl(String badgeBaseUrl) { this.badgeBaseUrl = badgeBaseUrl == null ? "" : badgeBaseUrl; }
     public String getLegacyIngestRoot() { return legacyIngestRoot; }
     public void setLegacyIngestRoot(String legacyIngestRoot) { this.legacyIngestRoot = legacyIngestRoot; }
     public String getLegacyStrmRoot() { return legacyStrmRoot; }

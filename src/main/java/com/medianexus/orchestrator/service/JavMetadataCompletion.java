@@ -150,7 +150,7 @@ public class JavMetadataCompletion {
                 queue.saveProgress(row.id(), snapshotJson, primary, thumb, backdrop);
                 if (snapshot.coverUrl() == null) throw new IllegalStateException("JavDB 封面地址缺失");
                 if (primary == null) {
-                    primary = writer.preparePrimary(snapshot, row.chineseSubtitles());
+                    primary = writer.preparePrimary(snapshot, row.chineseSubtitles(), row.cracked());
                     queue.saveProgress(row.id(), snapshotJson, primary, thumb, backdrop);
                 }
                 if (thumb == null) {

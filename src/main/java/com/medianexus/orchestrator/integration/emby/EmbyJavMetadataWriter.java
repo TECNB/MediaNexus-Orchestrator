@@ -39,18 +39,25 @@ public class EmbyJavMetadataWriter {
     private static final int MAX_BYTES = 24 * 1024 * 1024;
     private final EmbyProperties emby;
     private final String imageBaseUrl;
+    private final String crackedBadgeBase;
     private final Duration timeout;
     private final ObjectMapper mapper;
     private final HttpClient client;
 
     @Autowired
     public EmbyJavMetadataWriter(EmbyProperties emby, JavMetadataProperties properties, ObjectMapper mapper) {
-        this(emby, properties.getImageBaseUrl(), properties.getRequestTimeout(), mapper);
+        this(emby, properties.getImageBaseUrl(), properties.getRequestTimeout(), mapper, properties.getBadgeBaseUrl());
     }
 
     EmbyJavMetadataWriter(EmbyProperties emby, String imageBaseUrl, Duration timeout, ObjectMapper mapper) {
+        this(emby, imageBaseUrl, timeout, mapper, null);
+    }
+
+    EmbyJavMetadataWriter(EmbyProperties emby, String imageBaseUrl, Duration timeout, ObjectMapper mapper,
+                          String badgeBaseUrl) {
         this.emby = emby;
         this.imageBaseUrl = imageBaseUrl.replaceAll("/+$", "");
+        this.crackedBadgeBase = badgeBaseUrl == null || badgeBaseUrl.isBlank() ? "" : badgeBaseUrl.replaceAll("/+$", "");
         this.timeout = timeout;
         this.mapper = mapper;
         this.client = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
@@ -59,15 +66,28 @@ public class EmbyJavMetadataWriter {
     public record Artwork(byte[] primary, byte[] thumb, byte[] backdrop) { }
 
     public Artwork prepareImages(JavdbMetadataSnapshot source, boolean chineseSubtitles) {
-        return new Artwork(prepareImage("Primary", source, chineseSubtitles),
-                prepareImage("Thumb", source, chineseSubtitles), prepareImage("Backdrop", source, chineseSubtitles));
+        return new Artwork(prepareImage("Primary", source, badge(chineseSubtitles, false)),
+                prepareImage("Thumb", source, null), prepareImage("Backdrop", source, null));
     }
 
-    public byte[] preparePrimary(JavdbMetadataSnapshot source, boolean chineseSubtitles) {
-        return prepareImage("Primary", source, chineseSubtitles);
+    public byte[] preparePrimary(JavdbMetadataSnapshot source, boolean chineseSubtitles, boolean cracked) {
+        return prepareImage("Primary", source, badgeRef(chineseSubtitles, cracked));
     }
-    public byte[] prepareThumb(JavdbMetadataSnapshot source) { return prepareImage("Thumb", source, false); }
-    public byte[] prepareBackdrop(JavdbMetadataSnapshot source) { return prepareImage("Backdrop", source, false); }
+    public byte[] prepareThumb(JavdbMetadataSnapshot source) { return prepareImage("Thumb", source, null); }
+    public byte[] prepareBackdrop(JavdbMetadataSnapshot source) { return prepareImage("Backdrop", source, null); }
+
+    static String badge(boolean subtitles, boolean cracked) {
+        if (subtitles && cracked) return "uc.png";
+        if (cracked) return "u.png";
+        if (subtitles) return "zimu.png";
+        return null;
+    }
+
+    private String badgeRef(boolean subtitles, boolean cracked) {
+        String name = badge(subtitles, cracked);
+        if (name == null || "zimu.png".equals(name) || crackedBadgeBase.isEmpty()) return name;
+        return crackedBadgeBase + "/" + name;
+    }
 
     public void writeMetadataAndVerify(String itemId, String expectedStrmPath, JavdbMetadataSnapshot source,
                                        boolean chineseSubtitles, boolean cracked) {
@@ -76,11 +96,11 @@ public class EmbyJavMetadataWriter {
         verifyMetadata(expected, checkedItem(itemId, expectedStrmPath));
     }
 
-    private byte[] prepareImage(String role, JavdbMetadataSnapshot source, boolean chineseSubtitles) {
+    private byte[] prepareImage(String role, JavdbMetadataSnapshot source, String badge) {
         String url = imageBaseUrl + "/v1/images/" + role.toLowerCase(java.util.Locale.ROOT) + "/JavBus/" + encode(source.sourceId())
                 + "?url=" + encode(source.coverUrl()) + "&pos=1"
                 + (role.equals("Primary") ? "&ratio=" + (2.0 / 3.0) : "")
-                + (role.equals("Primary") && chineseSubtitles ? "&badge=zimu.png" : "");
+                + (role.equals("Primary") && badge != null ? "&badge=" + encode(badge) : "");
         HttpResponse<byte[]> response = exchange(HttpRequest.newBuilder(uri(url)).GET().build());
         if (!response.headers().firstValue("Content-Type").orElse("").toLowerCase(java.util.Locale.ROOT)
                 .startsWith("image/")) throw failure("Image content type rejected");

@@ -61,7 +61,7 @@ class JavMetadataCompletionTest {
         when(settings.selectSettingValue(anyString())).thenReturn("private-cookie");
         var snapshot = snapshot();
         when(source.fetch("JUQ-986", null, "private-cookie")).thenReturn(snapshot);
-        when(writer.preparePrimary(snapshot, true)).thenReturn(new byte[]{1});
+        when(writer.preparePrimary(snapshot, true, false)).thenReturn(new byte[]{1});
         when(writer.prepareThumb(snapshot)).thenReturn(new byte[]{2});
         when(writer.prepareBackdrop(snapshot)).thenReturn(new byte[]{3});
         worker.prepareDue();
@@ -112,7 +112,7 @@ class JavMetadataCompletionTest {
         when(writer.prepareBackdrop(snapshot())).thenThrow(new IllegalStateException("unavailable"));
         worker.prepareDue();
         verifyNoInteractions(source);
-        verify(writer, never()).preparePrimary(any(), anyBoolean());
+        verify(writer, never()).preparePrimary(any(), anyBoolean(), anyBoolean());
         verify(queue).saveProgress(eq("source"), anyString(), aryEq(new byte[]{1}), aryEq(new byte[]{2}), isNull());
         verify(queue).sourceFailed(eq("source"), eq("NEW"), anyString(), any());
     }

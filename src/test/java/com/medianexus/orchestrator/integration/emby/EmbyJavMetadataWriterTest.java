@@ -98,6 +98,40 @@ class EmbyJavMetadataWriterTest {
     }
 
     @Test
+    void primaryBadgeFollowsSubtitleAndCrackedFlags() {
+        assertThat(EmbyJavMetadataWriter.badge(true, false)).isEqualTo("zimu.png");
+        assertThat(EmbyJavMetadataWriter.badge(false, true)).isEqualTo("u.png");
+        assertThat(EmbyJavMetadataWriter.badge(true, true)).isEqualTo("uc.png");
+        assertThat(EmbyJavMetadataWriter.badge(false, false)).isNull();
+        requests.clear();
+        writer.preparePrimary(source, true, false);
+        assertThat(requests.get(0)).contains("badge=zimu.png").doesNotContain("badge=u.png", "badge=uc.png");
+        requests.clear();
+        writer.preparePrimary(source, false, true);
+        assertThat(requests.get(0)).contains("badge=u.png");
+        requests.clear();
+        writer.preparePrimary(source, true, true);
+        assertThat(requests.get(0)).contains("badge=uc.png");
+        requests.clear();
+        writer.preparePrimary(source, false, false);
+        assertThat(requests.get(0)).doesNotContain("badge=");
+        requests.clear();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        EmbyProperties properties = new EmbyProperties();
+        properties.setBaseUrl(base);
+        properties.setApiKey("private-test-key");
+        var hosted = new EmbyJavMetadataWriter(properties, base, Duration.ofSeconds(2), mapper, "http://badges.example/jav-badges");
+        hosted.preparePrimary(source, false, true);
+        assertThat(requests.get(0)).contains("badge=http://badges.example/jav-badges/u.png");
+        requests.clear();
+        hosted.preparePrimary(source, true, true);
+        assertThat(requests.get(0)).contains("badge=http://badges.example/jav-badges/uc.png");
+        requests.clear();
+        hosted.preparePrimary(source, true, false);
+        assertThat(requests.get(0)).contains("badge=zimu.png").doesNotContain("badges.example");
+    }
+
+    @Test
     void replacesIdentityAndEveryBackdropAndVerifiesAllRolesWithoutPostingPlaybackData() {
         var artwork = writer.prepareImages(source, true);
         writer.writeAndVerify("42", "/adult/ABC-123.strm", source, true, false, artwork);

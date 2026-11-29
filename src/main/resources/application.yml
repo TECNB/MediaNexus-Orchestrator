@@ -109,6 +109,7 @@ medianexus:
   jav-metadata:
     enabled: ${MEDIANEXUS_JAV_METADATA_ENABLED:false}
     image-base-url: ${MEDIANEXUS_JAV_IMAGE_BASE_URL:http://metatube:8080}
+    badge-base-url: ${MEDIANEXUS_JAV_BADGE_BASE_URL:}
     legacy-ingest-root: ${MEDIANEXUS_JAV_INGEST_ROOT:/pikpak/Media/Adult}
     legacy-strm-root: ${MEDIANEXUS_JAV_STRM_ROOT:/srv/media/STRM/Adult}
     request-timeout: ${MEDIANEXUS_JAV_METADATA_REQUEST_TIMEOUT:30s}
