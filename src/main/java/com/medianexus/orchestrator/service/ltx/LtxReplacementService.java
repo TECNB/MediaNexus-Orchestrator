@@ -373,13 +373,48 @@ public class LtxReplacementService {
         }
     }
 
-    private CloudDrive2Files.Listed landed(String directory, long expected) {
-        List<CloudDrive2Files.Listed> filesOnly = files.list(directory, true).stream()
-                .filter(entry -> !entry.directory()).toList();
-        if (filesOnly.size() != 1 || filesOnly.get(0).size() != expected || junk(filesOnly.get(0).name())) {
-            return null;
+    private CloudDrive2Files.Listed landed(String directory, long expected) throws IOException {
+        long deadline = System.nanoTime() + WAIT_MS * 1_000_000L;
+        while (true) {
+            refreshTemp(directory);
+            try {
+                List<CloudDrive2Files.Listed> filesOnly = files.list(directory, true).stream()
+                        .filter(entry -> !entry.directory()).toList();
+                if (filesOnly.size() != 1 || filesOnly.get(0).size() != expected || junk(filesOnly.get(0).name())) {
+                    return null;
+                }
+                return filesOnly.get(0);
+            } catch (RuntimeException failure) {
+                if (!hidden(failure) || System.nanoTime() >= deadline) {
+                    throw failure;
+                }
+            }
+            try {
+                Thread.sleep(POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("等待新目录被中断", interrupted);
+            }
         }
-        return filesOnly.get(0);
+    }
+
+    /** CD2 does not see a PikPak folder in the same second it is created. */
+    private void refreshTemp(String cloudDirectory) {
+        String mount = LtxReplacement.mapPrefix(cloudDirectory, cloudDrive.getCloudDrivePathPrefix(),
+                cloudDrive.getMediaSourcePathPrefix());
+        if (mount == null) {
+            return;
+        }
+        try {
+            refreshMount(Path.of(mount).getParent());
+        } catch (RuntimeException ignored) {
+            // The new folder is still absent. The list retry keeps waiting.
+        }
+    }
+
+    private static boolean hidden(RuntimeException failure) {
+        String message = failure.getMessage();
+        return message != null && message.toLowerCase(Locale.ROOT).contains("not found");
     }
 
     private static boolean junk(String name) {
