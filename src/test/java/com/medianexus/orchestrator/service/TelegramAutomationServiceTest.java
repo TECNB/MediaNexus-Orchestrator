@@ -77,7 +77,8 @@ class TelegramAutomationServiceTest {
         ));
         TelegramAutomationService service = new TelegramAutomationService(
                 authService, settingMapper, runMapper, workerClient,
-                Optional.of(inboxMover), refreshService, objectMapper
+                Optional.of(inboxMover), refreshService, objectMapper,
+                mock(TelegramForwardScoreSync.class)
         );
 
         RunResponse run = service.requestBackfillExecution(
@@ -150,7 +151,8 @@ class TelegramAutomationServiceTest {
         });
         TelegramAutomationService service = new TelegramAutomationService(
                 authService, settingMapper, runMapper, workerClient,
-                Optional.of(inboxMover), refreshService, objectMapper
+                Optional.of(inboxMover), refreshService, objectMapper,
+                mock(TelegramForwardScoreSync.class)
         );
 
         service.requestFollowExecution();
@@ -175,7 +177,8 @@ class TelegramAutomationServiceTest {
         ));
         TelegramAutomationService service = new TelegramAutomationService(
                 authService, settingMapper, runMapper, workerClient,
-                Optional.empty(), mock(AutoSymlinkRefreshService.class), new ObjectMapper()
+                Optional.empty(), mock(AutoSymlinkRefreshService.class), new ObjectMapper(),
+                mock(TelegramForwardScoreSync.class)
         );
 
         BusinessException exception = assertThrows(
@@ -240,7 +243,8 @@ class TelegramAutomationServiceTest {
         TelegramAutomationService service = new TelegramAutomationService(
                 authService, settingMapper, runMapper, workerClient,
                 Optional.of(mock(TelegramCloudInboxMover.class)),
-                mock(AutoSymlinkRefreshService.class), objectMapper
+                mock(AutoSymlinkRefreshService.class), objectMapper,
+                mock(TelegramForwardScoreSync.class)
         );
         RunResponse accepted = service.requestFollowDryRun();
         for (int attempt = 0; attempt < 100 && !"SUCCEEDED".equals(persisted.get().getStatus()); attempt++) {
@@ -287,7 +291,7 @@ class TelegramAutomationServiceTest {
             persisted.set(call.getArgument(0)); return 1;
         });
         TelegramAutomationService service = new TelegramAutomationService(auth, settings, runs, worker,
-                Optional.of(mover), refresh, new ObjectMapper());
+                Optional.of(mover), refresh, new ObjectMapper(), mock(TelegramForwardScoreSync.class));
         service.runDaily();
         verify(refresh, timeout(1000)).refreshAdult();
         for (int i = 0; i < 100 && !"SUCCEEDED".equals(persisted.get().getStatus()); i++) Thread.sleep(10);
@@ -329,7 +333,7 @@ class TelegramAutomationServiceTest {
         when(refresh.refreshAdult()).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
                 AutoSymlinkRefreshService.Status.SUBMITTED, "已提交", "adult"));
         var service = new TelegramAutomationService(mock(AuthService.class), settings, runs, worker,
-                Optional.of(mover), refresh, json);
+                Optional.of(mover), refresh, json, mock(TelegramForwardScoreSync.class));
         service.runDaily();
         verify(refresh, timeout(1000)).refreshAdult();
         for (int i = 0; i < 100 && !"SUCCEEDED".equals(persisted.get().getStatus()); i++) Thread.sleep(10);

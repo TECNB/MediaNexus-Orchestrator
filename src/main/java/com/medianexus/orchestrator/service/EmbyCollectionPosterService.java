@@ -22,6 +22,7 @@ import javax.imageio.ImageWriter;
 import javax.imageio.stream.ImageOutputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -34,14 +35,24 @@ public class EmbyCollectionPosterService {
     private static final int MAX_SOURCE_POSTERS = 4;
 
     private final EmbyClient embyClient;
+    private final TelegramForwardPosterGuard posterGuard;
 
     public EmbyCollectionPosterService(EmbyClient embyClient) {
+        this(embyClient, null);
+    }
+
+    @Autowired
+    public EmbyCollectionPosterService(EmbyClient embyClient, TelegramForwardPosterGuard posterGuard) {
         this.embyClient = embyClient;
+        this.posterGuard = posterGuard;
     }
 
     public boolean refreshCollectionPoster(String collectionId) {
         if (!StringUtils.hasText(collectionId)) {
             return false;
+        }
+        if (posterGuard != null && posterGuard.isFrozen(collectionId)) {
+            return true;
         }
         List<BufferedImage> sourcePosters = sourcePosters(collectionId);
         if (sourcePosters.isEmpty()) {

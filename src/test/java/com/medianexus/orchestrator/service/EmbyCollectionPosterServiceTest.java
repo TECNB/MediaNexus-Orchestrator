@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
@@ -81,6 +82,19 @@ class EmbyCollectionPosterServiceTest {
         BufferedImage image = ImageIO.read(new ByteArrayInputStream(poster.getValue()));
         assertPixelNear(image, 250, 750, Color.RED);
         assertPixelNear(image, 750, 750, Color.BLUE);
+    }
+
+    @Test
+    void leavesAFrozenTelegramBadgeCoverUntouched() {
+        TelegramForwardPosterGuard guard = mock(TelegramForwardPosterGuard.class);
+        when(guard.isFrozen("collection-1")).thenReturn(true);
+        EmbyCollectionPosterService guarded = new EmbyCollectionPosterService(embyClient, guard);
+
+        boolean ready = guarded.refreshCollectionPoster("collection-1");
+
+        assertThat(ready).isTrue();
+        verify(embyClient, never()).listCollectionVideoItems("collection-1");
+        verify(embyClient, never()).uploadPrimaryImage(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 
     private EmbyItem item(String id) {

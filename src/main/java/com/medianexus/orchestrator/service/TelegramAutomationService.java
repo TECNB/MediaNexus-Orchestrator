@@ -72,6 +72,7 @@ public class TelegramAutomationService {
     private final Optional<TelegramCloudInboxMover> cloudInboxMover;
     private final AutoSymlinkRefreshService autoSymlinkRefreshService;
     private final ObjectMapper objectMapper;
+    private final TelegramForwardScoreSync forwardScores;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "telegram-automation-worker");
         thread.setDaemon(true);
@@ -88,7 +89,8 @@ public class TelegramAutomationService {
             TelegramWorkerClient workerClient,
             Optional<TelegramCloudInboxMover> cloudInboxMover,
             AutoSymlinkRefreshService autoSymlinkRefreshService,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            TelegramForwardScoreSync forwardScores
     ) {
         this.authService = authService;
         this.settingMapper = settingMapper;
@@ -97,6 +99,7 @@ public class TelegramAutomationService {
         this.cloudInboxMover = cloudInboxMover;
         this.autoSymlinkRefreshService = autoSymlinkRefreshService;
         this.objectMapper = objectMapper;
+        this.forwardScores = forwardScores;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -344,6 +347,7 @@ public class TelegramAutomationService {
                 persist(run, results);
             }
             completeMediaDelivery(run, results);
+            recordForwardScores(run, results);
             finish(run, results);
         } catch (RuntimeException exception) {
             failMediaDelivery(run, results, exception);
@@ -483,6 +487,16 @@ public class TelegramAutomationService {
             throw new IllegalStateException(refresh.message());
         }
         report.put("needs_refresh", false);
+    }
+
+    private void recordForwardScores(TelegramAutomationRun run, List<ChannelRunResponse> results) {
+        try {
+            forwardScores.recordScheduledFollow(run, results);
+            forwardScores.attachPaths(run.getMediaDelivery());
+            forwardScores.recheck();
+        } catch (RuntimeException exception) {
+            log.warn("Telegram 转发评分未入账", exception);
+        }
     }
 
     private TelegramCloudInboxMover cloudInboxMover() {
