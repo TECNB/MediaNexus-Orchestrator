@@ -36,6 +36,33 @@ public class SmartStrmGeneration {
         Thread thread = new Thread(r, "smartstrm-completion"); thread.setDaemon(true); return thread;
     });
     private final Map<String, Observation> pending = new ConcurrentHashMap<>();
+    private String lastNativeAnimeCompletion;
+    private Map<String, String> nativeAnimeStable;
+
+    /** 原生定时及 QAS 更新不会进入 Java 提交入口；仅观察完成结果，不再发起生成。 */
+    @Scheduled(fixedDelay = 15000, initialDelay = 15000)
+    public void observeNativeAnime() {
+        if (!isEnabled()) return;
+        synchronized (pending) {
+            if (pending.containsKey("Quark-Anime")) return;
+            try {
+                JsonNode task = client.tasks().path("Quark-Anime");
+                if (!task.path("running").isBoolean() || task.path("running").asBoolean()
+                        || !task.path("config").path("storage_path").asText().equals("/Anime")) return;
+                String completed = lastCompletion(client.taskLog("Quark-Anime"));
+                if (completed.isEmpty() || completed.equals(lastNativeAnimeCompletion)) return;
+                Path output = Path.of(properties.getOutputAliasRoot()).resolve("Quark-Anime");
+                Map<String, String> current = snapshot(output);
+                if (!current.equals(nativeAnimeStable)) { nativeAnimeStable = current; return; }
+                lastNativeAnimeCompletion = completed;
+                nativeAnimeStable = null;
+                notifyChunks(current.keySet().stream().sorted().toList(), emby::notifyMediaCreated);
+            } catch (RuntimeException unavailable) {
+                nativeAnimeStable = null;
+                log.warn("SmartStrm native anime completion unavailable; no write replayed");
+            }
+        }
+    }
 
     public SmartStrmGeneration(SmartStrmClient client, SmartStrmAccountClient accounts, SmartStrmOutputs outputs,
             SmartStrmProperties properties, EmbyClient emby) {
@@ -214,6 +241,7 @@ public class SmartStrmGeneration {
                     List<String> created = current.keySet().stream().sorted().toList();
                     List<String> deleted = observation.before.values().stream().flatMap(before -> before.keySet().stream())
                             .distinct().filter(path -> !current.containsKey(path)).sorted().toList();
+                    if (uuid.equals("Quark-Anime")) lastNativeAnimeCompletion = lastCompletion(taskLog);
                     notifyChunks(created, emby::notifyMediaCreated);
                     notifyChunks(deleted, emby::notifyMediaDeleted);
                     return;

@@ -238,7 +238,7 @@ public class QuarkMultiSourceIngestService {
             throw badRequest("改名预览已过期，请刷新预览后再提交");
         }
         boolean directEnabled = StringUtils.hasText(qasProperties.getQuarkCookie())
-                && StringUtils.hasText(qasProperties.getSmartstrmWebhook());
+                && ("ANIME".equals(mediaType) ? smartStrmWebhookClient.supportsNativeAnime() : StringUtils.hasText(qasProperties.getSmartstrmWebhook()));
         checkDuplicateTasks(computation.tasks(), directEnabled);
 
         String localTaskId = UUID.randomUUID().toString();

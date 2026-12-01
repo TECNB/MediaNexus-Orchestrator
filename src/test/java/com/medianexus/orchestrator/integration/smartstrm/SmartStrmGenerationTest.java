@@ -93,6 +93,25 @@ class SmartStrmGenerationTest {
         }
     }
 
+    @Test void nativeScheduledCompletionNotifiesOnceWithoutSubmittingGeneration() throws Exception {
+        try (var f = new Fixture()) {
+            Path aliases = Files.createDirectories(f.root.resolve("SmartStrm"));
+            f.p.setOutputAliasRoot(aliases.toString());
+            Path output = Files.createDirectories(aliases.resolve("Quark-Anime/动漫"));
+            Path strm = Files.writeString(output.resolve("S01E01.strm"), "http://example.invalid/video");
+            ObjectNode tasks = json.createObjectNode();
+            tasks.putObject("Quark-Anime").put("running", false).putObject("config").put("storage_path", "/Anime");
+            when(f.client.tasks()).thenReturn(tasks);
+            when(f.client.taskLog("Quark-Anime")).thenReturn("12-01 03:45:00 任务完成");
+            f.generation.observeNativeAnime();
+            verifyNoInteractions(f.emby);
+            f.generation.observeNativeAnime();
+            f.generation.observeNativeAnime();
+            verify(f.emby, times(1)).notifyMediaCreated(List.of(strm.toString()));
+            verify(f.client, never()).run(any(ObjectNode.class));
+        }
+    }
+
     @Test void nativeAnimeRunNotifiesOnlyItsOutputSubtreeAndRejectsOtherRoots() throws Exception {
         try (var f = new Fixture()) {
             Path aliases = Files.createDirectories(f.root.resolve("SmartStrm"));

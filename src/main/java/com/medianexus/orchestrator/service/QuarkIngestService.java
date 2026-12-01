@@ -426,7 +426,7 @@ public class QuarkIngestService {
                     ingestTask.getId(), mediaType, sourceType,
                     plan.tasks(), Set.of(), user.getId());
         boolean direct = StringUtils.hasText(qasProperties.getQuarkCookie())
-                && StringUtils.hasText(qasProperties.getSmartstrmWebhook());
+                && ("ANIME".equals(mediaType) ? smartStrmWebhookClient.supportsNativeAnime() : StringUtils.hasText(qasProperties.getSmartstrmWebhook()));
         if (direct) {
         writePlanLogs(ingestTask.getId(), mediaType, plan);
         writeLog(ingestTask.getId(), "INFO", "submitted", "一次性入库已提交", null);

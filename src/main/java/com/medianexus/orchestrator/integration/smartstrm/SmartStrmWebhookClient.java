@@ -35,6 +35,8 @@ public class SmartStrmWebhookClient {
                 .build();
     }
 
+    public boolean supportsNativeAnime() { return generation != null && generation.isEnabled(); }
+
     public void trigger(String savePath, String mediaType) {
         if ("ANIME".equals(mediaType) && generation != null) {
             if (!generation.isEnabled()) throw new IllegalStateException("SmartStrm 动漫生成未启用");
