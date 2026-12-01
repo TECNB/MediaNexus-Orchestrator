@@ -17,6 +17,9 @@ final class IngestStageTiming {
     private static final ThreadLocal<Context> CURRENT = new ThreadLocal<>();
     record Context(String operationId, Long subjectId, String taskType, String taskId, String parentSpanId) {}
 
+    private static volatile java.util.function.BiConsumer<Context, Map<String, ?>> diagnosticCollector;
+    static void collectDiagnostics(java.util.function.BiConsumer<Context, Map<String, ?>> collector) { diagnosticCollector = collector; }
+
     static Binding target(String operationId, long subjectId) { return bind(new Context(operationId, subjectId, null, null, null)); }
     static Binding task(String taskType, String taskId) { return bind(new Context(null, null, taskType, taskId, null)); }
     static Context context() { return CURRENT.get(); }
@@ -58,6 +61,14 @@ final class IngestStageTiming {
         }
         private void emit(String event, String result, String evidence) {
             if (context == null) return;
+            var collector = diagnosticCollector;
+            if (collector != null && context.taskId() != null) {
+                try {
+                    collector.accept(context, Map.of("operation_id", context.taskType() + ":" + context.taskId(),
+                            "request_id", id, "result", result, "reason", stage,
+                            "duration_ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)));
+                } catch (RuntimeException unavailable) { log.warn("技术阶段日志不可用；不影响外部操作"); }
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("schemaVersion", 1); row.put("operationId", context.operationId()); row.put("subjectId", context.subjectId());
             row.put("taskType", context.taskType()); row.put("taskId", context.taskId());

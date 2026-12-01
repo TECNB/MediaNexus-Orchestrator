@@ -962,8 +962,8 @@ public class MagnetIngestService {
         Runnable adoption;
         if ("movie".equals(type)) {
             var task = getExistingMovieTask(id);
-            if (!"SUCCEEDED".equals(task.getStatus())) requireRecoverableOrganization(task.getStatus(), movieLibraryOrganizer);
-            else if (!(movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
+            if (!"SUCCEEDED".equals(task.getStatus())) requireRecoverableOrganization(task.getStatus(), movieLibraryOrganizer, task.getSavePath());
+            else if (!durableOrganization(movieLibraryOrganizer, task.getSavePath()))
                 throw new IllegalStateException("身份验收需要持久整理日志");
             boolean completed = movieTaskLogMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTaskLog>()
                     .eq(MovieMagnetIngestTaskLog::getTaskId, id)
@@ -978,7 +978,7 @@ public class MagnetIngestService {
         } else if ("series".equals(type)) {
             var task = getExistingSeriesTask(id);
             if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())) throw new IllegalStateException("首版不接管动漫");
-            requireRecoverableOrganization(task.getStatus(), seriesLibraryOrganizer);
+            requireRecoverableOrganization(task.getStatus(), seriesLibraryOrganizer, task.getSavePath());
             boolean completed = seriesTaskLogMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>()
                     .eq(SeriesMagnetIngestTaskLog::getTaskId, id)
                     .eq(SeriesMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
@@ -990,11 +990,11 @@ public class MagnetIngestService {
                 writeSeriesLog(id, "INFO", "organization_recovery", "已接管文件整理；原失败历史保持不变", null);
             };
         } else throw new IllegalStateException("首版仅支持电影和剧集");
-        openListClient.requireOrganizationQueuesQuiet();
+        openListClient.requireOrganizationQueuesQuiet(path);
         var admission = new java.util.concurrent.CompletableFuture<OrganizationRecoveryJournal.RecoveryStatus>();
         offlineScheduler.enqueueOrganizationRecovery(type + ":" + id, id, path, hash, () -> {
             try {
-                openListClient.requireOrganizationQueuesQuiet(); adoption.run();
+                openListClient.requireOrganizationQueuesQuiet(path); adoption.run();
                 admission.complete(organizationJournal.status(type, id));
             } catch (RuntimeException failure) {
                 try {
@@ -1017,10 +1017,13 @@ public class MagnetIngestService {
         }
     }
 
-    private void requireRecoverableOrganization(String status, LibraryOrganizer organizer) {
-        if (!Set.of("FAILED", "INTERRUPTED").contains(status)
-                || !(organizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
-            throw new IllegalStateException("仅允许接管失败/中断的 CD2 整理，不会重下或回退 OpenList 写入");
+    private boolean durableOrganization(LibraryOrganizer organizer, String path) {
+        return openListClient.usesPat(path) || organizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer;
+    }
+
+    private void requireRecoverableOrganization(String status, LibraryOrganizer organizer, String path) {
+        if (!Set.of("FAILED", "INTERRUPTED").contains(status) || !durableOrganization(organizer, path))
+            throw new IllegalStateException("仅允许接管失败/中断的持久整理，不会重下或回退文件写入");
     }
 
     private void requireCompletedDownload(boolean logged, String upstreamId) {
@@ -1166,9 +1169,13 @@ public class MagnetIngestService {
                         public void recoverSubmittedCheckpoint(String id) {
                             updateMovieTask(taskId, "DOWNLOADING", "downloading", id, null, null);
                         }
+                        private Integer lastReportedProgress;
                         public void progress(OpenListOfflineTaskInfo snapshot) {
-                            writeMovieLog(taskId, "INFO", "downloading", offlineProgressMessage(snapshot.progress()),
-                                    offlineProgressDetail(snapshot.id(), snapshot));
+                            if (!java.util.Objects.equals(lastReportedProgress, snapshot.progress())) {
+                                writeMovieCheckpointLog(taskId, "INFO", "downloading", offlineProgressMessage(snapshot.progress()),
+                                        offlineProgressDetail(snapshot.id(), snapshot));
+                                lastReportedProgress = snapshot.progress();
+                            }
                             refreshMovieTaskUpdatedAt(taskId);
                         }
                         public void organize(String id) {
@@ -1186,7 +1193,7 @@ public class MagnetIngestService {
                                 markMovieNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
-                            if (movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer) {
+                            if (durableOrganization(movieLibraryOrganizer, task.getSavePath())) {
                                 organizationJournal.refreshAfterOrganization("movie", taskId);
                                 return; // Journal owns strict success and retained acceptance claims, not this download callback.
                             }
@@ -1223,9 +1230,13 @@ public class MagnetIngestService {
                         public void recoverSubmittedCheckpoint(String id) {
                             updateSeriesTask(taskId, "DOWNLOADING", "downloading", id, null, null);
                         }
+                        private Integer lastReportedProgress;
                         public void progress(OpenListOfflineTaskInfo snapshot) {
-                            writeSeriesLog(taskId, "INFO", "downloading", offlineProgressMessage(snapshot.progress()),
-                                    offlineProgressDetail(snapshot.id(), snapshot));
+                            if (!java.util.Objects.equals(lastReportedProgress, snapshot.progress())) {
+                                writeSeriesCheckpointLog(taskId, "INFO", "downloading", offlineProgressMessage(snapshot.progress()),
+                                        offlineProgressDetail(snapshot.id(), snapshot));
+                                lastReportedProgress = snapshot.progress();
+                            }
                             refreshSeriesTaskUpdatedAt(taskId);
                         }
                         public void organize(String id) {
@@ -1244,7 +1255,7 @@ public class MagnetIngestService {
                                 return;
                             }
                             if (!ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
-                                    && seriesLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer) {
+                                    && durableOrganization(seriesLibraryOrganizer, task.getSavePath())) {
                                 organizationJournal.refreshAfterOrganization("series", taskId);
                                 return;
                             }
@@ -1265,25 +1276,25 @@ public class MagnetIngestService {
 
 
     private void prepareMovieDownloadRoot(MovieMagnetIngestTask task) {
-        writeMovieLog(task.getId(), "INFO", "created", "正在准备 OpenList 保存目录", task.getSavePath());
+        writeMovieLog(task.getId(), "INFO", "created", "正在准备保存目录", task.getSavePath());
         try {
             if (StringUtils.hasText(task.getRetryOfTaskId())) openListClient.requireEmptyAlternativeTarget(task.getSavePath());
             openListClient.ensureDirectoryReady(task.getSavePath(), targetRegistry.rootForExistingPath("MOVIE", task.getSavePath(), cleanConfigValue(openListProperties.getMovieRootPath())));
         } catch (OpenListDirectoryPrepareException exception) {
             throw mapDirectoryPrepareException(exception, "OpenList 电影基础路径不存在");
         }
-        writeMovieLog(task.getId(), "INFO", "created", "OpenList 保存目录准备完成", task.getSavePath());
+        writeMovieLog(task.getId(), "INFO", "created", "保存目录准备完成", task.getSavePath());
     }
 
     private void prepareTelevisionSeriesDownloadRoot(SeriesMagnetIngestTask task) {
-        writeSeriesLog(task.getId(), "INFO", "created", "正在准备 OpenList 保存目录", task.getSavePath());
+        writeSeriesLog(task.getId(), "INFO", "created", "正在准备保存目录", task.getSavePath());
         try {
             if (StringUtils.hasText(task.getRetryOfTaskId())) openListClient.requireEmptyAlternativeTarget(task.getSavePath());
             openListClient.ensureDirectoryReady(task.getSavePath(), targetRegistry.rootForExistingPath("TV", task.getSavePath(), cleanConfigValue(openListProperties.getTvRootPath())));
         } catch (OpenListDirectoryPrepareException exception) {
             throw mapDirectoryPrepareException(exception, "OpenList 剧集基础路径不存在");
         }
-        writeSeriesLog(task.getId(), "INFO", "created", "OpenList 保存目录准备完成", task.getSavePath());
+        writeSeriesLog(task.getId(), "INFO", "created", "保存目录准备完成", task.getSavePath());
     }
 
     private void prepareAnimeSeasonDownloadRoot(SeriesMagnetIngestTask task) {
@@ -1300,22 +1311,22 @@ public class MagnetIngestService {
 
     private void markMovieSubmitted(MovieMagnetIngestTask task) {
         updateMovieTask(task.getId(), "SUBMITTED", "submitted", null, null, null);
-        writeMovieCheckpointLog(task.getId(), "INFO", "submitted", "正在提交 OpenList 离线下载", task.getTempPath());
+        writeMovieCheckpointLog(task.getId(), "INFO", "submitted", "正在提交云端下载", task.getTempPath());
     }
 
     private void markSeriesSubmitted(SeriesMagnetIngestTask task) {
         updateSeriesTask(task.getId(), "SUBMITTED", "submitted", null, null, null);
-        writeSeriesCheckpointLog(task.getId(), "INFO", "submitted", "正在提交 OpenList 离线下载", task.getTempPath());
+        writeSeriesCheckpointLog(task.getId(), "INFO", "submitted", "正在提交云端下载", task.getTempPath());
     }
 
     private void markMovieDownloading(String taskId, String openListTaskId) {
         updateMovieTask(taskId, "DOWNLOADING", "downloading", openListTaskId, null, null);
-        writeMovieCheckpointLog(taskId, "INFO", "downloading", "OpenList 离线任务已创建", openListTaskId);
+        writeMovieCheckpointLog(taskId, "INFO", "downloading", "云端下载任务已受理", openListTaskId);
     }
 
     private void markSeriesDownloading(String taskId, String openListTaskId) {
         updateSeriesTask(taskId, "DOWNLOADING", "downloading", openListTaskId, null, null);
-        writeSeriesCheckpointLog(taskId, "INFO", "downloading", "OpenList 离线任务已创建", openListTaskId);
+        writeSeriesCheckpointLog(taskId, "INFO", "downloading", "云端下载任务已受理", openListTaskId);
     }
 
     private void markMovieOrganizing(String taskId, String openListTaskId, String tempPath) {
@@ -1460,13 +1471,15 @@ public class MagnetIngestService {
     }
 
     private void markMovieFailed(String taskId, String errorMessage) {
-        updateMovieTask(taskId, "FAILED", "failed", null, null, errorMessage);
-        writeMovieCheckpointLog(taskId, "ERROR", "failed", "任务失败", errorMessage);
+        String phase = getExistingMovieTask(taskId).getStage();
+        updateMovieTask(taskId, "FAILED", phase, null, null, errorMessage);
+        writeMovieCheckpointLog(taskId, "ERROR", phase, "任务失败", errorMessage);
     }
 
     private void markSeriesFailed(String taskId, String errorMessage) {
-        updateSeriesTask(taskId, "FAILED", "failed", null, null, errorMessage);
-        writeSeriesCheckpointLog(taskId, "ERROR", "failed", "任务失败", errorMessage);
+        String phase = getExistingSeriesTask(taskId).getStage();
+        updateSeriesTask(taskId, "FAILED", phase, null, null, errorMessage);
+        writeSeriesCheckpointLog(taskId, "ERROR", phase, "任务失败", errorMessage);
     }
 
     // The task row is authoritative. Never replay a log insert whose commit outcome may be unknown.
@@ -1474,7 +1487,7 @@ public class MagnetIngestService {
         try {
             writeMovieLog(taskId, level, stage, message, detail);
         } catch (RuntimeException failure) {
-            if (!OfflineIngestScheduler.isTransientJdbcFailure(failure)) throw failure;
+            // Log collection never invalidates an already committed upstream ID.
             log.warn("Movie checkpoint log unavailable; durable task checkpoint retained id={}", taskId);
         }
     }
@@ -1483,7 +1496,7 @@ public class MagnetIngestService {
         try {
             writeSeriesLog(taskId, level, stage, message, detail);
         } catch (RuntimeException failure) {
-            if (!OfflineIngestScheduler.isTransientJdbcFailure(failure)) throw failure;
+            // Log collection never invalidates an already committed upstream ID.
             log.warn("Series checkpoint log unavailable; durable task checkpoint retained id={}", taskId);
         }
     }
@@ -1525,8 +1538,9 @@ public class MagnetIngestService {
     private OrganizeResult organizeMovieFiles(MovieMagnetIngestTask task) {
         TaskLogWriter taskLogWriter = (level, stage, message, detail) ->
                 writeMovieLog(task.getId(), level, stage, message, detail);
-        taskLogWriter.write("INFO", "organizing", "正在扫描临时目录并生成整理计划", task.getTempPath());
+        taskLogWriter.write("INFO", "organizing", "正在扫描下载目录并生成整理计划", task.getTempPath());
         List<OpenListFileInfo> files = openListClient.findFiles(task.getTempPath());
+        taskLogWriter.write("INFO", "organizing", "扫描完成", "count=" + files.size());
         OrganizationPlan plan = new OrganizationPlan();
         MovieVideoSelection videoSelection = selectMovieVideos(taskLogWriter, plan, files, task);
         Set<String> targetNames = targetNames(task.getSavePath());
@@ -1540,14 +1554,14 @@ public class MagnetIngestService {
         for (MovieVideoCandidate candidate : videoSelection.videos()) {
             OpenListFileInfo file = candidate.file();
             MovieSeriesFileRenameService.RenameResult rename = candidate.rename();
-            if (movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer
+            if (durableOrganization(movieLibraryOrganizer, task.getSavePath())
                     && targetNames.contains(rename.fileName())
                     && !(openListClient.normalizePath(file.path()).equals(openListClient.normalizePath(task.getSavePath()))
                     && file.name().equals(rename.fileName())))
                 throw new OpenListClientException("电影目标文件名冲突，持久整理禁止自动选副本");
             boolean accepted = planFile(taskLogWriter, task.getSavePath(), targetNames, plan, file, rename.fileName());
             if (accepted) {
-                if (!(movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
+                if (!durableOrganization(movieLibraryOrganizer, task.getSavePath()))
                     videos.add(plannedVideo(task.getSavePath(), rename.fileName(), file));
                 organized++;
                 videoCount++;
@@ -1646,7 +1660,7 @@ public class MagnetIngestService {
                 continue;
             }
 
-            if (movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer)
+            if (durableOrganization(movieLibraryOrganizer, task.getSavePath()))
                 throw new OpenListClientException("同一电影版本存在多份文件；持久整理禁止自动选副本或删除");
             skipped++;
             if (compareMovieVideoCandidates(candidate, retained) > 0) {
@@ -1677,11 +1691,12 @@ public class MagnetIngestService {
     private OrganizeResult organizeSeriesFiles(SeriesMagnetIngestTask task) {
         TaskLogWriter taskLogWriter = (level, stage, message, detail) ->
                 writeSeriesLog(task.getId(), level, stage, message, detail);
-        taskLogWriter.write("INFO", "organizing", "正在扫描临时目录并生成整理计划", task.getTempPath());
+        taskLogWriter.write("INFO", "organizing", "正在扫描下载目录并生成整理计划", task.getTempPath());
         AnimeSeriesOrganizeSelection selection = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
                 ? selectAnimeSeriesOrganizeFiles(taskLogWriter, task)
                 : AnimeSeriesOrganizeSelection.passthrough(openListClient.findFiles(task.getTempPath()));
         List<OpenListFileInfo> files = selection.files();
+        taskLogWriter.write("INFO", "organizing", "扫描完成", "count=" + files.size());
         Set<String> targetNames = targetNames(task.getSavePath());
         OrganizationPlan plan = new OrganizationPlan(selection.contentToDeleteByDir());
         Set<String> episodeQualityKeys = new HashSet<>();
@@ -1726,7 +1741,7 @@ public class MagnetIngestService {
             }
             if (planFile(taskLogWriter, task.getSavePath(), targetNames, plan, file, result.fileName())) {
                 if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
-                        || !(seriesLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
+                        || !durableOrganization(seriesLibraryOrganizer, task.getSavePath()))
                     videos.add(plannedVideo(task.getSavePath(), result.fileName(), file));
                 organized++;
                 videoCount++;
@@ -2118,7 +2133,7 @@ public class MagnetIngestService {
                 .filter(file -> renameService.isSubtitle(file.name()))
                 .map(file -> openListClient.joinPath(file.path(), file.name()))
                 .collect(java.util.stream.Collectors.toSet()));
-        if (task != null && libraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer) {
+        if (task != null && durableOrganization(libraryOrganizer, savePath)) {
             organizationJournal.organize(task.type(), task.id(), organizationPlan, organized, skipped,
                     task.videos(), task.tmdbId(), task.season(), task.hash(), frozenOrganizationEvidence(task));
             return;
@@ -2355,9 +2370,9 @@ public class MagnetIngestService {
 
     private String offlineProgressMessage(Integer progress) {
         if (progress == null) {
-            return "OpenList 离线下载进行中";
+            return "云端下载进行中";
         }
-        return "OpenList 离线下载进度 " + progress + "%";
+        return "云端下载进度 " + progress + "%";
     }
 
     private String offlineProgressDetail(String openListTaskId, OpenListOfflineTaskInfo taskInfo) {

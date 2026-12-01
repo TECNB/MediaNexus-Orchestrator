@@ -31,6 +31,30 @@ public class OrganizationRecoveryJournal {
     private String afterType = "";
     private String afterId = "";
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer patOrganizer;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private IngestTaskEvents events;
+
+    private DurableLibraryOrganizer filesFor(Snapshot snapshot) {
+        if ("PIKPAK_PAT".equals(snapshot.provider())) {
+            if (patOrganizer == null) throw new IllegalStateException("PAT 整理器不可用");
+            return patOrganizer;
+        }
+        if (!"CD2".equals(snapshot.provider())) throw new IllegalStateException("未知 journal provider，禁止写入");
+        if (patOrganizer != null && patOrganizer.matches(snapshot.plan().targetDirectory()))
+            throw new IllegalStateException("旧 CD2 journal 与 PAT 路由重叠；保留原提供方并暂停写入");
+        return organizer;
+    }
+    private void quiet(Snapshot snapshot) {
+        if ("PIKPAK_PAT".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet(snapshot.plan().targetDirectory());
+        else openList.requireOrganizationQueuesQuiet();
+        filesFor(snapshot).requireRecoveryWritersQuiet();
+    }
+    private void milestone(Row row, String stage, String message, String detail) {
+        if (events != null) events.milestone(row.taskType(), row.taskId(), stage, message, detail);
+    }
+
     public OrganizationRecoveryJournal(OrganizationJournalMapper mapper, ObjectMapper json,
             OfflineIngestScheduler scheduler, OpenListClient openList,
             @org.springframework.beans.factory.annotation.Qualifier("cloudDrive2LibraryOrganizer")
@@ -48,16 +72,25 @@ public class OrganizationRecoveryJournal {
     public record Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash,
                           OpenListClient.OfflineDirectory directory, int organized, int skipped, int videos,
                           int tmdbId, Integer season, boolean refreshSent, FrozenTaskEvidence taskEvidence,
-                          IdentityRepair identityRepair) {
+                          IdentityRepair identityRepair, long observationStartedAt) {
+        public Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash, OpenListClient.OfflineDirectory directory,
+                       int organized, int skipped, int videos, int tmdbId, Integer season, boolean refreshSent,
+                       FrozenTaskEvidence evidence, IdentityRepair repair) {
+            this(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, evidence, repair, 0);
+        }
         public Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash, OpenListClient.OfflineDirectory directory,
                        int organized, int skipped, int videos, int tmdbId, Integer season, boolean refreshSent, FrozenTaskEvidence evidence) {
             this(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, evidence, null);
         }
         Payload withRefreshSent(boolean sent) {
-            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, sent, taskEvidence, identityRepair);
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, sent, taskEvidence, identityRepair, observationStartedAt);
         }
         Payload withIdentityRepair(IdentityRepair repair) {
-            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, taskEvidence, repair);
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, taskEvidence, repair, observationStartedAt);
+        }
+        Payload observing() {
+            return observationStartedAt != 0 ? this : new Payload(snapshot, actions, hash, directory, organized, skipped, videos,
+                    tmdbId, season, refreshSent, taskEvidence, identityRepair, System.currentTimeMillis());
         }
     }
     public record RecoveryStatus(String taskType, String taskId, String phase, String status,
@@ -90,7 +123,7 @@ public class OrganizationRecoveryJournal {
         synchronized (active) {
             if (stopping || !active.add(owner)) return;
         }
-        try {
+        try (var context = IngestStageTiming.task(type, id)) {
             try {
                 Row row = mapper.get(type, id);
                 if (row == null) throw new IllegalStateException("整理日志不存在");
@@ -113,9 +146,10 @@ public class OrganizationRecoveryJournal {
             if (stopping) throw new IllegalStateException("整理执行者已停止接收写入");
             if (!active.add(owner)) throw new IllegalStateException("整理日志已有活动执行者");
         }
-        try {
+        try (var context = IngestStageTiming.task(type, id)) {
             acceptance.validateAdoptionTarget(type, plan.targetDirectory(), tmdbId, season);
-            Snapshot snapshot = organizer.capture(plan);
+            DurableLibraryOrganizer selected = patOrganizer != null && patOrganizer.matches(plan.targetDirectory()) ? patOrganizer : organizer;
+            Snapshot snapshot = selected.capture(plan);
             var directory = openList.offlineDirectoryForPath(plan.targetDirectory());
             if (directory.account().equals("unknown") || directory.rootId().isBlank())
                 throw new IllegalStateException("持久整理需要已核实账号和根目录身份");
@@ -130,7 +164,7 @@ public class OrganizationRecoveryJournal {
             scheduler.retainOrganizationRecovery(owner, directory, hash);
             Session session = new Session(mapper.get(type, id), payload);
             try { session.files(); }
-            catch (RuntimeException failure) { session.waiting(failure); throw failure; }
+            catch (RuntimeException failure) { session.waiting(failure); }
         } finally { synchronized (active) { active.remove(owner); } }
     }
 
@@ -146,12 +180,16 @@ public class OrganizationRecoveryJournal {
         ready = true;
     }
 
-    @Scheduled(fixedDelay = 30000, initialDelay = 30000)
+    @Scheduled(fixedDelay = 2000, initialDelay = 2000)
     public synchronized void dispatch() {
         if (stopping || !ready || scheduler.submissionPauseReason() != null) return;
         try {
             List<Row> page = mapper.due(System.currentTimeMillis(), afterType, afterId);
-            if (page.isEmpty()) { afterType = ""; afterId = ""; return; }
+            if (page.isEmpty()) {
+                afterType = ""; afterId = "";
+                page = mapper.due(System.currentTimeMillis(), afterType, afterId);
+                if (page.isEmpty()) return;
+            }
             for (Row row : page) {
                 // Advance even for foreign/blocked owners without modifying their journal checkpoints.
                 afterType = row.taskType(); afterId = row.taskId();
@@ -178,9 +216,9 @@ public class OrganizationRecoveryJournal {
         synchronized (active) { if (!active.isEmpty()) return; }
         try {
             // Avoid querying a disabled CD2 integration when this process owns no durable work.
-            if (mapper.unfinished().stream().noneMatch(row -> process.equals(row.ownerToken()))) return;
-            openList.requireOrganizationQueuesQuiet();
-            organizer.requireRecoveryWritersQuiet();
+            List<Row> owned = mapper.unfinished().stream().filter(row -> process.equals(row.ownerToken())).toList();
+            if (owned.isEmpty()) return;
+            for (Row row : owned) quiet(decode(row.payload()).snapshot());
             mapper.retireOwner(process);
         } catch (RuntimeException uncertain) {
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("整理执行者未取得安全退役证明；下次启动仅允许只读核对");
@@ -210,12 +248,11 @@ public class OrganizationRecoveryJournal {
         String owner = type + ":" + id;
         synchronized (active) { if (!active.add(owner)) return; }
         if (stopping) { synchronized (active) { active.remove(owner); } return; }
-        try {
+        try (var context = IngestStageTiming.task(type, id)) {
             Row row = mapper.get(type, id);
             if (row == null || Set.of("COMPLETE", "ISOLATED").contains(row.status())) return;
             if (!process.equals(row.ownerToken()) && priorProcessGone(row.ownerToken())) {
-                openList.requireOrganizationQueuesQuiet();
-                organizer.requireRecoveryWritersQuiet();
+                quiet(decode(row.payload()).snapshot());
                 if (mapper.claim(row, process) != 1) return;
                 row = mapper.get(type, id);
             }
@@ -223,10 +260,11 @@ public class OrganizationRecoveryJournal {
             try {
                 if (!session.payload.directory().equals(openList.offlineDirectoryForPath(session.path())))
                     throw new IllegalStateException("目标账号或根目录映射已变化");
-                openList.requireOrganizationQueuesQuiet();
+                if (row.phase().equals("FILES") && (!"PIKPAK_PAT".equals(session.payload.snapshot().provider())
+                        || session.payload.actions().containsValue(ActionState.SENT)) || !process.equals(row.ownerToken())) quiet(session.payload.snapshot());
                 if (!process.equals(row.ownerToken())) {
                     // Never checkpoint on behalf of a live/unknown owner: even read-only observation cannot fence it.
-                    organizer.verifyFiles(session.payload.snapshot());
+                    filesFor(session.payload.snapshot()).verifyFiles(session.payload.snapshot());
                     return;
                 }
                 if (row.phase().equals("FILES")) session.files();
@@ -245,25 +283,60 @@ public class OrganizationRecoveryJournal {
         void files() {
             if (!process.equals(row.ownerToken())) throw new IllegalStateException("禁止接管未知进程写权限");
             save("FILES", "RUNNING", null);
-            organizer.resume(payload.snapshot(), payload.actions(), (key, state) -> {
+            filesFor(payload.snapshot()).resume(payload.snapshot(), payload.actions(), (key, state) -> {
                 if (state == ActionState.SENT) {
-                    openList.requireOrganizationQueuesQuiet();
+                    if (!"PIKPAK_PAT".equals(payload.snapshot().provider())) quiet(payload.snapshot());
                     if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
                         throw new IllegalStateException("目标账号映射已变化");
                 }
-                payload.actions().put(key, state);
-                save("FILES", "RUNNING", null);
+                ActionState previous = payload.actions().put(key, state);
+                try { save("FILES", "RUNNING", null); }
+                catch (RuntimeException failed) {
+                    if (previous == null) payload.actions().remove(key); else payload.actions().put(key, previous);
+                    throw failed;
+                }
+                actionDiagnostic(key, state);
             });
             save("REFRESH", "WAITING", null);
+            milestone(row, "organizing", "文件整理完成", "organized=" + payload.organized() + ", skipped=" + payload.skipped());
+        }
+        void actionDiagnostic(String key, ActionState state) {
+            if (events == null) return;
+            try {
+                for (FileEvidence file : payload.snapshot().files()) {
+                    String source, target;
+                    if (key.equals(file.originalPath() + " -> " + file.renamedPath())) {
+                        source = file.originalPath(); target = file.renamedPath();
+                    } else if (key.equals(file.renamedPath() + " -> " + file.finalPath())) {
+                        source = file.renamedPath(); target = file.finalPath();
+                    } else continue;
+                    String operation = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                            .digest((row.taskType() + "\n" + row.taskId() + "\n" + payload.snapshot().provider() + "\n"
+                                    + file.providerFileId() + "\n" + key).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    Map<String, Object> fields = new LinkedHashMap<>();
+                    fields.put("provider", payload.snapshot().provider()); fields.put("result", state.name());
+                    fields.put("operation_id", operation); fields.put("file_id", file.providerFileId());
+                    fields.put("source_path", source); fields.put("target_path", target);
+                    String parent = payload.snapshot().directoryIds().get(LibraryOrganizationPlan.parentPath(target));
+                    if (parent != null) fields.put("parent_id", parent);
+                    events.debug(row.taskType(), row.taskId(), "organization.action", fields);
+                    return;
+                }
+            } catch (Exception unavailable) {
+                org.slf4j.LoggerFactory.getLogger(getClass()).warn("整理操作诊断暂不可用；不重放外部写入");
+            }
         }
         void accept() {
             if (Set.of("COMPLETE", "ISOLATED").contains(row.status())) return;
+            if (row.phase().equals("FILES")) return;
             if (!process.equals(row.ownerToken())) throw new IllegalStateException("刷新写权限不属于当前进程");
+            filesFor(payload.snapshot());
             if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
                 throw new IllegalStateException("目标账号映射已变化");
-            organizer.verifyFiles(payload.snapshot());
+            // Pending rounds inspect delivery only. Final cloud identity is always read afresh before success.
             if (row.phase().equals("REFRESH")) {
                 if (!payload.refreshSent()) {
+                    payload = payload.observing();
                     payload = payload.withRefreshSent(true);
                     save("REFRESH", "RUNNING", null);
                     var outcome = acceptance.refresh(row.taskType(), path());
@@ -275,6 +348,7 @@ public class OrganizationRecoveryJournal {
                 }
                 // A refresh timeout is not permission to resubmit. VERIFY reconciles visibility only.
                 save("VERIFY", "WAITING", null);
+                milestone(row, "delivery", "STRM 刷新已提交，正在验收交付", null);
             }
             if (payload.refreshSent() && row.phase().equals("VERIFY")) {
                 try { acceptance.verify(row.taskType(), payload); }
@@ -287,8 +361,8 @@ public class OrganizationRecoveryJournal {
                             candidate.candidateId(), java.time.Instant.now().toString()));
                     save("VERIFY", "RUNNING", "EMBY_REPAIR_SENT");
                     // Once intent commits, even a lost response only permits observation on re-entry.
-                    organizer.verifyFiles(payload.snapshot());
-                    openList.requireOrganizationQueuesQuiet();
+                    filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
+                    quiet(payload.snapshot());
                     if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
                         throw new OrganizationVerificationException("EMBY_REPAIR_MAPPING_CHANGED", true);
                     try { acceptance.applyMovieRepair(payload, mismatch.movie(), mismatch.paths(), candidate); }
@@ -297,29 +371,43 @@ public class OrganizationRecoveryJournal {
                     save("VERIFY", "WAITING", "EMBY_REPAIR_APPLIED_PENDING_VERIFY");
                     acceptance.verify(row.taskType(), payload);
                 }
+                filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 save("COMPLETE", "COMPLETE", null);
                 scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
             }
         }
         void waiting(RuntimeException failure) {
-            int attempt = row.attempt() + 1;
             var classified = failure instanceof OrganizationVerificationException known ? known : null;
+            String error = classified == null ? "OBSERVATION_FAILED" : classified.reason();
+            boolean normalPending = Set.of("STRM_PENDING", "EMBY_INDEX_PENDING", "EMBY_SERIES_INDEX_OR_IDENTITY_PENDING").contains(error);
+            payload = payload.observing();
+            boolean shortObservation = normalPending && System.currentTimeMillis() - payload.observationStartedAt() < 60000;
+            int attempt = row.attempt() + (shortObservation ? 0 : 1);
             String status = classified != null && classified.isolated() || attempt >= 12 ? "ISOLATED" : "WAITING";
-            // Only controlled codes leave this boundary; no upstream bodies or signed URLs.
-            String error = classified == null ? row.lastError() == null ? failure.getClass().getSimpleName() : row.lastError()
-                    : classified.reason();
-            if (status.equals("ISOLATED") && classified != null)
-                acceptance.recordIsolation(row.taskType(), row.taskId(), error);
-            persist(row.phase(), status, attempt, error);
+            if (status.equals("ISOLATED")) acceptance.recordIsolation(row.taskType(), row.taskId(), error);
+            if (!Objects.equals(row.lastError(), error)) milestone(row, row.phase().equals("FILES") ? "organizing" : "delivery",
+                    "等待验收：" + error, null);
+            if (shortObservation) persistAt(row.phase(), status, attempt, error, System.currentTimeMillis() + 3000);
+            else persist(row.phase(), status, attempt, error);
         }
         void save(String phase, String status, String error) { persist(phase, status, row.attempt(), error); }
         void persist(String phase, String status, int attempt, String error) {
             long next = System.currentTimeMillis() + Math.min(1800000L, 30000L << Math.min(attempt, 6));
+            persistAt(phase, status, attempt, error, next);
+        }
+        void persistAt(String phase, String status, int attempt, String error, long next) {
             if (mapper.checkpoint(row, encode(payload), phase, status, next, attempt, error) != 1)
                 throw new IllegalStateException("整理日志所有权或版本已变化，禁止后续写入");
             row = new Row(row.taskType(), row.taskId(), encode(payload), phase, status, row.version() + 1,
                     row.ownerToken(), next, attempt, error);
+            try {
+                if (events != null) events.debug(row.taskType(), row.taskId(), "organization.checkpoint", Map.of(
+                        "provider", payload.snapshot().provider(), "operation_id", row.taskType() + ":" + row.taskId(),
+                        "result", status, "attempt", attempt, "next_check_at", next, "reason", error == null ? phase : error));
+            } catch (RuntimeException unavailable) {
+                org.slf4j.LoggerFactory.getLogger(getClass()).warn("整理检查点诊断暂不可用；不重放外部写入");
+            }
         }
     }
 

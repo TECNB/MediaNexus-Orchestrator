@@ -44,6 +44,180 @@ class OrganizationRecoveryJournalTest {
     }
     void organize() { journal.organize("movie", "id", plan, 1, 0, 1, 1, null, "hash", evidence); }
 
+    @Test void normalPendingUsesPersistedShortObservationWithoutSpendingIsolationBudget() {
+        organize();
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("STRM_PENDING", false)).when(acceptance).verify(anyString(), any());
+        for (int index = 0; index < 15; index++) journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().status()).isEqualTo("WAITING");
+        assertThat(row.get().attempt()).isZero();
+        assertThat(row.get().nextCheck() - System.currentTimeMillis()).isBetween(1000L, 5000L);
+        assertThat(row.get().payload()).contains("observationStartedAt");
+        verify(acceptance, times(1)).refresh(anyString(), anyString());
+        verify(files, never()).verifyFiles(any());
+    }
+
+    @Test void oldSnapshotJsonDefaultsToCd2AndDoesNotBecomePat() throws Exception {
+        var old = json.valueToTree(snapshot);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) old).remove(List.of("provider", "directoryIds", "accountProof"));
+        assertThat(json.treeToValue(old, Snapshot.class).provider()).isEqualTo("CD2");
+    }
+
+    @Test void pendingAfterObservationWindowReturnsToSlowRecovery() throws Exception {
+        organize();
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("EMBY_INDEX_PENDING", false)).when(acceptance).verify(anyString(), any());
+        journal.refreshAfterOrganization("movie", "id");
+        var payload = json.readTree(row.get().payload());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) payload).put("observationStartedAt", System.currentTimeMillis() - 61000);
+        Row previous = row.get();
+        row.set(new Row(previous.taskType(), previous.taskId(), json.writeValueAsString(payload), previous.phase(), previous.status(),
+                previous.version(), previous.ownerToken(), previous.nextCheck(), previous.attempt(), previous.lastError()));
+        journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().attempt()).isEqualTo(1);
+        assertThat(row.get().nextCheck() - System.currentTimeMillis()).isBetween(59000L, 60000L);
+    }
+
+    @Test void configuredPatUsesFrozenProviderAndLegacyOverlapCannotRefresh() {
+        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+        when(pat.matches(anyString())).thenReturn(true);
+        var patSnapshot = new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(), "PIKPAK_PAT", Map.of("/library", "target"), "account:/");
+        when(pat.capture(plan)).thenReturn(patSnapshot);
+        organize();
+        verify(files, never()).capture(any());
+        verify(pat).resume(any(), anyMap(), any());
+        assertThat(row.get().payload()).contains("PIKPAK_PAT");
+    }
+
+    private com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer patFiles() {
+        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+        when(pat.matches(anyString())).thenReturn(true);
+        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(),
+                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        return pat;
+    }
+
+    @Test void normalPatSentDoesNotBlockOnOtherDirectoriesDownloading() {
+        var pat = patFiles();
+        doThrow(new IllegalStateException("other directory downloading")).when(openList).requireOrganizationQueuesQuiet(anyString());
+        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.DONE);
+            return null;
+        }).when(pat).resume(any(), anyMap(), any());
+        organize();
+        assertThat(row.get().phase()).isEqualTo("REFRESH");
+        verify(openList, never()).requireOrganizationQueuesQuiet(anyString());
+        verify(lane).retainOrganizationRecovery(eq("movie:id"), any(OpenListClient.OfflineDirectory.class), eq("hash"));
+    }
+
+    @Test void unknownPatSentRecoveryStillRequiresQuietWriters() {
+        var pat = patFiles();
+        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
+            throw new IllegalStateException("response lost");
+        }).when(pat).resume(any(), anyMap(), any());
+        organize();
+        clearInvocations(pat);
+        doThrow(new IllegalStateException("other writer")).when(openList).requireOrganizationQueuesQuiet(anyString());
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(journal, "recover", "movie", "id");
+        verify(openList).requireOrganizationQueuesQuiet("/library");
+        verify(pat, never()).resume(any(), anyMap(), any());
+        assertThat(row.get().phase()).isEqualTo("FILES");
+    }
+
+    @Test void ordinaryObservationFailureExhaustionRecordsIsolationOnce() {
+        organize();
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new IllegalStateException("unavailable")).when(acceptance).verify(anyString(), any());
+        for (int index = 0; index < 13; index++) journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().status()).isEqualTo("ISOLATED");
+        assertThat(row.get().attempt()).isEqualTo(12);
+        verify(acceptance, times(1)).recordIsolation("movie", "id", "OBSERVATION_FAILED");
+        verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
+    }
+
+    @Test void actionDiagnosticsFollowCommittedSentAndDoneWithStableFileCorrelation() {
+        var pat = patFiles();
+        var events = mock(IngestTaskEvents.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
+        var file = new FileEvidence("/library/old.mkv", "/library/video.mkv", "/library/video.mkv", "official", "", 100);
+        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file), "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
+            checkpoint.save("/library/old.mkv -> /library/video.mkv", ActionState.SENT);
+            checkpoint.save("/library/old.mkv -> /library/video.mkv", ActionState.DONE);
+            return null;
+        }).when(pat).resume(any(), anyMap(), any());
+        doAnswer(c -> {
+            Map<String, ?> fields = c.getArgument(3);
+            assertThat(row.get().payload()).contains("\"" + fields.get("result") + "\"");
+            return null;
+        }).when(events).debug(eq("movie"), eq("id"), eq("organization.action"), anyMap());
+        organize();
+        var captured = org.mockito.ArgumentCaptor.forClass(Map.class);
+        verify(events, times(2)).debug(eq("movie"), eq("id"), eq("organization.action"), captured.capture());
+        assertThat(captured.getAllValues().get(0)).containsEntry("result", "SENT").containsEntry("file_id", "official")
+                .containsEntry("source_path", "/library/old.mkv").containsEntry("target_path", "/library/video.mkv").containsEntry("parent_id", "target");
+        assertThat(captured.getAllValues().get(1)).containsEntry("result", "DONE");
+        assertThat(captured.getAllValues().get(0).get("operation_id")).isEqualTo(captured.getAllValues().get(1).get("operation_id"));
+    }
+
+    @Test void failedActionCheckpointEmitsNoFalseActionAndDoesNotPersistUncommittedSent() {
+        var pat = patFiles();
+        var events = mock(IngestTaskEvents.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
+        doReturn(0).when(db).checkpoint(any(), contains("\"SENT\""), anyString(), anyString(), anyLong(), anyInt(), nullable(String.class));
+        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
+            throw new AssertionError("uncommitted checkpoint must not authorize cloud write");
+        }).when(pat).resume(any(), anyMap(), any());
+        organize();
+        verify(events, never()).debug(anyString(), anyString(), eq("organization.action"), anyMap());
+        assertThat(row.get().payload()).doesNotContain("SENT");
+        assertThat(row.get().status()).isEqualTo("WAITING");
+    }
+
+    @Test void diagnosticCollectorFailureDoesNotInterruptCommittedFileActions() {
+        var pat = patFiles();
+        var events = mock(IngestTaskEvents.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
+        doThrow(new IllegalStateException("log down")).when(events).debug(anyString(), anyString(), anyString(), anyMap());
+        var file = new FileEvidence("/library/video.mkv", "/library/new.mkv", "/library/new.mkv", "official", "", 100);
+        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file),
+                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
+            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.DONE);
+            return null;
+        }).when(pat).resume(any(), anyMap(), any());
+        organize();
+        assertThat(row.get().phase()).isEqualTo("REFRESH");
+        verify(events, times(2)).debug(eq("movie"), eq("id"), eq("organization.action"), anyMap());
+    }
+
+    @Test void legacyJournalOnNewPatRouteKeepsProtectionAndCannotRefreshOrChangeProvider() {
+        organize();
+        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+        when(pat.matches(anyString())).thenReturn(true);
+        journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().payload()).contains("\"provider\":\"CD2\"");
+        verify(acceptance, never()).refresh(anyString(), anyString());
+        verify(pat, never()).resume(any(), anyMap(), any());
+        verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
+    }
+
+    @Test void unknownFilesRemainOrganizingWithoutSubmittingRefreshOrFailingOriginalDownload() {
+        doThrow(new OrganizationVerificationException("PAT_WRITE_OUTCOME_UNKNOWN", false)).when(files).resume(any(), anyMap(), any());
+        organize();
+        assertThat(row.get().phase()).isEqualTo("FILES");
+        assertThat(row.get().status()).isEqualTo("WAITING");
+        journal.refreshAfterOrganization("movie", "id");
+        verify(acceptance, never()).refresh(anyString(), anyString());
+    }
+
     @Test void movieRepairIntentCommitsBeforeApplyAndUnknownOutcomeIsNeverResent() {
         organize();
         when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));

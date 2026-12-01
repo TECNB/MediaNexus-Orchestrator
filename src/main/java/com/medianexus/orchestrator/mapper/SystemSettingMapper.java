@@ -50,6 +50,10 @@ public interface SystemSettingMapper extends BaseMapper<SystemSetting> {
             @Param("settingValue") String settingValue
     );
 
+    /** One durable intent; response loss never grants permission to resend a folder create. */
+    @Insert("INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES (#{key}, 'SENT')")
+    int claimPatFolderCreate(@Param("key") String key);
+
     @Insert("""
             INSERT INTO system_settings (setting_key, setting_value)
             VALUES (#{settingKey}, #{settingValue})

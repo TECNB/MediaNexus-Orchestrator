@@ -40,6 +40,14 @@ class OpenListClientPatTest {
     private final AtomicInteger deletes = new AtomicInteger();
     private volatile int taskListStatus = 200;
     private volatile boolean transferFails;
+    private final List<String> fileWrites = new CopyOnWriteArrayList<>();
+    private volatile String userBody = "{\"sub\":\"real-id\",\"email\":\" Real@Example.Test \"}";
+    private volatile boolean videoTrashed;
+    private volatile String videoPhase = "PHASE_TYPE_COMPLETE";
+    private final AtomicInteger identityReads = new AtomicInteger();
+    private final AtomicInteger detailReads = new AtomicInteger();
+    private volatile String videoName = "old.mkv";
+    private volatile String videoParent = "id-media";
     private HttpServer server;
 
     @BeforeEach
@@ -99,7 +107,7 @@ class OpenListClientPatTest {
         assertThat(createdNames).containsExactly("Adult", "JAV", "media", "Movie");
         assertThat(fileLists).hasValue(6);
         assertThat(folderCreates).hasValue(4);
-        assertThat(fileQueries.get(0)).contains("PHASE_TYPE_COMPLETE");
+        assertThat(queryParam(fileQueries.get(0), "filters")).isEqualTo("{\"trashed\":{\"eq\":false}}");
         assertThat(openListSubmits).hasValue(0);
 
         PikPakPatProperties conflict = properties("adult-token", "adult-token");
@@ -131,7 +139,7 @@ class OpenListClientPatTest {
         assertThat(complete).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:c", 2, "PHASE_TYPE_COMPLETE", 100, 42L, ""));
         assertThat(running).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:r", 1, "PHASE_TYPE_RUNNING", 40, 42L, ""));
         assertThat(pending).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:p", 0, "PHASE_TYPE_PENDING", 0, 42L, ""));
-        assertThat(failed).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:e", 7, "PHASE_TYPE_ERROR", 3, 42L, "disk full"));
+        assertThat(failed).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:e", 7, "PHASE_TYPE_ERROR", 3, 42L, "PHASE_TYPE_ERROR"));
         assertThat(weird.state()).isEqualTo(1);
         assertThat(weird.progress()).isEqualTo(100);
         assertThat(missing).isEqualTo(new OpenListOfflineTaskInfo("pat:adult:gone", 4, "missing", 0, null, ""));
@@ -185,6 +193,99 @@ class OpenListClientPatTest {
         assertThat(quark.totalBytes()).isEqualTo(2L);
     }
 
+    @Test
+    void patReadsNeverCreateMissingDirectoriesAndNestedFolderResponseIsAccepted() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        assertThat(client.pathExists("/pikpak/Media/missing")).isFalse();
+        assertThat(folderCreates).hasValue(0);
+        assertThat(client.listFiles("/pikpak/Media")).isEmpty();
+        client.ensureDirectoryReady("/pikpak/Media/new", "/pikpak/Media");
+        assertThat(folderCreates).hasValue(1);
+        assertThat(client.pathExists("/pikpak/Media/new")).isTrue();
+        assertThat(storageLists).hasValue(0);
+    }
+
+    @Test
+    void patFileWritesUseOfficialIdRoutesAndNeverIncludeSourceUrls() {
+        PikPakPatProperties p = properties("media-b-token", "adult-token");
+        p.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+        OpenListProperties ol = new OpenListProperties(); ol.setTimeout(Duration.ofSeconds(2));
+        PikPakPatClient pat = new PikPakPatClient(p, ol, objectMapper);
+        assertThat(pat.fileById("/pikpak/Media", "video").bytes()).isEqualTo(42);
+        pat.rename("/pikpak/Media", "video", "new.mkv");
+        pat.move("/pikpak/Media", "video", "id-media");
+        assertThat(fileWrites).containsExactly("PATCH /drive/v1/files/video {\"name\":\"new.mkv\"}",
+                "POST /drive/v1/files:batchMove {\"ids\":[\"video\"],\"to\":{\"parent_id\":\"id-media\"}}");
+    }
+
+    @Test
+    void normalRenameMoveHttpReadsAreBoundedAndFinalVerificationRejectsTrashed() {
+        var p = properties("media-b-token", "adult-token");
+        p.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+        var pat = new PikPakPatClient(p, new OpenListProperties(), objectMapper);
+        var targets = org.mockito.Mockito.mock(com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.class);
+        org.mockito.Mockito.when(targets.organizationNamespaceProof()).thenReturn("registry");
+        org.mockito.Mockito.when(targets.toCloudDrivePath(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
+                .thenAnswer(c -> "/cloud" + c.getArgument(0));
+        var organizer = new com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer(pat, targets,
+                new com.medianexus.orchestrator.config.CloudDrive2Properties());
+        var plan = new com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan("/pikpak/Media", List.of(
+                new com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.RenameOperation("/pikpak/Media/sub/old.mkv", "new.mkv")), List.of(
+                new com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.MoveOperation("/pikpak/Media/sub/new.mkv", "/pikpak/Media")),
+                List.of(), java.util.Set.of("new.mkv"), java.util.Set.of());
+        folders.put("id-media", List.of(new Node("sub", "sub", "drive#folder")));
+        folders.put("sub", List.of(new Node("video", "old.mkv", "drive#file")));
+        videoParent = "sub";
+        var snapshot = organizer.capture(plan);
+        var actions = new java.util.LinkedHashMap<String, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState>();
+        organizer.resume(snapshot, actions, actions::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(identityReads).hasValue(1);
+        assertThat(detailReads).hasValue(4);
+        assertThat(fileLists.get()).isLessThanOrEqualTo(16);
+        assertThat(fileWrites).hasSize(2);
+        videoTrashed = true;
+        assertThatThrownBy(() -> organizer.verifyFiles(snapshot)).isInstanceOf(RuntimeException.class);
+    }
+
+    @Test
+    void fileDetailsRejectTrashedAndUnfinishedButListingsKeepUnfinishedConflicts() {
+        PikPakPatProperties p = properties("media-b-token", "adult-token");
+        p.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+        PikPakPatClient pat = new PikPakPatClient(p, new OpenListProperties(), objectMapper);
+        videoTrashed = true;
+        assertThat(pat.fileById("/pikpak/Media", "video")).isNull();
+        videoTrashed = false;
+        videoPhase = "PHASE_TYPE_RUNNING";
+        assertThat(pat.fileById("/pikpak/Media", "video")).isNull();
+        folders.put("id-media", List.of(new Node("video", "new.mkv", "drive#file")));
+        assertThat(pat.fileAtPath("/pikpak/Media/new.mkv")).isNotNull();
+    }
+
+    @Test
+    void accountClaimsUseVerifiedEmailUuidAndFailClosedWithoutIdentity() {
+        PikPakPatProperties configured = properties("media-b-token", "adult-token");
+        OpenListClient client = openListClient(configured);
+        var directory = client.offlineDirectoryForPath("/pikpak/Media/new");
+        assertThat(directory.account()).isEqualTo(java.util.UUID.nameUUIDFromBytes("real@example.test".getBytes(StandardCharsets.UTF_8)).toString());
+        assertThat(directory.rootId()).isEqualTo("/");
+        assertThat(directory.relativePath()).isEqualTo("/Media/new");
+        for (int i = 0; i < 8; i++) client.offlineDirectoryForPath("/pikpak/Media/new");
+        assertThat(identityReads).hasValue(1);
+        assertThat(fileLists).hasValue(1);
+        configured.setAdultToken("rotated-token");
+        userBody = "{}";
+        assertThatThrownBy(() -> client.offlineDirectoryForPath("/pikpak/Media/new")).hasMessageContaining("真实账号");
+        assertThat(identityReads).hasValue(2);
+        configured.setAdultToken("another-token");
+        userBody = "{\"sub\":\"other-id\",\"email\":\"other@example.test\"}";
+        assertThat(client.offlineDirectoryForPath("/pikpak/Media/new").account()).isNotEqualTo(directory.account());
+        assertThat(identityReads).hasValue(3);
+        configured.setAdultPrefix("/pikpak-new");
+        client.offlineDirectoryForPath("/pikpak-new/Media/new");
+        assertThat(identityReads).hasValue(4);
+    }
+
     private OpenListClient client(String mediaBToken, String adultToken) {
         return openListClient(properties(mediaBToken, adultToken));
     }
@@ -226,6 +327,9 @@ class OpenListClientPatTest {
             storageLists.incrementAndGet();
             respond(exchange, 200, "{\"code\":200,\"data\":{\"content\":[{\"driver\":\"PikPak\",\"mount_path\":\"/quark\","
                     + "\"status\":\"work\",\"disabled\":false,\"mount_details\":{\"used_space\":1,\"total_space\":2,\"free_space\":1}}]}}");
+        } else if ("/v1/user/me".equals(path)) {
+            identityReads.incrementAndGet();
+            respond(exchange, 200, userBody);
         } else if ("/drive/v1/about".equals(path)) {
             respond(exchange, 200, "{\"quota\":{\"limit\":\"1000\",\"usage\":\"250\"}}");
         } else if ("/drive/v1/tasks".equals(path) && "DELETE".equals(method)) {
@@ -235,6 +339,15 @@ class OpenListClientPatTest {
             tasks(exchange, auth, query);
         } else if (path.startsWith("/drive/v1/tasks/")) {
             task(exchange, path);
+        } else if ("/drive/v1/files/video".equals(path) && "GET".equals(method)) {
+            detailReads.incrementAndGet();
+            respond(exchange, 200, "{\"id\":\"video\",\"name\":\"" + videoName + "\",\"parent_id\":\"" + videoParent + "\",\"kind\":\"drive#file\",\"size\":\"42\",\"trashed\":" + videoTrashed + ",\"phase\":\"" + videoPhase + "\"}");
+        } else if ("/drive/v1/files/video".equals(path) || "/drive/v1/files:batchMove".equals(path)) {
+            fileWrites.add(method + " " + path + " " + new String(request, StandardCharsets.UTF_8));
+            JsonNode body = objectMapper.readTree(request);
+            if (method.equals("PATCH")) videoName = body.path("name").asText();
+            else videoParent = body.path("to").path("parent_id").asText();
+            respond(exchange, 200, "{}");
         } else if ("/drive/v1/files".equals(path) && "GET".equals(method)) {
             listFiles(exchange, query);
         } else if ("/drive/v1/files".equals(path) && "POST".equals(method)) {
@@ -292,7 +405,8 @@ class OpenListClientPatTest {
                 files.append(',');
             }
             files.append("{\"id\":\"").append(node.id).append("\",\"name\":\"").append(node.name)
-                    .append("\",\"kind\":\"").append(node.kind).append("\"}");
+                    .append("\",\"kind\":\"").append(node.kind).append("\",\"size\":\"42\",\"phase\":\"")
+                    .append(node.kind.equals("drive#folder") ? "PHASE_TYPE_COMPLETE" : videoPhase).append("\"}");
         }
         respond(exchange, 200, "{\"files\":[" + files + "],\"next_page_token\":\"\"}");
     }
@@ -309,7 +423,7 @@ class OpenListClientPatTest {
             createdNames.add(name);
             folders.computeIfAbsent(body.path("parent_id").asText(), key -> new CopyOnWriteArrayList<>())
                     .add(new Node(id, name, "drive#folder"));
-            respond(exchange, 200, "{\"id\":\"" + id + "\",\"kind\":\"drive#folder\",\"name\":\"" + name + "\"}");
+            respond(exchange, 200, "{\"file\":{\"id\":\"" + id + "\",\"kind\":\"drive#folder\",\"name\":\"" + name + "\"}}");
             return;
         }
         offlineBodies.add(body);

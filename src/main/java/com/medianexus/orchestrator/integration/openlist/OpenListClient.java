@@ -165,10 +165,19 @@ public class OpenListClient {
         return selected;
     }
 
+    public boolean usesPat(String path) { return pikpakPat != null && pikpakPat.matches(path); }
+
+    public void requireOrganizationQueuesQuiet(String path) {
+        if (usesPat(path)) pikpakPat.requireWritersQuiet(path);
+        // Unknown and historical OpenList writers still need positive settlement before PAT writes.
+        requireOrganizationQueuesQuiet();
+    }
+
     /** No credential material leaves this adapter; different cloud roots cannot be assumed disjoint. */
     public record OfflineDirectory(String account, String rootId, String relativePath) { }
 
     public OfflineDirectory offlineDirectoryForPath(String path) {
+        if (usesPat(path)) return pikpakPat.offlineDirectory(path);
         JsonNode storage = storageForPath(path);
         if (storage == null || !"PikPak".equalsIgnoreCase(storage.path("driver").asText())
                 || storage.path("disabled").asBoolean(false)) {
@@ -355,6 +364,9 @@ public class OpenListClient {
     }
 
     public List<OpenListFileInfo> listFiles(String path, boolean refresh) {
+        if (usesPat(path)) return pikpakPat.children(path).stream()
+                .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path)))
+                .sorted(Comparator.comparing(f -> -(f.size() == null ? 0L : f.size()))).toList();
         JsonNode data = post("fs/list", Map.of(
                 "path", normalizePath(path),
                 "page", 1,
@@ -387,11 +399,18 @@ public class OpenListClient {
     }
 
     public List<OpenListFileInfo> findFiles(String path, boolean refresh) {
+        if (usesPat(path)) {
+            try (var round = pikpakPat.readRound()) { return collectFiles(path, refresh); }
+        }
+        return collectFiles(path, refresh);
+    }
+
+    private List<OpenListFileInfo> collectFiles(String path, boolean refresh) {
         List<OpenListFileInfo> children = listFiles(path, refresh);
         List<OpenListFileInfo> files = new ArrayList<>();
         for (OpenListFileInfo child : children) {
             if (Boolean.TRUE.equals(child.isDir())) {
-                files.addAll(findFiles(joinPath(path, child.name()), refresh));
+                files.addAll(collectFiles(joinPath(path, child.name()), refresh));
             } else {
                 files.add(child);
             }
@@ -404,6 +423,7 @@ public class OpenListClient {
      * 确认 OpenList 目录可用：根路径必须已经存在，根以下层级按需创建。
      */
     public void ensureDirectoryReady(String fullPath, String rootPath) {
+        if (usesPat(fullPath)) { pikpakPat.ensureDirectoryReady(fullPath, rootPath); return; }
         String normalizedFullPath = normalizePath(fullPath);
         String normalizedRootPath = normalizePath(rootPath);
 
@@ -583,6 +603,12 @@ public class OpenListClient {
 
     /** Null means positively absent, never malformed identity or failed observation. */
     public FileIdentity readIdentity(String path) {
+        if (usesPat(path)) {
+            var file = pikpakPat.fileAtPath(path);
+            if (file == null) return null;
+            if (file.directory()) throw new OpenListClientException("PAT 文件身份为目录");
+            return new FileIdentity(file.id(), file.gcid(), file.bytes(), path);
+        }
         if (path == null || !path.equals(normalizePath(path)) || path.contains("\\")
                 || Arrays.stream(path.split("/", -1)).anyMatch(part -> part.equals(".") || part.equals("..")))
             throw new OpenListClientException("文件身份路径无效");
@@ -647,6 +673,10 @@ public class OpenListClient {
 
     /** Alternative releases require a fresh, complete empty target; malformed listings are unknown. */
     public void requireEmptyAlternativeTarget(String path) {
+        if (usesPat(path)) {
+            if (pikpakPat.directoryId(path) == null || pikpakPat.children(path).isEmpty()) return;
+            throw new OpenListClientException("PAT 替代发布目录非空");
+        }
         if (!pathExists(path)) return;
         JsonNode data = post("fs/list", Map.of("path", normalizePath(path), "page", 1, "per_page", 0, "refresh", true));
         JsonNode total = data.path("total");
@@ -660,6 +690,9 @@ public class OpenListClient {
      * 判断路径是否存在。OpenList 以非 200 业务码表示不存在时返回 false。
      */
     public boolean pathExists(String path) {
+        if (usesPat(path)) {
+            return pikpakPat.directoryId(path) != null;
+        }
         JsonNode root = postRoot("fs/get", Map.of("path", normalizePath(path)));
         if (isSuccess(root)) {
             return true;

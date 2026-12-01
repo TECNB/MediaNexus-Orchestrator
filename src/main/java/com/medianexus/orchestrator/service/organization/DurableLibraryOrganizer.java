@@ -3,7 +3,7 @@ package com.medianexus.orchestrator.service.organization;
 import java.util.List;
 import java.util.Map;
 
-/** CD2-only contract: capture is read-only; checkpoint must commit before returning permission to write. */
+/** Capture is read-only; checkpoint must commit before returning permission to write. */
 public interface DurableLibraryOrganizer extends LibraryOrganizer {
     void requireRecoveryWritersQuiet();
 
@@ -14,10 +14,15 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
     void verifyFiles(Snapshot snapshot);
 
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
-                    List<FileEvidence> files) {
+                    List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof) {
+        public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths, List<FileEvidence> files) {
+            this(plan, namespaceProof, cloudPaths, files, "CD2", Map.of(), null);
+        }
         public Snapshot {
             cloudPaths = Map.copyOf(cloudPaths);
             files = List.copyOf(files);
+            provider = provider == null ? "CD2" : provider;
+            directoryIds = directoryIds == null ? Map.of() : Map.copyOf(directoryIds);
         }
     }
 

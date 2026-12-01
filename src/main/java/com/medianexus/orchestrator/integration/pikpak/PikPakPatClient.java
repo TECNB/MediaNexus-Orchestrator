@@ -31,7 +31,7 @@ public class PikPakPatClient {
 
     private static final String API_ROOT = "https://api-drive.mypikpak.com";
     private static final String COMPLETE_FILTER =
-            "{\"phase\":{\"eq\":\"PHASE_TYPE_COMPLETE\"},\"trashed\":{\"eq\":false}}";
+            "{\"trashed\":{\"eq\":false}}";
     private static final String OPEN_FILTER =
             "{\"phase\":{\"in\":\"PHASE_TYPE_RUNNING,PHASE_TYPE_PENDING\"}}";
 
@@ -39,8 +39,24 @@ public class PikPakPatClient {
     private final ObjectMapper objectMapper;
     private final Duration timeout;
     private final HttpClient httpClient;
-    // ponytail: one folder-id map, no per-path lock; a failed create lists once more. Per-account locks if duplicate folders show up.
+    private final Set<String> folderCreateSent = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, String> folderIds = new ConcurrentHashMap<>();
+    private final ThreadLocal<Map<String, List<FileEntry>>> readRound = new ThreadLocal<>();
+    private record AccountProof(String configuration, String accountId) {}
+    private final Map<String, AccountProof> accountProofs = new java.util.HashMap<>();
+
+    public ReadRound readRound() { return new ReadRound(); }
+    public final class ReadRound implements AutoCloseable {
+        private final Map<String, List<FileEntry>> previous = readRound.get();
+        private ReadRound() { readRound.set(new java.util.HashMap<>()); }
+        @Override public void close() { if (previous == null) readRound.remove(); else readRound.set(previous); }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.medianexus.orchestrator.service.IngestTaskEvents events;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.medianexus.orchestrator.mapper.SystemSettingMapper settings;
 
     public PikPakPatClient(
             PikPakPatProperties properties, OpenListProperties openListProperties, ObjectMapper objectMapper) {
@@ -81,6 +97,173 @@ public class PikPakPatClient {
 
     public boolean matches(String path) {
         return match(normalize(path)) != null;
+    }
+
+    /** Email uses the same opaque UUID as historical OpenList username claims; aliases never prove identity. */
+    public com.medianexus.orchestrator.integration.openlist.OpenListClient.OfflineDirectory offlineDirectory(String path) {
+        Account account = requiredAccount(path);
+        String accountId = verifiedAccount(account);
+        String relative = normalize(path).substring(account.prefix.length());
+        return new com.medianexus.orchestrator.integration.openlist.OpenListClient.OfflineDirectory(
+                accountId, "/", relative.isEmpty() ? "/" : relative);
+    }
+
+    private synchronized String verifiedAccount(Account account) {
+        String configuration;
+        try {
+            configuration = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((apiBase() + "\n" + account.prefix + "\n" + account.token).getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+        AccountProof known = accountProofs.get(account.key);
+        if (known != null && known.configuration().equals(configuration)) return known.accountId();
+        accountProofs.remove(account.key);
+        HttpResult response = send("GET", "/v1/user/me", account.token, null);
+        requireSuccess(response);
+        String email = response.body.path("email").asText("").trim().toLowerCase(java.util.Locale.ROOT);
+        if (email.isBlank() || response.body.path("sub").asText(response.body.path("id").asText("")).isBlank())
+            throw new OpenListClientException("PAT 真实账号身份不可确认");
+        // Root access is part of the verified configuration, never a persisted token or file-location cache.
+        try (var round = readRound()) { children(account, ""); }
+        String accountId = java.util.UUID.nameUUIDFromBytes(email.getBytes(StandardCharsets.UTF_8)).toString();
+        accountProofs.put(account.key, new AccountProof(configuration, accountId));
+        return accountId;
+    }
+
+    public record FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid, boolean completed) {
+        public FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid) {
+            this(id, name, parentId, bytes, directory, gcid, true);
+        }
+    }
+
+    public List<FileEntry> children(String path) {
+        Account account = requiredAccount(path);
+        String parent = directoryId(path);
+        if (parent == null) throw new OpenListClientException("PAT 目录不存在");
+        return children(account, parent);
+    }
+
+    private List<FileEntry> children(Account account, String parent) {
+        String cacheKey = account.key + ":" + parent;
+        Map<String, List<FileEntry>> cache = readRound.get();
+        if (cache != null && cache.containsKey(cacheKey)) return cache.get(cacheKey);
+        List<FileEntry> files = new ArrayList<>();
+        Set<String> pages = new HashSet<>();
+        String page = "";
+        do {
+            if (!pages.add(page) || pages.size() > 1000) throw new OpenListClientException("PAT 分页未推进");
+            HttpResult response = send("GET", filesQuery(parent, page), account.token, null);
+            requireSuccess(response);
+            if (!response.body.path("files").isArray()) throw new OpenListClientException("PAT 目录响应无效");
+            for (JsonNode node : response.body.path("files")) {
+                if (node.path("trashed").asBoolean(false)) continue;
+                files.add(fileEntry(node, parent));
+            }
+            page = response.body.path("next_page_token").asText("");
+        } while (!page.isEmpty());
+        if (cache != null) cache.put(cacheKey, List.copyOf(files));
+        return files;
+    }
+
+    /** Fresh read-only resolution; never consults the directory-creation cache. */
+    public String directoryId(String path) {
+        Account account = requiredAccount(path);
+        String normalized = normalize(path);
+        String parent = "";
+        if (normalized.equals(account.prefix)) return parent;
+        for (String segment : normalized.substring(account.prefix.length() + 1).split("/")) {
+            validateName(segment);
+            List<FileEntry> hits = children(account, parent).stream().filter(f -> f.name.equals(segment)).toList();
+            if (hits.isEmpty()) return null;
+            if (hits.size() != 1 || !hits.get(0).directory || !hits.get(0).completed) throw new OpenListClientException("PAT 目录身份冲突");
+            parent = hits.get(0).id;
+        }
+        return parent;
+    }
+
+    public FileEntry fileAtPath(String path) {
+        String normalized = normalize(path);
+        int slash = normalized.lastIndexOf('/');
+        String parent = normalized.substring(0, slash);
+        String name = normalized.substring(slash + 1);
+        String id = directoryId(parent);
+        if (id == null) return null;
+        List<FileEntry> hits = children(requiredAccount(path), id).stream().filter(f -> f.name.equals(name)).toList();
+        if (hits.size() > 1) throw new OpenListClientException("PAT 文件名重复");
+        return hits.isEmpty() ? null : hits.get(0);
+    }
+
+    public FileEntry fileById(String path, String id) {
+        validateId(id);
+        HttpResult response = send("GET", "/drive/v1/files/" + enc(id), requiredAccount(path).token, null);
+        if (response.status == 404) return null;
+        requireSuccess(response);
+        JsonNode node = fileBody(response.body);
+        if (node.path("trashed").asBoolean(false)) return null;
+        FileEntry file = fileEntry(node, null);
+        if (!file.completed()) return null;
+        if (!file.id.equals(id)) throw new OpenListClientException("PAT 文件 ID 不匹配");
+        return file;
+    }
+
+    public void rename(String path, String id, String name) {
+        if (readRound.get() != null) readRound.get().clear();
+        validateId(id); validateName(name);
+        requireSuccess(send("PATCH", "/drive/v1/files/" + enc(id), requiredAccount(path).token, write(Map.of("name", name))));
+    }
+
+    public void move(String path, String id, String parentId) {
+        if (readRound.get() != null) readRound.get().clear();
+        validateId(id);
+        if (!parentId.isEmpty()) validateId(parentId);
+        var body = new java.util.LinkedHashMap<String, Object>();
+        body.put("ids", List.of(id)); body.put("to", Map.of("parent_id", parentId));
+        requireSuccess(send("POST", "/drive/v1/files:batchMove", requiredAccount(path).token, write(body)));
+    }
+
+    public void ensureDirectoryReady(String path, String root) {
+        Account account = requiredAccount(path);
+        String normalized = normalize(path), base = normalize(root);
+        if (!normalized.equals(base) && !normalized.startsWith(base + "/")) throw new OpenListClientException("PAT 路径越界");
+        if (!requiredAccount(root).equals(account) || directoryId(root) == null) throw new OpenListClientException("PAT 基础目录不存在");
+        resolveParent(account, normalized);
+    }
+
+    public void requireWritersQuiet(String path) {
+        if (countOpen(requiredAccount(path)) != 0) throw new OpenListClientException("PAT 下载队列未结清");
+    }
+
+    private Account requiredAccount(String path) {
+        Account account = match(normalize(path));
+        if (account == null) throw new OpenListClientException("PAT 路径未配置");
+        return account;
+    }
+
+    private FileEntry fileEntry(JsonNode node, String parent) {
+        String id = node.path("id").asText("");
+        String name = node.path("name").asText("");
+        validateId(id); validateName(name);
+        String kind = node.path("kind").asText("");
+        if (!Set.of("drive#folder", "drive#file").contains(kind)) throw new OpenListClientException("PAT 文件类型缺失");
+        String actualParent = node.path("parent_id").asText(parent);
+        if (actualParent == null || parent != null && !parent.equals(actualParent)) throw new OpenListClientException("PAT 父目录不匹配");
+        long bytes = "drive#folder".equals(kind) ? 0 : requiredLong(node.get("size"));
+        if (bytes < 0) throw new OpenListClientException("PAT 文件大小无效");
+        boolean completed = "PHASE_TYPE_COMPLETE".equals(node.path("phase").asText(""))
+                || "drive#folder".equals(kind) && !node.hasNonNull("phase");
+        return new FileEntry(id, name, actualParent, bytes, "drive#folder".equals(kind),
+                node.path("hash").asText(node.path("gcid").asText("")), completed);
+    }
+
+    private JsonNode fileBody(JsonNode node) { return node.path("file").isObject() ? node.path("file") : node; }
+    private void requireSuccess(HttpResult result) {
+        if (result.status < 200 || result.status >= 300 || result.body == null) throw new OpenListClientException("PAT 请求失败: HTTP " + result.status);
+    }
+    private void validateId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9_-]{1,256}")) throw new OpenListClientException("PAT 文件 ID 无效");
+    }
+    private void validateName(String name) {
+        if (name == null || name.isBlank() || name.contains("/") || name.contains("\\") || name.equals(".") || name.equals(".."))
+            throw new OpenListClientException("PAT 文件名无效");
     }
 
     public OpenListStorageStatus storageStatus(String path) {
@@ -184,8 +367,24 @@ public class PikPakPatClient {
         return parent;
     }
 
+    public boolean sameAccount(String first, String second) { return requiredAccount(first).equals(requiredAccount(second)); }
+
+    private String folderIntent(Account account, String parentId, String name) {
+        return "pat_folder_" + java.util.UUID.nameUUIDFromBytes((account.prefix + "\n" + parentId + "\n" + name).getBytes(StandardCharsets.UTF_8));
+    }
+
     private String folder(Account account, String parentId, String name, String walked) {
         String cacheKey = account.key + "\n" + walked;
+        String intent = folderIntent(account, parentId, name);
+        String known = settings == null ? null : settings.selectSettingValue(intent);
+        if ("SENT".equals(known) || folderCreateSent.contains(intent))
+            throw new OpenListClientException("PAT 建目录结果未知，仅允许按已知 ID 核对");
+        if (known != null) {
+            FileEntry existing = fileById(walked, known);
+            if (existing == null || !existing.directory() || !existing.name().equals(name) || !existing.parentId().equals(parentId))
+                throw new OpenListClientException("PAT 已建目录身份发生变化");
+            return known;
+        }
         String cached = folderIds.get(cacheKey);
         if (cached != null) {
             return cached;
@@ -210,6 +409,7 @@ public class PikPakPatClient {
             if (result.status != 200 || result.body == null) {
                 throw new OpenListClientException("PikPak PAT 列目录失败: " + errorText(result));
             }
+            if (!result.body.path("files").isArray()) throw new OpenListClientException("PAT 目录响应无效");
             for (JsonNode file : result.body.path("files")) {
                 if (name.equals(file.path("name").asText()) && "drive#folder".equals(file.path("kind").asText())) {
                     String id = file.path("id").asText("");
@@ -231,6 +431,10 @@ public class PikPakPatClient {
     }
 
     private String createFolder(Account account, String parentId, String name) {
+        String intentKey = folderIntent(account, parentId, name);
+        boolean claimed = settings == null ? folderCreateSent.add(intentKey) : settings.claimPatFolderCreate(intentKey) == 1;
+        if (!claimed) throw new OpenListClientException("PAT 建目录已有 SENT，仅允许只读核对");
+        if (readRound.get() != null) readRound.get().clear();
         HttpResult result = send("POST", "/drive/v1/files", account.token, write(Map.of(
                 "kind", "drive#folder",
                 "parent_id", parentId,
@@ -238,14 +442,12 @@ public class PikPakPatClient {
         if (result.status >= 200 && result.status < 300) {
             String id = createdFolderId(result.body);
             if (id != null) {
+                folderCreateSent.remove(intentKey);
+                if (settings != null) settings.upsertSetting(intentKey, id);
                 return id;
             }
         }
-        String existing = findFolder(account, parentId, name);
-        if (existing != null) {
-            return existing;
-        }
-        throw new OpenListClientException("PikPak PAT 建目录失败: " + errorText(result));
+        throw new OpenListClientException("PikPak PAT 建目录结果未知，禁止按同名副本推断");
     }
 
     private OpenListOfflineTaskInfo mapTask(String taskId, JsonNode task) {
@@ -253,19 +455,10 @@ public class PikPakPatClient {
         Integer progress = progress(task.path("progress"));
         String error = "";
         int state = switch (phase) {
-            case "PHASE_TYPE_COMPLETE" -> {
-                progress = 100;
-                yield 2;
-            }
+            case "PHASE_TYPE_COMPLETE" -> { progress = 100; yield 2; }
             case "PHASE_TYPE_RUNNING" -> 1;
             case "PHASE_TYPE_PENDING" -> 0;
-            case "PHASE_TYPE_ERROR" -> {
-                error = task.path("message").asText("");
-                if (error.isBlank()) {
-                    error = phase;
-                }
-                yield 7;
-            }
+            case "PHASE_TYPE_ERROR" -> { error = "PHASE_TYPE_ERROR"; yield 7; }
             default -> 1;
         };
         return new OpenListOfflineTaskInfo(
@@ -320,8 +513,12 @@ public class PikPakPatClient {
     }
 
     private HttpResult send(String method, String path, String token, String json) {
+        long started = System.nanoTime();
+        int status = 0;
+        String requestId = java.util.UUID.randomUUID().toString();
         try {
-            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(apiBase() + path))
+            String base = path.equals("/v1/user/me") && apiBase().equals(API_ROOT) ? "https://user.mypikpak.com" : apiBase();
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
                     .timeout(timeout)
                     .header("Authorization", "Bearer " + token);
             switch (method) {
@@ -329,10 +526,13 @@ public class PikPakPatClient {
                 case "DELETE" -> builder.DELETE();
                 case "POST" -> builder.header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
+                case "PATCH" -> builder.header("Content-Type", "application/json")
+                        .method("PATCH", HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
                 default -> throw new IllegalArgumentException(method);
             }
             HttpResponse<String> response = httpClient.send(
                     builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            status = response.statusCode();
             return new HttpResult(response.statusCode(), readJson(response.body()));
         } catch (HttpTimeoutException exception) {
             throw new OpenListClientException("PikPak PAT 请求超时", exception);
@@ -343,6 +543,10 @@ public class PikPakPatClient {
             throw new OpenListClientException("PikPak PAT 请求被中断", exception);
         } catch (IllegalArgumentException exception) {
             throw new OpenListClientException("PikPak PAT 地址无效", exception);
+        } finally {
+            if (events != null) events.debugCurrent("pat.http", Map.of("provider", "PIKPAK_PAT", "method", method,
+                    "endpoint", path.split("\\?", 2)[0], "duration_ms", (System.nanoTime() - started) / 1000000,
+                    "http_status", status, "request_id", requestId, "result", status >= 200 && status < 300 ? "OK" : "UNKNOWN"));
         }
     }
 
@@ -403,6 +607,7 @@ public class PikPakPatClient {
     }
 
     private String createdFolderId(JsonNode node) {
+        if (node != null) node = fileBody(node);
         if (node == null || (node.has("kind") && !"drive#folder".equals(node.path("kind").asText()))) {
             return null;
         }
@@ -442,21 +647,7 @@ public class PikPakPatClient {
     }
 
     private String errorText(HttpResult result) {
-        String description = "";
-        if (result.body != null) {
-            description = result.body.path("error_description").asText("");
-            if (description.isBlank()) {
-                description = result.body.path("error").asText("");
-            }
-            if (description.isBlank()) {
-                description = result.body.path("message").asText("");
-            }
-            description = description.replaceAll("[\\r\\n\\t]+", " ").trim();
-            if (description.length() > 200) {
-                description = description.substring(0, 200);
-            }
-        }
-        return description.isEmpty() ? "HTTP " + result.status : "HTTP " + result.status + " " + description;
+        return "HTTP " + result.status;
     }
 
     private static String normalize(String path) {

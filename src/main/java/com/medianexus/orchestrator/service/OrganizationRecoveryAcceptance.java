@@ -75,10 +75,10 @@ public class OrganizationRecoveryAcceptance {
             }
             if (movieLogs.selectCount(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog>()
                     .eq(com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog::getTaskId, id)
-                    .eq(com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog::getStage, "organization_recovery_complete")) == 0) {
+                    .eq(com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog::getStage, normal ? "succeeded" : "organization_recovery_complete")) == 0) {
                 var log = new com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog();
-                log.setTaskId(id); log.setLevel("INFO"); log.setStage("organization_recovery_complete");
-                log.setMessage("持久整理已严格验收；保留原失败历史");
+                log.setTaskId(id); log.setLevel("INFO"); log.setStage(normal ? "succeeded" : "organization_recovery_complete");
+                log.setMessage(normal ? "整理与交付验收完成" : "持久整理已严格验收；保留原失败历史");
                 log.setCreatedAt(java.time.LocalDateTime.now()); movieLogs.insert(log);
             }
         } else {
@@ -100,10 +100,10 @@ public class OrganizationRecoveryAcceptance {
             }
             if (seriesLogs.selectCount(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog>()
                     .eq(com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog::getTaskId, id)
-                    .eq(com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog::getStage, "organization_recovery_complete")) == 0) {
+                    .eq(com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog::getStage, normal ? "succeeded" : "organization_recovery_complete")) == 0) {
                 var log = new com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog();
-                log.setTaskId(id); log.setLevel("INFO"); log.setStage("organization_recovery_complete");
-                log.setMessage("持久整理已严格验收；保留原失败历史");
+                log.setTaskId(id); log.setLevel("INFO"); log.setStage(normal ? "succeeded" : "organization_recovery_complete");
+                log.setMessage(normal ? "整理与交付验收完成" : "持久整理已严格验收；保留原失败历史");
                 log.setCreatedAt(java.time.LocalDateTime.now()); seriesLogs.insert(log);
             }
         }
@@ -191,7 +191,7 @@ public class OrganizationRecoveryAcceptance {
                 localPaths.add(link);
             }
         }
-        if (!covered.equals(expected)) throw new IllegalStateException("STRM 尚未覆盖全部冻结文件路径");
+        if (!covered.equals(expected)) throw new OrganizationVerificationException("STRM_PENDING", false);
         Map<String, Long> expectedBytes = new HashMap<>();
         for (var file : payload.snapshot().files())
             expectedBytes.put(payload.snapshot().cloudPaths().get(file.finalPath()), file.bytes());

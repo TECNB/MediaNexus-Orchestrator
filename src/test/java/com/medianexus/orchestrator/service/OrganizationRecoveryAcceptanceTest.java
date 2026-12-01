@@ -127,6 +127,29 @@ class OrganizationRecoveryAcceptanceTest {
         verify(tasks, times(1)).update(any()); verify(notifier, times(1)).movieCompleted(task);
     }
 
+    @Test void isolationKeepsHistoricalFailureAndIsIdempotent() {
+        var configuration = new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        for (Class<?> type : List.of(com.medianexus.orchestrator.model.MovieMagnetIngestTask.class,
+                com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog.class))
+            com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(configuration, ""), type);
+        var tasks = mock(com.medianexus.orchestrator.mapper.MovieMagnetIngestTaskMapper.class);
+        var logs = mock(com.medianexus.orchestrator.mapper.MovieMagnetIngestTaskLogMapper.class);
+        var notifier = mock(IngestTaskNotifier.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "movieTasks", tasks);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "movieLogs", logs);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "notifier", notifier);
+        var task = new com.medianexus.orchestrator.model.MovieMagnetIngestTask();
+        task.setId("id"); task.setStatus("FAILED"); task.setErrorMessage("historical failure");
+        when(tasks.selectById("id")).thenReturn(task);
+        when(logs.selectCount(any())).thenReturn(0L, 1L);
+        acceptance.recordIsolation("movie", "id", "OBSERVATION_FAILED");
+        acceptance.recordIsolation("movie", "id", "OBSERVATION_FAILED");
+        assertThat(task.getStatus()).isEqualTo("FAILED");
+        assertThat(task.getErrorMessage()).isEqualTo("historical failure");
+        verify(tasks, never()).update(any());
+        verify(logs, times(1)).insert(any(com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog.class));
+    }
+
     @Test void missingStrmAndWrongIdentityDoNotReachOriginalSuccessCheckpoint() {
         var tasks = mock(com.medianexus.orchestrator.mapper.MovieMagnetIngestTaskMapper.class);
         org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "movieTasks", tasks);

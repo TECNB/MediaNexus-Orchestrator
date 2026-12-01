@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/external-integrations.md","reason":"复用客户端与未知写入保护"}
+{"file":".trellis/spec/backend/logging-guidelines.md","reason":"任务日志边界与脱敏"}
+{"file":".trellis/tasks/12-02-pat-organizer/prd.md","reason":"用户已确认完整契约与验收边界"}
