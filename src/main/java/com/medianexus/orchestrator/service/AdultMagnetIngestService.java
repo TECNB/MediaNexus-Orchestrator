@@ -96,6 +96,9 @@ public class AdultMagnetIngestService {
     private com.medianexus.orchestrator.config.JavMetadataProperties javMetadataProperties;
 
     @Autowired
+    private StrmDeliveryService strmDeliveryService;
+
+    @Autowired
     public AdultMagnetIngestService(
             AdultMagnetIngestTaskMapper taskMapper,
             AdultMagnetIngestTaskLogMapper taskLogMapper,
@@ -207,7 +210,8 @@ public class AdultMagnetIngestService {
     public void markUnfinishedTasksInterrupted() {
         ensureTablesReady();
         boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AdultMagnetIngestTask>()
-                .in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0;
+                .in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
+                .ne(AdultMagnetIngestTask::getStage, "strm_delivery")) > 0;
         if (unresolved) offlineScheduler.blockUnresolvedRestart("Adult 存在重启中断的活动写入，需先核实云端状态");
         int interruptedCount = taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>()
                 .in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
@@ -254,6 +258,9 @@ public class AdultMagnetIngestService {
         if (retryReference == null) {
             throw badRequest("重试来源不能为空");
         }
+        AdultMagnetIngestTask original = taskMapper.selectById(retryReference.taskId());
+        if (original != null && ("strm_delivery".equals(original.getStage()) || "delivery_failed".equals(original.getStage())))
+            throw badRequest("视频已发布，请恢复交付验收，无需重新下载");
         return createTask(new AdultMagnetIngestTaskCreateRequest(category, downloadLinks), retryReference);
     }
 
@@ -496,19 +503,65 @@ public class AdultMagnetIngestService {
         try {
             persistFailedMagnets(taskId, items);
             AdultMagnetIngestTask finished = getExistingTask(taskId);
-            if (safeInt(finished.getSucceededCount()) > 0 && safeInt(finished.getFailedCount()) == 0 && safeInt(finished.getKeptCount()) > 0) {
-                if (!"JAV".equals(finished.getCategory()) || javMetadataCompletion == null || !javMetadataProperties.isEnabled()) refreshAutoSymlink(taskId, "succeeded");
-                markFinished(taskId, "SUCCEEDED", "succeeded", null);
-            } else if (safeInt(finished.getKeptCount()) > 0) {
-                if (!"JAV".equals(finished.getCategory()) || javMetadataCompletion == null || !javMetadataProperties.isEnabled()) refreshAutoSymlink(taskId, "partial_success");
-                markFinished(taskId, "PARTIAL_SUCCESS", "partial_success", "部分 Adult 下载链接未成功完成");
-            } else {
-                markFinished(taskId, "FAILED", "failed", "没有保留到 100MB 以上的视频文件");
+            List<StrmDeliveryService.Video> videos = items.stream()
+                    .filter(item -> item.succeeded && !item.failed())
+                    .flatMap(item -> item.publishedVideos.stream()).toList();
+            if (videos.isEmpty()) {
+                markFinished(taskId, "FAILED", "failed", safeInt(finished.getKeptCount()) > 0
+                        ? "本批次没有新发布的视频（同名内容已跳过），不能确认交付成功"
+                        : "没有保留到 100MB 以上的视频文件");
+                return;
             }
+            String desiredTerminal = safeInt(finished.getSucceededCount()) > 0
+                    && safeInt(finished.getFailedCount()) == 0 ? "SUCCEEDED" : "PARTIAL_SUCCESS";
+            strmDeliveryService.enqueueAndCheckpoint("ADULT", finished.getTargetPath(), videos,
+                    new StrmDeliveryService.Completion("adult", taskId, desiredTerminal, 0, 0), () -> {
+                        updateStatus(taskId, "ORGANIZING", "strm_delivery", null);
+                        writeLog(taskId, "INFO", "strm_delivery", "视频已发布，等待正式 STRM 与 Emby 交付验收", "videos=" + videos.size());
+                    });
         } catch (RuntimeException exception) {
             log.warn("Adult batch finalization failed id={}", taskId, exception);
-            markFinished(taskId, "FAILED", "failed", safeMessage(exception));
+            markFinished(taskId, "FAILED", "strm_delivery".equals(getExistingTask(taskId).getStage())
+                    ? "delivery_failed" : "failed", safeMessage(exception));
         }
+    }
+
+    @EventListener
+    public void onStrmDelivered(StrmDeliveryService.Delivered event) {
+        StrmDeliveryService.Completion completion = event.completion();
+        if (!"adult".equals(completion.type())) return;
+        synchronized (countLock) {
+            AdultMagnetIngestTask task = taskMapper.selectById(completion.taskId());
+            if (!awaitingDelivery(task)) return;
+            if (!List.of("SUCCEEDED", "PARTIAL_SUCCESS").contains(completion.terminalStatus())) return;
+            writeLog(task.getId(), "INFO", "strm_delivery", "正式 STRM 与 Emby 交付验收成功", null);
+            if ("JAV".equals(task.getCategory()) && javMetadataCompletion != null) {
+                try {
+                    javMetadataCompletion.activateTask(task.getId());
+                } catch (RuntimeException failure) {
+                    writeLog(task.getId(), "WARN", "jav_metadata", "交付已完成，资料补全激活失败，不改变交付结果", failure.getClass().getSimpleName());
+                }
+            }
+            boolean partial = "PARTIAL_SUCCESS".equals(completion.terminalStatus());
+            markFinished(task.getId(), completion.terminalStatus(), partial ? "partial_success" : "succeeded",
+                    partial ? "部分 Adult 下载链接未成功完成" : null);
+        }
+    }
+
+    @EventListener
+    public void onStrmDeliveryFailed(StrmDeliveryService.Failed event) {
+        if (!"adult".equals(event.completion().type())) return;
+        synchronized (countLock) {
+            AdultMagnetIngestTask task = taskMapper.selectById(event.completion().taskId());
+            if (!awaitingDelivery(task)) return;
+            writeLog(task.getId(), "ERROR", "delivery_failed", "STRM 或 Emby 交付验收失败，保留已发布视频，不重新下载或移动", event.reason());
+            markFinished(task.getId(), "FAILED", "delivery_failed", event.reason());
+        }
+    }
+
+    private boolean awaitingDelivery(AdultMagnetIngestTask task) {
+        return task != null && (("ORGANIZING".equals(task.getStatus()) && "strm_delivery".equals(task.getStage()))
+                || "INTERRUPTED".equals(task.getStatus()));
     }
 
     private void persistSubmittedItem(String taskId, AdultMagnetItem item) {
@@ -698,7 +751,16 @@ public class AdultMagnetIngestService {
                         .computeIfAbsent(targetPath, ignored -> new ArrayList<>())
                         .add(pathName(item.tempPath()));
             }
-            decisions.add(new AdultPromotionDecision(item, promoteNames, skippedDuplicateCount));
+            List<StrmDeliveryService.Video> videos = new ArrayList<>();
+            for (OpenListFileInfo file : openListClient.findFiles(item.tempPath(), true)) {
+                if (!isQualifiedVideo(file)) continue;
+                String absolute = openListClient.joinPath(file.path(), file.name());
+                String relative = absolute.substring(item.tempPath().length() + 1);
+                if (promoteNames.contains(relative.split("/", 2)[0])) {
+                    videos.add(new StrmDeliveryService.Video(openListClient.joinPath(item.targetPath(), relative), file.size()));
+                }
+            }
+            decisions.add(new AdultPromotionDecision(item, promoteNames, skippedDuplicateCount, videos));
         }
 
         LibraryOrganizationPlan plan = LibraryOrganizationPlan.fromGroupedOperations(
@@ -723,6 +785,7 @@ public class AdultMagnetIngestService {
                     decision.skippedDuplicateCount(),
                     preparedItem.removedDuplicateDirectoryCount()
             );
+            item.publishedVideos = decision.videos();
             item.markSucceeded();
             incrementSucceeded(taskId, result);
             for (String duplicateName : preparedItem.duplicateTopLevelNames()) {
@@ -738,10 +801,6 @@ public class AdultMagnetIngestService {
                             + ", skippedDuplicates=" + result.skippedDuplicateCount()
                             + ", removedDuplicateDirectories=" + result.removedDuplicateDirectoryCount()
             );
-            if (!decision.promoteNames().isEmpty() && "JAV".equals(getExistingTask(taskId).getCategory())
-                    && javMetadataCompletion != null && javMetadataProperties.isEnabled()) {
-                refreshAutoSymlink(taskId, "jav_metadata");
-            }
         }
     }
 
@@ -750,19 +809,11 @@ public class AdultMagnetIngestService {
         if (!"JAV".equals(task.getCategory()) || javMetadataCompletion == null || !javMetadataProperties.isEnabled()) return;
         try {
             AdultMagnetItem item = decision.item();
-            for (OpenListFileInfo file : openListClient.findFiles(item.tempPath(), true)) {
-                if (!isQualifiedVideo(file)) continue;
-                String absolute = openListClient.joinPath(file.path(), file.name());
-                String relative = absolute.substring(item.tempPath().length() + 1);
-                String top = relative.split("/", 2)[0];
-                if (decision.promoteNames().contains(top)) {
-                    javMetadataCompletion.publishedFile(taskId, item.magnetHash(), item.magnet(), task.getAutomationRunId(),
-                            openListClient.joinPath(item.targetPath(), relative));
-                }
+            for (StrmDeliveryService.Video video : decision.videos()) {
+                javMetadataCompletion.publishedFile(taskId, item.magnetHash(), item.magnet(), task.getAutomationRunId(), video.path());
             }
         } catch (RuntimeException failure) {
-            writeLog(taskId, "ERROR", "jav_metadata", "资料补全目标登记失败，保留临时文件并停止本次发布", failure.getClass().getSimpleName());
-            throw failure;
+            writeLog(taskId, "WARN", "jav_metadata", "资料补全目标登记失败，视频发布继续", failure.getClass().getSimpleName());
         }
     }
 
@@ -1097,7 +1148,9 @@ public class AdultMagnetIngestService {
         if (errorMessage != null) {
             updateWrapper.set(AdultMagnetIngestTask::getErrorMessage, truncate(errorMessage, 1000));
         }
-        taskMapper.update(updateWrapper);
+        if (taskMapper.update(updateWrapper) != 1) {
+            throw new IllegalStateException("Adult 任务终态未保存");
+        }
     }
 
     private void refreshAutoSymlink(String taskId, String stage) {
@@ -1292,10 +1345,12 @@ public class AdultMagnetIngestService {
     private record AdultPromotionDecision(
             AdultMagnetItem item,
             List<String> promoteNames,
-            int skippedDuplicateCount
+            int skippedDuplicateCount,
+            List<StrmDeliveryService.Video> videos
     ) {
         private AdultPromotionDecision {
             promoteNames = List.copyOf(promoteNames);
+            videos = List.copyOf(videos);
         }
     }
 
@@ -1329,6 +1384,7 @@ public class AdultMagnetIngestService {
         private volatile boolean succeeded;
         private volatile boolean failed;
         private volatile AdultPreparedItem preparedItem;
+        private volatile List<StrmDeliveryService.Video> publishedVideos = List.of();
 
         AdultMagnetItem(int index, String magnet, String magnetHash, String targetPath, String tempPath) {
             this.index = index;

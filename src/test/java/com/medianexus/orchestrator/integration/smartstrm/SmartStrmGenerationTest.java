@@ -58,6 +58,41 @@ class SmartStrmGenerationTest {
         @Override public void close() { generation.close(); }
     }
 
+    @Test void formalSourceMustBeVisibleInTheGeneratorsOwnDirectoryView() throws Exception {
+        try (var f = new Fixture()) {
+            var listing = json.createObjectNode().put("success", true);
+            listing.putArray("files");
+            when(f.client.browse(uuid, "/Film")).thenReturn(listing);
+            assertThatThrownBy(() -> f.generation.requirePublishedSources(uuid, java.util.Map.of("/mount/Movies/Film/main.mp4", 1024L)))
+                    .hasMessageContaining("尚未完整可见");
+            listing.withArray("files").addObject().put("name", "main.mp4").put("size", 1024L);
+            f.generation.requirePublishedSources(uuid, java.util.Map.of("/mount/Movies/Film/main.mp4", 1024L));
+            verify(f.client, never()).run(any(ObjectNode.class));
+        }
+    }
+
+    @Test void neverNotifiesApplicationTemporaryOutputs() throws Exception {
+        try (var f = new Fixture()) {
+            Path formal = Files.writeString(f.output.resolve("formal.strm"), "/mount/Movies/formal.mp4");
+            Path temporary = Files.createDirectories(f.output.resolve("adult-task-active"));
+            Files.writeString(temporary.resolve("unpublished.strm"), "/mount/Movies/adult-task-active/unpublished.mp4");
+            f.generation.submit(uuid, f.request());
+            verify(f.emby, timeout(1000)).notifyMediaCreated(List.of(formal.toString()));
+        }
+    }
+
+    @Test void publishedManifestRunPreservesExistingAssetsAndDoesNotNotifyUnverifiedScope() throws Exception {
+        try (var f = new Fixture()) {
+            Files.writeString(f.output.resolve("temporary.strm"), "/mount/Movies/adult-task-old/video.mp4");
+            f.generation.submitPublished(uuid, f.request());
+            var task = ArgumentCaptor.forClass(ObjectNode.class);
+            verify(f.client).run(task.capture());
+            assertThat(task.getValue().path("incremental").asBoolean()).isTrue();
+            verify(f.emby, after(100).never()).notifyMediaCreated(any());
+            verify(f.client, never()).tasks();
+        }
+    }
+
     @Test void submitsLocalSubdirectoryOnceAndNotifiesExistingAndNewOriginalPathsAfterUnknownWrite() throws Exception {
         try (var f = new Fixture()) {
             Path selected = Files.createDirectories(f.output.resolve("Film (2026)"));

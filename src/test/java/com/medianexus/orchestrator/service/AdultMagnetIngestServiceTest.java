@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -485,6 +487,7 @@ class AdultMagnetIngestServiceTest {
                     case "deleted_count" -> "deletedCount";
                     case "error_message" -> "errorMessage";
                     case "status" -> "status";
+                    case "stage" -> "stage";
                     default -> null;
                 };
                 if (property != null) org.springframework.test.util.ReflectionTestUtils.setField(task, property, value);
@@ -528,6 +531,15 @@ class AdultMagnetIngestServiceTest {
         AdultMagnetIngestService worker = new AdultMagnetIngestService(taskMapper, taskLogMapper, client,
                 openListProperties, new MovieSeriesFileRenameService(), organizer, authService, refresh,
                 objectMapper, new ControlledExecutor(), new ControlledExecutor(), IngestTargetFixtures.legacy());
+        StrmDeliveryService delivery = mock(StrmDeliveryService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        org.mockito.Mockito.doAnswer(call -> {
+            ((Runnable) call.getArgument(4)).run();
+            assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+            assertThat(task.getStage()).isEqualTo("strm_delivery");
+            worker.onStrmDelivered(new StrmDeliveryService.Delivered(call.getArgument(3)));
+            return null;
+        }).when(delivery).enqueueAndCheckpoint(anyString(), anyString(), any(), any(), any());
         Class<?> itemType = Class.forName(AdultMagnetIngestService.class.getName() + "$AdultMagnetItem");
         Constructor<?> constructor = itemType.getDeclaredConstructor(int.class, String.class, String.class, String.class, String.class);
         constructor.setAccessible(true);
@@ -554,16 +566,20 @@ class AdultMagnetIngestServiceTest {
     }
 
     @Test
-    void registersExactPublicationBeforeMoveAndRefreshesAfterMove() throws Exception {
+    void freezesExactPublicationBeforeMoveWithoutRefreshingUnfinishedBatch() throws Exception {
         String target = "/adult/JAV/day", temp = target + "/temp";
         AdultMagnetIngestTask task = new AdultMagnetIngestTask();
         task.setId("batch"); task.setCategory("JAV"); task.setTargetPath(target);
         insertedTask.set(task);
         OpenListClient client = mock(OpenListClient.class);
         when(client.normalizePath(target)).thenReturn(target);
-        when(client.listFiles(target, true)).thenReturn(List.of());
-        when(client.listFiles(temp, true)).thenReturn(List.of(new OpenListFileInfo("JUQ-986-C", null, true, temp)));
-        when(client.findFiles(temp, true)).thenReturn(List.of(new OpenListFileInfo("JUQ-986-C.mp4", 200_000_000L, false, temp + "/JUQ-986-C")));
+        when(client.listFiles(target, true)).thenReturn(List.of(new OpenListFileInfo("Existing", null, true, target)));
+        when(client.listFiles(temp, true)).thenReturn(List.of(
+                new OpenListFileInfo("JUQ-986-C", null, true, temp), new OpenListFileInfo("Existing", null, true, temp)));
+        when(client.findFiles(temp, true)).thenReturn(List.of(
+                new OpenListFileInfo("JUQ-986-C.mp4", 200_000_000L, false, temp + "/JUQ-986-C"),
+                new OpenListFileInfo("JUQ-986-C.mp4", 300_000_000L, false, temp + "/Existing"),
+                new OpenListFileInfo("广告.mp4", 100L, false, temp + "/JUQ-986-C")));
         when(client.joinPath(anyString(), anyString())).thenAnswer(call -> call.getArgument(0) + "/" + call.getArgument(1));
         JavMetadataCompletion metadata = mock(JavMetadataCompletion.class);
         var registered = new java.util.concurrent.atomic.AtomicBoolean();
@@ -589,7 +605,123 @@ class AdultMagnetIngestServiceTest {
         mark.invoke(item, preparation.newInstance(1, 0, 0, List.of()));
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(worker, "promotePreparedItems", "batch", List.of(item));
         assertThat(registered.get()).isTrue();
-        verify(refresh).refreshForPath("ADULT", target);
+        org.mockito.Mockito.verifyNoInteractions(refresh);
+        assertThat(org.springframework.test.util.ReflectionTestUtils.getField(item, "publishedVideos"))
+                .isEqualTo(List.of(new StrmDeliveryService.Video(target + "/JUQ-986-C/JUQ-986-C.mp4", 200_000_000L)));
+        org.mockito.Mockito.verify(client, org.mockito.Mockito.never()).findFiles(target, true);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SUCCEEDED", "PARTIAL_SUCCESS"})
+    void batchRemainsOrganizingUntilDeliveryAndDuplicateEventsAreIgnored(String terminal) throws Exception {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setFailedCount("PARTIAL_SUCCESS".equals(terminal) ? 1 : 0);
+        StrmDeliveryService delivery = mock(StrmDeliveryService.class);
+        org.mockito.Mockito.doAnswer(call -> { ((Runnable) call.getArgument(4)).run(); return null; })
+                .when(delivery).enqueueAndCheckpoint(anyString(), anyString(), anyList(), any(), any());
+        JavMetadataCompletion metadata = mock(JavMetadataCompletion.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "strmDeliveryService", delivery);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "javMetadataCompletion", metadata);
+        Object item = publishedItem(List.of(new StrmDeliveryService.Video("/adult/JAV/day/ABC-123.mp4", 200_000_000L)));
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "finishBatch", "delivery", List.of(item));
+        assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+        assertThat(task.getStage()).isEqualTo("strm_delivery");
+        assertThat(task.getFinishedAt()).isNull();
+        var completion = new StrmDeliveryService.Completion("adult", "delivery", terminal, 0, 0);
+        verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(task.getTargetPath()),
+                eq(List.of(new StrmDeliveryService.Video("/adult/JAV/day/ABC-123.mp4", 200_000_000L))), eq(completion), any());
+        org.mockito.Mockito.verifyNoInteractions(metadata);
+        service.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        assertThat(task.getStatus()).isEqualTo(terminal);
+        assertThat(task.getFinishedAt()).isNotNull();
+        service.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        service.onStrmDeliveryFailed(new StrmDeliveryService.Failed(completion, "late failure"));
+        verify(metadata).activateTask("delivery");
+        assertThat(task.getStatus()).isEqualTo(terminal);
+    }
+
+    @Test void allDuplicatesCannotSucceedWithEmptyManifest() throws Exception {
+        AdultMagnetIngestTask task = deliveryTask();
+        StrmDeliveryService delivery = mock(StrmDeliveryService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "strmDeliveryService", delivery);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "finishBatch", "delivery", List.of(publishedItem(List.of())));
+        assertThat(task.getStatus()).isEqualTo("FAILED");
+        assertThat(task.getErrorMessage()).contains("没有新发布");
+        org.mockito.Mockito.verifyNoInteractions(delivery);
+    }
+
+    @Test void deliveryFailureDoesNotBecomeDownloadFailureAndCanRestoreInterruptedTask() {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setStatus("INTERRUPTED"); task.setStage("interrupted");
+        task.setFailedMagnetsJson("[]");
+        var completion = new StrmDeliveryService.Completion("adult", "delivery", "SUCCEEDED", 0, 0);
+        service.onStrmDeliveryFailed(new StrmDeliveryService.Failed(completion, "Emby 未收录"));
+        assertThat(task.getStatus()).isEqualTo("FAILED");
+        assertThat(task.getStage()).isEqualTo("delivery_failed");
+        assertThat(task.getFailedCount()).isZero();
+        assertThat(task.getFailedMagnetsJson()).isEqualTo("[]");
+    }
+
+    @Test void deliveredRestoresInterruptedTaskEvenWhenMetadataActivationFails() {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setStatus("INTERRUPTED"); task.setStage("interrupted");
+        JavMetadataCompletion metadata = mock(JavMetadataCompletion.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "javMetadataCompletion", metadata);
+        org.mockito.Mockito.doThrow(new IllegalStateException("queue unavailable")).when(metadata).activateTask("delivery");
+        service.onStrmDelivered(new StrmDeliveryService.Delivered(
+                new StrmDeliveryService.Completion("adult", "delivery", "SUCCEEDED", 0, 0)));
+        assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test void deliveryEventCannotFinishDownloadingTaskOrAnotherTaskType() {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setStatus("DOWNLOADING"); task.setStage("downloading");
+        service.onStrmDelivered(new StrmDeliveryService.Delivered(
+                new StrmDeliveryService.Completion("adult", "delivery", "SUCCEEDED", 0, 0)));
+        task.setStatus("ORGANIZING"); task.setStage("strm_delivery");
+        service.onStrmDelivered(new StrmDeliveryService.Delivered(
+                new StrmDeliveryService.Completion("anime", "delivery", "SUCCEEDED", 0, 0)));
+        assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+        verify(taskMapper, org.mockito.Mockito.never()).update(any());
+    }
+
+    private Object publishedItem(List<StrmDeliveryService.Video> videos) throws Exception {
+        Class<?> type = Class.forName(AdultMagnetIngestService.class.getName() + "$AdultMagnetItem");
+        Constructor<?> constructor = type.getDeclaredConstructor(int.class, String.class, String.class, String.class, String.class);
+        constructor.setAccessible(true);
+        Object item = constructor.newInstance(1, "magnet:?dn=ABC-123", "hash", "/adult/JAV/day", "/adult/JAV/day/temp");
+        org.springframework.test.util.ReflectionTestUtils.setField(item, "succeeded", true);
+        org.springframework.test.util.ReflectionTestUtils.setField(item, "publishedVideos", videos);
+        return item;
+    }
+
+    private AdultMagnetIngestTask deliveryTask() {
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
+                new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), AdultMagnetIngestTask.class);
+        AdultMagnetIngestTask task = new AdultMagnetIngestTask();
+        task.setId("delivery"); task.setCategory("JAV"); task.setTargetPath("/adult/JAV/day");
+        task.setStatus("ORGANIZING"); task.setStage("strm_delivery");
+        task.setSucceededCount(1); task.setFailedCount(0); task.setKeptCount(1);
+        insertedTask.set(task);
+        when(taskMapper.update(any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> update = call.getArgument(0);
+            String sql = update.getSqlSet();
+            var parameters = update.getParamNameValuePairs();
+            var matcher = java.util.regex.Pattern.compile("(\\w+)=#\\{ew.paramNameValuePairs.(MPGENVAL\\d+)\\}").matcher(sql);
+            while (matcher.find()) {
+                String property = switch (matcher.group(1)) {
+                    case "error_message" -> "errorMessage";
+                    case "failed_magnets_json" -> "failedMagnetsJson";
+                    case "finished_at" -> "finishedAt";
+                    case "status" -> "status";
+                    case "stage" -> "stage";
+                    default -> null;
+                };
+                if (property != null) org.springframework.test.util.ReflectionTestUtils.setField(task, property, parameters.get(matcher.group(2)));
+            }
+            return 1;
+        });
+        return task;
     }
 
     private static class TestAuthService extends AuthService {

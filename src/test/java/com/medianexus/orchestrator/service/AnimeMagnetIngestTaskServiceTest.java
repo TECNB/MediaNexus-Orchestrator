@@ -66,6 +66,9 @@ class AnimeMagnetIngestTaskServiceTest {
 
     @BeforeEach
     void setUp() {
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
+                new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), AnimeMagnetIngestTask.class);
+        ReflectionTestUtils.setField(service, "strmDeliveryService", mock(StrmDeliveryService.class));
         User user = new User();
         user.setId(1L);
         user.setRole("USER");
@@ -145,6 +148,96 @@ class AnimeMagnetIngestTaskServiceTest {
         org.mockito.Mockito.verifyNoInteractions(notifier);
     }
 
+    @Test void animeMissingBytesStopsBeforeAnyOrganizationWrites() {
+        var properties = new OpenListProperties(); properties.setAnimeRenameTemplate("{title} S{seasonFormat}E{episodeFormat}");
+        properties.setAnimeExcludePatterns("");
+        var client = mock(OpenListClient.class);
+        when(client.normalizePath(anyString())).thenAnswer(call -> normalizePath(call.getArgument(0)));
+        var task = animeTask();
+        when(client.listFiles(task.getTempPath())).thenReturn(List.of(
+                new OpenListFileInfo("[Group] Show - 01.mkv", null, false, task.getTempPath())));
+        var organizer = mock(com.medianexus.orchestrator.service.organization.LibraryOrganizer.class);
+        var worker = new AnimeMagnetIngestTaskService(taskMapper, taskLogMapper, client, properties,
+                new AnimeEpisodeRenameService(properties), organizer, authService, quotaService, null,
+                mediaLibraryPresenceService, taskExecutor, IngestTargetFixtures.legacy(), notifier);
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(worker, "organizeFiles", task)).hasMessageContaining("字节数");
+        org.mockito.Mockito.verifyNoInteractions(organizer);
+    }
+
+    @Test void freezesAnimePlanAndCompletesOnlyAfterMatchingDeliveryOnce() {
+        var properties = new OpenListProperties(); properties.setAnimeRenameTemplate("{title} S{seasonFormat}E{episodeFormat}");
+        properties.setAnimeExcludePatterns("");
+        var client = mock(OpenListClient.class);
+        when(client.normalizePath(anyString())).thenAnswer(call -> normalizePath(call.getArgument(0)));
+        when(client.joinPath(anyString(), anyString())).thenAnswer(call -> normalizePath(call.getArgument(0) + "/" + call.getArgument(1)));
+        var task = animeTask(); task.setTempPath("/downloads/anime");
+        when(client.listFiles(task.getTempPath())).thenReturn(List.of(new OpenListFileInfo("[Group] Show - 01.mkv", 1024L, false, task.getTempPath())));
+        when(client.listFiles(task.getSavePath())).thenReturn(List.of(new OpenListFileInfo("old.mkv", 99L, false, task.getSavePath())));
+        var worker = new AnimeMagnetIngestTaskService(taskMapper, taskLogMapper, client, properties,
+                new AnimeEpisodeRenameService(properties), mock(com.medianexus.orchestrator.service.organization.LibraryOrganizer.class),
+                authService, quotaService, null, mediaLibraryPresenceService, taskExecutor, IngestTargetFixtures.legacy(), notifier);
+        var delivery = mock(StrmDeliveryService.class); ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        org.mockito.Mockito.doAnswer(call -> {
+            ((Runnable) call.getArgument(4)).run();
+            return null;
+        }).when(delivery).enqueueAndCheckpoint(anyString(), anyString(), org.mockito.ArgumentMatchers.anyList(),
+                any(), any(Runnable.class));
+        when(taskMapper.selectById(task.getId())).thenReturn(task);
+        when(taskMapper.update(any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> update = call.getArgument(0);
+            var matcher = java.util.regex.Pattern.compile("(status|stage)=#\\{ew.paramNameValuePairs\\.(MPGENVAL\\d+)\\}").matcher(update.getSqlSet());
+            while (matcher.find()) ReflectionTestUtils.setField(task, matcher.group(1), update.getParamNameValuePairs().get(matcher.group(2)));
+            return 1;
+        });
+        Object result = ReflectionTestUtils.invokeMethod(worker, "organizeFiles", task);
+        @SuppressWarnings("unchecked") var videos = (List<StrmDeliveryService.Video>) ReflectionTestUtils.getField(result, "videos");
+        assertThat(videos).containsExactly(new StrmDeliveryService.Video(task.getSavePath() + "/Show S01E01.mkv", 1024L));
+        ReflectionTestUtils.invokeMethod(worker, "enqueueDelivery", task, "upstream-id", result);
+        var completion = new StrmDeliveryService.Completion("anime", task.getId(), "SUCCEEDED", 1, 0);
+        verify(delivery).enqueueAndCheckpoint(eq("ANIME"), eq(task.getSavePath()), eq(videos), eq(completion), any(Runnable.class));
+        assertThat(task.getStage()).isEqualTo("strm_delivery");
+        verify(notifier, never()).animeCompleted(any());
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(new StrmDeliveryService.Completion("series", task.getId(), "SUCCEEDED", 1, 0)));
+        assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+        task.setStatus("INTERRUPTED");
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
+        verify(notifier, times(1)).animeCompleted(task);
+    }
+
+    @Test void animeRejectsEmptyWrongAndZeroByteManifestsWithoutEnqueue() throws Exception {
+        var properties = new OpenListProperties(); var client = mock(OpenListClient.class);
+        when(client.normalizePath(anyString())).thenAnswer(call -> normalizePath(call.getArgument(0)));
+        var worker = new AnimeMagnetIngestTaskService(taskMapper, taskLogMapper, client, properties,
+                new AnimeEpisodeRenameService(properties), null, authService, quotaService, null,
+                mediaLibraryPresenceService, taskExecutor, IngestTargetFixtures.legacy(), notifier);
+        var delivery = mock(StrmDeliveryService.class); ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        when(taskMapper.update(any())).thenReturn(1);
+        var task = animeTask(); when(taskMapper.selectById(task.getId())).thenReturn(task);
+        var type = java.util.Arrays.stream(AnimeMagnetIngestTaskService.class.getDeclaredClasses())
+                .filter(value -> value.getSimpleName().equals("OrganizeResult")).findFirst().orElseThrow();
+        var constructor = type.getDeclaredConstructor(int.class, int.class, List.class); constructor.setAccessible(true);
+        for (var videos : List.of(List.<StrmDeliveryService.Video>of(),
+                List.of(new StrmDeliveryService.Video("/downloads/wrong.mkv", 1024L)),
+                List.of(new StrmDeliveryService.Video(task.getSavePath() + "/Show.mkv", 0L))))
+            ReflectionTestUtils.invokeMethod(worker, "enqueueDelivery", task, "upstream-id", constructor.newInstance(1, 0, videos));
+        org.mockito.Mockito.verifyNoInteractions(delivery);
+        verify(notifier, never()).animeCompleted(any());
+        task.setStage("delivery_failed");
+        assertThatThrownBy(() -> worker.createRetryTask(task, "magnet:?xt=urn:btih:new", null)).hasMessageContaining("无需重新下载");
+    }
+
+    @Test void animeDeliveryFailurePreservesFilesAndIsNotSuccess() {
+        var task = animeTask(); task.setStatus("ORGANIZING"); task.setStage("strm_delivery");
+        when(taskMapper.selectById(task.getId())).thenReturn(task); when(taskMapper.update(any())).thenReturn(1);
+        service.onStrmDeliveryFailed(new StrmDeliveryService.Failed(
+                new StrmDeliveryService.Completion("anime", task.getId(), "SUCCEEDED", 2, 1), "wrong STRM content"));
+        var update = ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
+        verify(taskMapper).update(update.capture());
+        assertThat(update.getValue().getParamNameValuePairs().values()).contains("FAILED", "delivery_failed");
+        verify(notifier, never()).animeCompleted(any());
+    }
     @Test
     void animePreservesUnmatchedAndForeignSubtitlesEvenInsideDeletedAuxiliaryDirectory() {
         OpenListProperties properties = new OpenListProperties();

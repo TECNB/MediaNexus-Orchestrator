@@ -78,6 +78,48 @@ public interface JavMetadataQueueMapper {
         """)
     int insertTarget(String id, String sourceId, String path, LocalDateTime deadline);
 
+    @Insert("""
+        INSERT IGNORE INTO jav_metadata_targets (id,source_id,strm_path,state,deadline)
+        VALUES (#{id},#{sourceId},#{path},'WAITING_DELIVERY',NOW())
+        """)
+    int insertWaitingDeliveryTarget(String id, String sourceId, String path);
+
+    @Update("""
+        UPDATE jav_metadata_targets t JOIN jav_metadata_sources s ON s.id=t.source_id
+        SET t.state='WAITING_EMBY',t.deadline=#{deadline},t.next_attempt=NOW(),t.error_message=NULL
+        WHERE s.task_id=#{taskId} AND t.state='WAITING_DELIVERY'
+        """)
+    int activateTaskTargets(String taskId, LocalDateTime deadline);
+
+    @Select("""
+        SELECT t.id,t.source_id,t.strm_path,t.state,t.attempts,t.emby_item_id,t.deadline
+        FROM jav_metadata_targets t JOIN jav_metadata_sources s ON s.id=t.source_id
+        WHERE s.task_id=#{taskId} ORDER BY t.id
+        """)
+    List<TargetRow> targetsForTask(String taskId);
+
+    @Update("""
+        UPDATE jav_metadata_targets t JOIN jav_metadata_sources s ON s.id=t.source_id
+        SET t.state='WAITING_DELIVERY',t.attempts=0,t.error_message=NULL,t.verified_at=NULL
+        WHERE s.task_id=#{taskId} AND t.state='FAILED'
+        """)
+    int recoverFailedTask(String taskId);
+
+    @Update("""
+        UPDATE jav_metadata_sources s JOIN jav_metadata_targets t ON t.source_id=s.id
+        SET s.state='NEW',s.attempts=0,s.error_message=NULL,s.next_attempt=NOW()
+        WHERE s.task_id=#{taskId} AND s.state='FAILED'
+        """)
+    int recoverFailedSources(String taskId);
+
+    @Update("""
+        UPDATE jav_metadata_targets t JOIN jav_metadata_sources s ON s.id=t.source_id
+        JOIN strm_delivery d ON d.task_type='adult' AND d.task_id=s.task_id
+        SET t.state='WAITING_EMBY',t.deadline=#{deadline},t.next_attempt=NOW(),t.error_message=NULL
+        WHERE t.state='WAITING_DELIVERY' AND d.phase='COMPLETE'
+        """)
+    int activateDeliveredTargets(LocalDateTime deadline);
+
     @Select("""
         SELECT id,source_id,strm_path,state,attempts,emby_item_id,deadline FROM jav_metadata_targets WHERE state IN ('WAITING_EMBY','METADATA_WRITTEN','VERIFYING')
           AND next_attempt<=NOW() ORDER BY next_attempt,id LIMIT 8

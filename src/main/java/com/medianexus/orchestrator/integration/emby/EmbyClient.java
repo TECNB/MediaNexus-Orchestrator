@@ -237,7 +237,7 @@ public class EmbyClient {
     /** Exact path lookup for ingest completion; never use potentially polluted titles as identity. */
     public List<EmbyItem> findVideoItemsByPath(String path) {
         return items(Map.of("Path", path, "Recursive", "true", "Fields", "Path,ProviderIds",
-                "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false", "Limit", "3"));
+                "IncludeItemTypes", "Movie,Video,Episode", "GroupItemsIntoCollections", "false", "Limit", "3"));
     }
 
     public List<EmbyItem> listLibraryVideoItems(String libraryId) {

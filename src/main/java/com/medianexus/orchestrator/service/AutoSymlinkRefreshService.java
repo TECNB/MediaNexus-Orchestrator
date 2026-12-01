@@ -45,6 +45,35 @@ public class AutoSymlinkRefreshService {
     private com.medianexus.orchestrator.integration.onboarding.CloudDriveAccountClient cloudDrive;
     @org.springframework.beans.factory.annotation.Autowired
     private com.medianexus.orchestrator.config.CloudDrive2Properties cloudDriveProperties;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration smartGeneration;
+
+    public void requireDeliverySources(String category, String savePath, java.util.Map<String, Long> mountedFiles) {
+        var binding = targetRegistry.bindingForPath(category, savePath).orElseThrow();
+        smartGeneration.requirePublishedSources(binding.asUuid(), mountedFiles);
+    }
+
+    /** A durable delivery manifest, not the directory observer, owns completion and notification. */
+    public RefreshOutcome submitDeliveryRefresh(String category, String savePath) {
+        var binding = targetRegistry.bindingForPath(category, savePath)
+                .orElseThrow(() -> new IllegalStateException("正式交付需要登记的目标绑定"));
+        if (!autoSymlinkClient.isSmartStrmEnabled()) return RefreshOutcome.skipped("正式交付需要启用 SmartStrm");
+        com.fasterxml.jackson.databind.node.ObjectNode body;
+        try {
+            body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(binding.asRequestBodyJson());
+            String media = body.path("media_dir").asText().replaceAll("/+$", "")
+                    + savePath.substring(binding.rootPath().length());
+            body.put("media_dir", media);
+        } catch (RuntimeException | JsonProcessingException unavailable) {
+            return RefreshOutcome.skipped("正式源配置不可用，尚未提交生成");
+        }
+        try {
+            smartGeneration.submitPublished(binding.asUuid(), body);
+            return RefreshOutcome.submitted("正式交付生成已提交，等待清单验收");
+        } catch (RuntimeException unknown) {
+            return RefreshOutcome.failed("正式交付生成结果未知，仅允许核验输出");
+        }
+    }
 
 
     /** Submits the configured movie refresh without changing the completed ingest task. */

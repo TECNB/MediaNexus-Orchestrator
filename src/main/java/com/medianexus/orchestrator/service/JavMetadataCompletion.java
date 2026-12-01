@@ -92,9 +92,17 @@ public class JavMetadataCompletion {
         String detail = automationRunId == null ? null : queue.automationDetail(automationRunId, hash, edition.code());
         String sourceId = registerSource(taskId, hash, edition, detail);
         String strm = strmPath(sourcePath);
-        if (queue.insertTarget(digest(taskId + "\n" + strm), sourceId, strm,
-                LocalDateTime.now().plus(properties.getCompletionTimeout())) > 0) {
-            event(taskId, "INFO", "主片已整理，开始确认 Emby 收录并补全资料", strm);
+        if (queue.insertWaitingDeliveryTarget(digest(taskId + "\n" + strm), sourceId, strm) > 0) {
+            event(taskId, "INFO", "主片发布证据已保存，等待 STRM 与 Emby 交付验收后开始补全", strm);
+        }
+    }
+
+    /** Delivery, not download or move time, starts the finite Emby metadata completion window. */
+    public void activateTask(String taskId) {
+        if (!properties.isEnabled()) return;
+        ensureTables();
+        if (queue.activateTaskTargets(taskId, LocalDateTime.now().plus(properties.getCompletionTimeout())) > 0) {
+            event(taskId, "INFO", "STRM 与 Emby 交付已验收，开始补全资料", null);
         }
     }
 
@@ -128,6 +136,7 @@ public class JavMetadataCompletion {
     public void poll() {
         if (!properties.isEnabled()) return;
         ensureTables();
+        queue.activateDeliveredTargets(LocalDateTime.now().plus(properties.getCompletionTimeout()));
         if (preparing.compareAndSet(false, true)) preparation.execute(() -> {
             try { prepareDue(); } catch (RuntimeException e) { log.warn("JAV 资料队列读取失败: {}", e.getClass().getSimpleName()); }
             finally { preparing.set(false); }

@@ -105,6 +105,9 @@ public class AnimeMagnetIngestTaskService {
     private OfflineIngestScheduler offlineScheduler;
 
     @Autowired
+    private StrmDeliveryService strmDeliveryService;
+
+    @Autowired
     public AnimeMagnetIngestTaskService(
             AnimeMagnetIngestTaskMapper taskMapper,
             AnimeMagnetIngestTaskLogMapper taskLogMapper,
@@ -174,6 +177,7 @@ public class AnimeMagnetIngestTaskService {
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
         boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+                .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
                 || taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0;
@@ -181,6 +185,7 @@ public class AnimeMagnetIngestTaskService {
         LambdaUpdateWrapper<AnimeMagnetIngestTask> updateWrapper = new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
                 .in(AnimeMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .set(AnimeMagnetIngestTask::getStatus, "INTERRUPTED")
+                .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .set(AnimeMagnetIngestTask::getStage, "interrupted")
                 .set(AnimeMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
                 .set(AnimeMagnetIngestTask::getFinishedAt, LocalDateTime.now());
@@ -275,6 +280,8 @@ public class AnimeMagnetIngestTaskService {
             ReleaseIngestMetadata releaseMetadata,
             TaskRetryReference retryReference
     ) {
+        if ("delivery_failed".equals(originalTask.getStage()) || "strm_delivery".equals(originalTask.getStage()))
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "正式文件已保留，请恢复 STRM 交付，无需重新下载；禁止下载重试");
         User user = authService.requireCurrentUser();
         mediaLibraryPresenceService.requireAnimeSeasonAbsent(
                 originalTask.getTmdbId(),
@@ -472,8 +479,7 @@ public class AnimeMagnetIngestTaskService {
                                 markNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
-                            refreshAutoSymlink(taskId);
-                            markSucceeded(task, id, result);
+                            enqueueDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markFailed(taskId, safeMessage(failure)); }
                         public void stage(String message) { writeLog(taskId, "INFO", "scheduling", message, null); }
@@ -529,28 +535,58 @@ public class AnimeMagnetIngestTaskService {
         taskNotifier.animeCompleted(task);
     }
 
-    private void refreshAutoSymlink(String taskId) {
+    private StrmDeliveryService.Video plannedVideo(String directory, String name, OpenListFileInfo source) {
+        if (source.size() == null || source.size() <= 0)
+            throw new OpenListClientException("交付清单缺少有效视频字节数，保留源文件: " + source.path() + "/" + source.name());
+        return new StrmDeliveryService.Video(openListClient.joinPath(directory, name), source.size());
+    }
+
+    private void enqueueDelivery(AnimeMagnetIngestTask task, String upstreamId, OrganizeResult result) {
         try {
-            writeLog(taskId, "INFO", "succeeded", "正在触发 AutoSymlink 刷新", null);
-            AutoSymlinkRefreshService.RefreshOutcome outcome = autoSymlinkRefreshService.refreshForPath("ANIME", getExistingTask(taskId).getSavePath());
-            writeAutoSymlinkOutcome(taskId, "succeeded", outcome);
-        } catch (Exception exception) {
-            log.warn("Anime AutoSymlink refresh logging failed taskId={}", taskId, exception);
-            try {
-                writeLog(taskId, "WARN", "succeeded", "AutoSymlink 刷新任务提交失败，已跳过", null);
-            } catch (Exception logException) {
-                log.warn("Anime AutoSymlink refresh task log write failed taskId={}", taskId, logException);
+            if (result.videos().isEmpty()) throw new IllegalStateException("本次整理视频清单为空，禁止交付");
+            Set<String> paths = new HashSet<>();
+            String parent = openListClient.normalizePath(task.getSavePath());
+            for (var video : result.videos()) {
+                int separator = video.path().lastIndexOf('/');
+                if (separator < 0 || video.bytes() <= 0 || !renameService.isVideo(video.path().substring(separator + 1))
+                        || !parent.equals(openListClient.normalizePath(video.path().substring(0, separator)))
+                        || !paths.add(video.path()))
+                    throw new IllegalStateException("本次整理视频清单路径或字节数无效，禁止交付");
             }
+            strmDeliveryService.enqueueAndCheckpoint("ANIME", task.getSavePath(), result.videos(), new StrmDeliveryService.Completion(
+                    "anime", task.getId(), "SUCCEEDED", result.organizedCount(), result.skippedCount()),
+                    () -> updateTask(task.getId(), "ORGANIZING", "strm_delivery", upstreamId, result, null));
+        } catch (RuntimeException failure) {
+            failDelivery(task.getId(), safeMessage(failure));
         }
     }
 
-    private void writeAutoSymlinkOutcome(
-            String taskId,
-            String stage,
-            AutoSymlinkRefreshService.RefreshOutcome outcome
-    ) {
-        String level = outcome.status() == AutoSymlinkRefreshService.Status.SUBMITTED ? "INFO" : "WARN";
-        writeLog(taskId, level, stage, outcome.message(), outcome.detail());
+    private boolean awaitingDelivery(AnimeMagnetIngestTask task) {
+        return task != null && "strm_delivery".equals(task.getStage())
+                && ("ORGANIZING".equals(task.getStatus()) || "INTERRUPTED".equals(task.getStatus()));
+    }
+
+    @EventListener
+    public synchronized void onStrmDelivered(StrmDeliveryService.Delivered event) {
+        var completion = event.completion();
+        if (!"anime".equals(completion.type()) || !"SUCCEEDED".equals(completion.terminalStatus())) return;
+        var task = taskMapper.selectById(completion.taskId());
+        if (awaitingDelivery(task)) markSucceeded(task, task.getOpenlistTaskId(),
+                new OrganizeResult(completion.organized(), completion.skipped(), List.of()));
+    }
+
+    @EventListener
+    public synchronized void onStrmDeliveryFailed(StrmDeliveryService.Failed event) {
+        var completion = event.completion();
+        if (!"anime".equals(completion.type())) return;
+        var task = taskMapper.selectById(completion.taskId());
+        if (awaitingDelivery(task)) failDelivery(task.getId(), event.reason());
+    }
+
+    private void failDelivery(String taskId, String reason) {
+        String message = "STRM 交付失败；正式文件已保留，请恢复交付，无需重新下载: " + reason;
+        updateTask(taskId, "FAILED", "delivery_failed", null, null, message);
+        writeLog(taskId, "ERROR", "delivery_failed", message, null);
     }
 
     private void markFailed(String taskId, String errorMessage) {
@@ -614,6 +650,7 @@ public class AnimeMagnetIngestTaskService {
         Map<String, List<String>> deleteByDir = new LinkedHashMap<>(selection.contentToDeleteByDir());
         int skipped = 0;
         int organized = 0;
+        List<StrmDeliveryService.Video> videos = new ArrayList<>();
         // 本次整理计划内的目标文件名必须唯一，避免同一批文件识别成同一集后互相覆盖。
         Set<String> plannedTargetNames = new HashSet<>();
         String savePath = openListClient.normalizePath(task.getSavePath());
@@ -639,6 +676,7 @@ public class AnimeMagnetIngestTaskService {
             videoNames.putIfAbsent(rename.get().episodeNumber(), targetName);
             if (filePath.equals(savePath) && file.name().equals(targetName)) {
                 plannedTargetNames.add(targetName);
+                videos.add(plannedVideo(savePath, targetName, file));
                 organized++;
                 continue;
             }
@@ -657,6 +695,7 @@ public class AnimeMagnetIngestTaskService {
                 moveByDir.computeIfAbsent(file.path(), ignored -> new ArrayList<>()).add(targetName);
             }
             plannedTargetNames.add(targetName);
+            videos.add(plannedVideo(savePath, targetName, file));
             organized++;
         }
 
@@ -712,7 +751,7 @@ public class AnimeMagnetIngestTaskService {
                 organizationPlan,
                 (message, detail) -> writeLog(task.getId(), "INFO", "organizing", message, detail)
         );
-        return new OrganizeResult(organized, skipped);
+        return new OrganizeResult(organized, skipped, List.copyOf(videos));
     }
 
     private AnimeOrganizeSelection selectAnimeOrganizeFiles(AnimeMagnetIngestTask task) {
@@ -887,10 +926,13 @@ public class AnimeMagnetIngestTaskService {
         if (errorMessage != null) {
             updateWrapper.set(AnimeMagnetIngestTask::getErrorMessage, truncate(errorMessage, 1000));
         }
+        if ("SUCCEEDED".equals(status)) updateWrapper.set(AnimeMagnetIngestTask::getErrorMessage, null);
         if (List.of("SUCCEEDED", "PARTIAL_SUCCESS", "FAILED", "INTERRUPTED").contains(status)) {
             updateWrapper.set(AnimeMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         }
-        taskMapper.update(updateWrapper);
+        int updated = taskMapper.update(updateWrapper);
+        if (("strm_delivery".equals(stage) || "succeeded".equals(stage) || "delivery_failed".equals(stage)) && updated != 1)
+            throw new IllegalStateException("动漫交付检查点未持久化");
         if (failedTask != null) {
             taskNotifier.failed("anime", taskId, failedTask.getCreatedByUserId(), failedTask.getTitle(), failedTask.getStage(), errorMessage);
         }
@@ -1046,7 +1088,7 @@ public class AnimeMagnetIngestTaskService {
     }
 
 
-    private record OrganizeResult(int organizedCount, int skippedCount) {
+    private record OrganizeResult(int organizedCount, int skippedCount, List<StrmDeliveryService.Video> videos) {
     }
 
     private record AnimeOrganizeSelection(

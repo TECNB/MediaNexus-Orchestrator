@@ -1,0 +1,236 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.config.SmartStrmProperties;
+import com.medianexus.orchestrator.integration.emby.EmbyClient;
+import com.medianexus.orchestrator.integration.emby.EmbyItem;
+import com.medianexus.orchestrator.mapper.StrmDeliveryMapper;
+import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.context.ApplicationEventPublisher;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class StrmDeliveryServiceTest {
+    @TempDir Path temp;
+    IngestTargetRegistry targets = mock(IngestTargetRegistry.class);
+    StrmDeliveryMapper mapper = mock(StrmDeliveryMapper.class);
+    AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
+    OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
+    EmbyClient emby = mock(EmbyClient.class);
+    ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
+    AtomicReference<StrmDeliveryMapper.Row> stored = new AtomicReference<>();
+    SmartStrmProperties properties = new SmartStrmProperties();
+    Path root;
+    Path mounted;
+    StrmDeliveryService delivery;
+    List<StrmDeliveryService.Video> videos = List.of(new StrmDeliveryService.Video("/ingest/Movie/one.mkv", 32),
+            new StrmDeliveryService.Video("/ingest/Movie/two.mp4", 64));
+    StrmDeliveryService.Completion completion = new StrmDeliveryService.Completion("movie", "task", "SUCCEEDED", 2, 0);
+
+    @BeforeEach void setup() throws Exception {
+        root = Files.createDirectories(temp.resolve("strm")).toRealPath();
+        mounted = Files.createDirectories(temp.resolve("mounted")).toRealPath();
+        var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "MOVIE", "/ingest", "uuid",
+                new ObjectMapper().writeValueAsString(java.util.Map.of("media_dir", mounted.toString())), root.toString(), "library");
+        when(targets.bindingForPath("MOVIE", "/ingest/Movie")).thenReturn(Optional.of(binding));
+        properties.setCompletionTimeout(Duration.ofMinutes(5));
+        properties.setPollInterval(Duration.ZERO);
+        when(mapper.get(anyString(), anyString())).thenAnswer(inv -> stored.get());
+        when(mapper.insert(anyString(), anyString(), anyString(), anyLong())).thenAnswer(inv -> {
+            stored.set(new StrmDeliveryMapper.Row(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                    "PREPARE", inv.getArgument(3), 0, 0, null)); return 1;
+        });
+        when(mapper.due(anyLong())).thenAnswer(inv -> stored.get() == null || List.of("COMPLETE", "FAILED").contains(stored.get().phase())
+                ? List.of() : List.of(stored.get()));
+        when(mapper.claim(any(), anyLong())).thenAnswer(inv -> {
+            var r = stored.get();
+            stored.set(new StrmDeliveryMapper.Row(r.taskType(), r.taskId(), r.payload(), r.phase(), r.deadline(), r.version()+1, inv.getArgument(1), r.lastError()));
+            return 1;
+        });
+        when(mapper.checkpoint(any(), anyString(), anyString(), anyLong(), nullable(String.class))).thenAnswer(inv -> {
+            StrmDeliveryMapper.Row old = inv.getArgument(0);
+            if (stored.get().version() != old.version()) return 0;
+            stored.set(new StrmDeliveryMapper.Row(old.taskType(), old.taskId(), inv.getArgument(1), inv.getArgument(2),
+                    old.deadline(), old.version()+1, inv.getArgument(3), inv.getArgument(4))); return 1;
+        });
+        delivery = service();
+    }
+
+    StrmDeliveryService service() {
+        var cloud = new CloudDrive2Properties(); cloud.setStrmPathPrefix(root.toString());
+        return new StrmDeliveryService(mapper, new ObjectMapper(), targets, new LocalStrmDeletion(cloud),
+                readability, refresh, emby, properties, events);
+    }
+    Path pointer(String name, String source) throws Exception {
+        Path dir = Files.createDirectories(root.resolve("Movie"));
+        return Files.writeString(dir.resolve(name), mounted + "/Movie/" + source + "\n");
+    }
+    void tick(int count) { for (int i=0; i<count; i++) delivery.pollOnce(); }
+    void enqueue() { delivery.enqueue("MOVIE", "/ingest/Movie", videos, completion); }
+    void indexed(Path path) {
+        when(emby.findVideoItemsByPath(path.toString())).thenReturn(List.of(new EmbyItem("id-" + path.getFileName(), "", "Movie", path.toString(), null, null)));
+    }
+
+    @Test void adminResumesFailedObservationWithoutReplayingUnknownGeneration() throws Exception {
+        enqueue(); tick(3);
+        var row = stored.get();
+        stored.set(new StrmDeliveryMapper.Row(row.taskType(), row.taskId(), row.payload(), "FAILED",
+                row.deadline(), row.version(), 0, "expired"));
+        when(mapper.resume(any(), anyString(), anyLong())).thenAnswer(call -> {
+            var old = stored.get();
+            stored.set(new StrmDeliveryMapper.Row(old.taskType(), old.taskId(), old.payload(), call.getArgument(1),
+                    call.getArgument(2), old.version()+1, 0, "DELIVERY_ADMIN_RESUMED")); return 1;
+        });
+        clearInvocations(refresh);
+        delivery.resume("MOVIE", "/ingest/Movie", videos, completion);
+        assertEquals("GENERATING", stored.get().phase());
+        tick(2);
+        verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
+    }
+
+    @Test void failedWaitingCheckpointCannotInsertAnOrphanDelivery() {
+        assertThrows(IllegalStateException.class, () -> delivery.enqueueAndCheckpoint("MOVIE", "/ingest/Movie", videos,
+                completion, () -> { throw new IllegalStateException("checkpoint failed"); }));
+        verify(mapper, never()).insert(anyString(), anyString(), anyString(), anyLong());
+    }
+
+    @Test void rejectsMissingTemporaryAndWrongContent() throws Exception {
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        pointer("one.strm", "one.mkv");
+        Path hidden = Files.createDirectories(root.resolve("Movie/__ltx_replace__123"));
+        Files.writeString(hidden.resolve("two.strm"), mounted + "/Movie/two.mp4");
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        pointer("two.mp4.strm", "wrong.mp4");
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        verifyNoInteractions(emby, refresh, events);
+    }
+
+    @Test void completeManifestAndExactEmbyPassWithoutGeneration() throws Exception {
+        Path one = pointer("one.mkv.strm", "one.mkv");
+        Path two = pointer("two.strm", "two.mp4");
+        indexed(one); indexed(two);
+        assertEquals(List.of(one.toString(), two.toString()), delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        enqueue(); tick(8);
+        assertEquals("COMPLETE", stored.get().phase());
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
+        verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
+        verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
+        verify(emby, never()).notifyMediaCreated(any());
+        verify(readability, atLeastOnce()).requireReadable(mounted + "/Movie/one.mkv", 32);
+        verify(readability, atLeastOnce()).requireReadable(mounted + "/Movie/two.mp4", 64);
+    }
+
+    @Test void unknownNotificationIsObservedAcrossRestartNeverReplayed() throws Exception {
+        Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
+        doThrow(new IllegalStateException("secret remote response")).when(emby).notifyMediaCreated(any());
+        enqueue(); tick(5);
+        assertEquals("NOTIFY_UNKNOWN", stored.get().phase());
+        delivery = service(); tick(4);
+        verify(emby, times(1)).notifyMediaCreated(List.of(one.toString(), two.toString()));
+        indexed(one); indexed(two); tick(6);
+        assertEquals("COMPLETE", stored.get().phase());
+        verify(emby, times(1)).notifyMediaCreated(any());
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
+    }
+
+    @Test void refusesPointerSymlinkAndImmutableManifestConflict() throws Exception {
+        Path one = pointer("one.strm", "one.mkv");
+        Files.createSymbolicLink(root.resolve("Movie/two.strm"), one);
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        enqueue();
+        assertThrows(IllegalStateException.class, () -> delivery.enqueue("MOVIE", "/ingest/Movie", List.of(videos.get(0)), completion));
+        assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", List.of()));
+    }
+    @Test void generationUnknownSurvivesRestartWithoutSecondSubmission() throws Exception {
+        when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
+                .thenThrow(new IllegalStateException("remote secret"));
+        enqueue(); tick(3);
+        assertEquals("GENERATING", stored.get().phase());
+        delivery = service(); tick(3);
+        verify(refresh, times(1)).submitDeliveryRefresh("MOVIE", "/ingest/Movie");
+        Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
+        indexed(one); indexed(two); tick(5);
+        assertEquals("COMPLETE", stored.get().phase());
+    }
+
+    @Test void listenerMustSucceedBeforeCompleteAndDeadlinePublishesSafeFailure() throws Exception {
+        Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
+        indexed(one); indexed(two);
+        doThrow(new IllegalStateException("listener unavailable")).when(events).publishEvent(any(StrmDeliveryService.Delivered.class));
+        enqueue(); tick(4);
+        assertEquals("VERIFY", stored.get().phase());
+        var r = stored.get();
+        stored.set(new StrmDeliveryMapper.Row(r.taskType(), r.taskId(), r.payload(), r.phase(), 0,
+                r.version(), r.nextCheck(), r.lastError()));
+        tick(2);
+        assertEquals("FAILED", stored.get().phase());
+        verify(events).publishEvent(new StrmDeliveryService.Failed(completion, "DELIVERY_DEADLINE_EXCEEDED"));
+    }
+
+    @Test void allowsAccountAliasInsideRootButRejectsDuplicateMapping() throws Exception {
+        Path actual = Files.createDirectories(root.resolve("account/Movie"));
+        Files.createSymbolicLink(root.resolve("Movie"), actual);
+        Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
+        assertEquals(List.of(one.toString(), two.toString()), delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        pointer("one.mkv.strm", "one.mkv");
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+    }
+    @Test void chunksPersistProgressAndNeverReplayUnknownChunkAfterRestart() throws Exception {
+        var many = new java.util.ArrayList<StrmDeliveryService.Video>();
+        for (int i = 0; i < 201; i++) {
+            String name = String.format("video%03d.mkv", i);
+            many.add(new StrmDeliveryService.Video("/ingest/Movie/" + name, 32));
+            pointer(name + ".strm", name);
+        }
+        var sent = new java.util.ArrayList<List<String>>();
+        doAnswer(inv -> {
+            List<String> paths = List.copyOf(inv.getArgument(0)); sent.add(paths);
+            if (sent.size() == 1) { for (String path : paths) indexed(Path.of(path)); return null; }
+            throw new IllegalStateException("unknown chunk");
+        }).when(emby).notifyMediaCreated(any());
+        delivery.enqueue("MOVIE", "/ingest/Movie", many, completion);
+        tick(3);
+        assertEquals(List.of(200, 1), sent.stream().map(List::size).toList());
+        assertEquals("NOTIFY_UNKNOWN", stored.get().phase());
+        delivery = service(); tick(3);
+        assertEquals(2, sent.size());
+        indexed(Path.of(sent.get(1).get(0))); tick(3);
+        assertEquals("COMPLETE", stored.get().phase());
+        assertEquals(2, sent.size());
+    }
+
+    @Test void nearPathAndDuplicateEmbyItemsNeverComplete() throws Exception {
+        Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
+        indexed(two);
+        var wrong = new EmbyItem("wrong", "", "Movie", one + ".other", null, null);
+        when(emby.findVideoItemsByPath(one.toString())).thenReturn(List.of(wrong));
+        enqueue(); tick(5);
+        assertEquals("VERIFY", stored.get().phase());
+        var exact = new EmbyItem("exact", "", "Movie", one.toString(), null, null);
+        when(emby.findVideoItemsByPath(one.toString())).thenReturn(List.of(exact, exact)); tick(2);
+        assertEquals("VERIFY", stored.get().phase());
+        verifyNoInteractions(events);
+    }
+
+    @Test void rejectsUnregisteredUnsafeAndNonPositiveManifest() {
+        assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie",
+                List.of(new StrmDeliveryService.Video("/ingest/Movie/one.mkv", 0))));
+        assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie",
+                List.of(new StrmDeliveryService.Video("/ingest/Else/one.mkv", 32))));
+        when(targets.bindingForPath("MOVIE", "/ingest/Movie")).thenReturn(Optional.empty());
+        assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
+        assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/adult-task-1", videos));
+        assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/../Movie", videos));
+    }
+}

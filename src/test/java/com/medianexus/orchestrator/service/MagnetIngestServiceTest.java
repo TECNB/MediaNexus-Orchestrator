@@ -35,6 +35,113 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 class MagnetIngestServiceTest {
 
+    @Test void nonDurableSeriesMissingBytesStopsBeforeOrganizer() {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var task = animeSeriesTask(); task.setTaskProductType("SERIES");
+        when(client.findFiles(task.getTempPath())).thenReturn(List.of(
+                new OpenListFileInfo("Show S02E01.mkv", null, false, task.getTempPath())));
+        var organizer = mock(LibraryOrganizer.class);
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeSeriesFiles", task))
+                .hasMessageContaining("字节数");
+        org.mockito.Mockito.verifyNoInteractions(organizer);
+    }
+    @Test void nonDurableMovieFreezesOnlyPlannedVideosAndWaitsForDelivered() {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var task = movieTask("/movie/Title"); task.setTempPath("/downloads/new");
+        when(client.findFiles(task.getTempPath())).thenReturn(List.of(
+                new OpenListFileInfo("release.1080p.mkv", 900_000_000L, false, task.getTempPath())));
+        when(client.listFiles(task.getSavePath())).thenReturn(List.of(
+                new OpenListFileInfo("old.mkv", 800_000_000L, false, task.getSavePath())));
+        var worker = service(client, mock(LibraryOrganizer.class));
+        var tasks = mock(MovieMagnetIngestTaskMapper.class);
+        var delivery = mock(StrmDeliveryService.class); var notifier = mock(IngestTaskNotifier.class);
+        org.mockito.Mockito.doAnswer(call -> {
+            ((Runnable) call.getArgument(4)).run();
+            return null;
+        }).when(delivery).enqueueAndCheckpoint(anyString(), anyString(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(Runnable.class));
+        when(tasks.selectById(task.getId())).thenReturn(task);
+        when(tasks.update(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> update = call.getArgument(0);
+            applyDeliveryCheckpoint(task, update);
+            return 1;
+        });
+        ReflectionTestUtils.setField(worker, "movieTaskMapper", tasks);
+        ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        ReflectionTestUtils.setField(worker, "taskNotifier", notifier);
+        Object result = ReflectionTestUtils.invokeMethod(worker, "organizeMovieFiles", task);
+        @SuppressWarnings("unchecked") var videos = (List<StrmDeliveryService.Video>) ReflectionTestUtils.getField(result, "videos");
+        assertThat(videos).hasSize(1);
+        assertThat(videos.get(0).path()).startsWith(task.getSavePath() + "/").doesNotContain("old.mkv", "/downloads/");
+        assertThat(videos.get(0).bytes()).isEqualTo(900_000_000L);
+        ReflectionTestUtils.invokeMethod(worker, "enqueueMovieDelivery", task, "upstream-id", result);
+        var completion = new StrmDeliveryService.Completion("movie", task.getId(), "SUCCEEDED", 1, 0);
+        verify(delivery).enqueueAndCheckpoint(eq("MOVIE"), eq(task.getSavePath()), eq(videos), eq(completion),
+                org.mockito.ArgumentMatchers.any(Runnable.class));
+        assertThat(task.getStage()).isEqualTo("strm_delivery");
+        assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+        verify(notifier, never()).movieCompleted(org.mockito.ArgumentMatchers.any());
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(new StrmDeliveryService.Completion("anime", task.getId(), "SUCCEEDED", 1, 0)));
+        assertThat(task.getStatus()).isEqualTo("ORGANIZING");
+        task.setStatus("INTERRUPTED");
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        worker.onStrmDelivered(new StrmDeliveryService.Delivered(completion));
+        assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
+        verify(notifier, times(1)).movieCompleted(task);
+    }
+
+    @Test void invalidOrEmptyMovieManifestCannotEnqueueAndDownloadRetryIsBlocked() throws Exception {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var worker = service(client); var task = movieTask("/movie/Title");
+        var tasks = mock(MovieMagnetIngestTaskMapper.class);
+        when(tasks.selectById(task.getId())).thenReturn(task);
+        when(tasks.update(org.mockito.ArgumentMatchers.any())).thenReturn(1);
+        var delivery = mock(StrmDeliveryService.class);
+        ReflectionTestUtils.setField(worker, "movieTaskMapper", tasks);
+        ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        var resultType = java.util.Arrays.stream(MagnetIngestService.class.getDeclaredClasses())
+                .filter(type -> type.getSimpleName().equals("OrganizeResult")).findFirst().orElseThrow();
+        var constructor = resultType.getDeclaredConstructor(int.class, int.class, int.class, List.class);
+        constructor.setAccessible(true);
+        for (var videos : List.of(List.<StrmDeliveryService.Video>of(),
+                List.of(new StrmDeliveryService.Video("/downloads/wrong.mkv", 123L)),
+                List.of(new StrmDeliveryService.Video("/movie/Title/zero.mkv", 0L)))) {
+            Object result = constructor.newInstance(1, 0, 1, videos);
+            ReflectionTestUtils.invokeMethod(worker, "enqueueMovieDelivery", task, "upstream-id", result);
+        }
+        org.mockito.Mockito.verifyNoInteractions(delivery);
+        task.setStage("delivery_failed");
+        assertThatThrownBy(() -> worker.createMovieRetryTask(task, "magnet:?xt=urn:btih:new", null))
+                .hasMessageContaining("无需重新下载");
+    }
+
+    @Test void seriesAnimeDeliveryUsesAnimeCategoryButSeriesCompletionIdentity() {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var task = animeSeriesTask(); task.setTempPath("/downloads/series");
+        when(client.listFiles(task.getTempPath())).thenReturn(List.of(
+                new OpenListFileInfo("Show S02E01.mkv", 900_000_000L, false, task.getTempPath())));
+        var worker = service(client, mock(LibraryOrganizer.class));
+        var tasks = mock(SeriesMagnetIngestTaskMapper.class);
+        when(tasks.update(org.mockito.ArgumentMatchers.any())).thenReturn(1);
+        var delivery = mock(StrmDeliveryService.class);
+        org.mockito.Mockito.doAnswer(call -> {
+            ((Runnable) call.getArgument(4)).run();
+            return null;
+        }).when(delivery).enqueueAndCheckpoint(anyString(), anyString(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(Runnable.class));
+        ReflectionTestUtils.setField(worker, "seriesTaskMapper", tasks);
+        ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        Object result = ReflectionTestUtils.invokeMethod(worker, "organizeSeriesFiles", task);
+        ReflectionTestUtils.invokeMethod(worker, "enqueueSeriesDelivery", task, "upstream-id", result);
+        verify(delivery).enqueueAndCheckpoint(eq("ANIME"), eq(task.getSavePath()), org.mockito.ArgumentMatchers.anyList(),
+                eq(new StrmDeliveryService.Completion("series", task.getId(), "SUCCEEDED", 1, 0)),
+                org.mockito.ArgumentMatchers.any(Runnable.class));
+    }
+
+    private static void applyDeliveryCheckpoint(Object task, com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<?> update) {
+        var matcher = java.util.regex.Pattern.compile("(status|stage)=#\\{ew.paramNameValuePairs\\.(MPGENVAL\\d+)\\}").matcher(update.getSqlSet());
+        while (matcher.find()) ReflectionTestUtils.setField(task, matcher.group(1), update.getParamNameValuePairs().get(matcher.group(2)));
+    }
     @Test void refusedAdmissionReturnsConflictAndDiscardsOnlyNewPrewriteClaim() {
         var client = mock(OpenListClient.class); stubPathHelpers(client);
         var organizer = mock(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer.class);
@@ -662,7 +769,8 @@ class MagnetIngestServiceTest {
         ArgumentCaptor<List<String>> deletedNames = ArgumentCaptor.forClass(List.class);
         verify(openListClient).remove(eq("/anime/Show/Season 2/[Release]"), deletedNames.capture());
         assertThat(deletedNames.getValue()).containsExactly("Scans");
-        verify(openListClient, never()).findFiles(anyString());
+        verify(openListClient).findFiles("/anime/Show/Season 2");
+        verify(openListClient, never()).findFiles("/anime/Show/Season 2/[Release]/Scans");
         verify(openListClient, never()).listFiles("/anime/Show/Season 2/[Release]/Scans");
     }
 
@@ -772,7 +880,10 @@ class MagnetIngestServiceTest {
     }
 
     private MagnetIngestService service(OpenListClient openListClient, LibraryOrganizer libraryOrganizer) {
-        return new MagnetIngestService(
+        for (Class<?> type : List.of(MovieMagnetIngestTask.class, SeriesMagnetIngestTask.class))
+            com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
+                    new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), type);
+        var worker = new MagnetIngestService(
                 mock(MovieMagnetIngestTaskMapper.class),
                 mock(MovieMagnetIngestTaskLogMapper.class),
                 mock(SeriesMagnetIngestTaskMapper.class),
@@ -788,6 +899,8 @@ class MagnetIngestServiceTest {
                 IngestTargetFixtures.legacy(),
                 mock(IngestTaskNotifier.class)
         );
+        ReflectionTestUtils.setField(worker, "strmDeliveryService", mock(StrmDeliveryService.class));
+        return worker;
     }
 
     private MovieMagnetIngestTask movieTask(String savePath) {

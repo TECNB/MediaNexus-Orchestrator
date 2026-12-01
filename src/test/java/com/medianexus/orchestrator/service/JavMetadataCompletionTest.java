@@ -50,8 +50,30 @@ class JavMetadataCompletionTest {
     @Test void advertisementAndConflictingMovieNeverBecomeMetadataTargets() {
         worker.publishedFile("task", "hash", "magnet:?dn=JUQ-986-C", null, "/adult/JAV/JUQ-986/广告.mp4");
         worker.publishedFile("task", "hash", "magnet:?dn=JUQ-986-C", null, "/adult/JAV/JUQ-986/MIKR-051.mp4");
-        verify(queue, never()).insertTarget(anyString(), anyString(), anyString(), any());
+        verify(queue, never()).insertWaitingDeliveryTarget(anyString(), anyString(), anyString());
         verifyNoInteractions(writer, emby);
+    }
+
+    @Test void publicationWaitsForDeliveryAndOnlyActivationStartsCompletionDeadline() {
+        when(targets.bindingForPath(eq("ADULT"), anyString())).thenReturn(Optional.empty());
+        worker.publishedFile("task", "hash", "magnet:?dn=JUQ-986-C", null,
+                "/adult/JAV/11.22/JUQ-986-C/JUQ-986-C.mp4");
+        verify(queue).insertWaitingDeliveryTarget(anyString(), anyString(), eq(PATH));
+        verify(queue, never()).insertTarget(anyString(), anyString(), anyString(), any());
+        verify(queue, never()).activateTaskTargets(anyString(), any());
+        worker.completeDue();
+        verifyNoInteractions(writer, emby);
+        LocalDateTime before = LocalDateTime.now().plus(props.getCompletionTimeout());
+        worker.activateTask("task");
+        var deadline = org.mockito.ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(queue).activateTaskTargets(eq("task"), deadline.capture());
+        assertThat(deadline.getValue()).isBetween(before, LocalDateTime.now().plus(props.getCompletionTimeout()));
+    }
+
+    @Test void disabledMetadataDoesNotActivateTargets() {
+        props.setEnabled(false);
+        worker.activateTask("task");
+        verifyNoInteractions(queue, writer, emby);
     }
 
     @Test void preparesPersistentBytesBeforeEmbyIsPresent() throws Exception {

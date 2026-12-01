@@ -70,6 +70,8 @@ public class LtxReplacementService {
     private final JavdbMetadataSource metadata;
     private final JavdbClient javdb;
     private final AutoSymlinkRefreshService refreshService;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.service.StrmDeliveryService delivery;
     private final AtomicBoolean running = new AtomicBoolean();
     private final ExecutorService runner = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "ltx-replacement");
@@ -332,6 +334,7 @@ public class LtxReplacementService {
             return "新文件不可读，未替换";
         }
         boolean renamedToBak = false;
+        boolean publishedForDelivery = false;
         try {
             files.rename(cloudFile, bakName);
             renamedToBak = true;
@@ -343,20 +346,36 @@ public class LtxReplacementService {
             if (!readable(mountFile, choice.link().sizeBytes())) {
                 throw new IOException("换入后不可读");
             }
-            AutoSymlinkRefreshService.RefreshOutcome outcome = refreshService.refreshForPath("ADULT", ingestDir);
-            if (outcome.status() != AutoSymlinkRefreshService.Status.SUBMITTED) {
-                return "文件已换入但刷新未提交，备份保留";
-            }
+            publishedForDelivery = true;
+            String deliveryId = java.util.UUID.randomUUID().toString();
+            delivery.enqueue("ADULT", ingestDir,
+                    List.of(new com.medianexus.orchestrator.service.StrmDeliveryService.Video(ingestFile, choice.link().sizeBytes())),
+                    new com.medianexus.orchestrator.service.StrmDeliveryService.Completion("ltx", deliveryId, "SUCCEEDED", 1, 0));
+            if (!awaitDelivery(deliveryId)) return "替换失败：文件已换入但交付未确认，备份保留";
             deleteQuietly(cloudDir + "/" + bakName);
             deleteQuietly(tempCloud);
             return "已替换";
         } catch (RuntimeException | IOException failure) {
+            if (publishedForDelivery) return "替换失败：正式文件已换入，交付结果未确认，备份保留";
             if (renamedToBak) {
                 restore(cloudDir, originalName, bakName, mountFile.getParent());
             }
             deleteQuietly(tempCloud);
             return "替换失败，已尝试恢复原名";
         }
+    }
+
+    private boolean awaitDelivery(String id) {
+        long deadline = System.nanoTime() + WAIT_MS * 1_000_000L;
+        while (System.nanoTime() < deadline) {
+            String state = delivery.status("ltx", id);
+            if (state == null) return false;
+            if ("COMPLETE".equals(state)) return true;
+            if ("FAILED".equals(state)) return false;
+            try { Thread.sleep(POLL_MS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
+        }
+        return false;
     }
 
     private void restore(String cloudDir, String originalName, String bakName, Path mountDir) {

@@ -44,8 +44,49 @@ public class SmartStrmGeneration {
     public boolean isEnabled() { return client.isEnabled(); }
 
     public void submit(String uuid, JsonNode request) {
-        if (request == null || !request.isObject()) throw SmartStrmClient.failure("SmartStrm 运行请求必须是 JSON 对象");
         ObjectNode form = accounts.readConfiguration(uuid);
+        start(uuid, form, configuredRun(uuid, request, form));
+    }
+
+    /** Published manifests own verification and notification; never notify an unverified directory snapshot. */
+    public void submitPublished(String uuid, JsonNode request) {
+        ObjectNode form = accounts.readConfiguration(uuid);
+        ObjectNode task = configuredRun(uuid, request, form);
+        outputs.verify(uuid, form.path("symlink_dir").asText());
+        client.run(task);
+    }
+
+    /** Check the generator's own directory view, not only the host FUSE stat cache. */
+    public void requirePublishedSources(String uuid, Map<String, Long> mountedFiles) {
+        ObjectNode form = accounts.readConfiguration(uuid);
+        Path root = Path.of(form.path("media_dir").asText());
+        Map<Path, Map<String, Long>> parents = new HashMap<>();
+        mountedFiles.forEach((name, bytes) -> {
+            Path source = Path.of(name);
+            if (!source.isAbsolute() || !source.equals(source.normalize()) || !source.startsWith(root)
+                    || source.equals(root) || bytes == null || bytes <= 0)
+                throw SmartStrmClient.failure("正式源清单不在任务根内");
+            parents.computeIfAbsent(source.getParent(), ignored -> new HashMap<>()).put(source.getFileName().toString(), bytes);
+        });
+        parents.forEach((parent, expected) -> {
+            String relative = "/" + root.relativize(parent).toString();
+            JsonNode listed = client.browse(uuid, relative);
+            if (!listed.path("success").asBoolean() || !listed.path("files").isArray())
+                throw SmartStrmClient.failure("SmartStrm 正式源目录尚不可见");
+            Map<String, Long> observed = new HashMap<>();
+            for (JsonNode file : listed.path("files")) {
+                JsonNode size = file.path("size");
+                if (size.isIntegralNumber() && observed.put(file.path("name").asText(), size.asLong()) != null)
+                    throw SmartStrmClient.failure("SmartStrm 正式源目录存在重复文件");
+            }
+            expected.forEach((name, bytes) -> {
+                if (!bytes.equals(observed.get(name))) throw SmartStrmClient.failure("SmartStrm 正式源文件尚未完整可见");
+            });
+        });
+    }
+
+    private ObjectNode configuredRun(String uuid, JsonNode request, ObjectNode form) {
+        if (request == null || !request.isObject()) throw SmartStrmClient.failure("SmartStrm 运行请求必须是 JSON 对象");
         String root = form.path("media_dir").asText().replaceAll("/+$", "");
         String media = request.path("media_dir").asText();
         if (!media.equals(root) && !media.startsWith(root + "/")) throw SmartStrmClient.failure("SmartStrm 扫描路径超出原任务根");
@@ -71,7 +112,7 @@ public class SmartStrmGeneration {
         ObjectNode task = runForm.objectNode().put("name", uuid).put("storage_path", relative.isEmpty() ? "/" : relative)
                 .put("incremental", true).put("keep_local_asset", true).put("dir_time_check", false);
         task.set("plugins", accounts.taskConfiguration(uuid, runForm).path("plugins"));
-        start(uuid, form, task);
+        return task;
     }
 
     /** Java 是迁移任务唯一调度者；不接管无 legacy_form 的 Quark 等既有任务。 */
@@ -199,6 +240,8 @@ public class SmartStrmGeneration {
                 var entries = walk.limit(10001).toList();
                 if (entries.size() > 10000) throw SmartStrmClient.failure("SmartStrm 输出子树超出有界观察容量");
                 for (Path path : entries) {
+                    if (java.util.stream.StreamSupport.stream(path.spliterator(), false)
+                            .anyMatch(part -> part.toString().startsWith("adult-task-") || part.toString().equals("__ltx_replace__"))) continue;
                     if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) && output.relativize(path).getNameCount() >= 32)
                         throw SmartStrmClient.failure("SmartStrm 输出子树超出有界观察深度");
                     if (!path.getFileName().toString().endsWith(".strm") || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;

@@ -134,6 +134,9 @@ public class MagnetIngestService {
     private OrganizationRecoveryJournal organizationJournal;
 
     @Autowired
+    private StrmDeliveryService strmDeliveryService;
+
+    @Autowired
     public MagnetIngestService(
             MovieMagnetIngestTaskMapper movieTaskMapper,
             MovieMagnetIngestTaskLogMapper movieTaskLogMapper,
@@ -240,8 +243,10 @@ public class MagnetIngestService {
         retainRestartOrganizations();
         reconcileStoppedRestartTasks();
         boolean unresolved = movieTaskMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTask>()
+                .and(query -> query.isNull(MovieMagnetIngestTask::getStage).or().ne(MovieMagnetIngestTask::getStage, "strm_delivery"))
                 .in(MovieMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
                 || seriesTaskMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
+                .and(query -> query.isNull(SeriesMagnetIngestTask::getStage).or().ne(SeriesMagnetIngestTask::getStage, "strm_delivery"))
                 .in(SeriesMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
                 || movieTaskMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTask>()
                 .like(MovieMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0
@@ -250,12 +255,14 @@ public class MagnetIngestService {
         if (unresolved) offlineScheduler.blockUnresolvedRestart("电影/剧集存在未核实的重启任务，需先核实云端状态");
         int movieInterruptedCount = movieTaskMapper.update(new LambdaUpdateWrapper<MovieMagnetIngestTask>()
                 .in(MovieMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
+                .and(query -> query.isNull(MovieMagnetIngestTask::getStage).or().ne(MovieMagnetIngestTask::getStage, "strm_delivery"))
                 .set(MovieMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(MovieMagnetIngestTask::getStage, "interrupted")
                 .set(MovieMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
                 .set(MovieMagnetIngestTask::getFinishedAt, LocalDateTime.now()));
         int seriesInterruptedCount = seriesTaskMapper.update(new LambdaUpdateWrapper<SeriesMagnetIngestTask>()
                 .in(SeriesMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
+                .and(query -> query.isNull(SeriesMagnetIngestTask::getStage).or().ne(SeriesMagnetIngestTask::getStage, "strm_delivery"))
                 .set(SeriesMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(SeriesMagnetIngestTask::getStage, "interrupted")
                 .set(SeriesMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
@@ -325,6 +332,7 @@ public class MagnetIngestService {
         for (var task : movieTaskMapper.selectList(new LambdaQueryWrapper<MovieMagnetIngestTask>()
                 .eq(MovieMagnetIngestTask::getStatus, "ORGANIZING")
                 .or().like(MovieMagnetIngestTask::getErrorMessage, "ORGANIZATION_UNRESOLVED"))) {
+            if ("strm_delivery".equals(task.getStage())) continue;
             if (!"ORGANIZING".equals(task.getStatus()) && (task.getErrorMessage() == null
                     || !task.getErrorMessage().contains("ORGANIZATION_UNRESOLVED"))) continue;
             if (organizationJournal == null || organizationJournal.status("movie", task.getId()) == null)
@@ -338,6 +346,7 @@ public class MagnetIngestService {
         for (var task : seriesTaskMapper.selectList(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
                 .eq(SeriesMagnetIngestTask::getStatus, "ORGANIZING")
                 .or().like(SeriesMagnetIngestTask::getErrorMessage, "ORGANIZATION_UNRESOLVED"))) {
+            if ("strm_delivery".equals(task.getStage())) continue;
             if (!"ORGANIZING".equals(task.getStatus()) && (task.getErrorMessage() == null
                     || !task.getErrorMessage().contains("ORGANIZATION_UNRESOLVED"))) continue;
             if (organizationJournal == null || organizationJournal.status("series", task.getId()) == null)
@@ -498,6 +507,7 @@ public class MagnetIngestService {
             ReleaseIngestMetadata releaseMetadata,
             TaskRetryReference retryReference
     ) {
+        requireDownloadRetryAllowed(originalTask.getStage());
         User user = authService.requireCurrentUser();
         mediaLibraryPresenceService.requireMovieAbsent(originalTask.getTmdbId());
         String normalizedMagnet = normalizeMagnet(magnet);
@@ -746,6 +756,7 @@ public class MagnetIngestService {
             ReleaseIngestMetadata releaseMetadata,
             TaskRetryReference retryReference
     ) {
+        requireDownloadRetryAllowed(originalTask.getStage());
         User user = authService.requireCurrentUser();
         mediaLibraryPresenceService.requireSeriesSeasonAbsent(
                 originalTask.getTmdbId(),
@@ -1179,8 +1190,7 @@ public class MagnetIngestService {
                                 organizationJournal.refreshAfterOrganization("movie", taskId);
                                 return; // Journal owns strict success and retained acceptance claims, not this download callback.
                             }
-                            refreshMovieAutoSymlink(taskId);
-                            markMovieSucceeded(task, id, result);
+                            enqueueMovieDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markMovieFailed(taskId, safeMessage(failure)); }
                         public void recoverFailureCheckpoint(RuntimeException failure) {
@@ -1238,9 +1248,7 @@ public class MagnetIngestService {
                                 organizationJournal.refreshAfterOrganization("series", taskId);
                                 return;
                             }
-                            if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())) refreshAnimeAutoSymlink(taskId);
-                            else refreshSeriesAutoSymlink(taskId);
-                            markSeriesSucceeded(task, id, result);
+                            enqueueSeriesDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markSeriesFailed(taskId, safeMessage(failure)); }
                         public void recoverFailureCheckpoint(RuntimeException failure) {
@@ -1360,69 +1368,95 @@ public class MagnetIngestService {
         taskNotifier.seriesCompleted(task);
     }
 
-    private void refreshMovieAutoSymlink(String taskId) {
-        if (movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer) {
-            organizationJournal.refreshAfterOrganization("movie", taskId);
-            return;
-        }
-        refreshAutoSymlink(
-                taskId,
-                "Movie",
-                () -> autoSymlinkRefreshService.refreshForPath("MOVIE", getExistingMovieTask(taskId).getSavePath()),
-                (level, message, detail) -> writeMovieLog(taskId, level, "succeeded", message, detail)
-        );
+    private StrmDeliveryService.Video plannedVideo(String directory, String name, OpenListFileInfo source) {
+        if (source.size() == null || source.size() <= 0)
+            throw new OpenListClientException("交付清单缺少有效视频字节数，保留源文件: " + source.path() + "/" + source.name());
+        return new StrmDeliveryService.Video(openListClient.joinPath(directory, name), source.size());
     }
 
-    private void refreshSeriesAutoSymlink(String taskId) {
-        if (seriesLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer) {
-            organizationJournal.refreshAfterOrganization("series", taskId);
-            return;
-        }
-        refreshAutoSymlink(
-                taskId,
-                "Series",
-                () -> autoSymlinkRefreshService.refreshForPath("TV", getExistingSeriesTask(taskId).getSavePath()),
-                (level, message, detail) -> writeSeriesLog(taskId, level, "succeeded", message, detail)
-        );
+    private void requireDownloadRetryAllowed(String stage) {
+        if ("delivery_failed".equals(stage) || "strm_delivery".equals(stage))
+            throw badRequest("正式文件已保留，请恢复 STRM 交付，无需重新下载；禁止下载重试");
     }
 
-    private void refreshAnimeAutoSymlink(String taskId) {
-        refreshAutoSymlink(
-                taskId,
-                "Anime",
-                () -> autoSymlinkRefreshService.refreshForPath("ANIME", getExistingSeriesTask(taskId).getSavePath()),
-                (level, message, detail) -> writeSeriesLog(taskId, level, "succeeded", message, detail)
-        );
-    }
-
-    private void refreshAutoSymlink(
-            String taskId,
-            String mediaType,
-            AutoSymlinkRefreshOperation refreshOperation,
-            AutoSymlinkTaskLogWriter taskLogWriter
-    ) {
-        try (var timing = IngestStageTiming.start("strm_submit", "AutoSymlink", null)) {
-            taskLogWriter.write("INFO", "正在触发 AutoSymlink 刷新", null);
-            AutoSymlinkRefreshService.RefreshOutcome outcome = refreshOperation.refresh();
-            timing.finish(outcome.status().name(), "taskId=" + taskId + ";refresh HTTP outcome only; STRM/Emby visibility not established");
-            String level = outcome.status() == AutoSymlinkRefreshService.Status.SUBMITTED ? "INFO" : "WARN";
-            taskLogWriter.write(level, outcome.message(), outcome.detail());
-        } catch (Exception exception) {
-            log.warn("{} AutoSymlink refresh logging failed taskId={}", mediaType, taskId, exception);
-            try {
-                taskLogWriter.write("WARN", "AutoSymlink 刷新任务提交失败，已跳过", null);
-            } catch (Exception logException) {
-                log.warn("{} AutoSymlink refresh task log write failed taskId={}", mediaType, taskId, logException);
-            }
+    private void requireDeliveryManifest(String directory, OrganizeResult result) {
+        if (result.videos().isEmpty() || result.videos().size() != result.videoCount())
+            throw new IllegalStateException("本次整理视频清单为空或不完整，禁止交付");
+        Set<String> paths = new HashSet<>();
+        String parent = openListClient.normalizePath(directory);
+        for (var video : result.videos()) {
+            if (video.bytes() <= 0 || !renameService.isVideo(pathName(video.path()))
+                    || !parent.equals(openListClient.normalizePath(parentPath(video.path())))
+                    || !paths.add(video.path()))
+                throw new IllegalStateException("本次整理视频清单路径或字节数无效，禁止交付");
         }
     }
 
-    private interface AutoSymlinkRefreshOperation {
-        AutoSymlinkRefreshService.RefreshOutcome refresh();
+    private void enqueueMovieDelivery(MovieMagnetIngestTask task, String upstreamId, OrganizeResult result) {
+        try {
+            requireDeliveryManifest(task.getSavePath(), result);
+            strmDeliveryService.enqueueAndCheckpoint("MOVIE", task.getSavePath(), result.videos(),
+                    new StrmDeliveryService.Completion("movie", task.getId(), "SUCCEEDED", result.organizedCount(), result.skippedCount()),
+                    () -> updateMovieTask(task.getId(), "ORGANIZING", "strm_delivery", upstreamId, result, null));
+        } catch (RuntimeException failure) {
+            failMovieDelivery(task.getId(), safeMessage(failure));
+        }
     }
 
-    private interface AutoSymlinkTaskLogWriter {
-        void write(String level, String message, String detail);
+    private void enqueueSeriesDelivery(SeriesMagnetIngestTask task, String upstreamId, OrganizeResult result) {
+        try {
+            requireDeliveryManifest(task.getSavePath(), result);
+            strmDeliveryService.enqueueAndCheckpoint(ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? "ANIME" : "TV",
+                    task.getSavePath(), result.videos(), new StrmDeliveryService.Completion(
+                            "series", task.getId(), "SUCCEEDED", result.organizedCount(), result.skippedCount()),
+                    () -> updateSeriesTask(task.getId(), "ORGANIZING", "strm_delivery", upstreamId, result, null));
+        } catch (RuntimeException failure) {
+            failSeriesDelivery(task.getId(), safeMessage(failure));
+        }
+    }
+
+    private boolean awaitingDelivery(String stage, String status) {
+        return "strm_delivery".equals(stage) && ("ORGANIZING".equals(status) || "INTERRUPTED".equals(status));
+    }
+
+    @EventListener
+    public synchronized void onStrmDelivered(StrmDeliveryService.Delivered event) {
+        var completion = event.completion();
+        if (!"SUCCEEDED".equals(completion.terminalStatus())) return;
+        var result = new OrganizeResult(completion.organized(), completion.skipped(), 0, List.of());
+        if ("movie".equals(completion.type())) {
+            var task = movieTaskMapper.selectById(completion.taskId());
+            if (task != null && awaitingDelivery(task.getStage(), task.getStatus()))
+                markMovieSucceeded(task, task.getOpenlistTaskId(), result);
+        } else if ("series".equals(completion.type())) {
+            var task = seriesTaskMapper.selectById(completion.taskId());
+            if (task != null && awaitingDelivery(task.getStage(), task.getStatus()))
+                markSeriesSucceeded(task, task.getOpenlistTaskId(), result);
+        }
+    }
+
+    @EventListener
+    public synchronized void onStrmDeliveryFailed(StrmDeliveryService.Failed event) {
+        var completion = event.completion();
+        if ("movie".equals(completion.type())) {
+            var task = movieTaskMapper.selectById(completion.taskId());
+            if (task != null && awaitingDelivery(task.getStage(), task.getStatus())) failMovieDelivery(task.getId(), event.reason());
+        } else if ("series".equals(completion.type())) {
+            var task = seriesTaskMapper.selectById(completion.taskId());
+            if (task != null && awaitingDelivery(task.getStage(), task.getStatus())) failSeriesDelivery(task.getId(), event.reason());
+        }
+    }
+
+    private void failMovieDelivery(String taskId, String reason) {
+        String message = "STRM 交付失败；正式文件已保留，请恢复交付，无需重新下载: " + reason;
+        updateMovieTask(taskId, "FAILED", "delivery_failed", null, null, message);
+        writeMovieLog(taskId, "ERROR", "delivery_failed", message, null);
+    }
+
+    private void failSeriesDelivery(String taskId, String reason) {
+        String message = "STRM 交付失败；正式文件已保留，请恢复交付，无需重新下载: " + reason;
+        updateSeriesTask(taskId, "FAILED", "delivery_failed", null, null, message);
+        writeSeriesLog(taskId, "ERROR", "delivery_failed", message, null);
     }
 
     private void markMovieFailed(String taskId, String errorMessage) {
@@ -1501,6 +1535,7 @@ public class MagnetIngestService {
         int organized = 0;
         int skipped = videoSelection.skippedCount();
         int videoCount = 0;
+        List<StrmDeliveryService.Video> videos = new ArrayList<>();
 
         for (MovieVideoCandidate candidate : videoSelection.videos()) {
             OpenListFileInfo file = candidate.file();
@@ -1512,6 +1547,8 @@ public class MagnetIngestService {
                 throw new OpenListClientException("电影目标文件名冲突，持久整理禁止自动选副本");
             boolean accepted = planFile(taskLogWriter, task.getSavePath(), targetNames, plan, file, rename.fileName());
             if (accepted) {
+                if (!(movieLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
+                    videos.add(plannedVideo(task.getSavePath(), rename.fileName(), file));
                 organized++;
                 videoCount++;
                 if (videoCount == 1) {
@@ -1564,7 +1601,7 @@ public class MagnetIngestService {
 
         executeOrganizationPlan(movieLibraryOrganizer, taskLogWriter, task.getSavePath(), plan, organized, skipped, Set.of(),
                 new OrganizationTask("movie", task.getId(), task.getMagnetHash(), videoCount, task.getTmdbId(), null));
-        return new OrganizeResult(organized, skipped, videoCount);
+        return new OrganizeResult(organized, skipped, videoCount, List.copyOf(videos));
     }
 
     private MovieVideoSelection selectMovieVideos(
@@ -1652,11 +1689,14 @@ public class MagnetIngestService {
         int organized = 0;
         int skipped = 0;
         int videoCount = 0;
+        List<StrmDeliveryService.Video> videos = new ArrayList<>();
 
         for (OpenListFileInfo file : files) {
             if (!renameService.isVideo(file.name())) {
                 continue;
             }
+            if (file.size() == null || file.size() <= 0)
+                throw new OpenListClientException("正式视频字节数缺失，停止整理并保留源文件");
             if (renameService.isPromotionalVideo(file.name(), file.size())) {
                 skipped++;
                 skipFile(taskLogWriter, plan, file, "跳过文件名完全由明确推广文案组成的辅助视频");
@@ -1685,6 +1725,9 @@ public class MagnetIngestService {
                         + file.path() + "/" + file.name() + " ==> " + result.fileName());
             }
             if (planFile(taskLogWriter, task.getSavePath(), targetNames, plan, file, result.fileName())) {
+                if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
+                        || !(seriesLibraryOrganizer instanceof com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer))
+                    videos.add(plannedVideo(task.getSavePath(), result.fileName(), file));
                 organized++;
                 videoCount++;
                 episodeQualityKeys.add(episodeQualityKey(result.episodeNumber(), result.quality()));
@@ -1768,7 +1811,7 @@ public class MagnetIngestService {
                             task.getTmdbId(), task.getSeasonNumber())
             );
         }
-        return new OrganizeResult(organized, skipped, videoCount);
+        return new OrganizeResult(organized, skipped, videoCount, List.copyOf(videos));
     }
 
     private AnimeSeriesOrganizeSelection selectAnimeSeriesOrganizeFiles(
@@ -2442,6 +2485,7 @@ public class MagnetIngestService {
         if (errorMessage != null) {
             updateWrapper.set(MovieMagnetIngestTask::getErrorMessage, truncate(errorMessage, 1000));
         }
+        if ("SUCCEEDED".equals(status)) updateWrapper.set(MovieMagnetIngestTask::getErrorMessage, null);
         if (TERMINAL_STATUSES.contains(status)) {
             updateWrapper.set(MovieMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         }
@@ -2475,6 +2519,7 @@ public class MagnetIngestService {
         if (errorMessage != null) {
             updateWrapper.set(SeriesMagnetIngestTask::getErrorMessage, truncate(errorMessage, 1000));
         }
+        if ("SUCCEEDED".equals(status)) updateWrapper.set(SeriesMagnetIngestTask::getErrorMessage, null);
         if (TERMINAL_STATUSES.contains(status)) {
             updateWrapper.set(SeriesMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         }
@@ -2842,7 +2887,8 @@ public class MagnetIngestService {
     private record MovieVideoSelection(List<MovieVideoCandidate> videos, int skippedCount) {
     }
 
-    private record OrganizeResult(int organizedCount, int skippedCount, int videoCount) {
+    private record OrganizeResult(int organizedCount, int skippedCount, int videoCount,
+                                  List<StrmDeliveryService.Video> videos) {
     }
 
     private static class WorkerThreadFactory implements ThreadFactory {
