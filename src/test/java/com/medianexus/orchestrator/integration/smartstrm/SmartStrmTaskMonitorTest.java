@@ -66,6 +66,14 @@ class SmartStrmTaskMonitorTest {
         assertThat(writes).hasValue(0);
     }
 
+    @Test void keepsLegacyAccountLabelDistinctWhenItsSourceWasRepointed() {
+        tasks = "{\"old-movie\":{\"running\":false,\"config\":{\"legacy_form\":{\"task_name\":\"PikPak Movie\",\"media_dir\":\"/PikPak-Media-B-Play/Media/Movie\",\"symlink_dir\":\"/strm/Movie\"}}}}";
+        assertThat(monitor.tasks().tasks()).singleElement().satisfies(task -> {
+            assertThat(task.group()).isEqualTo("原账号");
+            assertThat(task.label()).isEqualTo("原账号 · 电影");
+        });
+    }
+
     @Test void formatsAndRedactsLogsAndNeverServesExpiredSuccessAfterFailure() {
         var first = monitor.log("Quark");
         assertThat(first.text()).contains("\n11-30 12:00:01", "任务完成", "[已隐藏]")

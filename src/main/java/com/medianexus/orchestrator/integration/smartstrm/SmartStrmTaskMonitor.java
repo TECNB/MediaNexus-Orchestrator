@@ -46,7 +46,7 @@ public class SmartStrmTaskMonitor {
                 String name = form.path("task_name").asText();
                 String sourcePath = form.path("media_dir").asText();
                 String output = form.path("symlink_dir").asText();
-                group = name.contains("媒体盘 B") || sourcePath.contains("PikPak-Media-B") ? "媒体盘 B" : "原账号";
+                group = name.contains("媒体盘 B") || (name.isBlank() && sourcePath.contains("PikPak-Media-B")) ? "媒体盘 B" : "原账号";
                 title = switch (output.substring(output.lastIndexOf('/') + 1).toUpperCase(java.util.Locale.ROOT)) {
                     case "MOVIE" -> "电影";
                     case "TV" -> "剧集";
