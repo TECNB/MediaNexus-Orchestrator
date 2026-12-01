@@ -35,6 +35,32 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 class MagnetIngestServiceTest {
 
+    @Test void movieLandingKeepsExplicitSampleWithoutTreatingItAsDuplicateFeature() {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var task = movieTask("/movie/Witness"); task.setTmdbId(37257);
+        String release = task.getTempPath() + "/Release";
+        String main = "Witness.for.the.Prosecution.1957.1080p.BluRay.x264.DTS-WiKi.mkv";
+        String sample = "Witness.for.the.Prosecution.1957.1080p.BluRay.x264.DTS-WiKi.Sample.mkv";
+        when(client.findFiles(task.getTempPath())).thenReturn(List.of(
+                new OpenListFileInfo(main, 14866807553L, false, release),
+                new OpenListFileInfo(sample, 104890183L, false, release + "/Sample")));
+        var organizer = mock(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer.class);
+        var worker = service(client, organizer);
+        var journal = mock(OrganizationRecoveryJournal.class);
+        ReflectionTestUtils.setField(worker, "organizationJournal", journal);
+        var tasks = mock(MovieMagnetIngestTaskMapper.class);
+        when(tasks.selectById(task.getId())).thenReturn(task);
+        ReflectionTestUtils.setField(worker, "movieTaskMapper", tasks);
+        ReflectionTestUtils.invokeMethod(worker, "organizeMovieFiles", task);
+        var captured = ArgumentCaptor.forClass(LibraryOrganizationPlan.class);
+        verify(journal).organize(eq("movie"), eq(task.getId()), captured.capture(), eq(1), eq(1), eq(1),
+                eq(37257), org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        assertThat(captured.getValue().renames()).hasSize(1);
+        assertThat(captured.getValue().renames().get(0).sourcePath()).isEqualTo(release + "/" + main);
+        assertThat(captured.getValue().deletions()).isEmpty();
+        assertThat(captured.getValue().cleanupExcludedDirectories()).contains(release + "/Sample");
+    }
+
     @Test void nonDurableSeriesMissingBytesStopsBeforeOrganizer() {
         var client = mock(OpenListClient.class); stubPathHelpers(client);
         var task = animeSeriesTask(); task.setTaskProductType("SERIES");
@@ -195,6 +221,17 @@ class MagnetIngestServiceTest {
         assertThat(captured.getValue().getDetail()).contains("RECOVERY_ORIGINAL_TABLE_MALFORMED").doesNotContain("SECRET", "HIDDEN", "https://");
         org.mockito.Mockito.verifyNoInteractions(organizer);
         assertThat(task.getStatus()).isEqualTo("FAILED");
+    }
+
+    @Test void movieRecoveryMatchesOriginalSampleWithoutCanonicalFeatureCollision() {
+        var client = mock(OpenListClient.class); stubPathHelpers(client);
+        var task = movieTask("/movie");
+        String main = "Witness.1957.1080p.BluRay.mkv", sample = "Witness.1957.1080p.BluRay.Sample.mkv";
+        when(client.findFiles("/movie", true)).thenReturn(List.of(
+                new OpenListFileInfo(main, 14866807553L, false, "/movie/Release"),
+                new OpenListFileInfo(sample, 104890183L, false, "/movie/Release/Sample")));
+        ReflectionTestUtils.invokeMethod(service(client), "requireLegacyMovieCompleteness", task,
+                "original_file=Release/" + main + "; bytes=14866807553; preview=false\noriginal_file=Release/Sample/" + sample + "; bytes=104890183; preview=false");
     }
 
     @Test void legacyMovieSameBytesUnrelatedNameIsRejected() {

@@ -8,6 +8,13 @@ class MovieSeriesFileRenameServiceTest {
 
     private final MovieSeriesFileRenameService renameService = new MovieSeriesFileRenameService();
 
+    @Test void explicitMovieSampleSuffixDoesNotDependOnItsSize() {
+        for (String name : java.util.List.of("Film.1080p.Sample.mkv", "Film [Sample].mp4", "sample.mkv"))
+            assertThat(renameService.isMovieSample(name)).as(name).isTrue();
+        for (String name : java.util.List.of("Sample.People.2000.1080p.mkv", "The.Sample.Movie.1080p.mkv", "Film.Sample.srt", "Film.1080p.mkv"))
+            assertThat(renameService.isMovieSample(name)).as(name).isFalse();
+    }
+
     @Test void movieFeatureEligibilityUsesTheLandingSizeBoundary() {
         assertThat(renameService.isMovieFeatureVideo("unknown.MKV", 104857599)).isFalse();
         assertThat(renameService.isMovieFeatureVideo("unknown.MP4", 104857600)).isTrue();

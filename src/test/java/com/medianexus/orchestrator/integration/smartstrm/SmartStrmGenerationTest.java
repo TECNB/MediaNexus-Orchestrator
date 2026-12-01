@@ -58,6 +58,20 @@ class SmartStrmGenerationTest {
         @Override public void close() { generation.close(); }
     }
 
+    @Test void movieRunExcludesExplicitSamplesWithoutChangingStoredTask() throws Exception {
+        try (var f = new Fixture()) {
+            f.generation.submitPublished(uuid, f.request().put("media_exclude_regex", "(?i)[._ -]sample\\.mkv$"));
+            var run = ArgumentCaptor.forClass(ObjectNode.class);
+            verify(f.client).run(run.capture());
+            var skip = run.getValue().path("plugins").path("skip_keyword");
+            assertThat(skip.path("enabled").asBoolean()).isTrue();
+            assertThat(skip.path("regex_mode").asBoolean()).isTrue();
+            assertThat(skip.path("filter_mode").asBoolean()).isFalse();
+            assertThat(skip.path("keywords").asText()).isEqualTo("(?i)[._ -]sample\\.mkv$");
+            verify(f.client, never()).saveTask(anyString(), any());
+        }
+    }
+
     @Test void formalSourceMustBeVisibleInTheGeneratorsOwnDirectoryView() throws Exception {
         try (var f = new Fixture()) {
             var listing = json.createObjectNode().put("success", true);

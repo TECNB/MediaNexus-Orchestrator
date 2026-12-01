@@ -1067,7 +1067,7 @@ public class MagnetIngestService {
     private void requireLegacyMovieCompleteness(MovieMagnetIngestTask task, String evidence) {
         String title = fileTitle(task.getTitle(), task.getOriginalTitle(), "电影标题不能为空");
         var release = trustedReleaseVideos(evidence).stream().map(file -> new ReleaseVideoCorrespondence(file.original(),
-                renameService.movieVideo(file.original(), title, task.getYear()).fileName(), file.bytes())).toList();
+                renameService.isMovieSample(file.original()) ? file.original() : renameService.movieVideo(file.original(), title, task.getYear()).fileName(), file.bytes())).toList();
         requireReleaseCorrespondence(task.getTempPath(), release);
     }
 
@@ -1630,6 +1630,12 @@ public class MagnetIngestService {
 
         for (OpenListFileInfo file : files) {
             if (!renameService.isVideo(file.name())) {
+                continue;
+            }
+            if (renameService.isMovieSample(file.name())) {
+                skipped++;
+                plan.preservedDirectories().add(openListClient.normalizePath(file.path()));
+                taskLogWriter.write("INFO", "organizing", "保留明确样片，不参与正片整理", file.path() + "/" + file.name());
                 continue;
             }
             if (file.size() == null) {

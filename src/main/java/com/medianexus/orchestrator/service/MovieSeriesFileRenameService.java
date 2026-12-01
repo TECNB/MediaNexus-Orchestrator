@@ -13,6 +13,7 @@ import org.springframework.util.StringUtils;
 public class MovieSeriesFileRenameService {
 
     private static final long MIN_MOVIE_VIDEO_BYTES = 100L * 1024L * 1024L;
+    public static final String MOVIE_SAMPLE_FILE_REGEX = "(?i)(?:^sample|[._ -]sample|[\\[（(]sample[\\]）)])\\.(?:mp4|mkv|avi|mov|wmv|flv|m2ts|ts|webm|rmvb)$";
     private static final String PROMOTIONAL_NAME = "更多(?:无水印)?高品质资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+";
     private static final Pattern STANDALONE_PROMOTION = Pattern.compile(
             "(?i)(?:\\s*(?:【" + PROMOTIONAL_NAME + "】|\\[" + PROMOTIONAL_NAME + "\\]|" + PROMOTIONAL_NAME + "))+\\s*");
@@ -134,6 +135,11 @@ public class MovieSeriesFileRenameService {
 
     public boolean isVideo(String name) {
         return VIDEO_EXTENSIONS.contains(extension(name).toLowerCase(Locale.ROOT));
+    }
+
+    /** Release sample suffixes are auxiliary; a title merely containing “Sample” is not. */
+    public boolean isMovieSample(String name) {
+        return isVideo(name) && Pattern.compile(MOVIE_SAMPLE_FILE_REGEX).matcher(name).find();
     }
 
     /** 电影落地的大小资格：恰好 100 MiB 仍保留；大小须已由文件表或 OpenList 边界验证。 */

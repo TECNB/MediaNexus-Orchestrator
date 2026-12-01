@@ -139,6 +139,17 @@ public class SmartStrmGeneration {
         ObjectNode task = runForm.objectNode().put("name", uuid).put("storage_path", relative.isEmpty() ? "/" : relative)
                 .put("incremental", true).put("keep_local_asset", true).put("dir_time_check", false);
         task.set("plugins", accounts.taskConfiguration(uuid, runForm).path("plugins"));
+        if (request.has("media_exclude_regex")) {
+            String pattern = request.path("media_exclude_regex").asText();
+            if (pattern.isBlank() || pattern.length() > 1024) throw SmartStrmClient.failure("媒体排除规则无效");
+            java.util.regex.Pattern.compile(pattern);
+            var plugins = (ObjectNode) task.path("plugins");
+            var existing = plugins.path("skip_keyword");
+            if (existing.path("enabled").asBoolean(false))
+                throw SmartStrmClient.failure("已有文件名筛选规则，不能覆盖本次媒体排除规则");
+            plugins.putObject("skip_keyword").put("enabled", true).put("regex_mode", true)
+                    .put("filter_mode", false).put("only_dir", false).put("keywords", pattern);
+        }
         return task;
     }
 

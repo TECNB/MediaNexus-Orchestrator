@@ -155,6 +155,8 @@ public class AutoSymlinkRefreshService {
             cloudDrive.refreshMountedDirectory(cloudDriveProperties, media.replaceAll("/+$", "") + relative);
             if (autoSymlinkClient.isSmartStrmEnabled()) {
                 ((com.fasterxml.jackson.databind.node.ObjectNode) body).put("media_dir", media.replaceAll("/+$", "") + relative);
+                if ("MOVIE".equals(category)) ((com.fasterxml.jackson.databind.node.ObjectNode) body)
+                        .put("media_exclude_regex", MovieSeriesFileRenameService.MOVIE_SAMPLE_FILE_REGEX);
             }
         } catch (RuntimeException | JsonProcessingException unavailable) {
             return RefreshOutcome.skipped("刷新准备不可用，未提交");
