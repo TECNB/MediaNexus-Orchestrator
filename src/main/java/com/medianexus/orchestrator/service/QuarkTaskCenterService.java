@@ -585,6 +585,7 @@ public class QuarkTaskCenterService {
     }
 
     private String normalizeProductType(String mediaType) {
+        if ("ANIME".equalsIgnoreCase(mediaType)) return "ANIME";
         return "VARIETY".equalsIgnoreCase(mediaType) ? "VARIETY" :
                 "MOVIE".equalsIgnoreCase(mediaType) ? "MOVIE" : "SERIES";
     }

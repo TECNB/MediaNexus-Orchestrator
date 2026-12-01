@@ -93,6 +93,30 @@ class SmartStrmGenerationTest {
         }
     }
 
+    @Test void nativeAnimeRunNotifiesOnlyItsOutputSubtreeAndRejectsOtherRoots() throws Exception {
+        try (var f = new Fixture()) {
+            Path aliases = Files.createDirectories(f.root.resolve("SmartStrm"));
+            f.p.setOutputAliasRoot(aliases.toString());
+            Path selected = Files.createDirectories(aliases.resolve("Quark-Anime/愚者之夜/Season 01"));
+            Path strm = Files.writeString(selected.resolve("S01E01.strm"), "http://example.invalid/video");
+            when(f.client.tasks()).thenAnswer(call -> {
+                ObjectNode tasks = json.createObjectNode();
+                ObjectNode t = tasks.putObject("Quark-Anime").put("running", false);
+                t.putObject("config").put("storage", "QuarkTV").put("storage_path", "/Anime");
+                return tasks;
+            });
+            when(f.client.taskLog("Quark-Anime")).thenAnswer(call -> "任务完成".repeat(f.runs.get()));
+            f.generation.submitQuarkAnime("/Anime/愚者之夜/Season 01");
+            verify(f.emby, timeout(1000)).notifyMediaCreated(List.of(strm.toString()));
+            var run = ArgumentCaptor.forClass(ObjectNode.class); verify(f.client).run(run.capture());
+            assertThat(run.getValue().path("name").asText()).isEqualTo("Quark-Anime");
+            assertThat(run.getValue().path("storage_path").asText()).isEqualTo("/Anime/愚者之夜/Season 01");
+            assertThatThrownBy(() -> f.generation.submitQuarkAnime("/TV/Other")).hasMessageContaining("动漫");
+            assertThatThrownBy(() -> f.generation.submitQuarkAnime("/Anime/../TV")).hasMessageContaining("动漫");
+            verify(f.client, times(1)).run(any(ObjectNode.class));
+        }
+    }
+
     @Test void submitsLocalSubdirectoryOnceAndNotifiesExistingAndNewOriginalPathsAfterUnknownWrite() throws Exception {
         try (var f = new Fixture()) {
             Path selected = Files.createDirectories(f.output.resolve("Film (2026)"));

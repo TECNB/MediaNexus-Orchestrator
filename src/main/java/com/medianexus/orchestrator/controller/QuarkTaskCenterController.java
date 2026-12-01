@@ -43,8 +43,8 @@ public class QuarkTaskCenterController {
             @Parameter(description = "状态视图：ALL、IN_PROGRESS、NEEDS_ATTENTION 或 SUCCEEDED")
             @Pattern(regexp = "(?i)ALL|IN_PROGRESS|NEEDS_ATTENTION|SUCCEEDED", message = "状态视图无效")
             @RequestParam(name = "view", required = false) String view,
-            @Parameter(description = "媒体类型：ALL、MOVIE、SERIES 或 VARIETY")
-            @Pattern(regexp = "(?i)ALL|MOVIE|SERIES|VARIETY", message = "媒体类型无效")
+            @Parameter(description = "媒体类型：ALL、MOVIE、SERIES、VARIETY 或 ANIME")
+            @Pattern(regexp = "(?i)ALL|MOVIE|SERIES|VARIETY|ANIME", message = "媒体类型无效")
             @RequestParam(name = "product_type", required = false) String productType,
             @Parameter(description = "来源：ALL、MANUAL_QUARK 或 PANSOU_SEARCH")
             @Pattern(regexp = "(?i)ALL|MANUAL_QUARK|PANSOU_SEARCH", message = "来源无效")

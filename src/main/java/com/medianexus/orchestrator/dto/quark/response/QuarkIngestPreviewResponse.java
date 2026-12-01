@@ -1,11 +1,13 @@
 package com.medianexus.orchestrator.dto.quark.response;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 
 public record QuarkIngestPreviewResponse(
         boolean ready,
         @JsonProperty("media_type")
+        @Schema(description = "媒体类型：MOVIE、SERIES、VARIETY 或 ANIME")
         String mediaType,
         @JsonProperty("save_path")
         String savePath,

@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Check focused tests, no dependencies and minimal scope"}
+{"file":".trellis/tasks/12-01-quark-anime-ingest/prd.md","reason":"Verify ANIME identity, /Anime root, webhook route and migration boundary"}

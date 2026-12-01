@@ -54,9 +54,9 @@ public class SmartStrmTaskMonitor {
                     case "ADULT" -> "成人";
                     default -> name.matches(".*[\\p{IsHan}].*") ? name : "任务 " + (tasks.size() + 1);
                 };
-            } else if (id.equals("Quark") || id.equals("Quark-TV") || id.equals("Quark-Variety")) {
+            } else if (id.equals("Quark") || id.equals("Quark-TV") || id.equals("Quark-Variety") || id.equals("Quark-Anime")) {
                 group = "夸克";
-                title = switch (id) { case "Quark" -> "国产剧"; case "Quark-TV" -> "剧集"; default -> "综艺"; };
+                title = switch (id) { case "Quark" -> "国产剧"; case "Quark-TV" -> "剧集"; case "Quark-Anime" -> "动漫"; default -> "综艺"; };
             } else {
                 group = "其他";
                 title = id.matches(".*[\\p{IsHan}].*") ? id : "任务 " + (tasks.size() + 1);

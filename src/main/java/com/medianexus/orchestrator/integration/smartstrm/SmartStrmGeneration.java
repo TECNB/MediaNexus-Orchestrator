@@ -115,6 +115,21 @@ public class SmartStrmGeneration {
         return task;
     }
 
+    /** 原生夸克动漫仍使用同一存储；仅观察实际扫描的输出子树并通知 Emby。 */
+    public void submitQuarkAnime(String savePath) {
+        JsonNode config = client.tasks().path("Quark-Anime").path("config");
+        String root = config.path("storage_path").asText();
+        if (!root.equals("/Anime") || !config.path("storage").asText().equals("QuarkTV")
+                || savePath == null || !(savePath.equals(root) || savePath.startsWith(root + "/"))
+                || !Path.of(savePath).normalize().toString().equals(savePath))
+            throw SmartStrmClient.failure("夸克动漫任务或扫描路径无效");
+        Path output = Path.of(properties.getOutputAliasRoot()).resolve("Quark-Anime")
+                .resolve(savePath.substring(root.length()).replaceFirst("^/", ""));
+        ObjectNode task = ((ObjectNode) config).deepCopy().put("name", "Quark-Anime")
+                .put("storage_path", savePath).put("incremental", true).put("keep_local_asset", true);
+        startAtOutput("Quark-Anime", output, task);
+    }
+
     /** Java 是迁移任务唯一调度者；不接管无 legacy_form 的 Quark 等既有任务。 */
     @Scheduled(cron = "${medianexus.smartstrm.sync-cron}", zone = "${medianexus.smartstrm.sync-zone}")
     public void synchronizeAll() {
@@ -134,11 +149,15 @@ public class SmartStrmGeneration {
     }
 
     private void start(String uuid, ObjectNode form, ObjectNode task) {
+        Path output = outputs.verify(uuid, form.path("symlink_dir").asText())
+                .resolve(task.path("storage_path").asText().replaceFirst("^/", ""));
+        startAtOutput(uuid, output, task);
+    }
+
+    private void startAtOutput(String uuid, Path output, ObjectNode task) {
         if (properties.getCompletionTimeout() == null || properties.getCompletionTimeout().isNegative() || properties.getCompletionTimeout().isZero()
                 || properties.getPollInterval() == null || properties.getPollInterval().toMillis() < 1)
             throw SmartStrmClient.failure("SmartStrm 完成观察时间配置无效");
-        Path output = outputs.verify(uuid, form.path("symlink_dir").asText())
-                .resolve(task.path("storage_path").asText().replaceFirst("^/", ""));
         synchronized (pending) {
             // 同名任务共享一个观察者；多个路径运行排队时合并核验范围，不丢弃后续字幕／入库请求。
             Map<String, String> before = snapshot(output);

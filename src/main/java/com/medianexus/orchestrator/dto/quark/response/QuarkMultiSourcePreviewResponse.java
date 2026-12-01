@@ -1,11 +1,13 @@
 package com.medianexus.orchestrator.dto.quark.response;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 
 public record QuarkMultiSourcePreviewResponse(
         boolean ready,
         @JsonProperty("preview_id") String previewId,
+        @Schema(description = "媒体类型：SERIES、VARIETY 或 ANIME")
         @JsonProperty("media_type") String mediaType,
         @JsonProperty("save_root") String saveRoot,
         @JsonProperty("root_source_candidate_id") String rootSourceCandidateId,

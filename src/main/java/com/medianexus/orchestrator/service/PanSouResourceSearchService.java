@@ -277,14 +277,14 @@ public class PanSouResourceSearchService {
             throw badRequest("标题不能为空");
         }
         String mediaType = clean(request.mediaType()).toUpperCase(Locale.ROOT);
-        if (!List.of("MOVIE", "SERIES", "VARIETY").contains(mediaType)) {
-            throw badRequest("媒体类型必须是 MOVIE、SERIES 或 VARIETY");
+        if (!List.of("MOVIE", "SERIES", "VARIETY", "ANIME").contains(mediaType)) {
+            throw badRequest("媒体类型必须是 MOVIE、SERIES、VARIETY 或 ANIME");
         }
         if ("MOVIE".equals(mediaType) && request.year() == null) {
             throw badRequest("电影年份不能为空");
         }
         if (!"MOVIE".equals(mediaType) && request.seasonNumber() == null) {
-            throw badRequest("剧集或综艺季数不能为空");
+            throw badRequest("剧集、综艺或动漫季数不能为空");
         }
         return mediaType;
     }
@@ -298,6 +298,8 @@ public class PanSouResourceSearchService {
             }
         } else if ("SERIES".equals(mediaType) && title.matches(".*(?:综艺|音乐会|短剧).*")) {
             conflicts.add("目标是电视剧，但候选标题显示为其他节目类型");
+        } else if ("ANIME".equals(mediaType) && title.matches(".*(?:综艺|音乐会|短剧).*")) {
+            conflicts.add("目标是动漫，但候选标题显示为其他节目类型");
         } else if ("VARIETY".equals(mediaType) && title.matches(".*(?:短剧|电视剧|电影).*")) {
             conflicts.add("目标是综艺，但候选标题显示为其他节目类型");
         }

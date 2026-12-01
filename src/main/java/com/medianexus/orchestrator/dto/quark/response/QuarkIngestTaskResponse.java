@@ -10,7 +10,7 @@ public record QuarkIngestTaskResponse(
         @Schema(description = "结果状态：STARTED、SCHEDULED 或 PARTIAL")
         String status,
         @JsonProperty("media_type")
-        @Schema(description = "媒体类型：MOVIE、SERIES 或 VARIETY")
+        @Schema(description = "媒体类型：MOVIE、SERIES、VARIETY 或 ANIME")
         String mediaType,
         @JsonProperty("task_name")
         @Schema(description = "写入 QAS 的任务名称")

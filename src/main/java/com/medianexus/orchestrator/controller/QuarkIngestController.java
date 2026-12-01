@@ -24,7 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/quark-ingest")
-@Tag(name = "Quark 分享链接入库", description = "通过 QAS 创建电影、电视剧和综艺的夸克转存任务")
+@Tag(name = "Quark 分享链接入库", description = "通过 QAS 创建电影、电视剧、综艺和动漫的夸克转存任务")
 public class QuarkIngestController {
 
     private final QuarkIngestService quarkIngestService;
@@ -68,6 +68,46 @@ public class QuarkIngestController {
             @Valid @RequestBody SeriesQuarkIngestRequest request
     ) {
         return ApiResponse.success(quarkIngestService.previewSeries(request));
+    }
+
+    @PostMapping("/anime/tasks")
+    @Operation(summary = "创建动漫 QAS 任务", description = "按动漫标题和季数生成 /Anime 保存路径，持久化后立即触发。")
+    public ApiResponse<QuarkIngestTaskResponse> createAnimeTask(
+            @Valid @RequestBody SeriesQuarkIngestRequest request
+    ) {
+        return ApiResponse.success(quarkIngestService.ingestAnime(request));
+    }
+
+    @PostMapping("/anime/preview")
+    @Operation(summary = "预览动漫 Quark 分享结构和保存计划")
+    public ApiResponse<QuarkIngestPreviewResponse> previewAnime(
+            @Valid @RequestBody SeriesQuarkIngestRequest request
+    ) {
+        return ApiResponse.success(quarkIngestService.previewAnime(request));
+    }
+
+    @PostMapping("/anime/tree-preview")
+    @Operation(summary = "检查动漫 Quark 分享目录树")
+    public ApiResponse<QuarkMultiSourcePreviewResponse> previewAnimeTree(
+            @Valid @RequestBody QuarkMultiSourceRequest request
+    ) {
+        return ApiResponse.success(quarkMultiSourceIngestService.previewStructure(request, "ANIME"));
+    }
+
+    @PostMapping("/anime/plan-preview")
+    @Operation(summary = "预览动漫多来源季度映射和逐文件改名")
+    public ApiResponse<QuarkMultiSourcePreviewResponse> previewAnimePlan(
+            @Valid @RequestBody QuarkMultiSourceRequest request
+    ) {
+        return ApiResponse.success(quarkMultiSourceIngestService.previewPlan(request, "ANIME"));
+    }
+
+    @PostMapping("/anime/batch-tasks")
+    @Operation(summary = "创建动漫多来源 QAS 任务")
+    public ApiResponse<QuarkMultiSourceTaskResponse> createAnimeBatchTasks(
+            @Valid @RequestBody QuarkMultiSourceRequest request
+    ) {
+        return ApiResponse.success(quarkMultiSourceIngestService.ingest(request, "ANIME"));
     }
 
     @PostMapping("/variety/tasks")

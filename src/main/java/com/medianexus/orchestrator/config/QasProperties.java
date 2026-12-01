@@ -35,6 +35,8 @@ public class QasProperties {
 
     private String varietyRootPath;
 
+    private String animeRootPath;
+
     public String getBaseUrl() {
         return baseUrl;
     }
@@ -113,5 +115,13 @@ public class QasProperties {
 
     public void setVarietyRootPath(String varietyRootPath) {
         this.varietyRootPath = varietyRootPath;
+    }
+
+    public String getAnimeRootPath() {
+        return animeRootPath;
+    }
+
+    public void setAnimeRootPath(String animeRootPath) {
+        this.animeRootPath = animeRootPath;
     }
 }

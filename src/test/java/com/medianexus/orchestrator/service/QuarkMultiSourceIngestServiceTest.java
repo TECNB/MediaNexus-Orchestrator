@@ -461,6 +461,30 @@ class QuarkMultiSourceIngestServiceTest {
                 .satisfies(file -> assertThat(file.targetName()).contains("S01E02 - 花絮"));
     }
 
+    @Test
+    void plansAnimeSourcesUnderAnimeRootAndRejectsSeriesSessionReuse() {
+        String shareUrl = "https://pan.quark.cn/s/share123";
+        QuarkMultiSourceIngestService service = serviceFor(new QasShareTree(shareUrl, List.of(
+                directory("season", "新世界", video("S01E01.mkv"), video("S01E02.mkv"))
+        )), shareUrl);
+        QuarkMultiSourcePreviewResponse structure = service.previewStructure(
+                request(shareUrl, null, List.of()), "ANIME");
+        assertThat(structure.mediaType()).isEqualTo("ANIME");
+        assertThat(structure.saveRoot()).isEqualTo("/Anime");
+        QuarkMultiSourceRequest selected = request(shareUrl, structure.previewId(), List.of(
+                new QuarkSourceSelectionRequest(structure.sources().get(0).sourceCandidateId(), 1, false, false)));
+        QuarkMultiSourcePreviewResponse plan = service.previewPlan(selected, "ANIME");
+        assertThat(plan.ready()).isTrue();
+        assertThat(plan.mediaType()).isEqualTo("ANIME");
+        assertThat(plan.sources()).singleElement().satisfies(source -> {
+            assertThat(source.savePath()).isEqualTo("/Anime/新世界/Season 01");
+            assertThat(source.files()).extracting(file -> file.targetName())
+                    .containsExactly("新世界 - S01E01.mkv", "新世界 - S01E02.mkv");
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.previewPlan(selected, "SERIES"))
+                .hasMessageContaining("预览候选与当前分享不匹配");
+    }
+
     private static QuarkMultiSourceIngestService serviceFor(QasShareTree tree, String shareUrl) {
         return serviceFor(tree, shareUrl, mock(TmdbClient.class));
     }
@@ -475,6 +499,7 @@ class QuarkMultiSourceIngestServiceTest {
         QasProperties qasProperties = new QasProperties();
         qasProperties.setTvRootPath("/TV");
         qasProperties.setVarietyRootPath("/Variety");
+        qasProperties.setAnimeRootPath("/Anime");
         return new QuarkMultiSourceIngestService(
                 mock(QasClient.class), shareTreeService, qasProperties, new TmdbProperties(), mock(AuthService.class),
                 new QuarkIngestPlanner(), tmdbClient, new QuarkShareSourceRegistry(),

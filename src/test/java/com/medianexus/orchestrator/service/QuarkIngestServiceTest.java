@@ -204,6 +204,45 @@ class QuarkIngestServiceTest {
                 });
     }
 
+    @Test
+    void previewsAndIngestsAnimeWithSeasonPlanUnderIndependentRoot() {
+        QasClient qasClient = mock(QasClient.class);
+        QuarkShareTreeService trees = mock(QuarkShareTreeService.class);
+        AuthService auth = mock(AuthService.class);
+        User user = new User();
+        user.setId(42L);
+        when(auth.requireCurrentUser()).thenReturn(user);
+        QuarkIngestTaskMapper tasks = mock(QuarkIngestTaskMapper.class);
+        QasProperties config = properties();
+        config.setAnimeRootPath("/Anime");
+        QuarkIngestService service = new QuarkIngestService(qasClient, trees, config,
+                new TmdbProperties(), new MovieSeriesFileRenameService(), auth, new QuarkIngestPlanner(),
+                mock(TmdbClient.class), tasks, mock(QuarkIngestTaskLogMapper.class));
+        String shareUrl = "https://pan.quark.cn/s/share123";
+        when(trees.inspectShare(shareUrl)).thenReturn(new QasShareTree(shareUrl,
+                List.of(directory("season-fid", "测试动漫", file("S02E01.mkv"), file("S02E02.mkv")))));
+        when(qasClient.createTask(any(QasTaskCreateCommand.class))).thenAnswer(invocation -> {
+            QasTaskCreateCommand command = invocation.getArgument(0);
+            return new QasCreatedTask(command.taskName(), command.savePath(), new ObjectMapper().createObjectNode());
+        });
+        SeriesQuarkIngestRequest request = new SeriesQuarkIngestRequest(shareUrl, "测试动漫", null, 2, 12345);
+
+        QuarkIngestPreviewResponse preview = service.previewAnime(request);
+        assertThat(preview.mediaType()).isEqualTo("ANIME");
+        assertThat(preview.savePath()).isEqualTo("/Anime/测试动漫/Season 02");
+        assertThat(preview.tasks()).singleElement().satisfies(task -> assertThat(task.renameEnabled()).isTrue());
+        QuarkIngestTaskResponse response = service.ingestAnime(request);
+        assertThat(response.mediaType()).isEqualTo("ANIME");
+        assertThat(response.savePath()).isEqualTo(preview.savePath());
+        ArgumentCaptor<com.medianexus.orchestrator.model.QuarkIngestTask> saved =
+                ArgumentCaptor.forClass(com.medianexus.orchestrator.model.QuarkIngestTask.class);
+        verify(tasks).insert(saved.capture());
+        assertThat(saved.getValue().getMediaType()).isEqualTo("ANIME");
+        config.setAnimeRootPath(null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.previewAnime(request))
+                .hasMessageContaining("保存路径尚未配置");
+    }
+
     private static QasShareNode directory(String fid, String name, QasShareNode... children) {
         return new QasShareNode(fid, name, true, null, 0, List.of(children));
     }

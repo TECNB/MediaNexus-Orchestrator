@@ -45,7 +45,7 @@ public final class SettingsIntegrationCatalog {
                     List.of("disabled", "baseUrl", "username", "password", "timeout", "linkCheckLimit"), List.of(), Set.of("password")),
             new Software("qas", "夸克 / QAS", QasProperties.class,
                     List.of("baseUrl", "apiToken", "quarkCookie", "quarkApiBaseUrl", "timeout", "shareTreeCacheTtl",
-                            "movieRootPath", "tvRootPath", "varietyRootPath"), List.of(), Set.of("apiToken", "quarkCookie")),
+                            "movieRootPath", "tvRootPath", "varietyRootPath", "animeRootPath"), List.of(), Set.of("apiToken", "quarkCookie")),
             new Software("smartstrm", "SmartSTRM", QasProperties.class,
                     List.of("smartstrmWebhook"), List.of(), Set.of("smartstrmWebhook")),
             new Software("wecom", "企业微信", WeComProperties.class,
@@ -92,6 +92,7 @@ public final class SettingsIntegrationCatalog {
             case "tvRootPath" -> "剧集根目录";
             case "adultRootPath" -> "Adult 根目录";
             case "varietyRootPath" -> "综艺根目录";
+            case "animeRootPath" -> "动漫根目录";
             case "animePathTemplate" -> "原账号动漫保存模板";
             case "host" -> "gRPC 主机";
             case "port" -> "gRPC 端口";

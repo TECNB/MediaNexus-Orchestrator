@@ -19,21 +19,33 @@ public class SmartStrmWebhookClient {
     private final QasProperties properties;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
+    private final SmartStrmGeneration generation;
 
     public SmartStrmWebhookClient(QasProperties properties, ObjectMapper objectMapper) {
+        this(properties, objectMapper, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public SmartStrmWebhookClient(QasProperties properties, ObjectMapper objectMapper, SmartStrmGeneration generation) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.generation = generation;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(properties.getTimeout() == null ? Duration.ofSeconds(15) : properties.getTimeout())
                 .build();
     }
 
     public void trigger(String savePath, String mediaType) {
+        if ("ANIME".equals(mediaType) && generation != null) {
+            if (!generation.isEnabled()) throw new IllegalStateException("SmartStrm 动漫生成未启用");
+            generation.submitQuarkAnime(savePath);
+            return;
+        }
         if (!StringUtils.hasText(properties.getSmartstrmWebhook())) {
             throw new IllegalStateException("SmartStrm Webhook 未配置");
         }
         ObjectNode data = objectMapper.createObjectNode()
-                .put("strmtask", "SERIES".equals(mediaType) ? "Quark-TV" : "VARIETY".equals(mediaType) ? "Quark-Variety" : "Quark-TV")
+                .put("strmtask", "ANIME".equals(mediaType) ? "Quark-Anime" : "VARIETY".equals(mediaType) ? "Quark-Variety" : "Quark-TV")
                 .put("savepath", savePath)
                 .put("xlist_path_fix", "");
         ObjectNode payload = objectMapper.createObjectNode();

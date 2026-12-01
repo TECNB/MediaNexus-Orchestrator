@@ -5,14 +5,14 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 
-@Schema(description = "电视剧或综艺 Quark 分享链接入库请求")
+@Schema(description = "电视剧、综艺或动漫 Quark 分享链接入库请求")
 public record SeriesQuarkIngestRequest(
         @NotBlank(message = "Quark 分享链接不能为空")
         @JsonProperty("share_url")
         @Schema(description = "pan.quark.cn 分享链接")
         String shareUrl,
         @NotBlank(message = "标题不能为空")
-        @Schema(description = "搜索结果中的电视剧或综艺标题")
+        @Schema(description = "搜索结果中的电视剧、综艺或动漫标题")
         String title,
         @JsonProperty("original_title")
         @Schema(description = "原始标题；可不传", nullable = true)

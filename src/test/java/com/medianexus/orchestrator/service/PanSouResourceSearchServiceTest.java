@@ -24,6 +24,18 @@ import org.mockito.ArgumentCaptor;
 class PanSouResourceSearchServiceTest {
 
     @Test
+    void acceptsAnimeSearchWithTvSeasonContract() {
+        PanSouClient client = mock(PanSouClient.class);
+        PanSouResourceSearchService service = new PanSouResourceSearchService(client, mock(AuthService.class));
+        when(client.search(new PanSouSearchCommand("测试动漫", false))).thenReturn(new PanSouSearchResult(List.of(
+                entry("https://pan.quark.cn/s/anime123", "", "测试动漫 S01", "tg:anime"))));
+        assertThat(service.search(new QuarkReleaseSearchRequest(
+                "ANIME", "测试动漫", null, null, 1, 123, false)).items()).hasSize(1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.search(new QuarkReleaseSearchRequest(
+                "ANIME", "测试动漫", null, null, null, 123, false))).hasMessageContaining("季数不能为空");
+    }
+
+    @Test
     void keepsLooseCandidatesWhileCanonicalizingDeduplicatingAndFlaggingConflicts() {
         PanSouClient client = mock(PanSouClient.class);
         AuthService authService = mock(AuthService.class);

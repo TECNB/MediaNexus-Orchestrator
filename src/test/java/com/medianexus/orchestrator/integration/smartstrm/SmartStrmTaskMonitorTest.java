@@ -66,6 +66,16 @@ class SmartStrmTaskMonitorTest {
         assertThat(writes).hasValue(0);
     }
 
+    @Test void labelsQuarkAnimeWithoutChangingSharedStorage() {
+        tasks = "{\"Quark-Anime\":{\"running\":false,\"config\":{\"storage\":\"QuarkTV\"}}}";
+        assertThat(monitor.tasks().tasks()).singleElement().satisfies(task -> {
+            assertThat(task.id()).isEqualTo("Quark-Anime");
+            assertThat(task.group()).isEqualTo("夸克");
+            assertThat(task.label()).isEqualTo("夸克 · 动漫");
+        });
+        assertThat(writes).hasValue(0);
+    }
+
     @Test void keepsLegacyAccountLabelDistinctWhenItsSourceWasRepointed() {
         tasks = "{\"old-movie\":{\"running\":false,\"config\":{\"legacy_form\":{\"task_name\":\"PikPak Movie\",\"media_dir\":\"/PikPak-Media-B-Play/Media/Movie\",\"symlink_dir\":\"/strm/Movie\"}}}}";
         assertThat(monitor.tasks().tasks()).singleElement().satisfies(task -> {

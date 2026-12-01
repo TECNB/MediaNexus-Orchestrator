@@ -148,6 +148,10 @@ public class QuarkIngestService {
         return ingestSeasonMedia(request, "VARIETY", qasProperties.getVarietyRootPath());
     }
 
+    public QuarkIngestTaskResponse ingestAnime(SeriesQuarkIngestRequest request) {
+        return ingestSeasonMedia(request, "ANIME", qasProperties.getAnimeRootPath());
+    }
+
     public QuarkIngestPreviewResponse previewMovie(MovieQuarkIngestRequest request) {
         return preview("MOVIE", prepareMovie(request, false));
     }
@@ -158,6 +162,10 @@ public class QuarkIngestService {
 
     public QuarkIngestPreviewResponse previewVariety(SeriesQuarkIngestRequest request) {
         return preview("VARIETY", prepareSeasonMedia(request, "VARIETY", qasProperties.getVarietyRootPath(), false));
+    }
+
+    public QuarkIngestPreviewResponse previewAnime(SeriesQuarkIngestRequest request) {
+        return preview("ANIME", prepareSeasonMedia(request, "ANIME", qasProperties.getAnimeRootPath(), false));
     }
 
     private QuarkIngestTaskResponse ingestSeasonMedia(

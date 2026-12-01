@@ -223,6 +223,7 @@ medianexus:
     movie-root-path: ${MEDIANEXUS_QAS_MOVIE_ROOT_PATH:/Movie}
     tv-root-path: ${MEDIANEXUS_QAS_TV_ROOT_PATH:/TV}
     variety-root-path: ${MEDIANEXUS_QAS_VARIETY_ROOT_PATH:/Variety}
+    anime-root-path: ${MEDIANEXUS_QAS_ANIME_ROOT_PATH:/Anime}
   tmdb:
     base-url: ${MEDIANEXUS_TMDB_BASE_URL:https://api.themoviedb.org/3}
     api-token: ${MEDIANEXUS_TMDB_API_TOKEN:}

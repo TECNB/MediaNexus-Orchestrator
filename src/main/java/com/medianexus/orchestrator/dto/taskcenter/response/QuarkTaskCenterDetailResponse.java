@@ -1,12 +1,14 @@
 package com.medianexus.orchestrator.dto.taskcenter.response;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.LocalDateTime;
 import java.util.List;
 
 public record QuarkTaskCenterDetailResponse(
         @JsonProperty("task_type") String taskType,
         String id,
+        @Schema(description = "任务产品类别：MOVIE、SERIES、VARIETY 或 ANIME")
         @JsonProperty("product_type") String productType,
         @JsonProperty("created_by_user_id") Long createdByUserId,
         @JsonProperty("created_by_username") String createdByUsername,

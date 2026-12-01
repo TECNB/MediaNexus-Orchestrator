@@ -6,8 +6,8 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import java.util.List;
 
-/** Request used by the TV/variety share-tree planner and batch submit flow. */
-@Schema(description = "电视剧或综艺 Quark 多来源季度规划请求")
+/** Request used by the TV/variety/anime share-tree planner and batch submit flow. */
+@Schema(description = "电视剧、综艺或动漫 Quark 多来源季度规划请求")
 public record QuarkMultiSourceRequest(
         @NotBlank(message = "Quark 分享链接不能为空")
         @JsonProperty("share_url") String shareUrl,

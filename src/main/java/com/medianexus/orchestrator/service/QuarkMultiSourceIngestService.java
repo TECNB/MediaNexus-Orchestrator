@@ -1696,8 +1696,8 @@ public class QuarkMultiSourceIngestService {
             throw badRequest("标题不能只包含目录非法字符");
         }
         validateShareUrl(request.shareUrl());
-        if (!"SERIES".equals(mediaType) && !"VARIETY".equals(mediaType)) {
-            throw badRequest("多来源季度规划仅支持电视剧或综艺");
+        if (!"SERIES".equals(mediaType) && !"VARIETY".equals(mediaType) && !"ANIME".equals(mediaType)) {
+            throw badRequest("多来源季度规划仅支持电视剧、综艺或动漫");
         }
     }
 
@@ -1714,7 +1714,11 @@ public class QuarkMultiSourceIngestService {
     }
 
     private String rootPath(String mediaType) {
-        return configuredRoot("VARIETY".equals(mediaType) ? qasProperties.getVarietyRootPath() : qasProperties.getTvRootPath());
+        return configuredRoot(switch (mediaType) {
+            case "ANIME" -> qasProperties.getAnimeRootPath();
+            case "VARIETY" -> qasProperties.getVarietyRootPath();
+            default -> qasProperties.getTvRootPath();
+        });
     }
 
     private String configuredRoot(String value) {
