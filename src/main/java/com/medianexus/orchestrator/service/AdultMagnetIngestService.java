@@ -492,8 +492,12 @@ public class AdultMagnetIngestService {
                     .eq(AdultMagnetIngestTask::getId, taskId)
                     .set(AdultMagnetIngestTask::getFailedCount, (int) items.stream().filter(AdultMagnetItem::failed).count());
             String message = safeMessage(failure);
-            if (message.contains("OFFLINE_UNRESOLVED") || message.startsWith("[DOWNLOAD_TIMEOUT]"))
+            String existing = getExistingTask(taskId).getErrorMessage();
+            if (!StringUtils.hasText(existing) || message.contains("OFFLINE_UNRESOLVED")
+                    || !existing.contains("OFFLINE_UNRESOLVED")
+                    && (!existing.startsWith("[DOWNLOAD_TIMEOUT]") || message.startsWith("[DOWNLOAD_TIMEOUT]"))) {
                 update.set(AdultMagnetIngestTask::getErrorMessage, truncate(message, 1000));
+            }
             if (taskMapper.update(update) != 1)
                 throw new IllegalStateException("Adult 下载失败检查点未保存");
         }
@@ -507,7 +511,9 @@ public class AdultMagnetIngestService {
                     .filter(item -> item.succeeded && !item.failed())
                     .flatMap(item -> item.publishedVideos.stream()).toList();
             if (videos.isEmpty()) {
-                markFinished(taskId, "FAILED", "failed", safeInt(finished.getKeptCount()) > 0
+                markFinished(taskId, "FAILED", "failed", StringUtils.hasText(finished.getErrorMessage())
+                        ? finished.getErrorMessage()
+                        : safeInt(finished.getKeptCount()) > 0
                         ? "本批次没有新发布的视频（同名内容已跳过），不能确认交付成功"
                         : "没有保留到 100MB 以上的视频文件");
                 return;

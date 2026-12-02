@@ -296,6 +296,46 @@ class JavdbFollowedActorTest {
         assertThat(historical).isNotEqualTo(current);
     }
 
+    @Test void interruptedLedgerStillBlocksAutomaticResubmission() {
+        var previous = new JavdbAutomationLedger();
+        previous.setCode("ABC-123"); previous.setAdultTaskId("unresolved");
+        when(ledger.selectList(any())).thenReturn(List.of(previous));
+        var interrupted = new AdultMagnetIngestTask();
+        interrupted.setId("unresolved"); interrupted.setStatus("INTERRUPTED");
+        interrupted.setDownloadLinksJson("[\"magnet:?xt=urn:btih:abcdef&dn=ABC-123\"]");
+        when(tasks.selectList(any())).thenReturn(List.of(), List.of(), List.of(interrupted));
+        detail(4.8, 200, List.of(), List.of("彩月七緒"));
+        executeDryRun();
+        assertThat(saved).singleElement().satisfies(item -> {
+            assertThat(item.getStatus()).isEqualTo("HISTORY_SUBMITTED");
+            assertThat(item.getAdultTaskId()).isEqualTo("unresolved");
+        });
+        verify(client, never()).detail(anyString(), anyString(), anyString());
+        verifyNoInteractions(ingest);
+    }
+
+    @Test void ledgerFailureAfterTaskCreationDoesNotRelabelBatchAsSubmitFailed() throws Exception {
+        Object config = ReflectionTestUtils.invokeMethod(service, "loadConfig");
+        var run = new JavdbAutomationRun(); run.setId("execute"); run.setExecutionMode("EXECUTE");
+        when(items.selectOne(any())).thenAnswer(call -> saved.isEmpty() ? null : saved.get(saved.size() - 1));
+        run.setConfigSnapshot(json.writeValueAsString(config));
+        var response = mock(com.medianexus.orchestrator.dto.magnet.response.AdultMagnetIngestTaskResponse.class);
+        when(response.id()).thenReturn("created-task");
+        when(ingest.createAutomationTask(anyList(), eq("execute"))).thenReturn(response);
+        when(ledger.insert(any(JavdbAutomationLedger.class))).thenThrow(new IllegalStateException("ledger unavailable"));
+        detail(4.8, 200, List.of(), List.of("彩月七緒"));
+        ReflectionTestUtils.invokeMethod(service, "executePipeline", run, config);
+        assertThat(run.getSubmittedCount()).isEqualTo(1);
+        assertThat(run.getAdultTaskCount()).isEqualTo(1);
+        assertThat(run.getStatus()).isEqualTo("PARTIAL_SUCCESS");
+        assertThat(saved).singleElement().satisfies(item -> {
+            assertThat(item.getStatus()).isEqualTo("SUBMITTED");
+            assertThat(item.getAdultTaskId()).isEqualTo("created-task");
+            assertThat(item.getErrorMessage()).contains("记账失败", "不要重复提交");
+        });
+        verify(ingest, times(1)).createAutomationTask(anyList(), eq("execute"));
+    }
+
     private void rank(double rating, int reviews) {
         when(client.ranking("daily", "cookie")).thenReturn(List.of(
                 new JavdbRankingMovie("ABC-123", "ordinary title", "https://javdb.com/v/one", "2026-01-01", "daily", 1, true, rating, reviews)));

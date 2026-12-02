@@ -538,7 +538,6 @@ public class JavdbAutomationService {
         Map<String, JavdbAutomationLedger> ledgerByCode = ledgerByCode();
         Map<String, AdultMagnetIngestTask> activeTasksByCode = activeTasksByCode(ledgerByCode);
         Map<String, AdultMagnetIngestTask> submittedAutomationTasksByCode = submittedAutomationTasksByCode();
-        Set<String> interruptedTaskCodes = interruptedTaskCodes();
         List<MergedMovie> detailCandidates = new ArrayList<>();
         for (MergedMovie movie : mergedMovies.values()) {
             String crossRankReason = movie.appearances().size() > 1 ? "CROSS_RANK_DUPLICATE" : null;
@@ -551,7 +550,7 @@ public class JavdbAutomationService {
                 continue;
             }
             JavdbAutomationLedger ledger = ledgerByCode.get(movie.code());
-            if (ledger != null && !interruptedTaskCodes.contains(movie.code())) {
+            if (ledger != null) {
                 if ("EXECUTE".equals(run.getExecutionMode())) {
                     recordTopPlaylistIntent(run, config, movie, ledger.getAdultTaskId());
                 }
@@ -669,6 +668,7 @@ public class JavdbAutomationService {
             boolean hasItemFailure
     ) {
         boolean hasSubmissionFailure = false;
+        boolean hasRecordingFailure = false;
         int successfulTaskCount = 0;
         for (int start = 0; start < pendingSubmissions.size(); start += BATCH_SIZE) {
             List<PendingSubmission> batch = pendingSubmissions.subList(
@@ -679,17 +679,6 @@ public class JavdbAutomationService {
             String adultTaskId;
             try {
                 adultTaskId = adultMagnetIngestService.createAutomationTask(magnets, run.getId()).id();
-                successfulTaskCount++;
-                for (PendingSubmission item : batch) {
-                    updateItemAfterSubmission(run.getId(), item.movie().code(), "SUBMITTED", adultTaskId, null);
-                    insertLedger(run, item, adultTaskId);
-                    recordTopPlaylistIntent(run, readConfigSnapshot(run.getConfigSnapshot()), item.movie(), adultTaskId);
-                    recordMagnetPlaylistIntents(run, item.movie(), item.selectedMagnet(), adultTaskId);
-                }
-                run.setSubmittedCount(safeCount(run.getSubmittedCount()) + batch.size());
-                run.setAdultTaskCount(successfulTaskCount);
-                writeLog(run.getId(), "INFO", "SUBMITTING_ADULT_TASKS", "Adult 批量任务已创建",
-                        "taskId=" + adultTaskId + ", count=" + batch.size());
             } catch (RuntimeException exception) {
                 hasSubmissionFailure = true;
                 for (PendingSubmission item : batch) {
@@ -698,12 +687,34 @@ public class JavdbAutomationService {
                 }
                 writeLog(run.getId(), "ERROR", "SUBMITTING_ADULT_TASKS", "Adult 批量任务创建失败",
                         "count=" + batch.size() + ", reason=" + safeRunMessage(exception));
+                persistRun(run);
+                continue;
             }
+            successfulTaskCount++;
+            run.setSubmittedCount(safeCount(run.getSubmittedCount()) + batch.size());
+            run.setAdultTaskCount(successfulTaskCount);
+            for (PendingSubmission item : batch) {
+                updateItemAfterSubmission(run.getId(), item.movie().code(), "SUBMITTED", adultTaskId, null);
+                try {
+                    insertLedger(run, item, adultTaskId);
+                    recordTopPlaylistIntent(run, readConfigSnapshot(run.getConfigSnapshot()), item.movie(), adultTaskId);
+                    recordMagnetPlaylistIntents(run, item.movie(), item.selectedMagnet(), adultTaskId);
+                } catch (RuntimeException exception) {
+                    hasRecordingFailure = true;
+                    updateItemAfterSubmission(run.getId(), item.movie().code(), "SUBMITTED", adultTaskId,
+                            "Adult 任务已创建，后续记账失败；不要重复提交：" + safeRunMessage(exception));
+                    writeLog(run.getId(), "ERROR", "SUBMITTING_ADULT_TASKS", "Adult 任务已创建，后续记账失败",
+                            "taskId=" + adultTaskId + ", code=" + item.movie().code() + ", reason=" + safeRunMessage(exception));
+                }
+            }
+            writeLog(run.getId(), "INFO", "SUBMITTING_ADULT_TASKS", "Adult 批量任务已创建",
+                    "taskId=" + adultTaskId + ", count=" + batch.size());
             persistRun(run);
         }
-        String status = hasItemFailure || hasSubmissionFailure ? "PARTIAL_SUCCESS" : "SUCCEEDED";
-        String message = hasSubmissionFailure
-                ? "同步部分成功，失败批次下次可重试"
+        String status = hasItemFailure || hasSubmissionFailure || hasRecordingFailure ? "PARTIAL_SUCCESS" : "SUCCEEDED";
+        String message = hasRecordingFailure
+                ? "Adult 任务已创建，但部分后续记账失败；请核对已有任务，不要重复提交"
+                : hasSubmissionFailure ? "同步部分成功，创建失败的批次下次可重试"
                 : hasItemFailure ? "同步部分成功，部分影片处理失败" : "同步成功";
         finishRun(run, status, message);
     }
@@ -931,24 +942,12 @@ public class JavdbAutomationService {
                 new LambdaQueryWrapper<AdultMagnetIngestTask>()
                         .eq(AdultMagnetIngestTask::getCategory, "JAV")
                         .eq(AdultMagnetIngestTask::getSourceType, ADULT_JAV_SOURCE)
-                        .ne(AdultMagnetIngestTask::getStatus, "INTERRUPTED")
         );
         Map<String, AdultMagnetIngestTask> result = new HashMap<>();
         indexTaskCodes(result, submittedTasks);
         return result;
     }
 
-    private Set<String> interruptedTaskCodes() {
-        List<AdultMagnetIngestTask> interruptedTasks = adultTaskMapper.selectList(
-                new LambdaQueryWrapper<AdultMagnetIngestTask>()
-                        .eq(AdultMagnetIngestTask::getCategory, "JAV")
-                        .eq(AdultMagnetIngestTask::getSourceType, ADULT_JAV_SOURCE)
-                        .eq(AdultMagnetIngestTask::getStatus, "INTERRUPTED")
-        );
-        Map<String, AdultMagnetIngestTask> indexed = new HashMap<>();
-        indexTaskCodes(indexed, interruptedTasks);
-        return Set.copyOf(indexed.keySet());
-    }
 
     private void indexTaskCodes(
             Map<String, AdultMagnetIngestTask> result,

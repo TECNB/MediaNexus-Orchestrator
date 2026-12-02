@@ -650,6 +650,34 @@ class AdultMagnetIngestServiceTest {
         org.mockito.Mockito.verifyNoInteractions(delivery);
     }
 
+    @Test void schedulerBlockerSurvivesEmptyBatchFinalization() throws Exception {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setKeptCount(0); task.setSucceededCount(0);
+        Object item = publishedItem(List.of());
+        String reason = "OpenList 存在未接管离线/传输任务";
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "persistDownloadFailure",
+                "delivery", List.of(item), item, new IllegalStateException(reason));
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "finishBatch", "delivery", List.of(item));
+        assertThat(task.getStatus()).isEqualTo("FAILED");
+        assertThat(task.getErrorMessage()).contains(reason).doesNotContain("100MB");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void unresolvedCloudWarningTakesPriorityOverSiblingTimeout(boolean timeoutFirst) throws Exception {
+        AdultMagnetIngestTask task = deliveryTask();
+        task.setKeptCount(0); task.setSucceededCount(0);
+        Object item = publishedItem(List.of());
+        String unresolved = "[OFFLINE_UNRESOLVED] 云端状态待核实";
+        String timeout = "[DOWNLOAD_TIMEOUT] 下载超时";
+        for (String reason : timeoutFirst ? List.of(timeout, unresolved) : List.of(unresolved, timeout)) {
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "persistDownloadFailure",
+                    "delivery", List.of(item), item, new IllegalStateException(reason));
+        }
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "finishBatch", "delivery", List.of(item));
+        assertThat(task.getErrorMessage()).isEqualTo(unresolved);
+    }
+
     @Test void deliveryFailureDoesNotBecomeDownloadFailureAndCanRestoreInterruptedTask() {
         AdultMagnetIngestTask task = deliveryTask();
         task.setStatus("INTERRUPTED"); task.setStage("interrupted");
