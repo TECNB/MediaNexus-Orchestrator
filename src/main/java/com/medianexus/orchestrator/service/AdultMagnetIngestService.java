@@ -326,14 +326,15 @@ public class AdultMagnetIngestService {
                 if (!node.isTextual()) throw badRequest("原下载链接证据无效");
                 String link = node.textValue();
                 // Keep exact persisted links, never a caller-supplied replacement or a trimmed variant.
-                if (!link.equals(normalizeAdultDownloadLink(link)) || !link.toLowerCase(Locale.ROOT).startsWith("magnet:?")) {
-                    throw badRequest("原 magnet 证据无效");
+                if (!link.equals(normalizeAdultDownloadLink(link))) throw badRequest("原下载链接证据无效");
+                String hash = extractAdultDownloadKey(link);
+                if (!isEd2kDownloadLink(link)) {
+                    var hashMatcher = Pattern.compile("(?i)(?:[?&])xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?=&|$)").matcher(link);
+                    if (!hashMatcher.find() || !hash.equals(hashMatcher.group(1).toLowerCase(Locale.ROOT)) || hashMatcher.find())
+                        throw badRequest("原 magnet hash 证据不唯一");
                 }
-                var hashMatcher = Pattern.compile("(?i)(?:[?&])xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?=&|$)").matcher(link);
-                if (!hashMatcher.find()) throw badRequest("原 magnet hash 无效");
-                String hash = hashMatcher.group(1).toLowerCase(Locale.ROOT);
-                if (hashMatcher.find() || !hash.equals(extractAdultDownloadKey(link)) || links.putIfAbsent(hash, link) != null) {
-                    throw badRequest("原 magnet hash 证据不唯一");
+                if (links.putIfAbsent(hash, link) != null) {
+                    throw badRequest("原下载链接 hash 证据不唯一");
                 }
             }
             if (!Integer.valueOf(links.size()).equals(task.getMagnetCount())

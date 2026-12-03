@@ -118,6 +118,26 @@ class AdultMagnetIngestServiceTest {
     }
 
     @Test
+    void preSubmitRetryPreservesMixedMagnetAndEd2kOriginalEvidence() throws Exception {
+        AdultMagnetIngestTask original = refusedAutomationTask(2);
+        String first = original.getMagnetHashes().split("\n")[0];
+        String magnet = "magnet:?xt=urn:btih:" + first + "&dn=ABC-123";
+        String ed2k = "ed2k://|file|ABC-456.mp4|123456789|d070144f5fff54b4474decbfc19b0237|/";
+        String key = "ed2k:d070144f5fff54b4474decbfc19b0237";
+        original.setDownloadLinksJson(objectMapper.writeValueAsString(List.of(magnet, ed2k)));
+        original.setMagnetHashes(first + "\n" + key);
+        original.setFailedMagnetsJson(objectMapper.writeValueAsString(List.of(
+                Map.of("number", "ABC-123", "magnet", magnet), Map.of("number", "ABC-456", "magnet", ed2k))));
+        var pilot = service.retryPreSubmitRefusedTask(original.getId(), List.of(first));
+        assertThat(pilot.magnetCount()).isEqualTo(1);
+        service.retryPreSubmitRefusedTask(original.getId(), List.of(key));
+        assertThat(insertedTask.get().getDownloadLinksJson()).isEqualTo(objectMapper.writeValueAsString(List.of(ed2k)));
+        original.setMagnetHashes(first + "\ned2k:00000000000000000000000000000000");
+        assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), List.of(first)))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
     void preSubmitRetrySupportsPilotRemainingAndPersistedIdempotency() throws Exception {
         AdultMagnetIngestTask original = refusedAutomationTask(12);
         List<String> hashes = List.of(original.getMagnetHashes().split("\n"));
