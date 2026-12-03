@@ -1,0 +1,4 @@
+{"file":"AGENTS.md","reason":"限定差异及规范审查"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Java17定点验证"}
+{"file":".trellis/spec/backend/external-integrations.md","reason":"未知写入不重放与原基础配置验证"}
+{"file":".trellis/tasks/12-03-ltx-video-suffix/prd.md","reason":"LTX支持、原名与伪装后缀拒绝验收"}
