@@ -3,6 +3,10 @@ package com.medianexus.orchestrator.controller;
 import com.medianexus.orchestrator.common.response.ApiResponse;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListManualMagnetRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListAdultBatchRetryRequest;
+import com.medianexus.orchestrator.dto.taskcenter.request.OpenListAdultPreSubmitRetryRequest;
+import com.medianexus.orchestrator.dto.magnet.response.AdultMagnetIngestTaskResponse;
+import com.medianexus.orchestrator.service.AdultMagnetIngestService;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListReleaseRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestTaskCenterDetailResponse;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestTaskCenterListResponse;
@@ -33,9 +37,17 @@ import org.springframework.web.bind.annotation.RestController;
 public class OpenListIngestTaskCenterController {
 
     private final OpenListIngestTaskCenterService taskCenterService;
+    private final AdultMagnetIngestService adultMagnetIngestService;
 
     public OpenListIngestTaskCenterController(OpenListIngestTaskCenterService taskCenterService) {
+        this(taskCenterService, null);
+    }
+
+    @Autowired
+    public OpenListIngestTaskCenterController(OpenListIngestTaskCenterService taskCenterService,
+                                            AdultMagnetIngestService adultMagnetIngestService) {
         this.taskCenterService = taskCenterService;
+        this.adultMagnetIngestService = adultMagnetIngestService;
     }
 
     @GetMapping("/tasks")
@@ -173,6 +185,15 @@ public class OpenListIngestTaskCenterController {
             @Pattern(regexp = "(?i)movie|series", message = "整理恢复仅支持电影和剧集") @PathVariable String taskType,
             @PathVariable String taskId) {
         return ApiResponse.success(taskCenterService.organizationRecoveryStatus(taskType, taskId));
+    }
+
+    @PostMapping("/tasks/adult/{taskId}/pre-submit-retries")
+    @Operation(summary = "重试 JAVDB 提交前拒绝的原始磁力子集", description = "仅管理员可操作；完整校验历史拒绝证据，保留原任务与自动化来源，相同子集返回已创建的尝试。")
+    public ApiResponse<AdultMagnetIngestTaskResponse> retryAdultPreSubmit(
+            @PathVariable String taskId,
+            @Valid @RequestBody OpenListAdultPreSubmitRetryRequest request
+    ) {
+        return ApiResponse.success(adultMagnetIngestService.retryPreSubmitRefusedTask(taskId, request.magnetHashes()));
     }
 
     @PostMapping("/tasks/adult/{taskId}/batch-retries")

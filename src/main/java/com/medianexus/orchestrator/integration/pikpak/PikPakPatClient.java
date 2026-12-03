@@ -228,8 +228,82 @@ public class PikPakPatClient {
         resolveParent(account, normalized);
     }
 
+    /** Read-only account-local duplicate check. A refusal here precedes the submission call. */
+    public void requireResourceAvailable(String path, String hash) {
+        if (hash == null || hash.isBlank()) throw new OpenListClientException("PAT 资源 hash 缺失");
+        Account account = requiredAccount(path);
+        String page = "";
+        Set<String> seen = new HashSet<>();
+        do {
+            if (!seen.add(page) || seen.size() > 100) throw new OpenListClientException("PAT 任务分页未推进");
+            HttpResult result = send("GET", tasksQuery(page), account.token, null);
+            requireSuccess(result);
+            if (!result.body.path("tasks").isArray()) throw new OpenListClientException("PAT 活动任务响应无效");
+            for (JsonNode task : result.body.path("tasks")) {
+                if (!Set.of("PHASE_TYPE_RUNNING", "PHASE_TYPE_PENDING").contains(task.path("phase").asText(""))) continue;
+                String url = task.path("params").path("url").asText("");
+                if (canonicalBtih(hash).equalsIgnoreCase(downloadKey(url)))
+                    throw new OpenListClientException("PAT 当前账号已有相同资源活动任务，禁止重复提交");
+            }
+            page = result.body.path("next_page_token").asText("");
+        } while (!page.isEmpty());
+    }
+
+    private String downloadKey(String url) {
+        var ed2k = com.medianexus.orchestrator.integration.openlist.Ed2kFileLink.parse(url);
+        if (ed2k.isPresent()) return ed2k.get().downloadKey();
+        if (!url.regionMatches(true, 0, "magnet:?", 0, 8)) return "";
+        for (String parameter : url.substring(8).split("&")) {
+            int equals = parameter.indexOf('=');
+            if (equals < 0) continue;
+            try {
+                String key = java.net.URLDecoder.decode(parameter.substring(0, equals), StandardCharsets.UTF_8);
+                String value = java.net.URLDecoder.decode(parameter.substring(equals + 1), StandardCharsets.UTF_8);
+                if (key.equalsIgnoreCase("xt") && value.regionMatches(true, 0, "urn:btih:", 0, 9))
+                    return canonicalBtih(value.substring(9));
+            } catch (IllegalArgumentException malformed) {
+                throw new OpenListClientException("PAT 活动资源链接编码无效");
+            }
+        }
+        return "";
+    }
+
+    private String canonicalBtih(String hash) {
+        if (!hash.matches("(?i)[a-z2-7]{32}")) return hash.toLowerCase(java.util.Locale.ROOT);
+        byte[] bytes = new byte[20];
+        int buffer = 0, bits = 0, index = 0;
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        for (char character : hash.toUpperCase(java.util.Locale.ROOT).toCharArray()) {
+            buffer = (buffer << 5) | alphabet.indexOf(character);
+            bits += 5;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes[index++] = (byte) (buffer >> bits);
+            }
+        }
+        return java.util.HexFormat.of().formatHex(bytes);
+    }
+
+    /** Only completed entries in the directory we will mutate authorize organization.
+     * Account-wide task counts carry no destination identity and are not a write lock. */
     public void requireWritersQuiet(String path) {
-        if (countOpen(requiredAccount(path)) != 0) throw new OpenListClientException("PAT 下载队列未结清");
+        Account account = requiredAccount(path);
+        try (var round = readRound()) {
+            String root = directoryId(path);
+            if (root == null) throw new OpenListClientException("PAT 整理目录不存在");
+            var pending = new java.util.ArrayDeque<String>();
+            Set<String> visited = new HashSet<>();
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                String parent = pending.removeFirst();
+                if (!visited.add(parent) || visited.size() > 10000)
+                    throw new OpenListClientException("PAT 整理目录身份重复或范围过大");
+                for (FileEntry file : children(account, parent)) {
+                    if (!file.completed()) throw new OpenListClientException("PAT 整理目录存在未完成文件");
+                    if (file.directory()) pending.addLast(file.id());
+                }
+            }
+        }
     }
 
     private Account requiredAccount(String path) {

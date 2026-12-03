@@ -39,6 +39,7 @@ class OpenListClientPatTest {
     private final AtomicInteger storageLists = new AtomicInteger();
     private final AtomicInteger deletes = new AtomicInteger();
     private volatile int taskListStatus = 200;
+    private volatile String activeTaskUrl = "";
     private volatile boolean transferFails;
     private final List<String> fileWrites = new CopyOnWriteArrayList<>();
     private volatile String userBody = "{\"sub\":\"real-id\",\"email\":\" Real@Example.Test \"}";
@@ -286,6 +287,69 @@ class OpenListClientPatTest {
         assertThat(identityReads).hasValue(4);
     }
 
+    @Test
+    void patAdmissionRejectsOnlySameResourceInItsAccountBeforeAnyWrite() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        String hash = "61388e5cb9c5baa937492e42e72881414db9e9c5";
+        activeTaskUrl = "magnet:?xt=urn:btih:" + hash.toUpperCase(java.util.Locale.ROOT) + "&dn=example";
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media/JAV", hash))
+                .isInstanceOf(OpenListClientException.class).hasMessageContaining("相同资源");
+        client.requireOfflineResourceAvailable("/pikpak/Media/JAV", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        client.requireOfflineResourceAvailable("/pikpak-282b8752-5946-422a-8e52-d17a2be03fff/Media", hash);
+        assertThat(offlineBodies).isEmpty();
+    }
+
+    @Test
+    void patAdmissionRecognizesEncodedAndBase32BtihAsTheSameResource() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        String hex = "0000000000000000000000000000000000000000";
+        activeTaskUrl = "magnet:?xt=urn%3Abtih%3A" + hex;
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media", hex)).hasMessageContaining("相同资源");
+        activeTaskUrl = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media", hex)).hasMessageContaining("相同资源");
+        activeTaskUrl = "magnet:?xt=urn:btih:" + hex;
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+                .hasMessageContaining("相同资源");
+    }
+
+    @Test
+    void patAdmissionPreservesEd2kIdentityAndFailsClosedWhenTasksCannotBeRead() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        activeTaskUrl = "ed2k://|file|video.mkv|12345|28de5742a7056347d5ce1a0ff6a2b86d|/";
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media", "ed2k:28de5742a7056347d5ce1a0ff6a2b86d"))
+                .hasMessageContaining("相同资源");
+        taskListStatus = 503;
+        assertThatThrownBy(() -> client.requireOfflineResourceAvailable("/pikpak/Media", "other"))
+                .isInstanceOf(OpenListClientException.class);
+        assertThat(offlineBodies).isEmpty();
+    }
+
+
+    @Test
+    void patOrganizationIgnoresUnrelatedQueuesButRejectsIncompleteTargetSubtree() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        folders.put("id-media", List.of(new Node("target", "JAV", "drive#folder"),
+                new Node("other", "Anime", "drive#folder")));
+        folders.put("other", List.of(new Node("unrelated", "other.mkv", "drive#file")));
+        videoPhase = "PHASE_TYPE_RUNNING";
+        // Both PAT accounts and legacy queues have activity; only this subtree is mutation authority.
+        client.requireOrganizationQueuesQuiet("/pikpak/Media/JAV");
+        folders.put("target", List.of(new Node("nested", "nested", "drive#folder")));
+        folders.put("nested", List.of(new Node("unfinished", "video.mkv", "drive#file")));
+        assertThatThrownBy(() -> client.requireOrganizationQueuesQuiet("/pikpak/Media/JAV"))
+                .isInstanceOf(OpenListClientException.class).hasMessageContaining("未完成");
+        videoPhase = "PHASE_TYPE_COMPLETE";
+        client.requireOrganizationQueuesQuiet("/pikpak/Media/JAV");
+        assertThat(fileWrites).isEmpty();
+    }
+
+    @Test
+    void patOrganizationCannotAssumeMissingDirectoryIsQuiet() {
+        assertThatThrownBy(() -> client("media-b-token", "adult-token")
+                .requireOrganizationQueuesQuiet("/pikpak/missing"))
+                .isInstanceOf(OpenListClientException.class);
+    }
+
     private OpenListClient client(String mediaBToken, String adultToken) {
         return openListClient(properties(mediaBToken, adultToken));
     }
@@ -366,6 +430,11 @@ class OpenListClientPatTest {
             respond(exchange, 200, "{\"tasks\":["
                     + "{\"phase\":\"PHASE_TYPE_RUNNING\"},{\"phase\":\"PHASE_TYPE_ERROR\"},"
                     + "{\"phase\":\"PHASE_TYPE_COMPLETE\"},{\"phase\":\"PHASE_TYPE_PENDING\"}],\"next_page_token\":\"\"}");
+            return;
+        }
+        if (!activeTaskUrl.isEmpty()) {
+            respond(exchange, 200, objectMapper.writeValueAsString(java.util.Map.of("tasks", List.of(
+                    java.util.Map.of("phase", "PHASE_TYPE_PENDING", "params", java.util.Map.of("url", activeTaskUrl))))));
             return;
         }
         String page = queryParam(query, "page_token");

@@ -250,6 +250,122 @@ public class AdultMagnetIngestService {
         );
     }
 
+    /** Exact-original recovery for the historical scheduler refusal before any upstream submit.
+     * The monitor covers the persisted child lookup and insert on this single backend process.
+     */
+    public synchronized AdultMagnetIngestTaskResponse retryPreSubmitRefusedTask(String taskId, List<String> magnetHashes) {
+        authService.requireAdminUser();
+        ensureTablesReady();
+        AdultMagnetIngestTask original = getExistingTask(taskId);
+        if (!JAVDB_AUTOMATION_SOURCE.equals(original.getSourceType()) || !"JAV".equals(original.getCategory())
+                || !"FAILED".equals(original.getStatus()) || !"failed".equals(original.getStage())
+                || original.getFinishedAt() == null
+                || !Integer.valueOf(0).equals(original.getSubmittedCount())
+                || !Integer.valueOf(0).equals(original.getSucceededCount())
+                || !StringUtils.hasText(original.getAutomationRunId())
+                || !Integer.valueOf(0).equals(original.getKeptCount())
+                || StringUtils.hasText(original.getOpenlistTaskIds())
+                || !"OpenList 存在未接管离线/传输任务，需人工核实后重启调度".equals(original.getErrorMessage())
+                || !StringUtils.hasText(original.getDateFolder()) || !StringUtils.hasText(original.getTargetPath())
+                || original.getMagnetCount() == null || original.getMagnetCount() < 1
+                || original.getMagnetCount() > MAX_MAGNETS_PER_BATCH
+                || !original.getMagnetCount().equals(original.getFailedCount())) {
+            throw badRequest("仅支持证据完整的 JAVDB 提交前拒绝任务");
+        }
+        LinkedHashMap<String, String> links = exactPersistedMagnets(original);
+        validateFullRefusalCoverage(original, links);
+        if (magnetHashes == null || magnetHashes.isEmpty() || magnetHashes.size() > MAX_MAGNETS_PER_BATCH) {
+            throw badRequest("magnet_hashes 不能为空且最多 50 条");
+        }
+        Set<String> selected = new HashSet<>();
+        for (String hash : magnetHashes) {
+            if (hash == null || !links.containsKey(hash) || !selected.add(hash)) {
+                throw badRequest("仅可选择不重复的原任务 magnet hash");
+            }
+        }
+        String group = StringUtils.hasText(original.getAttemptGroupId()) ? original.getAttemptGroupId() : original.getId();
+        List<AdultMagnetIngestTask> children = taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .eq(AdultMagnetIngestTask::getRetryOfTaskType, "ADULT")
+                .eq(AdultMagnetIngestTask::getRetryOfTaskId, original.getId()));
+        AdultMagnetIngestTask identical = null;
+        for (AdultMagnetIngestTask child : children) {
+            LinkedHashMap<String, String> childLinks = exactPersistedMagnets(child);
+            if (!links.entrySet().containsAll(childLinks.entrySet())
+                    || !JAVDB_AUTOMATION_SOURCE.equals(child.getSourceType())
+                    || !java.util.Objects.equals(original.getAutomationRunId(), child.getAutomationRunId())
+                    || !java.util.Objects.equals(original.getCategory(), child.getCategory())
+                    || !java.util.Objects.equals(original.getTargetPath(), child.getTargetPath())
+                    || !java.util.Objects.equals(original.getDateFolder(), child.getDateFolder())
+                    || !java.util.Objects.equals(original.getCreatedByUserId(), child.getCreatedByUserId())
+                    || !java.util.Objects.equals(group, child.getAttemptGroupId())) {
+                throw badRequest("已有重试尝试证据不匹配，需人工核实");
+            }
+            if (!java.util.Collections.disjoint(selected, childLinks.keySet())) {
+                if (!selected.equals(childLinks.keySet()) || identical != null) {
+                    throw badRequest("所选 hash 与已有重试部分重叠，请勿重复提交");
+                }
+                identical = child;
+            }
+        }
+        if (identical != null) return toResponse(identical);
+        List<String> exactLinks = links.entrySet().stream().filter(e -> selected.contains(e.getKey()))
+                .map(Map.Entry::getValue).toList();
+        return createTaskRecord(new AdultMagnetIngestTaskCreateRequest(original.getCategory(), exactLinks),
+                new TaskRetryReference(group, "ADULT", original.getId()), original.getCreatedByUserId(),
+                original.getSourceType(), original.getAutomationRunId());
+    }
+
+    private LinkedHashMap<String, String> exactPersistedMagnets(AdultMagnetIngestTask task) {
+        LinkedHashMap<String, String> links = new LinkedHashMap<>();
+        try {
+            var json = objectMapper.readTree(task.getDownloadLinksJson() == null ? "" : task.getDownloadLinksJson());
+            if (json == null || !json.isArray() || json.isEmpty() || json.size() > MAX_MAGNETS_PER_BATCH) {
+                throw badRequest("原下载链接证据无效");
+            }
+            for (var node : json) {
+                if (!node.isTextual()) throw badRequest("原下载链接证据无效");
+                String link = node.textValue();
+                // Keep exact persisted links, never a caller-supplied replacement or a trimmed variant.
+                if (!link.equals(normalizeAdultDownloadLink(link)) || !link.toLowerCase(Locale.ROOT).startsWith("magnet:?")) {
+                    throw badRequest("原 magnet 证据无效");
+                }
+                var hashMatcher = Pattern.compile("(?i)(?:[?&])xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?=&|$)").matcher(link);
+                if (!hashMatcher.find()) throw badRequest("原 magnet hash 无效");
+                String hash = hashMatcher.group(1).toLowerCase(Locale.ROOT);
+                if (hashMatcher.find() || !hash.equals(extractAdultDownloadKey(link)) || links.putIfAbsent(hash, link) != null) {
+                    throw badRequest("原 magnet hash 证据不唯一");
+                }
+            }
+            if (!Integer.valueOf(links.size()).equals(task.getMagnetCount())
+                    || !String.join("\n", links.keySet()).equals(task.getMagnetHashes())) {
+                throw badRequest("原 magnet hash 与下载链接不匹配");
+            }
+        } catch (JsonProcessingException exception) {
+            throw badRequest("原下载链接证据无法解析");
+        }
+        return links;
+    }
+
+    private void validateFullRefusalCoverage(AdultMagnetIngestTask task, Map<String, String> links) {
+        try {
+            var failures = objectMapper.readTree(task.getFailedMagnetsJson() == null ? "" : task.getFailedMagnetsJson());
+            if (failures == null || !failures.isArray() || failures.size() != links.size()) {
+                throw badRequest("失败磁力证据必须完整覆盖原任务");
+            }
+            Set<String> remaining = new HashSet<>(links.values());
+            for (var failure : failures) {
+                if (!failure.isObject() || !failure.path("magnet").isTextual()
+                        || !failure.path("number").isTextual() || !StringUtils.hasText(failure.path("number").textValue())
+                        || !remaining.remove(failure.path("magnet").textValue())) {
+                    throw badRequest("失败磁力证据与原任务不匹配");
+                }
+            }
+            if (!remaining.isEmpty()) throw badRequest("失败磁力证据未完整覆盖原任务");
+        } catch (JsonProcessingException exception) {
+            throw badRequest("失败磁力证据无法解析");
+        }
+    }
+
     public AdultMagnetIngestTaskResponse createRetryTask(
             String category,
             List<String> downloadLinks,

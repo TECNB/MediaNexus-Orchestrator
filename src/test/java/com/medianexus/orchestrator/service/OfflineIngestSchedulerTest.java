@@ -241,7 +241,25 @@ class OfflineIngestSchedulerTest {
     }
 
     @Test
-    void preparationFailureDoesNotStallOtherJobsAndStartupUnknownFailsClosed() throws Exception {
+    void resourceConflictIsPreSubmissionAndReleasesCapacityAfterItsFailureCheckpoint() throws Exception {
+        OpenListClient client = mappedClient();
+        doThrow(new IllegalStateException("PAT 相同资源")).when(client).requireOfflineResourceAvailable("/first", "a");
+        var refused = new java.util.concurrent.atomic.AtomicInteger();
+        CountDownLatch next = new CountDownLatch(1);
+        try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
+            var failed = scheduler.enqueue("/first", "a", Duration.ofSeconds(5), Duration.ofMillis(5), new DownloadStub() {
+                public void prepare() { throw new AssertionError("refusal precedes directory writes"); }
+                public String submit() { refused.incrementAndGet(); return "must-not-submit"; }
+            });
+            assertThatThrownBy(() -> failed.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(IllegalStateException.class);
+            scheduler.enqueue("/first", "b", Duration.ofSeconds(5), Duration.ofMillis(5), submission("next", next));
+            assertThat(next.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(refused.get()).isZero();
+        }
+    }
+
+    @Test
+    void preparationFailureDoesNotStallOtherJobsAndExternalPatActivityDoesNotBlockAdmission() throws Exception {
         OpenListClient client = mappedClient();
         CountDownLatch second = new CountDownLatch(1);
         try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
@@ -251,13 +269,12 @@ class OfflineIngestSchedulerTest {
             scheduler.enqueue("/second", "b", Duration.ofSeconds(5), Duration.ofMillis(5), submission("second", second));
             assertThat(second.await(2, TimeUnit.SECONDS)).isTrue();
         }
-        when(client.unfinishedOfflineTaskCount()).thenReturn(1);
+        when(client.unfinishedOfflineTaskCount()).thenReturn(793);
+        when(client.usesPat("/third")).thenReturn(true);
         CountDownLatch submitted = new CountDownLatch(1);
         try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> scheduler.enqueue("/third", "c",
-                    Duration.ofSeconds(5), Duration.ofMillis(5), submission("third", submitted)).get(2, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(com.medianexus.orchestrator.integration.openlist.OpenListClientException.class);
-            assertThat(submitted.getCount()).isEqualTo(1);
+            scheduler.enqueue("/third", "c", Duration.ofSeconds(5), Duration.ofMillis(5), submission("third", submitted));
+            assertThat(submitted.await(2, TimeUnit.SECONDS)).isTrue();
         }
     }
 

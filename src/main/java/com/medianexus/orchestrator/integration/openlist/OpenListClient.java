@@ -167,10 +167,16 @@ public class OpenListClient {
 
     public boolean usesPat(String path) { return pikpakPat != null && pikpakPat.matches(path); }
 
+    public void requireOfflineResourceAvailable(String path, String hash) {
+        if (usesPat(path)) pikpakPat.requireResourceAvailable(path, hash);
+    }
+
     public void requireOrganizationQueuesQuiet(String path) {
-        if (usesPat(path)) pikpakPat.requireWritersQuiet(path);
-        // Unknown and historical OpenList writers still need positive settlement before PAT writes.
-        requireOrganizationQueuesQuiet();
+        if (usesPat(path)) {
+            pikpakPat.requireWritersQuiet(path);
+        } else {
+            requireOrganizationQueuesQuiet();
+        }
     }
 
     /** No credential material leaves this adapter; different cloud roots cannot be assumed disjoint. */

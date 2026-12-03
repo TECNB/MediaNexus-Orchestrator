@@ -38,8 +38,6 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private final java.util.Set<String> recoveryWorkers = new java.util.HashSet<>();
     private final java.util.Set<RecoveryClaim> newRecoveryAdmissions = new java.util.HashSet<>();
     private int activeDownloads;
-    private boolean upstreamChecked;
-    private boolean checking;
     private volatile boolean closed;
     private String restartBlock;
 
@@ -96,10 +94,6 @@ public class OfflineIngestScheduler implements AutoCloseable {
             recordStage(job, "等待共享下载名额（全局/保守账号桶各 2），并认领目录和 hash");
         }
         waiting.addAll(jobs);
-        if (!upstreamChecked && !checking) {
-            checking = true;
-            submissions.execute(this::checkUpstream);
-        }
         for (Job job : jobs) submissions.execute(() -> resolveDirectory(job));
         drain();
         return jobs.stream().map(job -> job.completion).toList();
@@ -113,6 +107,8 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private void resolveDirectory(Job job) {
         try {
             job.directory = client.offlineDirectoryForPath(job.path);
+            // PAT admission is account/resource-specific; the legacy route retains its own queue guard.
+            if (!client.usesPat(job.path)) client.requireOrganizationQueuesQuiet();
             synchronized (this) {
                 if (!waiting.contains(job)) return;
                 job.directoryResolved = true;
@@ -232,29 +228,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
         }
     }
 
-    private void checkUpstream() {
-        try {
-            if (client.unfinishedOfflineTaskCount() != 0) {
-                throw new OpenListClientException("OpenList 存在未接管离线/传输任务，需人工核实后重启调度");
-            }
-            synchronized (this) {
-                upstreamChecked = true;
-                checking = false;
-                drain();
-            }
-        } catch (RuntimeException exception) {
-            List<Job> rejected;
-            synchronized (this) {
-                checking = false;
-                rejected = new ArrayList<>(waiting);
-                waiting.clear();
-            }
-            rejected.forEach(job -> fail(job, exception));
-        }
-    }
 
     private synchronized void drain() {
-        if (!upstreamChecked || restartBlock != null || closed) return;
+        if (restartBlock != null || closed) return;
         // ponytail: all accounts share the conservative bucket; mount/category IDs prove no account separation.
         for (int i = 0; i < waiting.size() && activeDownloads < CAPACITY;) {
             Job job = waiting.get(i);
@@ -291,6 +267,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private void submit(Job job) {
         try (var binding = IngestStageTiming.bind(job.timingContext)) {
             recordStage(job, "已取得共享下载名额；排队耗时 ms=" + elapsed(job.enqueuedAt));
+            client.requireOfflineResourceAvailable(job.path, job.hash);
             job.download.prepare();
         } catch (RuntimeException exception) {
             fail(job, exception);

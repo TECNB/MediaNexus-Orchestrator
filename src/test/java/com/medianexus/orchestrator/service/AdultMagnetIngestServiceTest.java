@@ -84,6 +84,155 @@ class AdultMagnetIngestServiceTest {
         when(taskMapper.selectById(anyString())).thenAnswer(invocation -> insertedTask.get());
     }
 
+    private static final String PRE_SUBMIT_REFUSAL = "OpenList 存在未接管离线/传输任务，需人工核实后重启调度";
+
+    private AdultMagnetIngestTask refusedAutomationTask(int count) throws Exception {
+        AdultMagnetIngestTask task = new AdultMagnetIngestTask();
+        task.setId("refused-original");
+        task.setCategory("JAV");
+        task.setSourceType("JAVDB_AUTOMATION");
+        task.setAutomationRunId("run-original");
+        task.setCreatedByUserId(17L);
+        task.setAttemptGroupId("original-group");
+        task.setDateFolder("7.15");
+        task.setTargetPath("/adult/JAV/7.15");
+        task.setStatus("FAILED");
+        task.setStage("failed");
+        task.setFinishedAt(java.time.LocalDateTime.now());
+        task.setSubmittedCount(0);
+        task.setSucceededCount(0);
+        task.setKeptCount(0);
+        task.setMagnetCount(count);
+        task.setFailedCount(count);
+        task.setOpenlistTaskIds("");
+        task.setErrorMessage(PRE_SUBMIT_REFUSAL);
+        List<String> hashes = java.util.stream.IntStream.rangeClosed(1, count)
+                .mapToObj(i -> String.format("%040x", i)).toList();
+        List<String> links = hashes.stream().map(h -> "magnet:?xt=urn:btih:" + h + "&dn=ABC-123").toList();
+        task.setMagnetHashes(String.join("\n", hashes));
+        task.setDownloadLinksJson(objectMapper.writeValueAsString(links));
+        task.setFailedMagnetsJson(objectMapper.writeValueAsString(links.stream()
+                .map(link -> Map.of("number", "ABC-123", "magnet", link)).toList()));
+        when(taskMapper.selectById(task.getId())).thenReturn(task);
+        return task;
+    }
+
+    @Test
+    void preSubmitRetrySupportsPilotRemainingAndPersistedIdempotency() throws Exception {
+        AdultMagnetIngestTask original = refusedAutomationTask(12);
+        List<String> hashes = List.of(original.getMagnetHashes().split("\n"));
+        List<AdultMagnetIngestTask> children = new ArrayList<>();
+        when(taskMapper.selectList(any())).thenAnswer(inv -> new ArrayList<>(children));
+        when(taskMapper.insert(any(AdultMagnetIngestTask.class))).thenAnswer(inv -> {
+            AdultMagnetIngestTask child = inv.getArgument(0);
+            children.add(child);
+            insertedTask.set(child);
+            return 1;
+        });
+        String before = objectMapper.writeValueAsString(Map.of("links", original.getDownloadLinksJson(),
+                "failures", original.getFailedMagnetsJson(), "status", original.getStatus()));
+        var pilot = service.retryPreSubmitRefusedTask(original.getId(), hashes.subList(0, 1));
+        var remaining = service.retryPreSubmitRefusedTask(original.getId(), hashes.subList(1, 12));
+        assertThat(children).hasSize(2);
+        assertThat(children.get(0).getMagnetCount()).isEqualTo(1);
+        assertThat(children.get(1).getMagnetCount()).isEqualTo(11);
+        for (AdultMagnetIngestTask child : children) {
+            assertThat(child.getSourceType()).isEqualTo("JAVDB_AUTOMATION");
+            assertThat(child.getAutomationRunId()).isEqualTo("run-original");
+            assertThat(child.getCreatedByUserId()).isEqualTo(17L);
+            assertThat(child.getDateFolder()).isEqualTo(original.getDateFolder());
+            assertThat(child.getTargetPath()).isEqualTo(original.getTargetPath());
+            assertThat(child.getAttemptGroupId()).isEqualTo("original-group");
+            assertThat(child.getRetryOfTaskType()).isEqualTo("ADULT");
+            assertThat(child.getRetryOfTaskId()).isEqualTo(original.getId());
+        }
+        assertThat(children.get(0).getDownloadLinksJson()).isEqualTo(objectMapper.writeValueAsString(
+                List.of("magnet:?xt=urn:btih:" + hashes.get(0) + "&dn=ABC-123")));
+        AdultMagnetIngestService restarted = new AdultMagnetIngestService(taskMapper, taskLogMapper,
+                openListClient, openListProperties, new MovieSeriesFileRenameService(), authService, null,
+                objectMapper, new ControlledExecutor(), new ControlledExecutor(), IngestTargetFixtures.legacy());
+        assertThat(restarted.retryPreSubmitRefusedTask(original.getId(), hashes.subList(0, 1)).id()).isEqualTo(pilot.id());
+        List<String> reversed = new ArrayList<>(hashes.subList(1, 12));
+        java.util.Collections.reverse(reversed);
+        assertThat(service.retryPreSubmitRefusedTask(original.getId(), reversed).id()).isEqualTo(remaining.id());
+        assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), hashes.subList(0, 2)))
+                .isInstanceOf(BusinessException.class);
+        assertThat(children).hasSize(2);
+        assertThat(objectMapper.writeValueAsString(Map.of("links", original.getDownloadLinksJson(),
+                "failures", original.getFailedMagnetsJson(), "status", original.getStatus()))).isEqualTo(before);
+        org.mockito.Mockito.verify(taskMapper, org.mockito.Mockito.never()).update(any());
+    }
+
+    @Test
+    void preSubmitRetryRejectsUnknownBlankCheckpointAcceptedAndActiveEvidence() throws Exception {
+        List<java.util.function.Consumer<AdultMagnetIngestTask>> corruptions = List.of(
+                t -> t.setErrorMessage(null), t -> t.setErrorMessage(""),
+                t -> t.setErrorMessage("unknown"), t -> t.setErrorMessage("[OFFLINE_UNRESOLVED] checkpoint"),
+                t -> t.setSubmittedCount(1), t -> t.setSubmittedCount(null),
+                t -> t.setSucceededCount(1), t -> t.setKeptCount(1),
+                t -> t.setOpenlistTaskIds("accepted-upstream"), t -> t.setFinishedAt(null),
+                t -> t.setStatus("DOWNLOADING"), t -> t.setStage("delivery_failed"),
+                t -> t.setSourceType("MANUAL_MAGNET"), t -> t.setCategory("OTHER"),
+                t -> t.setFailedCount(1), t -> t.setDownloadLinksJson("not-json"),
+                t -> t.setDownloadLinksJson("[null,null]"), t -> t.setFailedMagnetsJson("[]"),
+                t -> t.setAutomationRunId(null), t -> t.setAutomationRunId(" "),
+                t -> t.setFailedMagnetsJson("null"), t -> t.setFailedMagnetsJson("broken"),
+                t -> t.setMagnetHashes("bad-hash"),
+                t -> t.setFailedMagnetsJson(t.getFailedMagnetsJson().replace("ABC-123", "ABC-999")));
+        for (var corruption : corruptions) {
+            AdultMagnetIngestTask original = refusedAutomationTask(2);
+            List<String> selected = List.of(original.getMagnetHashes().split("\n")[0]);
+            corruption.accept(original);
+            assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), selected))
+                    .isInstanceOf(BusinessException.class);
+        }
+        org.mockito.Mockito.verify(taskMapper, org.mockito.Mockito.never()).insert(any(AdultMagnetIngestTask.class));
+    }
+
+    @Test
+    void preSubmitRetryRejectsUnpersistedDuplicateEmptyAndMalformedHashes() throws Exception {
+        AdultMagnetIngestTask original = refusedAutomationTask(1);
+        for (List<String> hashes : List.of(List.<String>of(), List.of(""), List.of("bad-hash"),
+                List.of("f".repeat(40)), List.of(original.getMagnetHashes(), original.getMagnetHashes()))) {
+            assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), hashes))
+                    .isInstanceOf(BusinessException.class);
+        }
+        org.mockito.Mockito.verify(taskMapper, org.mockito.Mockito.never()).insert(any(AdultMagnetIngestTask.class));
+    }
+
+    @Test
+    void preSubmitRetryRequiresAdminBeforeAnyLookup() {
+        AuthService denied = mock(AuthService.class);
+        when(denied.requireAdminUser()).thenThrow(new IllegalStateException("admin denied"));
+        AdultMagnetIngestService secured = new AdultMagnetIngestService(taskMapper, taskLogMapper,
+                openListClient, openListProperties, new MovieSeriesFileRenameService(), denied, null,
+                objectMapper, new ControlledExecutor(), new ControlledExecutor(), IngestTargetFixtures.legacy());
+        assertThatThrownBy(() -> secured.retryPreSubmitRefusedTask("secret-task", List.of("f".repeat(40))))
+                .hasMessage("admin denied");
+        org.mockito.Mockito.verifyNoInteractions(taskMapper);
+    }
+
+    @Test
+    void preSubmitRetryEndpointBindsHashesAndRejectsEmptySelection() throws Exception {
+        AdultMagnetIngestService adult = mock(AdultMagnetIngestService.class);
+        var controller = new com.medianexus.orchestrator.controller.OpenListIngestTaskCenterController(
+                mock(OpenListIngestTaskCenterService.class), adult);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller).build();
+        String hash = "a".repeat(40);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/api/v1/task-center/openlist-ingest/tasks/adult/original/pre-submit-retries")
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"magnet_hashes\":[\"" + hash + "\"]}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+        verify(adult).retryPreSubmitRefusedTask("original", List.of(hash));
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/api/v1/task-center/openlist-ingest/tasks/adult/original/pre-submit-retries")
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"magnet_hashes\":[]}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+        org.mockito.Mockito.verifyNoMoreInteractions(adult);
+    }
+
     @Test void javCleanupSharesStandalonePromotionRuleInsteadOfTrustingLargeSize() {
         String ad = "【更多高品质资源请访问 www.Butailing.com】.MKV";
         assertThat((Boolean) org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "isQualifiedVideo",
