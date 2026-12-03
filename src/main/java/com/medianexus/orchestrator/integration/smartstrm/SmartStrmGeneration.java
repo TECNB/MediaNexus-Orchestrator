@@ -138,7 +138,7 @@ public class SmartStrmGeneration {
         }
         ObjectNode task = runForm.objectNode().put("name", uuid).put("storage_path", relative.isEmpty() ? "/" : relative)
                 .put("incremental", true).put("keep_local_asset", true).put("dir_time_check", false);
-        task.set("plugins", accounts.taskConfiguration(uuid, runForm).path("plugins"));
+        task.set("plugins", runtimePlugins(uuid, runForm));
         if (request.has("media_exclude_regex")) {
             String pattern = request.path("media_exclude_regex").asText();
             if (pattern.isBlank() || pattern.length() > 1024) throw SmartStrmClient.failure("媒体排除规则无效");
@@ -151,6 +151,14 @@ public class SmartStrmGeneration {
                     .put("filter_mode", false).put("only_dir", false).put("keywords", pattern);
         }
         return task;
+    }
+
+    private ObjectNode runtimePlugins(String uuid, ObjectNode form) {
+        ObjectNode plugins = ((ObjectNode) accounts.taskConfiguration(uuid, form).path("plugins")).deepCopy();
+        ObjectNode filter = (ObjectNode) plugins.path("scan_filter");
+        filter.put("media_ext", com.medianexus.orchestrator.service.VideoFileExtensions
+                .includeLtxSuffixes(filter.path("media_ext").asText()));
+        return plugins;
     }
 
     /** 原生夸克动漫仍使用同一存储；仅观察实际扫描的输出子树并通知 Emby。 */
@@ -178,7 +186,7 @@ public class SmartStrmGeneration {
                 if (!form.path("sync_enabled").asBoolean() || !form.path("sync_scheduled").asBoolean()) continue;
                 ObjectNode task = form.objectNode().put("name", uuid).put("storage_path", "/")
                         .put("incremental", false).put("keep_local_asset", true).put("dir_time_check", false);
-                task.set("plugins", accounts.taskConfiguration(uuid, form).path("plugins"));
+                task.set("plugins", runtimePlugins(uuid, form));
                 start(uuid, form, task);
             } catch (RuntimeException unavailable) {
                 log.warn("SmartStrm scheduled synchronization unavailable; no write replayed");

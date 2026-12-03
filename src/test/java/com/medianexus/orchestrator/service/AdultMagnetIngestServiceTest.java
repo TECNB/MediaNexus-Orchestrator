@@ -280,6 +280,50 @@ class AdultMagnetIngestServiceTest {
                 .contains("source_type", "ORDER BY created_at DESC", "LIMIT 20");
     }
 
+    @Test void normalAdultIngestPublishesLtxTrailerWithExactOriginalName() throws Exception {
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
+                new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), AdultMagnetIngestTask.class);
+        when(taskMapper.update(any())).thenReturn(1);
+        openListProperties.setOfflineTool("PikPak");
+        openListProperties.setEd2kOfflineTool("PikPak");
+        var client = mock(OpenListClient.class);
+        when(client.normalizePath(anyString())).thenAnswer(c -> c.getArgument(0));
+        when(client.joinPath(anyString(), anyString())).thenAnswer(c -> c.getArgument(0) + "/" + c.getArgument(1));
+        when(client.offlineDirectoryForPath(anyString())).thenReturn(new OpenListClient.OfflineDirectory("account", "/", "/Adult"));
+        when(client.addOfflineDownload(anyString(), anyString(), anyString())).thenReturn("pat:adult:test");
+        when(client.offlineTaskInfo(anyString(), any(Duration.class))).thenReturn(
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo("pat:adult:test", 2, "done", 100, 7199091807L, null));
+        String name = "HMGL-188_restored.mp4 LTX";
+        when(client.findFiles(anyString(), eq(true))).thenAnswer(c -> List.of(
+                new OpenListFileInfo(name, 7199091807L, false, c.getArgument(0))));
+        when(client.listFiles(anyString(), eq(true))).thenAnswer(c -> ((String) c.getArgument(0)).contains("adult-task-")
+                ? List.of(new OpenListFileInfo(name, 7199091807L, false, c.getArgument(0))) : List.of());
+        var plans = new java.util.concurrent.CopyOnWriteArrayList<LibraryOrganizationPlan>();
+        LibraryOrganizer organizer = (plan, observer) -> plans.add(plan);
+        ExecutorService immediate = new ControlledExecutor() { @Override public void execute(Runnable action) { action.run(); } };
+        var worker = new AdultMagnetIngestService(taskMapper, taskLogMapper, client, openListProperties,
+                new MovieSeriesFileRenameService(), organizer, authService, null, objectMapper,
+                immediate, new ControlledExecutor(), IngestTargetFixtures.legacy());
+        var delivered = new java.util.concurrent.CountDownLatch(1);
+        var delivery = mock(StrmDeliveryService.class);
+        var videos = new AtomicReference<List<StrmDeliveryService.Video>>();
+        org.mockito.Mockito.doAnswer(c -> { videos.set(c.getArgument(2)); delivered.countDown(); return null; })
+                .when(delivery).enqueueAndCheckpoint(anyString(), anyString(), anyList(), any(), any());
+        org.springframework.test.util.ReflectionTestUtils.setField(worker, "strmDeliveryService", delivery);
+        openListProperties.setPollInterval(Duration.ofMillis(5));
+        openListProperties.setAdultOfflineTimeout(Duration.ofSeconds(3));
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            org.springframework.test.util.ReflectionTestUtils.setField(worker, "offlineScheduler", scheduler);
+            worker.createAutomationTask(List.of("ed2k://|file|HMGL-188_restored.mp4%20LTX|7199091807|d070144f5fff54b4474decbfc19b0237|/"), "run-original");
+            assertThat(delivered.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(videos.get()).containsExactly(new StrmDeliveryService.Video(insertedTask.get().getTargetPath() + "/" + name, 7199091807L));
+            assertThat(plans).allSatisfy(plan -> {
+                assertThat(plan.renames()).isEmpty();
+                assertThat(plan.deletions()).isEmpty();
+            });
+        }
+    }
+
     @Test
     void rejectsMalformedEd2kBeforeCreatingTask() {
         assertThatThrownBy(() -> service.createTask(new com.medianexus.orchestrator.dto.magnet.request.AdultMagnetIngestTaskCreateRequest(

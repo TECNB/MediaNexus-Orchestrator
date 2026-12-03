@@ -8,6 +8,22 @@ class MovieSeriesFileRenameServiceTest {
 
     private final MovieSeriesFileRenameService renameService = new MovieSeriesFileRenameService();
 
+    @Test void knownLtxTrailerPreservesVideoEligibilityWithoutAcceptingUnknownSuffixes() {
+        for (String name : java.util.List.of("HMGL-188_restored.mp4 LTX", "film.MKV ltx", "film.mov LTX")) {
+            assertThat(renameService.isVideo(name)).as(name).isTrue();
+            assertThat(renameService.isMovieFeatureVideo(name, 104857600L)).as(name).isTrue();
+            assertThat(renameService.isMovieFeatureVideo(name, 104857599L)).as(name).isFalse();
+        }
+        for (String name : java.util.List.of("film.mp4.exe", "film.mp4 LTX.exe", "film.exe LTX",
+                "film.mp4 unknown", "film.mp4 LTX more", "film.mp4 LTX LTX", "film.srt LTX"))
+            assertThat(renameService.isVideo(name)).as(name).isFalse();
+        assertThat(renameService.isMovieFeatureVideo("【更多无水印高品质资源请访问 www.Butailing.com】.mp4 LTX", 500L * 1024 * 1024)).isFalse();
+        assertThat(renameService.isSubtitle("film.srt LTX")).isFalse();
+        assertThat(renameService.isMovieSample("Film.Sample.mp4 LTX")).isTrue();
+        assertThat(java.util.regex.Pattern.compile(MovieSeriesFileRenameService.MOVIE_SAMPLE_FILE_REGEX)
+                .matcher("Film.Sample.mp4 LTX").find()).isTrue();
+    }
+
     @Test void explicitMovieSampleSuffixDoesNotDependOnItsSize() {
         for (String name : java.util.List.of("Film.1080p.Sample.mkv", "Film [Sample].mp4", "sample.mkv"))
             assertThat(renameService.isMovieSample(name)).as(name).isTrue();

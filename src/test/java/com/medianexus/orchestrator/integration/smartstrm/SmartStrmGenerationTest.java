@@ -58,6 +58,41 @@ class SmartStrmGenerationTest {
         @Override public void close() { generation.close(); }
     }
 
+    @Test void ltxVideoSuffixesApplyToNormalPublishedAndScheduledRunsWithoutChangingStoredConfiguration() throws Exception {
+        try (var f = new Fixture()) {
+            f.generation.submit(uuid, f.request());
+            f.generation.submitPublished(uuid, f.request());
+            f.generation.synchronizeAll();
+            when(f.accounts.migratedTaskIds()).thenReturn(List.of(uuid));
+            f.generation.synchronizeAll();
+            var runs = ArgumentCaptor.forClass(ObjectNode.class);
+            verify(f.client, times(3)).run(runs.capture());
+            for (var run : runs.getAllValues()) {
+                assertThat(run.path("plugins").path("scan_filter").path("media_ext").asText())
+                        .isEqualTo("mkv,mp4,mkv ltx,mp4 ltx");
+                assertThat(run.path("plugins").path("scan_filter").path("copy_ext").asText())
+                        .isEqualTo("medianexus-no-copy");
+            }
+            assertThat(f.form.path("symlink_ext").asText()).isEqualTo(".mkv,.mp4");
+            verify(f.client, never()).saveTask(anyString(), any());
+        }
+    }
+
+    @Test void disabledMediaAndUnknownExtensionsNeverGainLtxAllowance() throws Exception {
+        try (var f = new Fixture()) {
+            f.form.put("symlink_ext", ".mp4,.exe").put("symlink_creator", false);
+            f.generation.submitPublished(uuid, f.request());
+            f.form.put("symlink_creator", true);
+            f.generation.submitPublished(uuid, f.request());
+            var runs = ArgumentCaptor.forClass(ObjectNode.class);
+            verify(f.client, times(2)).run(runs.capture());
+            assertThat(runs.getAllValues().get(0).path("plugins").path("scan_filter").path("media_ext").asText())
+                    .isEqualTo("medianexus-no-media");
+            assertThat(runs.getAllValues().get(1).path("plugins").path("scan_filter").path("media_ext").asText())
+                    .isEqualTo("mp4,exe,mp4 ltx");
+        }
+    }
+
     @Test void movieRunExcludesExplicitSamplesWithoutChangingStoredTask() throws Exception {
         try (var f = new Fixture()) {
             f.generation.submitPublished(uuid, f.request().put("media_exclude_regex", "(?i)[._ -]sample\\.mkv$"));

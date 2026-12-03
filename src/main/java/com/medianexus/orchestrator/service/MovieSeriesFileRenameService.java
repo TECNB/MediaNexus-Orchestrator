@@ -13,7 +13,7 @@ import org.springframework.util.StringUtils;
 public class MovieSeriesFileRenameService {
 
     private static final long MIN_MOVIE_VIDEO_BYTES = 100L * 1024L * 1024L;
-    public static final String MOVIE_SAMPLE_FILE_REGEX = "(?i)(?:^sample|[._ -]sample|[\\[（(]sample[\\]）)])\\.(?:mp4|mkv|avi|mov|wmv|flv|m2ts|ts|webm|rmvb)$";
+    public static final String MOVIE_SAMPLE_FILE_REGEX = "(?i)(?:^sample|[._ -]sample|[\\[（(]sample[\\]）)])\\.(?:mp4|mkv|avi|mov|wmv|flv|m2ts|ts|webm|rmvb)(?: ltx)?$";
     private static final String PROMOTIONAL_NAME = "更多(?:无水印)?高品质资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+";
     private static final Pattern STANDALONE_PROMOTION = Pattern.compile(
             "(?i)(?:\\s*(?:【" + PROMOTIONAL_NAME + "】|\\[" + PROMOTIONAL_NAME + "\\]|" + PROMOTIONAL_NAME + "))+\\s*");
@@ -50,9 +50,6 @@ public class MovieSeriesFileRenameService {
             "(?i)(?<![a-z0-9])(?:ncop|nced|op|ed|ova|oad|sp|specials?|extras?|sample|trailer|pv|cm|menu|iv)\\d*(?![a-z])"
                     + "|特典|花絮|预告|宣伝|映像特典|(?:\\s-\\s|s\\d{1,2}e|ep?\\s*|第\\s*|\\[)\\d{1,3}\\.\\d+(?!\\d|\\.\\d)(?:v\\d+)?(?=[ ._()\\[\\]-]|$)");
 
-    private static final List<String> VIDEO_EXTENSIONS = List.of(
-            "mp4", "mkv", "avi", "mov", "wmv", "flv", "m2ts", "ts", "webm", "rmvb"
-    );
     private static final List<String> SUBTITLE_EXTENSIONS = List.of(
             "ass", "ssa", "srt", "vtt", "sub", "idx", "sup"
     );
@@ -134,7 +131,7 @@ public class MovieSeriesFileRenameService {
     }
 
     public boolean isVideo(String name) {
-        return VIDEO_EXTENSIONS.contains(extension(name).toLowerCase(Locale.ROOT));
+        return VideoFileExtensions.isVideo(name);
     }
 
     /** Release sample suffixes are auxiliary; a title merely containing “Sample” is not. */
