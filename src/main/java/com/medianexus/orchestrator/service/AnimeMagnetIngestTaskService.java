@@ -387,6 +387,12 @@ public class AnimeMagnetIngestTaskService {
         return taskId;
     }
 
+    public OrganizationRecoveryJournal.RecoveryStatus confirmEpisodeFiles(String taskId) {
+        authService.requireAdminUser();
+        requireAutoBangumiTask(getExistingTask(taskId));
+        return organizationJournal.confirmEpisodeFiles(taskId);
+    }
+
     /** Resumes only the existing AB episode's completed download; never submits a download or creates a task. */
     public OrganizationRecoveryJournal.RecoveryStatus recoverEpisodeOrganization(String taskId) {
         authService.requireAdminUser();

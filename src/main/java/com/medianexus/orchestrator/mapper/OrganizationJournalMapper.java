@@ -48,6 +48,14 @@ public interface OrganizationJournalMapper {
     int claim(@Param("row") Row row, @Param("owner") String owner);
 
     @Update("""
+        UPDATE library_organization_journal SET owner_token=#{owner},version=version+1,
+          phase='REFRESH',status='WAITING',last_error=NULL,next_check=0
+        WHERE task_type='anime' AND task_id=#{row.taskId} AND phase='FILES'
+          AND version=#{row.version} AND owner_token=#{row.ownerToken}
+        """)
+    int confirmObservedFiles(@Param("row") Row row,@Param("owner") String owner);
+
+    @Update("""
         UPDATE library_organization_journal SET owner_token=CONCAT('RETIRED:',#{owner}),version=version+1
         WHERE owner_token=#{owner} AND status <> 'COMPLETE'
         """)

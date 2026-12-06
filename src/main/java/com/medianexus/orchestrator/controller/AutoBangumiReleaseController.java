@@ -43,6 +43,12 @@ public class AutoBangumiReleaseController {
         return ApiResponse.success(ingestTasks.resumeQueuedEpisode(taskId));
     }
 
+    @Operation(summary = "管理员核实单集冻结文件已全部落位，续接原交付")
+    @PostMapping("/releases/{taskId}/confirm-files")
+    public ApiResponse<OrganizationRecoveryJournal.RecoveryStatus> confirmFiles(@PathVariable String taskId) {
+        return ApiResponse.success(ingestTasks.confirmEpisodeFiles(taskId));
+    }
+
     @GetMapping("/rules/{ruleId}")
     public java.util.Map<String, Boolean> bound(@RequestHeader(value="X-AutoBangumi-Key", required=false) String key,
             @PathVariable String ruleId, @RequestParam String instanceId) {

@@ -142,6 +142,21 @@ public class OrganizationRecoveryJournal {
                 payload.organized(), payload.skipped(), payload.videos());
     }
 
+    /** Explicit operator reconciliation only after every captured PAT file is proven at its final identity. */
+    public RecoveryStatus confirmEpisodeFiles(String id) {
+        Row row=mapper.get("anime",id);
+        if(row==null) throw new IllegalStateException("单集恢复记录不存在");
+        Payload payload=decode(row.payload());
+        if(!"PIKPAK_PAT".equals(payload.snapshot().provider()) || !"FILES".equals(row.phase())) return status("anime",id);
+        filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
+        if(!payload.directory().equals(openList.offlineDirectoryForPath(payload.snapshot().plan().targetDirectory())))
+            throw new IllegalStateException("原单集目标映射已变化");
+        if(mapper.confirmObservedFiles(row,process)!=1) throw new IllegalStateException("原单集恢复记录已变化，请重新核实");
+        narrowRecovery(mapper.get("anime",id),payload);
+        refreshAfterOrganization("anime",id);
+        return status("anime",id);
+    }
+
     public void refreshAfterOrganization(String type, String id) {
         String owner = type + ":" + id;
         synchronized (active) {
