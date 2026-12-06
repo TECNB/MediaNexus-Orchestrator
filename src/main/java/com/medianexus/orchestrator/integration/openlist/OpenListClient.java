@@ -371,7 +371,7 @@ public class OpenListClient {
 
     public List<OpenListFileInfo> listFiles(String path, boolean refresh) {
         if (usesPat(path)) return pikpakPat.children(path).stream()
-                .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path)))
+                .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path), f.id()))
                 .sorted(Comparator.comparing(f -> -(f.size() == null ? 0L : f.size()))).toList();
         JsonNode data = post("fs/list", Map.of(
                 "path", normalizePath(path),
@@ -815,6 +815,17 @@ public class OpenListClient {
             }
         }
         throw new OpenListClientException("OpenList upload failed after DNS retries");
+    }
+
+    /** 只替换预览已授权的 PAT 对象，不回退到按名称覆盖。 */
+    public void replaceFile(Path localFile, String remotePath, String expectedId) {
+        if (!usesPat(remotePath)) throw new OpenListClientException("目标不支持 PAT 身份核验，未替换字幕");
+        pikpakPat.replaceFile(localFile, remotePath, expectedId);
+    }
+
+    public void readSubtitle(String remotePath, String expectedId, Path destination) {
+        if (!usesPat(remotePath)) throw new OpenListClientException("目标不支持 PAT 内容核验，未替换字幕");
+        pikpakPat.readSubtitle(remotePath, expectedId, destination);
     }
 
     public void releaseUploadReceipts() {

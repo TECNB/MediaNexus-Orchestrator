@@ -65,6 +65,22 @@ final class PikPakLocalUpload {
         }
     }
 
+    void download(String id, Path destination, String token) {
+        try { run(List.of("download", id, "-o", destination.toString()), token, destination.resolveSibling(destination.getFileName() + ".log")); }
+        catch (IOException failure) { throw failure("PAT 原字幕读取失败，未替换"); }
+    }
+
+    void backupPrevious(Uploaded uploaded, String id, long bytes, String token) {
+        if (bytes <= 0 || bytes > 64L * 1024 * 1024) throw failure("PAT 原字幕大小不可核验，未替换");
+        Path backup = uploaded.attempt().resolve("old-subtitle");
+        download(id, backup, token);
+        try {
+            if (Files.size(backup) != bytes) throw failure("PAT 原字幕读取大小不符，未替换");
+            Files.writeString(uploaded.attempt().resolve("old-content.json"), json.writeValueAsString(
+                    Map.of("oldId", id, "bytes", bytes, "sha256", sha256(backup))), StandardOpenOption.CREATE_NEW);
+        } catch (IOException failure) { throw failure("PAT 原字幕内容检查点未保存，未替换"); }
+    }
+
     void checkpoint(Uploaded upload, Object state) {
         try {
             Path temp = upload.attempt().resolve("replacement.tmp");

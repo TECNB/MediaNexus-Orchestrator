@@ -42,6 +42,8 @@ class PikPakSubtitleUploadTest {
     private boolean renameFails;
     private boolean renameResponseLost;
     private boolean concurrentConflict;
+    private boolean trashedGetReturnsBadRequest;
+    private boolean omitTrashEvidence;
 
     @BeforeEach
     void setup() throws Exception {
@@ -77,6 +79,41 @@ class PikPakSubtitleUploadTest {
     }
 
     @AfterEach void stop() { server.stop(0); }
+
+    @Test
+    void badRequestAfterTrashRequiresExactReadOnlyTrashEvidence() {
+        files.put("old", file("old", "movie.zh.srt", "folder"));
+        trashedGetReturnsBadRequest = true;
+        client.replaceFile(local, "/media-b/Media/movie.zh.srt", "old");
+        assertThat(trashed).containsExactly("old");
+        assertThat(uploads).isEqualTo(1);
+    }
+
+    @Test
+    void badRequestWithoutExactTrashEvidenceStopsBeforeRenameAndReplay() {
+        files.put("old", file("old", "movie.zh.srt", "folder"));
+        trashedGetReturnsBadRequest = true;
+        omitTrashEvidence = true;
+        assertThatThrownBy(() -> client.replaceFile(local, "/media-b/Media/movie.zh.srt", "old"))
+                .hasMessageContaining("回收结果未确认");
+        assertThat(files.get("new").get("name")).isEqualTo("movie.zh(1).srt");
+        assertThat(trashed).containsExactly("old");
+    }
+
+    @Test
+    void replacementRequiresExactAuthorizedIdAndPreservesOldContentCheckpoint() throws IOException {
+        files.put("old", file("old", "movie.zh.srt", "folder"));
+        assertThatThrownBy(() -> client.replaceFile(local, "/media-b/Media/movie.zh.srt", "other"))
+                .hasMessageContaining("身份已变化");
+        assertThat(uploads).isZero();
+        client.replaceFile(local, "/media-b/Media/movie.zh.srt", "old");
+        assertThat(trashed).containsExactly("old");
+        try (var paths = Files.walk(temp.resolve("state"))) {
+            Path backup = paths.filter(p -> p.getFileName().toString().equals("old-subtitle")).findFirst().orElseThrow();
+            assertThat(Files.readString(backup)).isEqualTo("test");
+            assertThat(json.readTree(Files.readString(backup.resolveSibling("old-content.json"))).path("oldId").asText()).isEqualTo("old");
+        }
+    }
 
     @Test
     void refusesExistingSubtitleWithoutExplicitOverwrite() {
@@ -201,7 +238,7 @@ class PikPakSubtitleUploadTest {
             response = Map.of();
         } else if (path.startsWith("/drive/v1/files/")) {
             Map<String, Object> remote = files.get(path.substring(path.lastIndexOf('/') + 1));
-            if (remote == null) { exchange.sendResponseHeaders(404, -1); exchange.close(); return; }
+            if (remote == null) { exchange.sendResponseHeaders(trashedGetReturnsBadRequest && trashed.contains(path.substring(path.lastIndexOf('/') + 1)) ? 400 : 404, -1); exchange.close(); return; }
             if (method.equals("PATCH")) {
                 if (renameFails) { exchange.sendResponseHeaders(503, -1); exchange.close(); return; }
                 remote.put("name", request.path("name").asText());
@@ -209,6 +246,13 @@ class PikPakSubtitleUploadTest {
             }
             response = remote;
         } else if (path.equals("/drive/v1/files")) {
+            if (exchange.getRequestURI().getRawQuery().contains("true")) {
+                response = Map.of("files", omitTrashEvidence ? List.of() : trashed.stream().map(id -> Map.of("id", id, "trashed", true)).toList());
+                byte[] body = json.writeValueAsBytes(response);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
             boolean parent = exchange.getRequestURI().getRawQuery().contains("parent_id=folder");
             response = Map.of("files", parent ? new ArrayList<>(files.values()).stream()
                     .filter(x -> x.get("parent_id").equals("folder")).toList()

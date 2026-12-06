@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
+import com.medianexus.orchestrator.integration.emby.SubtitleContent;
 import com.medianexus.orchestrator.mapper.SubtitleUploadMapper;
 import com.medianexus.orchestrator.mapper.SubtitleUploadLogMapper;
 import com.medianexus.orchestrator.model.SubtitleUpload;
@@ -14,9 +15,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.LocalDateTime;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -24,7 +23,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Service;
 
-/** Verify output, directly register external tracks once, then confirm Emby readability. */
+/** Verify every output, synchronize each replacement video once, then confirm this batch's content. */
 @Service
 public class SubtitleDeliveryPoller {
     private final SubtitleUploadMapper uploads;
@@ -63,7 +62,7 @@ public class SubtitleDeliveryPoller {
         for (var upload : waiting) {
             if (upload.getUpdatedAt() == null || !due(upload, now)) continue;
             boolean complete = false;
-            String reason = "Emby 尚未列出本批次路径与语言匹配且可读的外部字幕";
+            String reason = "Emby 尚未返回本批次路径与语言匹配的新字幕正文及时间轴";
             try {
                 complete = verify(upload);
                 if (!complete && emby.isLibraryScanRunning())
@@ -88,7 +87,7 @@ public class SubtitleDeliveryPoller {
                     || !java.util.Objects.equals(reason, upload.getErrorMessage()))) {
                 SubtitleUploadLog entry = new SubtitleUploadLog();
                 entry.setUploadId(upload.getId()); entry.setLevel("INFO"); entry.setStage(stage);
-                entry.setMessage(complete ? "本批次字幕已落位，Emby 外部字幕已识别且可读"
+                entry.setMessage(complete ? "本批次字幕已落位，Emby 已识别且返回本次字幕内容"
                         : "Emby 字幕待确认：" + reason + "；每分钟只读检查，不重复上传或刷新");
                 entry.setCreatedAt(now); logs.insert(entry);
             }
@@ -98,6 +97,8 @@ public class SubtitleDeliveryPoller {
     static boolean due(SubtitleUpload upload, LocalDateTime now) {
         return !"emby_pending".equals(upload.getStage()) || !upload.getUpdatedAt().plusSeconds(60).isAfter(now);
     }
+
+    private record SubtitleCheck(String videoPath, Set<String> paths, String language, SubtitleContent expected, boolean replaced) {}
 
     private boolean verify(SubtitleUpload upload) throws Exception {
         String category = "MOVIE".equals(upload.getMediaType()) ? "MOVIE" : "TV";
@@ -115,21 +116,21 @@ public class SubtitleDeliveryPoller {
         var request = json.readTree(binding.asRequestBodyJson());
         String sourceDirectory = request.path("media_dir").asText("").replaceAll("/+$", "")
                 + upload.getTargetPath().substring(binding.rootPath().length());
-        var checks = new java.util.ArrayList<String[]>();
+        var checks = new java.util.ArrayList<SubtitleCheck>();
         for (var file : files) {
             String name = file.finalName();
-            if (name == null || !name.equals(Path.of(name).getFileName().toString())) return false;
+            if (name == null || name.isBlank() || Path.of(name).isAbsolute() || name.contains("\\")
+                    || !name.equals(Path.of(name).getFileName().toString()) || name.lastIndexOf('.') <= 0) return false;
             Path subtitle = directory.resolve(name);
-            if (!Files.isRegularFile(subtitle)) throw new IllegalStateException("SmartStrm 字幕尚未复制到输出目录");
+            if (!Files.isRegularFile(subtitle, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IllegalStateException("SmartStrm 字幕尚未复制到输出目录");
             if (!subtitle.toRealPath().startsWith(realRoot) || file.size() == null
                     || Files.size(subtitle) != file.size() || file.size() > 64L * 1024 * 1024)
                 throw new IllegalStateException("SmartStrm 输出字幕大小或路径与本批次不符");
-            var digest = MessageDigest.getInstance("SHA-256");
-            try (var in = Files.newInputStream(subtitle)) {
-                byte[] buffer = new byte[65536];
-                for (int n; (n = in.read(buffer)) != -1;) digest.update(buffer, 0, n);
-            }
-            if (!HexFormat.of().formatHex(digest.digest()).equals(file.sha256()))
+            byte[] content = SubtitleContent.read(subtitle);
+            if (content.length != file.size()) throw new IllegalStateException("SmartStrm 输出字幕大小与本批次不符");
+            var expected = SubtitleContent.fromBytes(name, content);
+            if (!expected.rawSha256().equals(file.sha256()))
                 throw new IllegalStateException("SmartStrm 输出字幕内容与本批次不符");
             String stem = name.substring(0, name.lastIndexOf('.'));
             int separator = stem.lastIndexOf('.');
@@ -137,22 +138,30 @@ public class SubtitleDeliveryPoller {
             String language = stem.substring(separator + 1);
             if (!Set.of("zh-CN", "zh-TW", "und").contains(language)) return false;
             String video = stem.substring(0, separator) + ".strm";
-            checks.add(new String[] { directory.resolve(video).toString(), subtitle.toString(), sourceDirectory + "/" + name, language });
+            checks.add(new SubtitleCheck(directory.resolve(video).toString(), Set.of(subtitle.toString(), sourceDirectory + "/" + name),
+                    language, expected, file.replaced() == null ? Boolean.TRUE.equals(upload.getOverwriteEnabled()) : file.replaced()));
         }
-        var synchronizedVideos = new java.util.HashSet<String>();
-        for (String[] check : checks) {
-            String videoPath = check[0], language = check[3];
-            Set<String> paths = Set.of(check[1], check[2]);
-            if (metadataSync != null) metadataSync.verifyPriorAttempt(upload.getId(), videoPath);
-            if (!emby.externalSubtitleReadable(videoPath, paths, language)) {
+        for (String videoPath : checks.stream().map(SubtitleCheck::videoPath).distinct().toList()) {
+            boolean attempted = metadataSync != null && metadataSync.verifyPriorAttempt(upload.getId(), videoPath);
+            var videoChecks = checks.stream().filter(c -> c.videoPath().equals(videoPath)).toList();
+            if (videoChecks.stream().anyMatch(SubtitleCheck::replaced) && !attempted) {
+                if (metadataSync == null) throw new IllegalStateException("替换字幕须完成受保护单片同步；同步能力尚未就绪");
+                metadataSync.synchronize(upload.getId(), videoPath);
+                attempted = true;
+            }
+            for (var check : videoChecks) {
+                if (emby.externalSubtitleContentMatches(videoPath, check.paths(), check.language(), check.expected())) continue;
+                if (!attempted && metadataSync != null) {
+                    metadataSync.synchronize(upload.getId(), videoPath);
+                    attempted = true;
+                    if (emby.externalSubtitleContentMatches(videoPath, check.paths(), check.language(), check.expected())) continue;
+                }
                 if (metadataSync == null) return false;
-                if (synchronizedVideos.add(videoPath)) metadataSync.synchronize(upload.getId(), videoPath);
-                if (!emby.externalSubtitleReadable(videoPath, paths, language))
-                    throw new IllegalStateException("单片媒体信息同步已受理，字幕可读性尚未确认；不重复同步");
+                throw new IllegalStateException("Emby 尚未返回本次字幕正文或时间轴，可能仍为同路径旧内容或格式转换待确认；仅核验，不重复同步");
             }
         }
         if (metadataSync != null)
-            for (String videoPath : checks.stream().map(c -> c[0]).distinct().toList())
+            for (String videoPath : checks.stream().map(SubtitleCheck::videoPath).distinct().toList())
                 metadataSync.confirmReadable(upload.getId(), videoPath);
         return true;
     }

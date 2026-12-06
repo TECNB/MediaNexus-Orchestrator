@@ -84,9 +84,9 @@ public class SubtitleMetadataSync {
         Files.writeString(attempt.resolve("complete"), "SYNC_VERIFIED", StandardOpenOption.CREATE_NEW);
     }
 
-    public void verifyPriorAttempt(String batchId, String videoPath) throws Exception {
+    public synchronized boolean verifyPriorAttempt(String batchId, String videoPath) throws Exception {
         Path attempt = stateRoot.resolve(key(batchId, videoPath));
-        if (!Files.exists(attempt)) return;
+        if (!Files.exists(attempt)) return false;
         if (!Files.exists(attempt.resolve("intent.json"))) {
             JsonNode owner = json.readTree(Files.readString(attempt.resolve("owner.json")));
             boolean alive = ProcessHandle.of(owner.path("pid").asLong()).filter(ProcessHandle::isAlive)
@@ -96,13 +96,14 @@ public class SubtitleMetadataSync {
             if (Files.exists(pending) && Files.readString(pending).equals(key(batchId, videoPath))) Files.delete(pending);
             try (var files = Files.list(attempt)) { for (Path file : files.toList()) Files.delete(file); }
             Files.delete(attempt);
-            return;
+            return false;
         }
         JsonNode before = json.readTree(Files.readString(attempt.resolve("before-item.json")));
         validateAfter(before, emby.subtitleMetadataItem(videoPath));
+        return true;
     }
 
-    public void confirmReadable(String batchId, String videoPath) throws Exception {
+    public synchronized void confirmReadable(String batchId, String videoPath) throws Exception {
         Path attempt = stateRoot.resolve(key(batchId, videoPath));
         if (!Files.exists(attempt)) return;
         verifyPriorAttempt(batchId, videoPath);
@@ -121,7 +122,7 @@ public class SubtitleMetadataSync {
         if (!before.path("Id").equals(after.path("Id")) || !before.path("Path").equals(after.path("Path"))
                 || !before.path("ProviderIds").equals(after.path("ProviderIds"))
                 || !internalStreams(source.path("MediaStreams")).equals(internalStreams(after.path("MediaSources").get(0).path("MediaStreams")))
-                || !chapters(before.path("Chapters")).equals(chapters(after.path("Chapters"))))
+                || !before.path("Chapters").equals(after.path("Chapters")))
             throw new IllegalStateException("同步后原媒体信息变化，已保存快照，禁止重试");
         var originalSource = ((com.fasterxml.jackson.databind.node.ObjectNode) source).deepCopy();
         var observedSource = ((com.fasterxml.jackson.databind.node.ObjectNode) after.path("MediaSources").get(0)).deepCopy();

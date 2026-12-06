@@ -51,6 +51,7 @@ class SubtitlePreparationServiceTest {
 
     @BeforeEach
     void setup() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "replacementCheck", mock(SubtitleReplacementCheck.class));
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SubtitleUpload.class);
         owner.setId(1L);
         owner.setRole("USER");
@@ -187,6 +188,72 @@ class SubtitlePreparationServiceTest {
         assertConflict(() -> service.commit(preview.id(), request("0", null, true)));
         verify(openList, never()).uploadFile(any(), anyString(), anyBoolean());
         verify(openList, never()).remove(anyString(), anyList());
+    }
+
+    @Test
+    void perFileReplacementRejectsSameNameSameSizeIdentityDrift() throws Exception {
+        remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "old-id"));
+        var preview = prepare();
+        var request = json.readValue("{\"files\":[{\"id\":\"0\",\"overwrite\":true}]}", SubtitleCommitRequest.class);
+        remote.set(1, new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "other-id"));
+        assertConflict(() -> service.commit(preview.id(), request));
+        verifyNoInteractions(uploads);
+    }
+
+    @Test
+    void perFileReplacementUploadsOnlyAuthorizedConflict() throws Exception {
+        remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "old-id"));
+        var preview = service.prepare(SubtitleArchiveExtractorTest.upload("mixed.zip", SubtitleArchiveExtractorTest.zip(
+                Map.of("a.chs.srt", SubtitleArchiveExtractorTest.SRT, "b.cht.srt", SubtitleArchiveExtractorTest.SRT), StandardCharsets.UTF_8)),
+                "movie", "Movie", null, 2024, null, null, "unknown");
+        var existing = preview.files().stream().filter(file -> file.language().equals("chs")).findFirst().orElseThrow();
+        var fresh = preview.files().stream().filter(file -> file.language().equals("cht")).findFirst().orElseThrow();
+        var request = json.readValue("{\"files\":[{\"id\":\"" + existing.id() + "\",\"overwrite\":true},{\"id\":\"" + fresh.id() + "\"}]}", SubtitleCommitRequest.class);
+        var response = service.commit(preview.id(), request);
+        assertThat(response.overwriteEnabled()).isTrue();
+        executor.runNext();
+        verify(openList).replaceFile(any(), eq(MOVIE + "/Actual.zh-CN.srt"), eq("old-id"));
+        verify(openList).uploadFile(any(), eq(MOVIE + "/Actual.zh-TW.srt"), eq(false));
+        verify(openList, never()).uploadFile(any(), anyString(), eq(true));
+    }
+
+    @Test
+    void replacementAuthorizationCannotMoveToAnotherLanguageOrNewFile() {
+        var ready = prepare();
+        assertConflict(() -> service.commit(ready.id(), new SubtitleCommitRequest(List.of(new Selection("0", null, null, true)), false)));
+        remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "old-id"));
+        var preview = prepare();
+        assertConflict(() -> service.commit(preview.id(), new SubtitleCommitRequest(List.of(new Selection("0", "cht", null, true)), false)));
+        verifyNoInteractions(uploads);
+    }
+
+    @Test
+    void queuedReplacementRefusesObjectChangeBeforeAnyUpload() {
+        remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "old-id"));
+        var preview = prepare();
+        service.commit(preview.id(), new SubtitleCommitRequest(List.of(new Selection("0", null, null, true)), false));
+        remote.set(1, new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "other-id"));
+        executor.runNext();
+        verify(openList, never()).replaceFile(any(), anyString(), anyString());
+        verify(openList, never()).uploadFile(any(), anyString(), anyBoolean());
+    }
+
+    @Test
+    void perFileReplacementRefusesMissingIdentityDirectoryAndDuplicateObjects() throws Exception {
+        for (var existing : List.of(
+                new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE),
+                new OpenListFileInfo("Actual.zh-CN.srt", 44L, true, MOVIE, "directory"))) {
+            remote = new ArrayList<>(List.of(video("Actual.mkv", 100L), existing));
+            var preview = prepare();
+            assertConflict(() -> service.commit(preview.id(), new SubtitleCommitRequest(List.of(new Selection("0", null, null, true)), false)));
+            expire(preview.id());
+        }
+        remote = new ArrayList<>(List.of(video("Actual.mkv", 100L),
+                new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "one"),
+                new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "two")));
+        var preview = prepare();
+        assertConflict(() -> service.commit(preview.id(), new SubtitleCommitRequest(List.of(new Selection("0", null, null, true)), false)));
+        verifyNoInteractions(uploads);
     }
 
     @Test

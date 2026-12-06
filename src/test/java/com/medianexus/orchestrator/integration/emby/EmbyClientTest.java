@@ -73,6 +73,115 @@ class EmbyClientTest {
         assertThat(client.externalSubtitleReadable("/wrong/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")).isFalse();
     }
 
+    @Test void samePathOldContentDoesNotPassNewContentAcceptanceAndIndexedBackupMustMatch(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+        String fresh = "1\r\n00:00:01,000 --> 00:00:02,000\r\n新字幕\r\n";
+        var content = new AtomicReference<>(fresh.replace("新字幕", "旧字幕").getBytes(StandardCharsets.UTF_8));
+        var indexed = new AtomicReference<>(true);
+        server.createContext("/Items", exchange -> {
+            byte[] bytes = (indexed.get() ? """
+                {"Items":[{"Id":"item","Path":"/media/Video.strm","MediaSources":[{"Id":"source","MediaStreams":[
+                  {"Type":"Subtitle","IsExternal":true,"Index":3,"Language":"chi","Path":"/media/Video.zh-CN.srt"}]}]}]}
+                """ : "{\"Items\":[]}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.createContext("/Videos/item/source/Subtitles/3/Stream.srt", exchange -> {
+            byte[] bytes = content.get();
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.start();
+        var client = new EmbyClient(properties(), new ObjectMapper());
+        var paths = Set.of("/media/Video.zh-CN.srt");
+        var expected = SubtitleContent.fromBytes("Video.srt", fresh.getBytes(StandardCharsets.UTF_16));
+        assertThat(client.externalSubtitleReadable("/media/Video.strm", paths, "zh-CN")).isTrue();
+        assertThat(client.externalSubtitleContentMatches("/media/Video.strm", paths, "zh-CN", expected)).isFalse();
+        java.nio.file.Path backup = temp.resolve("Video.srt"); java.nio.file.Files.write(backup, fresh.getBytes(StandardCharsets.UTF_16));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.verifyExistingSubtitleContent("/media/Video.strm", paths, "zh-CN", backup))
+                .hasMessageContaining("正文或时间轴");
+        content.set(fresh.replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8));
+        assertThat(client.externalSubtitleContentMatches("/media/Video.strm", paths, "zh-CN", expected)).isTrue();
+        client.verifyExistingSubtitleContent("/media/Video.strm", paths, "zh-CN", backup);
+        content.set(fresh.replace("00:00:02,000", "00:00:03,000").getBytes(StandardCharsets.UTF_8));
+        assertThat(client.externalSubtitleContentMatches("/media/Video.strm", paths, "zh-CN", expected)).isFalse();
+        indexed.set(false);
+        client.verifyExistingSubtitleContent("/media/Video.strm", paths, "zh-CN", temp.resolve("not-needed.srt"));
+    }
+
+    @Test void subtitleReadRejectsOversizedResponseBeforeDownloadingContent() {
+        server.createContext("/Items", exchange -> {
+            byte[] bytes = """
+                {"Items":[{"Id":"item","Path":"/media/Video.strm","MediaSources":[{"Id":"source","MediaStreams":[
+                  {"Type":"Subtitle","IsExternal":true,"Index":3,"Language":"chi","Path":"/media/Video.zh-CN.srt"}]}]}]}
+                """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.createContext("/Videos/item/source/Subtitles/3/Stream.srt", exchange -> {
+            exchange.sendResponseHeaders(200, SubtitleContent.MAX_BYTES + 1L); exchange.close();
+        });
+        server.start();
+        var client = new EmbyClient(properties(), new ObjectMapper());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.externalSubtitleReadable("/media/Video.strm",
+                Set.of("/media/Video.zh-CN.srt"), "zh-CN")).hasMessageContaining("64 MiB");
+    }
+
+    @Test void subtitleBodyStallAfterHeadersExpiresAndReleasesCaller() throws Exception {
+        var headersSent = new java.util.concurrent.CountDownLatch(1);
+        var releaseBody = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/Items", exchange -> {
+            byte[] bytes = """
+                {"Items":[{"Id":"item","Path":"/media/Video.strm","MediaSources":[{"Id":"source","MediaStreams":[
+                  {"Type":"Subtitle","IsExternal":true,"Index":3,"Language":"chi","Path":"/media/Video.zh-CN.srt"}]}]}]}
+                """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.createContext("/Videos/item/source/Subtitles/3/Stream.srt", exchange -> {
+            exchange.sendResponseHeaders(200, 100);
+            exchange.getResponseBody().write('1'); exchange.getResponseBody().flush();
+            headersSent.countDown();
+            try { releaseBody.await(20, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            finally { exchange.close(); }
+        });
+        server.start();
+        var client = new EmbyClient(properties(), new ObjectMapper());
+        var caller = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var started = System.nanoTime();
+            var result = caller.submit(() -> org.assertj.core.api.Assertions.catchThrowable(() ->
+                    client.externalSubtitleReadable("/media/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")));
+            assertThat(headersSent.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            Throwable failure = result.get(12, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(failure).isInstanceOf(EmbyClientException.class).hasMessageContaining("待确认");
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isBetween(Duration.ofSeconds(9), Duration.ofSeconds(12));
+        } finally {
+            releaseBody.countDown();
+            caller.shutdownNow();
+            assertThat(caller.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void subtitleChunkedBodyCannotExceed64MiBEvenWithoutContentLength() {
+        server.createContext("/Items", exchange -> {
+            byte[] bytes = """
+                {"Items":[{"Id":"item","Path":"/media/Video.strm","MediaSources":[{"Id":"source","MediaStreams":[
+                  {"Type":"Subtitle","IsExternal":true,"Index":3,"Language":"chi","Path":"/media/Video.zh-CN.srt"}]}]}]}
+                """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.createContext("/Videos/item/source/Subtitles/3/Stream.srt", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            try {
+                byte[] block = new byte[65536];
+                for (int i = 0; i <= SubtitleContent.MAX_BYTES / block.length; i++) exchange.getResponseBody().write(block);
+            } catch (IOException cancelled) { /* Client cancels at the size boundary. */ }
+            finally { exchange.close(); }
+        });
+        server.start();
+        var client = new EmbyClient(properties(), new ObjectMapper());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.externalSubtitleReadable("/media/Video.strm",
+                Set.of("/media/Video.zh-CN.srt"), "zh-CN")).hasMessageContaining("64 MiB");
+    }
+
     @Test void organizationIdentityUsesItemsIdsContractAndRejectsWrongProvider() {
         AtomicReference<String> provider = new AtomicReference<>("1171145");
         server.createContext("/Items", exchange -> {

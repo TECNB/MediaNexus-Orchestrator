@@ -259,33 +259,158 @@ public class EmbyClient {
         return false;
     }
 
-    /** Read-only subtitle acceptance. Identity comes from the registered STRM path, never a title. */
+    /** Read-only legacy readability check; content acceptance uses externalSubtitleContentMatches. */
     public boolean externalSubtitleReadable(String videoPath, Set<String> subtitlePaths, String language) {
+        var track = externalSubtitleTrack(videoPath, subtitlePaths);
+        return track != null && subtitleLanguageMatches(language, track.language()) && readSubtitle(track).length > 0;
+    }
+
+    /** expected is built from the exact output bytes already verified against the batch manifest. */
+    public boolean externalSubtitleContentMatches(String videoPath, Set<String> subtitlePaths, String language,
+            SubtitleContent expected) {
+        var track = externalSubtitleTrack(videoPath, subtitlePaths);
+        return track != null && subtitleLanguageMatches(language, track.language()) && expected.matches(readSubtitle(track));
+    }
+
+    public void verifyExistingSubtitleContent(String videoPath, Set<String> subtitlePaths,
+            java.nio.file.Path expectedContent, String language) {
+        verifyExistingSubtitleContent(videoPath, subtitlePaths, language, expectedContent);
+    }
+
+    /** Before replacing a cloud file, reconcile an indexed external track with its local backup. */
+    public void verifyExistingSubtitleContent(String videoPath, Set<String> subtitlePaths,
+            String language, java.nio.file.Path expectedContent) {
+        var track = externalSubtitleTrack(videoPath, subtitlePaths);
+        if (track == null) return;
+        if (!subtitleLanguageMatches(language, track.language()))
+            throw new EmbyClientException("Emby 已索引旧字幕语言不匹配，未覆盖");
+        try {
+            var expected = SubtitleContent.fromBytes(expectedContent.toString(), SubtitleContent.read(expectedContent));
+            if (!expected.matches(readSubtitle(track)))
+                throw new EmbyClientException("Emby 已索引旧字幕正文或时间轴与备份不一致，未覆盖");
+        } catch (IOException unreadable) {
+            throw new EmbyClientException("旧字幕备份不可读，未覆盖", unreadable);
+        }
+    }
+
+    private record ExternalSubtitleTrack(String itemId, String sourceId, int index, String extension, String language) {}
+
+    private ExternalSubtitleTrack externalSubtitleTrack(String videoPath, Set<String> subtitlePaths) {
         JsonNode items = get("/Items", Map.of("Path", videoPath, "Recursive", "true",
                 "Fields", "Path,MediaSources,MediaStreams", "Limit", "4")).path("Items");
-        if (!items.isArray()) return false;
+        if (!items.isArray()) throw new EmbyClientException("Emby 字幕索引响应不完整");
+        ExternalSubtitleTrack found = null;
+        int videos = 0;
         for (JsonNode item : items) {
             if (!videoPath.equals(item.path("Path").asText())) continue;
+            if (++videos > 1) throw new EmbyClientException("Emby 字幕影片路径不唯一");
+            if (!item.path("MediaSources").isArray() || item.path("MediaSources").isEmpty())
+                throw new EmbyClientException("Emby 字幕媒体源响应不完整，不能确认未索引");
             for (JsonNode source : item.path("MediaSources")) {
+                if (!source.path("MediaStreams").isArray())
+                    throw new EmbyClientException("Emby 字幕轨道响应不完整，不能确认未索引");
                 for (JsonNode stream : source.path("MediaStreams")) {
                     if (!"Subtitle".equals(stream.path("Type").asText()) || !stream.path("IsExternal").asBoolean()
-                            || !subtitlePaths.contains(stream.path("Path").asText())
-                            || !subtitleLanguageMatches(language, stream.path("Language").asText(""))) continue;
+                            || !subtitlePaths.contains(stream.path("Path").asText())) continue;
                     String itemId = item.path("Id").asText(), sourceId = source.path("Id").asText();
-                    if (itemId.isBlank() || sourceId.isBlank() || !stream.path("Index").canConvertToInt()) continue;
+                    if (itemId.isBlank() || sourceId.isBlank() || !stream.path("Index").canConvertToInt()
+                            || stream.path("Index").asInt() < 0)
+                        throw new EmbyClientException("Emby 已索引字幕缺少读取身份");
                     String subtitlePath = stream.path("Path").asText();
                     String extension = subtitlePath.substring(subtitlePath.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
-                    if (!Set.of("srt", "ass", "ssa", "vtt", "sup").contains(extension)) continue;
-                    validateConfiguration();
-                    var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(itemId) + "/" + encodePath(sourceId)
-                            + "/Subtitles/" + stream.path("Index").asInt() + "/Stream." + extension, Map.of()))
-                            .timeout(Duration.ofSeconds(10)).header("X-Emby-Token", cleanConfigValue(properties.getApiKey())).GET().build();
-                    byte[] content = sendBytes(request);
-                    if (content.length > 0 && content.length <= 64 * 1024 * 1024) return true;
+                    if (!Set.of("srt", "ass", "ssa", "vtt", "sup").contains(extension))
+                        throw new EmbyClientException("Emby 字幕读取格式尚待确认");
+                    if (found != null) throw new EmbyClientException("Emby 外部字幕路径不唯一");
+                    found = new ExternalSubtitleTrack(itemId, sourceId, stream.path("Index").asInt(), extension,
+                            stream.path("Language").asText(""));
                 }
             }
         }
-        return false;
+        return found;
+    }
+
+    private byte[] readSubtitle(ExternalSubtitleTrack track) {
+        validateConfiguration();
+        var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(track.itemId()) + "/" + encodePath(track.sourceId())
+                + "/Subtitles/" + track.index() + "/Stream." + track.extension(), Map.of()))
+                .timeout(Duration.ofSeconds(10)).header("X-Emby-Token", cleanConfigValue(properties.getApiKey())).GET().build();
+        var body = new SubtitleBody();
+        var response = httpClient.sendAsync(request, headers -> {
+            if (headers.statusCode() < 200 || headers.statusCode() >= 300)
+                body.fail(new EmbyClientException("Emby 外部字幕读取失败，内容待确认"));
+            else if (headers.headers().firstValueAsLong("Content-Length").orElse(0) > SubtitleContent.MAX_BYTES)
+                body.fail(new EmbyClientException("Emby 字幕超过 64 MiB 内容核验上限"));
+            return body;
+        });
+        try {
+            // ofInputStream completes at headers; this future completes only when the bounded body is complete.
+            return response.get(10, java.util.concurrent.TimeUnit.SECONDS).body();
+        } catch (java.util.concurrent.TimeoutException expired) {
+            throw new EmbyClientException("Emby 字幕内容读取超过 10 秒，内容待确认", expired);
+        } catch (java.util.concurrent.ExecutionException unreadable) {
+            if (unreadable.getCause() instanceof EmbyClientException rejected) throw rejected;
+            throw new EmbyClientException("Emby 外部字幕读取失败，内容待确认", unreadable.getCause());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new EmbyClientException("Emby 字幕读取中断，内容待确认", interrupted);
+        } finally {
+            body.close();
+            response.cancel(true);
+        }
+    }
+
+    /** Backpressure and cancellation keep both body lifetime and retained bytes bounded without reader threads. */
+    private static final class SubtitleBody implements HttpResponse.BodySubscriber<byte[]> {
+        private final java.util.concurrent.CompletableFuture<byte[]> content = new java.util.concurrent.CompletableFuture<>();
+        private final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        private java.util.concurrent.Flow.Subscription subscription;
+        private boolean closed;
+
+        @Override public java.util.concurrent.CompletionStage<byte[]> getBody() { return content; }
+
+        @Override public synchronized void onSubscribe(java.util.concurrent.Flow.Subscription incoming) {
+            if (closed || subscription != null) { incoming.cancel(); return; }
+            subscription = incoming;
+            incoming.request(1);
+        }
+
+        @Override public synchronized void onNext(List<java.nio.ByteBuffer> buffers) {
+            if (closed) return;
+            long received = buffers.stream().mapToLong(java.nio.ByteBuffer::remaining).sum();
+            if (received > SubtitleContent.MAX_BYTES - bytes.size()) {
+                fail(new EmbyClientException("Emby 字幕超过 64 MiB 内容核验上限"));
+                return;
+            }
+            byte[] block = new byte[65536];
+            for (var buffer : buffers) {
+                while (buffer.hasRemaining()) {
+                    int count = Math.min(buffer.remaining(), block.length);
+                    buffer.get(block, 0, count);
+                    bytes.write(block, 0, count);
+                }
+            }
+            subscription.request(1);
+        }
+
+        @Override public synchronized void onError(Throwable failure) { fail(failure); }
+
+        @Override public synchronized void onComplete() {
+            if (closed) return;
+            content.complete(bytes.toByteArray());
+            close();
+        }
+
+        synchronized void fail(Throwable failure) {
+            content.completeExceptionally(failure);
+            close();
+        }
+
+        synchronized void close() {
+            if (closed) return;
+            closed = true;
+            if (subscription != null) subscription.cancel();
+            bytes.reset();
+        }
     }
 
     private static boolean subtitleLanguageMatches(String expected, String actual) {

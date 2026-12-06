@@ -70,15 +70,44 @@ class SubtitleDeliveryPollerTest {
     @Test void missingSubtitleUsesDirectSyncThenVerifiesReadable() throws Exception {
         SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
         var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
-        when(emby.externalSubtitleReadable(anyString(), anySet(), anyString())).thenReturn(false, true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(false, true);
         poller.poll(start.plusSeconds(5));
         String path = root.resolve("Movie/Video.strm").toString();
         var ordered = inOrder(direct, emby);
         ordered.verify(direct).verifyPriorAttempt("batch", path);
-        ordered.verify(emby).externalSubtitleReadable(anyString(), anySet(), eq("zh-CN"));
+        ordered.verify(emby).externalSubtitleContentMatches(anyString(), anySet(), eq("zh-CN"), any());
         ordered.verify(direct).synchronize("batch", path);
-        ordered.verify(emby).externalSubtitleReadable(anyString(), anySet(), eq("zh-CN"));
+        ordered.verify(emby).externalSubtitleContentMatches(anyString(), anySet(), eq("zh-CN"), any());
         ordered.verify(direct).confirmReadable("batch", path);
+        assertThat(statuses).containsExactly("SUCCEEDED");
+    }
+
+    @Test void mixedVideosForceSyncOnlyForTheActualReplacement() throws Exception {
+        manifest("Video.zh-CN.srt", "Second.zh-TW.srt");
+        upload.setOverwriteEnabled(true);
+        var manifest = json.readTree(upload.getFileManifest());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) manifest.get(0)).put("replaced", true);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) manifest.get(1)).put("replaced", false);
+        upload.setFileManifest(json.writeValueAsString(manifest));
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
+        doThrow(new IllegalStateException("no snapshot for newly added episode")).when(direct)
+                .synchronize("batch", root.resolve("Movie/Second.strm").toString());
+        poller.poll(start.plusSeconds(5));
+        verify(direct).synchronize("batch", root.resolve("Movie/Video.strm").toString());
+        verify(direct, never()).synchronize("batch", root.resolve("Movie/Second.strm").toString());
+        assertThat(statuses).containsExactly("SUCCEEDED");
+    }
+
+    @Test void replacementSynchronizesEvenWhenOldTrackIsReadable() throws Exception {
+        upload.setOverwriteEnabled(true);
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
+        when(emby.externalSubtitleReadable(anyString(), anySet(), anyString())).thenReturn(true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
+        poller.poll(start.plusSeconds(5));
+        verify(direct).synchronize("batch", root.resolve("Movie/Video.strm").toString());
         assertThat(statuses).containsExactly("SUCCEEDED");
     }
 
@@ -93,13 +122,13 @@ class SubtitleDeliveryPollerTest {
     }
 
     @Test void delayedIdentificationCompletesWithoutPrematureSuccess() {
-        when(emby.externalSubtitleReadable(anyString(), anySet(), eq("zh-CN"))).thenReturn(false, false, true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), eq("zh-CN"), any())).thenReturn(false, false, true);
         poller.poll(start.plusSeconds(5)); poller.poll(start.plusSeconds(10));
         assertThat(statuses).isEmpty();
         poller.poll(start.plusSeconds(15));
         assertThat(statuses).containsExactly("SUCCEEDED");
-        verify(emby, times(3)).externalSubtitleReadable(eq(root.resolve("Movie/Video.strm").toString()),
-                eq(Set.of(root.resolve("Movie/Video.zh-CN.srt").toString(), "/cloud/Movie/Video.zh-CN.srt")), eq("zh-CN"));
+        verify(emby, times(3)).externalSubtitleContentMatches(eq(root.resolve("Movie/Video.strm").toString()),
+                eq(Set.of(root.resolve("Movie/Video.zh-CN.srt").toString(), "/cloud/Movie/Video.zh-CN.srt")), eq("zh-CN"), any());
     }
 
     @Test void timeoutStaysPendingAndLaterMinuteCanComplete() {
@@ -108,16 +137,16 @@ class SubtitleDeliveryPollerTest {
         assertThat(upload.getStatus()).isEqualTo("WAITING_FOR_AS");
         clearInvocations(emby);
         poller.poll(start.plusSeconds(65)); verifyNoInteractions(emby);
-        when(emby.externalSubtitleReadable(anyString(), anySet(), anyString())).thenReturn(true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
         poller.poll(start.plusSeconds(120));
         assertThat(statuses).containsExactly("WAITING_FOR_AS", "SUCCEEDED");
     }
 
     @Test void allManifestFilesMustMatchAndBeReadable() throws Exception {
         manifest("Video.zh-CN.srt", "Second.zh-TW.srt");
-        when(emby.externalSubtitleReadable(anyString(), anySet(), eq("zh-CN"))).thenReturn(true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), eq("zh-CN"), any())).thenReturn(true);
         poller.poll(start.plusSeconds(5)); assertThat(statuses).isEmpty();
-        when(emby.externalSubtitleReadable(anyString(), anySet(), eq("zh-TW"))).thenReturn(true);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), eq("zh-TW"), any())).thenReturn(true);
         poller.poll(start.plusSeconds(10)); assertThat(statuses).containsExactly("SUCCEEDED");
     }
 
@@ -153,7 +182,55 @@ class SubtitleDeliveryPollerTest {
         Files.writeString(root.resolve("Movie/Video.zh-CN.srt"), "wrong");
         poller.poll(start.plusSeconds(5)); verifyNoInteractions(emby); assertThat(statuses).isEmpty();
         manifest("Video.zh-CN.srt");
-        when(emby.externalSubtitleReadable(anyString(), anySet(), anyString())).thenThrow(new IllegalStateException());
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenThrow(new IllegalStateException());
         poller.poll(start.plusSeconds(10)); assertThat(statuses).isEmpty();
     }
+    @Test void samePathOldContentCannotCompleteAndUnknownSyncIsOnlyVerifiedOnNextPoll() throws Exception {
+        upload.setOverwriteEnabled(true);
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
+        when(direct.verifyPriorAttempt(anyString(), anyString())).thenReturn(false, true, true);
+        doThrow(new IllegalStateException("sync response unknown")).when(direct).synchronize(anyString(), anyString());
+        when(emby.externalSubtitleReadable(anyString(), anySet(), anyString())).thenReturn(true);
+        poller.poll(start.plusSeconds(5));
+        poller.poll(start.plusSeconds(60));
+        assertThat(upload.getStage()).isEqualTo("emby_pending");
+        verify(direct, never()).confirmReadable(anyString(), anyString());
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
+        poller.poll(start.plusSeconds(120));
+        verify(direct, times(1)).synchronize(anyString(), anyString());
+        assertThat(statuses).containsExactly("WAITING_FOR_AS", "SUCCEEDED");
+    }
+
+    @Test void replacementWithSeveralSubtitlesSynchronizesVideoOnlyOnce() throws Exception {
+        manifest("Video.zh-CN.srt", "Video.zh-TW.srt");
+        upload.setOverwriteEnabled(true);
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
+        poller.poll(start.plusSeconds(5));
+        verify(direct, times(1)).synchronize("batch", root.resolve("Movie/Video.strm").toString());
+        verify(emby, times(2)).externalSubtitleContentMatches(anyString(), anySet(), anyString(), any());
+        assertThat(statuses).containsExactly("SUCCEEDED");
+    }
+
+    @Test void replacementValidatesEveryOutputHashBeforeSyncAndPassesVerifiedFingerprint() throws Exception {
+        manifest("Video.zh-CN.srt", "Video.zh-TW.srt");
+        upload.setOverwriteEnabled(true);
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        var field = SubtitleDeliveryPoller.class.getDeclaredField("metadataSync"); field.setAccessible(true); field.set(poller, direct);
+        String original = Files.readString(root.resolve("Movie/Video.zh-TW.srt"));
+        Files.writeString(root.resolve("Movie/Video.zh-TW.srt"), original.replace("probe", "wrong"));
+        poller.poll(start.plusSeconds(5));
+        verifyNoInteractions(direct, emby);
+        Files.writeString(root.resolve("Movie/Video.zh-TW.srt"), original);
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenAnswer(call -> {
+            com.medianexus.orchestrator.integration.emby.SubtitleContent content = call.getArgument(3);
+            assertThat(content.matches(original.getBytes(java.nio.charset.StandardCharsets.UTF_8))).isTrue();
+            return true;
+        });
+        poller.poll(start.plusSeconds(10));
+        assertThat(statuses).containsExactly("SUCCEEDED");
+    }
+
 }

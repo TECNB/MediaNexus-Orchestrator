@@ -38,7 +38,7 @@ class SubtitleMetadataSyncTest {
         sync.synchronize("batch", video);
         verify(emby).syncSubtitleMetadata(eq("42"), eq(video), any());
         assertThat(Files.walk(temp.resolve("state")).filter(p -> p.getFileName().toString().equals("complete")).count()).isEqualTo(1);
-        sync.verifyPriorAttempt("batch", video);
+        assertThat(sync.verifyPriorAttempt("batch", video)).isTrue();
         assertThatThrownBy(() -> sync.synchronize("another-batch", video)).hasMessageContaining("跨批次");
         sync.confirmReadable("batch", video);
         assertThatThrownBy(() -> sync.synchronize("batch", video)).hasMessageContaining("已有发送记录");
@@ -64,7 +64,7 @@ class SubtitleMetadataSyncTest {
         doThrow(new IllegalStateException("response lost")).when(emby).syncSubtitleMetadata(anyString(), anyString(), any());
         assertThatThrownBy(() -> sync.synchronize("batch", video)).hasMessageContaining("response lost");
         assertThatThrownBy(() -> sync.synchronize("another-batch", video)).hasMessageContaining("跨批次");
-        sync.verifyPriorAttempt("batch", video);
+        assertThat(sync.verifyPriorAttempt("batch", video)).isTrue();
         assertThatThrownBy(() -> sync.synchronize("another-batch", video)).hasMessageContaining("跨批次");
         sync.confirmReadable("batch", video);
         assertThatThrownBy(() -> sync.synchronize("batch", video)).hasMessageContaining("已有发送记录");
@@ -85,5 +85,26 @@ class SubtitleMetadataSyncTest {
         Files.delete(bundle);
         assertThatThrownBy(() -> sync.synchronize("batch", video)).hasMessageContaining("完整媒体信息快照");
         verify(emby, never()).syncSubtitleMetadata(anyString(), anyString(), any());
+    }
+    @Test void absentIntentAllowsFirstSyncAndChangedChapterFieldsBlockAcceptance() throws Exception {
+        assertThat(sync.verifyPriorAttempt("batch", video)).isFalse();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) item.path("Chapters").get(0)).put("ImageTag", "original");
+        JsonNode changed = item.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) changed.path("Chapters").get(0)).put("ImageTag", "changed");
+        when(emby.subtitleMetadataItem(video)).thenReturn(item, changed);
+        assertThatThrownBy(() -> sync.synchronize("batch", video)).hasMessageContaining("原媒体信息变化");
+        when(emby.subtitleMetadataItem(video)).thenReturn(changed);
+        assertThatThrownBy(() -> sync.verifyPriorAttempt("batch", video)).hasMessageContaining("原媒体信息变化");
+        verify(emby, times(1)).syncSubtitleMetadata(anyString(), anyString(), any());
+    }
+
+    @Test void importedBundleKeepsAllCurrentChaptersAndInternalStreams() throws Exception {
+        ((com.fasterxml.jackson.databind.node.ObjectNode) item.path("Chapters").get(0)).put("ImageTag", "chapter-art");
+        sync.synchronize("batch", video);
+        var payload = org.mockito.ArgumentCaptor.forClass(JsonNode.class);
+        verify(emby).syncSubtitleMetadata(eq("42"), eq(video), payload.capture());
+        assertThat(payload.getValue().get(0).path("Chapters")).isEqualTo(item.path("Chapters"));
+        assertThat(payload.getValue().get(0).path("MediaSourceInfo").path("MediaStreams"))
+                .isEqualTo(item.path("MediaSources").get(0).path("MediaStreams"));
     }
 }

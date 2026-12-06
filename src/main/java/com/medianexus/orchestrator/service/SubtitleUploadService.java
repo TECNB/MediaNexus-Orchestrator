@@ -85,6 +85,9 @@ public class SubtitleUploadService {
     private final AutoSymlinkRefreshService autoSymlinkRefreshService;
     private final ExecutorService executorService;
 
+    @Autowired
+    private SubtitleReplacementCheck replacementCheck;
+
     // 预览和待执行的确认上传共用本地资源额度；不持久化预览，不创建远端 staging。
     private final Map<String, Preparation> preparations = new HashMap<>();
     private int preparationSlots;
@@ -210,18 +213,19 @@ public class SubtitleUploadService {
         return renameService.episodeNumber(name, season).orElse(null);
     }
 
-    /** 同一预览只消费一次；名称和大小快照用于发现变化，确认接口不允许覆盖已有字幕。 */
+    /** 同一预览只消费一次；替换授权绑定预览目标及 PAT 对象身份。 */
     public synchronized SubtitleUploadResponse commit(String id, SubtitleCommitRequest request) {
         User user = authService.requireCurrentUser();
         expirePreparations();
         Preparation preparation = preparations.get(id);
         if (preparation == null || !Objects.equals(preparation.owner(), user.getId())) throw notFound("字幕预览不存在或已过期");
         if (request == null || request.files() == null || request.files().isEmpty()) throw badRequest("请至少选择一个字幕文件");
-        if (request.overwrite()) throw conflict("预览确认不允许覆盖已有字幕，请先选择其他版本或另行处理现有文件");
+        if (request.overwrite()) throw conflict("批次覆盖不受支持，请逐文件明确选择替换");
         List<OpenListFileInfo> current = openListClient.listFiles(preparation.location().mediaPlan().targetPath(), true);
         if (!videoSnapshot(preparation.targetFiles()).equals(videoSnapshot(current))) throw conflict("目标视频已变化，请重新预览");
         Set<String> selectedIds = new HashSet<>();
         List<PlannedSubtitleFile> planned = new ArrayList<>();
+        Map<String, String> replacements = new LinkedHashMap<>();
         for (SubtitleCommitRequest.Selection selection : request.files()) {
             if (selection == null || !selectedIds.add(selection.id())) throw badRequest("字幕选择 ID 不可重复或为空");
             SubtitlePreparationResponse.File preview = preparation.files().stream().filter(file -> file.id().equals(selection.id()))
@@ -238,17 +242,33 @@ public class SubtitleUploadService {
             if (current.stream().anyMatch(remote -> remote.name().equalsIgnoreCase(finalName) && Boolean.TRUE.equals(remote.isDir()))) {
                 throw conflict("目标文件名已被目录占用");
             }
+            if (selection.overwrite()) {
+                if (!"CONFLICT".equals(preview.status()) || !"REMOTE_EXISTS".equals(preview.conflictReason())
+                        || !Objects.equals(preview.finalName(), finalName))
+                    throw conflict("替换仅适用于原预览中的同名冲突目标，请重新预览");
+                List<OpenListFileInfo> originals = preparation.targetFiles().stream()
+                        .filter(file -> file.name().equalsIgnoreCase(finalName)).toList();
+                if (originals.size() != 1 || !finalName.equals(originals.get(0).name())
+                        || !StringUtils.hasText(originals.get(0).identity()) || originals.get(0).size() == null
+                        || originals.get(0).size() <= 0 || originals.get(0).size() > 64L * 1024 * 1024)
+                    throw conflict("原字幕身份不唯一或无法核验，未替换");
+                replacements.put(finalName, originals.get(0).identity());
+            } else {
+                ensureNoRemoteConflict(current, List.of(new PlannedSubtitleFile(
+                        preparation.extracted().entries().get(Integer.parseInt(preview.id())), finalName)), false);
+            }
             planned.add(new PlannedSubtitleFile(preparation.extracted().entries().get(Integer.parseInt(preview.id())), finalName));
         }
         filenamePlanner.validateNoDuplicateFinalNames(planned);
-        ensureNoRemoteConflict(current, planned, request.overwrite());
+        boolean hasReplacement = !replacements.isEmpty();
         preparations.remove(id);
         String uploadId = UUID.randomUUID().toString();
         SubtitleUpload upload = null;
         try {
-            upload = createUpload(uploadId, user, preparation.location().mediaPlan(), preparation.extracted().sourceFileName(), request.overwrite());
+            upload = createUpload(uploadId, user, preparation.location().mediaPlan(), preparation.extracted().sourceFileName(), hasReplacement);
             updateSource(uploadId, preparation.extracted());
-            List<ManifestFile> manifest = manifestFiles(planned);
+            List<ManifestFile> manifest = manifestFiles(planned).stream().map(file -> new ManifestFile(file.originalPath(),
+                    file.originalName(), file.finalName(), file.size(), file.sha256(), replacements.containsKey(file.finalName()))).toList();
             updatePlan(uploadId, "已确认 " + planned.size() + " 个字幕", manifest);
             upload.setSelectedVideoName("已确认 " + planned.size() + " 个字幕");
             upload.setSourceSize(preparation.extracted().sourceSize());
@@ -257,7 +277,7 @@ public class SubtitleUploadService {
             upload.setFileManifest(serializeManifest(manifest));
             writeLog(uploadId, "INFO", "created", "已确认字幕选择，等待后台上传", preparation.location().mediaPlan().targetPath());
             SubtitleUploadResponse response = toResponse(upload);
-            executorService.submit(() -> processConfirmed(uploadId, preparation, List.copyOf(planned), request.overwrite(), current));
+            executorService.submit(() -> processConfirmed(uploadId, preparation, List.copyOf(planned), Map.copyOf(replacements), current));
             return response;
         } catch (RuntimeException exception) {
             releasePreparation(preparation);
@@ -272,11 +292,11 @@ public class SubtitleUploadService {
 
     private List<String> nameSnapshot(List<OpenListFileInfo> files, String name) {
         return files.stream().filter(file -> file.name().equalsIgnoreCase(name))
-                .map(file -> file.name() + "\0" + file.size() + "\0" + file.isDir()).sorted().toList();
+                .map(file -> file.name() + "\0" + file.size() + "\0" + file.isDir() + "\0" + file.identity()).sorted().toList();
     }
 
     private void processConfirmed(String uploadId, Preparation preparation, List<PlannedSubtitleFile> files,
-            boolean overwrite, List<OpenListFileInfo> confirmedTarget) {
+            Map<String, String> replacements, List<OpenListFileInfo> confirmedTarget) {
         String path = preparation.location().mediaPlan().targetPath();
         List<String> uploadedNames = new ArrayList<>();
         try {
@@ -286,11 +306,23 @@ public class SubtitleUploadService {
                 if (!nameSnapshot(confirmedTarget, file.finalName()).equals(nameSnapshot(current, file.finalName())))
                     throw conflict("目标字幕已变化，请重新预览");
             }
-            ensureNoRemoteConflict(current, files, overwrite);
+            for (PlannedSubtitleFile file : files)
+                if (!replacements.containsKey(file.finalName())) ensureNoRemoteConflict(current, List.of(file), false);
+            if (!replacements.isEmpty()) {
+                if (replacementCheck == null) throw conflict("字幕替换校验不可用，未写入");
+                for (PlannedSubtitleFile file : files) {
+                    if (replacements.containsKey(file.finalName())) replacementCheck.verify(
+                            preparation.location().mediaPlan().mediaType(), path, file.finalName(),
+                            replacements.get(file.finalName()), preparation.extracted().workDir());
+                }
+            }
             markStage(uploadId, "PROCESSING", "uploading");
             for (PlannedSubtitleFile file : files) {
                 boolean created = nameSnapshot(current, file.finalName()).isEmpty();
-                openListClient.uploadFile(file.entry().localPath(), openListClient.joinPath(path, file.finalName()), overwrite);
+                String remotePath = openListClient.joinPath(path, file.finalName());
+                if (replacements.containsKey(file.finalName()))
+                    openListClient.replaceFile(file.entry().localPath(), remotePath, replacements.get(file.finalName()));
+                else openListClient.uploadFile(file.entry().localPath(), remotePath, false);
                 if (created) uploadedNames.add(file.finalName());
                 writeLog(uploadId, "INFO", "uploading", "字幕文件上传完成", file.finalName());
             }
@@ -300,7 +332,7 @@ public class SubtitleUploadService {
         } catch (RuntimeException exception) {
             cleanupUploadedFiles(uploadId, path, uploadedNames);
             markFailed(uploadId, safeMessage(exception));
-            writeLog(uploadId, "ERROR", "failed", "字幕上传失败；已覆盖的文件无法恢复旧内容", safeMessage(exception));
+            writeLog(uploadId, "ERROR", "failed", "字幕上传未完成；替换结果未知时保留检查点，不自动重试或恢复旧内容", safeMessage(exception));
             log.warn("Confirmed subtitle upload failed uploadId={} mediaType={}", uploadId, preparation.location().mediaPlan().mediaType(), exception);
         } finally {
             openListClient.releaseUploadReceipts();
@@ -497,7 +529,9 @@ public class SubtitleUploadService {
             PreparedUploadPlan preparedPlan = "SERIES".equals(mediaPlan.mediaType())
                     ? prepareSeriesUploadPlan(uploadId, mediaPlan, targetFiles, extractedPackage.entries())
                     : prepareMovieUploadPlan(uploadId, mediaPlan, targetFiles, extractedPackage.entries());
-            List<ManifestFile> manifest = manifestFiles(preparedPlan.files());
+            List<ManifestFile> manifest = manifestFiles(preparedPlan.files()).stream().map(file -> new ManifestFile(file.originalPath(),
+                    file.originalName(), file.finalName(), file.size(), file.sha256(), overwrite && targetFiles.stream()
+                    .anyMatch(remote -> remote.name().equalsIgnoreCase(file.finalName())))).toList();
             ensureNoRemoteConflict(targetFiles, preparedPlan.files(), overwrite);
             updatePlan(uploadId, preparedPlan.selectedVideoName(), manifest);
             for (ManifestFile manifestFile : manifest) {
@@ -1225,8 +1259,12 @@ public class SubtitleUploadService {
             String originalName,
             String finalName,
             Long size,
-            String sha256
+            String sha256,
+            Boolean replaced
     ) {
+        public ManifestFile(String originalPath, String originalName, String finalName, Long size, String sha256) {
+            this(originalPath, originalName, finalName, size, sha256, null);
+        }
     }
 
     private static class SubtitleUploadThreadFactory implements ThreadFactory {

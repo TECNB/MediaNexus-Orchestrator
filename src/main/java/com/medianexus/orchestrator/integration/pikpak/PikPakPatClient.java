@@ -210,7 +210,37 @@ public class PikPakPatClient {
     record UploadReceipt(String path, String fileId, String uploadedName, java.nio.file.Path attempt) { }
     private final ThreadLocal<Map<String, UploadReceipt>> uploadedFiles = ThreadLocal.withInitial(java.util.HashMap::new);
 
+    public synchronized void readSubtitle(String remotePath, String expectedId, java.nio.file.Path destination) {
+        FileEntry previous = expectedSubtitle(remotePath, expectedId);
+        localUpload.download(previous.id(), destination, requiredAccount(remotePath).token);
+        try {
+            if (java.nio.file.Files.size(destination) != previous.bytes() || !previous.equals(fileAtPath(remotePath)))
+                throw new OpenListClientException("PAT 原字幕内容或身份已变化，请重新预览");
+        } catch (IOException failure) { throw new OpenListClientException("PAT 原字幕不可读，未替换"); }
+    }
+
+    private FileEntry expectedSubtitle(String path, String expectedId) {
+        validateId(expectedId);
+        FileEntry previous = fileAtPath(path);
+        if (previous == null || !expectedId.equals(previous.id()) || previous.directory() || !previous.completed()
+                || previous.bytes() <= 0 || previous.bytes() > 64L * 1024 * 1024)
+            throw new OpenListClientException("PAT 原字幕身份已变化或不可核验，请重新预览");
+        return previous;
+    }
+
+    public synchronized void replaceFile(java.nio.file.Path local, String remotePath, String expectedId) {
+        FileEntry previous = expectedSubtitle(remotePath, expectedId);
+        uploadVerified(local, remotePath, previous);
+    }
+
     public synchronized void uploadFile(java.nio.file.Path local, String remotePath, boolean overwrite) {
+        FileEntry previous = fileAtPath(remotePath);
+        if (previous != null && (!overwrite || previous.directory() || !previous.completed()))
+            throw new OpenListClientException("PAT 字幕已存在或目标不允许覆盖");
+        uploadVerified(local, remotePath, previous);
+    }
+
+    private void uploadVerified(java.nio.file.Path local, String remotePath, FileEntry previous) {
         String path = normalize(remotePath);
         Account account = requiredAccount(path);
         int slash = path.lastIndexOf('/');
@@ -218,9 +248,6 @@ public class PikPakPatClient {
         validateName(name);
         String parent = directoryId(parentPath);
         if (parent == null) throw new OpenListClientException("PAT 字幕目标目录不存在");
-        FileEntry previous = fileAtPath(path);
-        if (previous != null && (!overwrite || previous.directory() || !previous.completed()))
-            throw new OpenListClientException("PAT 字幕已存在或目标不允许覆盖");
         String accountId = verifiedAccount(account);
         var uploaded = localUpload.upload(local, parent, name, accountId, account.token);
         String id = uploaded.id();
@@ -238,11 +265,13 @@ public class PikPakPatClient {
         } else {
             if (!previous.equals(current) || name.equals(created.name()))
                 throw new OpenListClientException("PAT 原字幕已变化，禁止覆盖");
+            localUpload.backupPrevious(uploaded, previous.id(), previous.bytes(), account.token);
+            if (!previous.equals(fileAtPath(path))) throw new OpenListClientException("PAT 原字幕已变化，禁止覆盖");
             localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
                     "oldId", previous.id(), "oldName", previous.name(), "oldGcid", previous.gcid(),
                     "oldBytes", previous.bytes(), "newId", id, "phase", "TRASH_SENT"));
             trashUploadObject(account, previous.id());
-            if (fileById(path, previous.id()) != null || fileAtPath(path) != null)
+            if (!uploadObjectRemoved(path, previous.id()) || fileAtPath(path) != null)
                 throw new OpenListClientException("PAT 原字幕回收结果未确认，未重试");
             localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
                     "oldId", previous.id(), "newId", id, "phase", "RENAME_SENT"));
@@ -277,7 +306,7 @@ public class PikPakPatClient {
         if (occupant == null || !receipt.fileId().equals(occupant.id()))
             throw new OpenListClientException("PAT 字幕身份已变化，未删除");
         trashUploadObject(requiredAccount(path), receipt.fileId());
-        if (fileById(path, receipt.fileId()) != null) throw new OpenListClientException("PAT 字幕回收结果未确认");
+        if (!uploadObjectRemoved(path, receipt.fileId())) throw new OpenListClientException("PAT 字幕回收结果未确认");
         finishCleanup(path, receipt);
         return true;
     }
@@ -293,6 +322,30 @@ public class PikPakPatClient {
     private void trashUploadObject(Account account, String id) {
         if (readRound.get() != null) readRound.get().clear();
         requireSuccess(send("POST", "/drive/v1/files:batchTrash", account.token, write(Map.of("ids", List.of(id)))));
+    }
+
+    /** 仅在已经发送回收后使用；400 本身不证明不存在，须在回收站找到确切 ID。 */
+    private boolean uploadObjectRemoved(String path, String id) {
+        Account account = requiredAccount(path);
+        HttpResult observed = send("GET", "/drive/v1/files/" + enc(id), account.token, null);
+        if (observed.status == 404) return true;
+        if (observed.status >= 200 && observed.status < 300)
+            return fileBody(observed.body).path("trashed").asBoolean(false);
+        if (observed.status != 400) { requireSuccess(observed); return false; }
+        String page = "";
+        Set<String> pages = new HashSet<>();
+        do {
+            if (!pages.add(page) || pages.size() > 100) return false;
+            HttpResult trash = send("GET", "/drive/v1/files?limit=100&filters="
+                    + enc("{\"trashed\":{\"eq\":true}}") + "&page_token=" + enc(page), account.token, null);
+            requireSuccess(trash);
+            JsonNode files = trash.body.path("files");
+            if (!files.isArray()) return false;
+            for (JsonNode file : files)
+                if (id.equals(file.path("id").asText()) && file.path("trashed").asBoolean(false)) return true;
+            page = trash.body.path("next_page_token").asText("");
+        } while (!page.isBlank());
+        return false;
     }
 
     public void rename(String path, String id, String name) {
