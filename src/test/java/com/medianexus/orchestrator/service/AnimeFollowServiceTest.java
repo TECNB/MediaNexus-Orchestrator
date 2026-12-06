@@ -52,6 +52,15 @@ class AnimeFollowServiceTest {
         verify(ab, times(1)).subscribe(any(), any());
         verify(store, times(1)).reserve(any(), any(User.class));
     }
+    @Test void lostSubscribeResponseReadsBackSavedRuleWithoutCreatingAnotherSubscription() throws Exception {
+        String ref=candidate();
+        var created=json.readTree("[{\"id\":110,\"title_raw\":\"Item\",\"group_name\":\"绿茶\",\"season\":1}]");
+        when(ab.rules()).thenReturn(json.readTree("[]"),created);
+        doThrow(new AutoBangumiClient.ApiFailure("TRANSPORT")).when(ab).subscribe(any(),any());
+        assertThat(service.subscribe(ref).ruleId()).isEqualTo(110);
+        verify(ab,times(1)).subscribe(any(),any());verify(store).accepted(any(),eq(110));
+    }
+
     @Test void anotherGroupIsAllowedAndSuccessRequiresRuleReadback() throws Exception {
         String ref = candidate();
         var other = json.readTree("[{\"id\":20,\"official_title\":\"暗部\",\"title_raw\":\"Item\",\"group_name\":\"NEST\",\"season\":1}]");

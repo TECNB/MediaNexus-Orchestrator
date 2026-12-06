@@ -2,7 +2,7 @@
 kind: tool
 layer: project
 project: MediaNexus-Orchestrator
-summary: AB 桥接正式发布、原子 RSS 换源与原启用订阅恢复及隔离验证工具
+summary: AB 桥接正式发布、独立单集批次交接、原子换源与旧订阅恢复及隔离验证
 ---
 
 # AutoBangumi 接入
@@ -19,6 +19,8 @@ summary: AB 桥接正式发布、原子 RSS 换源与原启用订阅恢复及隔
 - **输入输出与边界**：只从干净且同步的 `main == origin/main` 发布。`install.sh` 仅供根部署入口调用；参数为 AB runtime 目录、准确 SHA、可选 `--check-only`。保留线上 key、endpoint、downloader、规则和 plugin-data；变化时备份后切换三个插件文件并重启单个 AB 容器，不变则不重启。旧版缺第三文件时失败回滚会移除新增文件。source hash 写入 `plugins/medianexus-source.json`。`--check-only` 执行隔离检查但不安装；根 `--dry-run` 仅门禁／远端目录检查。
 
 `check_runtime.py` 只检查 AB 本地接线，避免后端重启空窗阻断安装；外层部署负责启动健康。两个宿主检查在独立临时 cwd 和合成数据库中运行，不访问生产库或真实下载。前者验证真实添加钩子、BTIH、持久接单／重复与错误行为；后者通过宿主 PluginRoutes 鉴权分发验证事务回滚、快照冲突、幂等、状态／偏移／历史保留和已有集保护。`test_release.py` 验证三文件切换、check-only、失败不切换及旧版回滚。
+
+新订阅首批允许同一规则下最多100个独立单集。交接前全部校验来源BTIH和逐集上下文，再逐个持久接单；真正合集标题、混合规则或URL／文件混合输入拒绝。部分响应丢失保留已确认receipt，后续RSS以同hash向服务器核实重复，不删除或重建下载任务。`check_bridge.py`覆盖11集批次、文件顺序变化、整批重放和部分响应丢失。
 
 ### 原子 RSS 路由（0.2.0）
 

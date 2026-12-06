@@ -195,32 +195,64 @@ class BridgeClient:
             context_keys = [v[6:] for v in (tags or '').split(',') if v.startswith('mnctx:')]
             urls = [torrent_urls] if isinstance(torrent_urls, str) else list(torrent_urls or [])
             files = [torrent_files] if isinstance(torrent_files, bytes) else list(torrent_files or [])
-            if len(context_keys) != 1 or len(urls)+len(files) != 1:
+            count = len(context_keys)
+            if (not 1 <= count <= 100 or len(set(context_keys)) != count
+                    or bool(urls) == bool(files) or len(urls or files) != count):
                 return AddResult.FAILED
-            context = await self.plugin.ctx.kv.get('context:'+context_keys[0])
-            if not context:
+            # Match by validated BTIH, not fetch completion order. Missing, extra
+            # or ambiguous inputs fail before any durable handoff.
+            input_hashes = [v1_hash(source) if urls else torrent_hash(source)
+                            for source in (urls or files)]
+            if len(set(input_hashes)) != count:
                 return AddResult.FAILED
-            info_hash = v1_hash(urls[0]) if urls else torrent_hash(files[0])
-            source_url = context['sourceUrl']
-            if source_url.lower().startswith('magnet:'):
-                expected_hash = v1_hash(source_url)
-            else:
-                expected_hash = await asyncio.to_thread(source_torrent_hash, source_url)
-            if expected_hash != info_hash:
-                return AddResult.FAILED
-            payload = {'instanceId': self.plugin.config.instance_id, 'ruleId': context['ruleId'],
-                'magnet': 'magnet:?xt=urn:btih:'+info_hash,
-                'releaseTitle': context['releaseTitle'], 'episode': context['episode']}
-            reply = await asyncio.to_thread(self.plugin.submit, payload)
-            task = reply.get('data', reply)
-            disposition = task.get('disposition')
-            if not isinstance(task.get('taskId'), str) or not task['taskId']:
-                return AddResult.FAILED
-            if disposition not in ('ACCEPTED', 'DUPLICATE'):
-                return AddResult.FAILED
-            await self.plugin.ctx.kv.set('receipt:'+context_keys[0], {
-                'taskId':task['taskId'], 'infoHash':info_hash, 'disposition':disposition})
-            return AddResult.ADDED if disposition == 'ACCEPTED' else AddResult.DUPLICATE
+            remaining = set(input_hashes)
+            payloads = []
+            rule_id = None
+            for key in context_keys:
+                context = await self.plugin.ctx.kv.get('context:'+key)
+                if not isinstance(context, dict):
+                    return AddResult.FAILED
+                current_rule = context['ruleId']
+                source_url = context['sourceUrl']
+                if (type(current_rule) is not int or current_rule <= 0
+                        or not isinstance(source_url, str)
+                        or not isinstance(context['releaseTitle'], str)
+                        or type(context['episode']) is not int
+                        or release_episode(context['releaseTitle']) != context['episode']
+                        or hashlib.sha256((str(current_rule)+'\n'+source_url).encode()).hexdigest() != key
+                        or (rule_id is not None and current_rule != rule_id)):
+                    return AddResult.FAILED
+                rule_id = current_rule
+                if source_url.lower().startswith('magnet:'):
+                    expected_hash = v1_hash(source_url)
+                else:
+                    expected_hash = await asyncio.to_thread(source_torrent_hash, source_url)
+                if expected_hash not in remaining:
+                    return AddResult.FAILED
+                remaining.remove(expected_hash)
+                info_hash = expected_hash
+                payloads.append((key, info_hash, {
+                    'instanceId': self.plugin.config.instance_id, 'ruleId': current_rule,
+                    'magnet': 'magnet:?xt=urn:btih:'+info_hash,
+                    'releaseTitle': context['releaseTitle'], 'episode': context['episode']}))
+            added = False
+            for key, info_hash, payload in payloads:
+                reply = await asyncio.to_thread(self.plugin.submit, payload)
+                if not isinstance(reply, dict):
+                    return AddResult.FAILED
+                task = reply.get('data', reply)
+                if not isinstance(task, dict):
+                    return AddResult.FAILED
+                disposition = task.get('disposition')
+                if (not isinstance(task.get('taskId'), str) or not task['taskId']
+                        or disposition not in ('ACCEPTED', 'DUPLICATE')):
+                    return AddResult.FAILED
+                # Keep each confirmed receipt even if a later submission fails.
+                # A later RSS retry must still ask the server to verify DUPLICATE.
+                await self.plugin.ctx.kv.set('receipt:'+key, {
+                    'taskId':task['taskId'], 'infoHash':info_hash, 'disposition':disposition})
+                added = added or disposition == 'ACCEPTED'
+            return AddResult.ADDED if added else AddResult.DUPLICATE
         except (ValueError, KeyError, TypeError, OSError, urllib.error.URLError) as exc:
             # Never log exception text: upstream errors may contain signed URLs or response data.
             self.plugin.ctx.log.warning('MediaNexus release handoff failed type=%s',type(exc).__name__)
@@ -295,20 +327,26 @@ class MediaNexusBridge(Plugin[Options]):
 
     @hook(points.TORRENT_ADDING)
     async def capture_release(self, request):
-        if request.bangumi.id is None or len(request.torrents) != 1:
-            raise ValueError('missing rule or batch submission')
-        reason = await self.migration_rejection(request.torrents[0], request.bangumi)
-        if reason is not None:
-            raise ValueError(reason)
+        if request.bangumi.id is None or not 1 <= len(request.torrents) <= 100:
+            raise ValueError('missing rule or invalid release count')
+        contexts = []
+        for torrent in request.torrents:
+            reason = await self.migration_rejection(torrent, request.bangumi)
+            if reason is not None:
+                raise ValueError(reason)
+            episode = release_episode(torrent.name)
+            key = hashlib.sha256((str(request.bangumi.id)+'\n'+torrent.url).encode()).hexdigest()
+            contexts.append((key, {'ruleId':request.bangumi.id,
+                'releaseTitle':torrent.name, 'sourceUrl':torrent.url, 'episode':episode}))
+        if len({key for key, _ in contexts}) != len(contexts):
+            raise ValueError('duplicate release source')
         bound = await asyncio.to_thread(self.rule_bound, request.bangumi.id)
         if not bound:
             raise ValueError('unbound rule')
-        torrent = request.torrents[0]
-        episode = release_episode(torrent.name)
-        key = hashlib.sha256((str(request.bangumi.id)+'\n'+torrent.url).encode()).hexdigest()
-        await self.ctx.kv.set('context:'+key, {'ruleId':request.bangumi.id,
-            'releaseTitle':torrent.name, 'sourceUrl':torrent.url, 'episode':episode})
-        tags = tuple(t for t in request.tags if not t.startswith('mnctx:')) + ('mnctx:'+key,)
+        for key, context in contexts:
+            await self.ctx.kv.set('context:'+key, context)
+        tags = tuple(t for t in request.tags if not t.startswith('mnctx:')) + tuple(
+            'mnctx:'+key for key, _ in contexts)
         return replace(request, tags=tags)
 
     @provider(points.DOWNLOADER, id='medianexus')

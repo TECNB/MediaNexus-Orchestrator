@@ -95,7 +95,13 @@ public class AnimeFollowService {
         bindings.register(intent); // Durable before native subscribe invokes the machine hook.
         try { ab.subscribe(rule, selection.site); }
         catch (AutoBangumiClient.ApiFailure failure) {
-            throw new BusinessException(ErrorCode.CONFLICT, "订阅提交结果待核实；可能已保存规则，未自动重试，请在 AutoBangumi 核对", HttpStatus.CONFLICT);
+            JsonNode saved;
+            try { saved=findRule(ab.rules(),rule); }
+            catch (AutoBangumiClient.ApiFailure unavailable) { saved=null; }
+            if(saved==null || ruleId(saved)==null) throw new BusinessException(ErrorCode.CONFLICT,
+                    "订阅提交结果待核实；可能已保存规则，未自动重试，请在 AutoBangumi 核对", HttpStatus.CONFLICT);
+            submissions.accepted(submissionKey,ruleId(saved));
+            return new Subscription("added",ruleId(saved),"订阅已保存并启用；首批下载结果待核实，后续轮询继续处理，请查看任务中心");
         }
         JsonNode created;
         try { created = findRule(ab.rules(), rule); }
