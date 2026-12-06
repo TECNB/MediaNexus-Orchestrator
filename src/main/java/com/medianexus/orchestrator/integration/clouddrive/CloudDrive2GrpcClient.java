@@ -97,10 +97,11 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 return files;
             } catch (StatusRuntimeException exception) {
                 String description = exception.getStatus().getDescription();
-                boolean transientDavList = exception.getStatus().getCode() == io.grpc.Status.Code.INTERNAL
+                boolean transientDavList = Set.of(io.grpc.Status.Code.INTERNAL, io.grpc.Status.Code.UNKNOWN)
+                        .contains(exception.getStatus().getCode())
                         && description != null && description.contains("list response code not 207");
                 if (!transientDavList || attempt >= 3 || reader.getCallOptions().getDeadline().isExpired())
-                    throw grpcFailure("CloudDrive2 list failed: " + path, exception);
+                    throw grpcFailure("CloudDrive2 list failed [" + exception.getStatus().getCode() + "]: " + path, exception);
                 try { Thread.sleep(500L * attempt); }
                 catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

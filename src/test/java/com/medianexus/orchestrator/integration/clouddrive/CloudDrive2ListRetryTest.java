@@ -29,7 +29,7 @@ class CloudDrive2ListRetryTest {
                 int attempt = calls.incrementAndGet();
                 response.onNext(SubFilesReply.newBuilder().addSubFiles(CloudDriveFile.newBuilder()
                         .setName(attempt == 1 ? "partial.mp4" : "complete.mp4").setSize(42)).build());
-                if (attempt == 1) response.onError(Status.INTERNAL.withDescription("decode error: list response code not 207").asRuntimeException());
+                if (attempt == 1) response.onError(Status.UNKNOWN.withDescription("decode error: list response code not 207").asRuntimeException());
                 else response.onCompleted();
             }
         }).build().start();
