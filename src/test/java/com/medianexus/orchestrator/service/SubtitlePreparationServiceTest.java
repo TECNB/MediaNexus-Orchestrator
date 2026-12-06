@@ -70,7 +70,7 @@ class SubtitlePreparationServiceTest {
         });
         remote = new ArrayList<>(List.of(video("Actual.mkv", 100L)));
         when(openList.listFiles(anyString(), eq(true))).thenAnswer(call -> List.copyOf(remote));
-        when(as.refreshForPath(anyString(), anyString())).thenReturn(
+        when(as.refreshAfterSubtitleUpload(anyString(), anyString())).thenReturn(
                 new AutoSymlinkRefreshService.RefreshOutcome(AutoSymlinkRefreshService.Status.SUBMITTED, "AS 已提交", null));
     }
 
@@ -101,7 +101,7 @@ class SubtitlePreparationServiceTest {
         var local = org.mockito.ArgumentCaptor.forClass(Path.class);
         verify(openList).uploadFile(local.capture(), eq(MOVIE + "/Actual.zh-CN.srt"), eq(false));
         assertThat(Files.exists(local.getValue().getParent())).isFalse();
-        verify(as).refreshForPath("MOVIE", MOVIE);
+        verify(as).refreshAfterSubtitleUpload("MOVIE", MOVIE);
         assertThatThrownBy(() -> service.commit(preview.id(), new SubtitleCommitRequest(List.of(new Selection(selected.id(), null, null)), false)))
                 .isInstanceOf(BusinessException.class);
         var saved = org.mockito.ArgumentCaptor.forClass(SubtitleUpload.class);
@@ -219,6 +219,40 @@ class SubtitlePreparationServiceTest {
         verify(openList).uploadFile(any(), eq("/tv/Show/Season 01/Show.S01E01.zh-CN.srt"), eq(false));
     }
 
+
+    @Test
+    void failedCleanupDoesNotSkipRemainingUploadedFiles() throws Exception {
+        byte[] zip = SubtitleArchiveExtractorTest.zip(Map.of(
+                "a.chs.srt", SubtitleArchiveExtractorTest.SRT,
+                "b.cht.srt", SubtitleArchiveExtractorTest.SRT,
+                "c.eng.srt", SubtitleArchiveExtractorTest.SRT,
+                "d.jpn.srt", SubtitleArchiveExtractorTest.SRT), StandardCharsets.UTF_8);
+        var preview = service.prepare(SubtitleArchiveExtractorTest.upload("batch.zip", zip),
+                "movie", "Movie", null, 2024, null, null, "unknown");
+        remote.addAll(List.of(video("B.mkv", 100L), video("C.mkv", 100L), video("D.mkv", 100L)));
+        expire(preview.id());
+        preview = service.prepare(SubtitleArchiveExtractorTest.upload("batch.zip", zip),
+                "movie", "Movie", null, 2024, null, null, "unknown");
+        var selections = new ArrayList<Selection>();
+        for (int i = 0; i < preview.files().size(); i++)
+            selections.add(new Selection(preview.files().get(i).id(), "chs", remote.get(i).name()));
+        service.commit(preview.id(), new SubtitleCommitRequest(selections, false));
+        var written = new ArrayList<String>();
+        doAnswer(call -> {
+            if (written.size() == 3) throw new IllegalStateException("fourth upload refused");
+            written.add(call.getArgument(1));
+            return null;
+        }).when(openList).uploadFile(any(), anyString(), eq(false));
+        var cleaned = new ArrayList<String>();
+        when(openList.cleanupUploadedFile(anyString())).thenAnswer(call -> {
+            cleaned.add(call.getArgument(0));
+            if (cleaned.size() == 1) throw new IllegalStateException("first cleanup refused");
+            return true;
+        });
+        executor.runNext();
+        assertThat(written).hasSize(3);
+        assertThat(cleaned).containsExactlyElementsOf(written);
+    }
 
     private com.medianexus.orchestrator.dto.subtitle.response.SubtitlePreparationResponse prepare() {
         return service.prepare(SubtitleArchiveExtractorTest.upload("movie.chs.srt", SubtitleArchiveExtractorTest.SRT),

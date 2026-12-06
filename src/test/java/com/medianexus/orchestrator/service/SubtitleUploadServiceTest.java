@@ -226,9 +226,9 @@ class SubtitleUploadServiceTest {
         assertThat(logs).extracting(SubtitleUploadLog::getMessage)
                 .containsSubsequence(
                         "字幕文件上传完成",
-                        "正在触发 AutoSymlink 刷新",
+                        "正在提交 SmartStrm 字幕复制与位置刷新",
                         "AutoSymlink 刷新任务已提交",
-                        "字幕已写入目标目录，等待 AS 后续迁移"
+                        "源字幕已写入，等待 Emby 识别；前 60 秒每 5 秒只读检查"
                 );
     }
 

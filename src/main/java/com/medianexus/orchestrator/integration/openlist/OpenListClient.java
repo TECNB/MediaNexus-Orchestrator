@@ -603,7 +603,6 @@ public class OpenListClient {
                 .orElse("/");
         ensureDirectoryReady(normalizedFullPath, storageRoot);
     }
-
     /** Only official PikPak identity leaves this boundary; signed download URLs never do. */
     public record FileIdentity(String providerFileId, String gcid, long bytes, String path) { }
 
@@ -718,6 +717,12 @@ public class OpenListClient {
      * 创建目录；OpenList 返回“已存在”时视为成功，保证路径准备操作幂等。
      */
     public void mkdir(String path) {
+        if (usesPat(path)) {
+            String normalized = normalizePath(path);
+            int separator = normalized.lastIndexOf('/');
+            pikpakPat.ensureDirectoryReady(normalized, normalized.substring(0, separator));
+            return;
+        }
         JsonNode root = postRoot("fs/mkdir", Map.of("path", normalizePath(path)));
         if (!isSuccess(root) && !message(root).contains("exist") && !message(root).contains("已存在")) {
             throw new OpenListClientException("OpenList mkdir failed: " + message(root));
@@ -771,6 +776,7 @@ public class OpenListClient {
      * 通过 OpenList 文件上传 API 将本地文件写入指定远端路径。
      */
     public void uploadFile(Path localFile, String remotePath, boolean overwrite) {
+        if (usesPat(remotePath)) { pikpakPat.uploadFile(localFile, remotePath, overwrite); return; }
         validateConfiguration();
         String normalizedRemotePath = normalizePath(remotePath);
         for (int attempt = 1; attempt <= MAX_UPLOAD_DNS_ATTEMPTS; attempt++) {
@@ -809,6 +815,19 @@ public class OpenListClient {
             }
         }
         throw new OpenListClientException("OpenList upload failed after DNS retries");
+    }
+
+    public void releaseUploadReceipts() {
+        if (pikpakPat != null) pikpakPat.releaseUploadReceipts();
+    }
+
+    /** PAT cleanup is confirmed per receipt; OpenList retains its legacy batch-delete behavior. */
+    public boolean cleanupUploadedFile(String remotePath) {
+        if (usesPat(remotePath)) return pikpakPat.cleanupUploadedFile(remotePath);
+        String path = normalizePath(remotePath);
+        int slash = path.lastIndexOf('/');
+        remove(path.substring(0, slash), List.of(path.substring(slash + 1)));
+        return true;
     }
 
     /**

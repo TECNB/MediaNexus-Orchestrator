@@ -37,6 +37,7 @@ public class PikPakPatClient {
 
     private final PikPakPatProperties properties;
     private final ObjectMapper objectMapper;
+    private final PikPakLocalUpload localUpload;
     private final Duration timeout;
     private final HttpClient httpClient;
     private final Set<String> folderCreateSent = ConcurrentHashMap.newKeySet();
@@ -62,6 +63,7 @@ public class PikPakPatClient {
             PikPakPatProperties properties, OpenListProperties openListProperties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.localUpload = new PikPakLocalUpload(properties, objectMapper);
         Duration configured = openListProperties.getTimeout();
         this.timeout = configured == null || configured.isZero() || configured.isNegative()
                 ? Duration.ofSeconds(120) : configured;
@@ -203,6 +205,94 @@ public class PikPakPatClient {
         if (!file.completed()) return null;
         if (!file.id.equals(id)) throw new OpenListClientException("PAT 文件 ID 不匹配");
         return file;
+    }
+
+    record UploadReceipt(String path, String fileId, String uploadedName, java.nio.file.Path attempt) { }
+    private final ThreadLocal<Map<String, UploadReceipt>> uploadedFiles = ThreadLocal.withInitial(java.util.HashMap::new);
+
+    public synchronized void uploadFile(java.nio.file.Path local, String remotePath, boolean overwrite) {
+        String path = normalize(remotePath);
+        Account account = requiredAccount(path);
+        int slash = path.lastIndexOf('/');
+        String parentPath = path.substring(0, slash), name = path.substring(slash + 1);
+        validateName(name);
+        String parent = directoryId(parentPath);
+        if (parent == null) throw new OpenListClientException("PAT 字幕目标目录不存在");
+        FileEntry previous = fileAtPath(path);
+        if (previous != null && (!overwrite || previous.directory() || !previous.completed()))
+            throw new OpenListClientException("PAT 字幕已存在或目标不允许覆盖");
+        String accountId = verifiedAccount(account);
+        var uploaded = localUpload.upload(local, parent, name, accountId, account.token);
+        String id = uploaded.id();
+        FileEntry created = fileById(path, id);
+        long bytes;
+        try { bytes = java.nio.file.Files.size(local); }
+        catch (IOException unreadable) { throw new OpenListClientException("PAT 本地字幕不可读，上传结果已保留"); }
+        if (created == null || created.directory() || !parent.equals(created.parentId()) || created.bytes() != bytes
+                || previous != null && previous.id().equals(id))
+            throw new OpenListClientException("PAT 上传文件身份不匹配，结果保留待核对");
+        FileEntry current = fileAtPath(path);
+        if (previous == null) {
+            if (!name.equals(created.name()) || current == null || !id.equals(current.id()))
+                throw new OpenListClientException("PAT 上传期间出现同名冲突，文件保留待核对");
+        } else {
+            if (!previous.equals(current) || name.equals(created.name()))
+                throw new OpenListClientException("PAT 原字幕已变化，禁止覆盖");
+            localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
+                    "oldId", previous.id(), "oldName", previous.name(), "oldGcid", previous.gcid(),
+                    "oldBytes", previous.bytes(), "newId", id, "phase", "TRASH_SENT"));
+            trashUploadObject(account, previous.id());
+            if (fileById(path, previous.id()) != null || fileAtPath(path) != null)
+                throw new OpenListClientException("PAT 原字幕回收结果未确认，未重试");
+            localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
+                    "oldId", previous.id(), "newId", id, "phase", "RENAME_SENT"));
+            try { rename(path, id, name); }
+            catch (OpenListClientException outcomeUnknown) {
+                created = fileById(path, id);
+                FileEntry observed = fileAtPath(path);
+                if (created == null || !name.equals(created.name()) || observed == null || !id.equals(observed.id()))
+                    throw outcomeUnknown;
+            }
+            created = fileById(path, id);
+            FileEntry finalEntry = fileAtPath(path);
+            if (created == null || !name.equals(created.name()) || !parent.equals(created.parentId())
+                    || created.bytes() != bytes || finalEntry == null || !id.equals(finalEntry.id()))
+                throw new OpenListClientException("PAT 覆盖后字幕身份未确认，未重试");
+        }
+        localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
+                "uploadedName", created.name(), "oldId", previous == null ? "" : previous.id(),
+                "newId", id, "phase", "VERIFIED"));
+        if (previous == null) uploadedFiles.get().put(path, new UploadReceipt(path, id, created.name(), uploaded.attempt()));
+        localUpload.complete(uploaded);
+    }
+
+    public boolean cleanupUploadedFile(String remotePath) {
+        String path = normalize(remotePath);
+        UploadReceipt receipt = uploadedFiles.get().get(path);
+        if (receipt == null) throw new OpenListClientException("PAT 缺少本批次上传身份，未删除字幕");
+        FileEntry current = fileById(path, receipt.fileId());
+        if (current == null) { finishCleanup(path, receipt); return true; }
+        String actualPath = normalize(path.substring(0, path.lastIndexOf('/') + 1) + receipt.uploadedName());
+        FileEntry occupant = fileAtPath(actualPath);
+        if (occupant == null || !receipt.fileId().equals(occupant.id()))
+            throw new OpenListClientException("PAT 字幕身份已变化，未删除");
+        trashUploadObject(requiredAccount(path), receipt.fileId());
+        if (fileById(path, receipt.fileId()) != null) throw new OpenListClientException("PAT 字幕回收结果未确认");
+        finishCleanup(path, receipt);
+        return true;
+    }
+
+    private void finishCleanup(String path, UploadReceipt receipt) {
+        try { localUpload.cleanupComplete(new PikPakLocalUpload.UploadReference(receipt.fileId(), receipt.attempt())); }
+        catch (IOException failure) { throw new OpenListClientException("PAT 字幕已回收但清理记录未确认"); }
+        uploadedFiles.get().remove(path, receipt);
+    }
+
+    public void releaseUploadReceipts() { uploadedFiles.remove(); }
+
+    private void trashUploadObject(Account account, String id) {
+        if (readRound.get() != null) readRound.get().clear();
+        requireSuccess(send("POST", "/drive/v1/files:batchTrash", account.token, write(Map.of("ids", List.of(id)))));
     }
 
     public void rename(String path, String id, String name) {

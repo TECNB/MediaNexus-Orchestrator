@@ -15,7 +15,7 @@ public record SubtitleUploadResponse(
         @Schema(description = "媒体类型：MOVIE 或 SERIES")
         @JsonProperty("media_type")
         String mediaType,
-        @Schema(description = "批次状态：PROCESSING、WAITING_FOR_AS 或 FAILED")
+        @Schema(description = "批次状态：PROCESSING、WAITING_FOR_AS、SUCCEEDED 或 FAILED")
         String status,
         @Schema(description = "当前阶段，例如 created、extracting、uploading、waiting_for_as、failed")
         String stage,

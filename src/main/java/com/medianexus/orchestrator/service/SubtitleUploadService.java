@@ -278,32 +278,32 @@ public class SubtitleUploadService {
     private void processConfirmed(String uploadId, Preparation preparation, List<PlannedSubtitleFile> files,
             boolean overwrite, List<OpenListFileInfo> confirmedTarget) {
         String path = preparation.location().mediaPlan().targetPath();
-        List<String> createdNames = new ArrayList<>();
+        List<String> uploadedNames = new ArrayList<>();
         try {
             List<OpenListFileInfo> current = openListClient.listFiles(path, true);
             if (!videoSnapshot(confirmedTarget).equals(videoSnapshot(current))) throw conflict("目标视频已变化，请重新预览");
             for (PlannedSubtitleFile file : files) {
-                if (!nameSnapshot(confirmedTarget, file.finalName()).equals(nameSnapshot(current, file.finalName()))) {
+                if (!nameSnapshot(confirmedTarget, file.finalName()).equals(nameSnapshot(current, file.finalName())))
                     throw conflict("目标字幕已变化，请重新预览");
-                }
             }
             ensureNoRemoteConflict(current, files, overwrite);
             markStage(uploadId, "PROCESSING", "uploading");
             for (PlannedSubtitleFile file : files) {
+                boolean created = nameSnapshot(current, file.finalName()).isEmpty();
                 openListClient.uploadFile(file.entry().localPath(), openListClient.joinPath(path, file.finalName()), overwrite);
-                // 覆盖的已有文件不可用 remove 回滚，否则会删除用户原有字幕。
-                if (nameSnapshot(current, file.finalName()).isEmpty()) createdNames.add(file.finalName());
+                if (created) uploadedNames.add(file.finalName());
                 writeLog(uploadId, "INFO", "uploading", "字幕文件上传完成", file.finalName());
             }
             refreshAutoSymlink(uploadId, preparation.location().mediaPlan());
-            writeLog(uploadId, "INFO", "waiting_for_as", "源字幕已写入；AS 提交结果见刷新日志，输出目录与 Emby 状态未验证", path);
-            markSucceeded(uploadId, files.size());
+            writeLog(uploadId, "INFO", "waiting_for_emby", "源字幕已写入，等待 Emby 识别；前 60 秒每 5 秒只读检查", path);
+            markAwaitingEmby(uploadId, files.size(), preparation.location().mediaPlan());
         } catch (RuntimeException exception) {
-            cleanupUploadedFiles(uploadId, path, createdNames);
+            cleanupUploadedFiles(uploadId, path, uploadedNames);
             markFailed(uploadId, safeMessage(exception));
             writeLog(uploadId, "ERROR", "failed", "字幕上传失败；已覆盖的文件无法恢复旧内容", safeMessage(exception));
-            log.warn("Confirmed subtitle upload failed uploadId={}", uploadId, exception);
+            log.warn("Confirmed subtitle upload failed uploadId={} mediaType={}", uploadId, preparation.location().mediaPlan().mediaType(), exception);
         } finally {
+            openListClient.releaseUploadReceipts();
             releasePreparation(preparation);
         }
     }
@@ -311,7 +311,7 @@ public class SubtitleUploadService {
     public SubtitleUploadCheckResponse checkUpload(String id) {
         SubtitleUpload upload = getAccessibleUpload(id, authService.requireCurrentUser());
         var output = new SubtitleUploadCheckResponse.Location("UNAVAILABLE", List.of(),
-                "未启用可靠的 AS 输出目录本地读取检查；未验证 AS 文件落位或 Emby 索引，AS 提交结果请查看批次刷新日志");
+                "本检查仅核对源字幕；SmartStrm 输出与 Emby 可读性由后台核验，结果请查看批次最新日志");
         List<ManifestFile> manifest = deserializeManifest(upload.getFileManifest());
         if (manifest.isEmpty()) {
             String status = "PROCESSING".equals(upload.getStatus()) ? "PENDING" : "UNAVAILABLE";
@@ -329,10 +329,10 @@ public class SubtitleUploadService {
             }).toList();
             String status = files.stream().allMatch(SubtitleUploadCheckResponse.File::matchesSize) ? "COMPLETE" : "PENDING";
             return new SubtitleUploadCheckResponse(status, new SubtitleUploadCheckResponse.Location(status, files,
-                    "COMPLETE".equals(status) ? "源目录字幕名称与大小全部匹配；AS 输出与 Emby 未验证" : "源目录字幕尚未全部匹配；未知大小不算匹配"), output);
+                    "COMPLETE".equals(status) ? "源目录字幕名称与大小全部匹配；SmartStrm 输出与 Emby 结果请查看批次日志" : "源目录字幕尚未全部匹配；未知大小不算匹配"), output);
         } catch (RuntimeException exception) {
             return new SubtitleUploadCheckResponse("UNAVAILABLE", new SubtitleUploadCheckResponse.Location("UNAVAILABLE", List.of(),
-                    "无法读取 OpenList 源目录，请稍后重试"), output);
+                    "无法读取云盘源目录，请稍后重试"), output);
         }
     }
 
@@ -508,23 +508,24 @@ public class SubtitleUploadService {
             markStage(uploadId, "PROCESSING", "uploading");
             for (PlannedSubtitleFile plannedFile : preparedPlan.files()) {
                 String remotePath = openListClient.joinPath(mediaPlan.targetPath(), plannedFile.finalName());
+                boolean created = nameSnapshot(targetFiles, plannedFile.finalName()).isEmpty();
                 writeLog(uploadId, "INFO", "uploading", "正在上传字幕文件", remotePath);
                 openListClient.uploadFile(plannedFile.entry().localPath(), remotePath, overwrite);
-                if (nameSnapshot(targetFiles, plannedFile.finalName()).isEmpty()) uploadedNames.add(plannedFile.finalName());
+                if (created) uploadedNames.add(plannedFile.finalName());
                 writeLog(uploadId, "INFO", "uploading", "字幕文件上传完成", plannedFile.finalName());
             }
 
             markStage(uploadId, "PROCESSING", "refreshing_as");
             refreshAutoSymlink(uploadId, mediaPlan);
-            writeLog(uploadId, "INFO", "waiting_for_as", "字幕已写入目标目录，等待 AS 后续迁移", mediaPlan.targetPath());
-            markSucceeded(uploadId, manifest.size());
+            writeLog(uploadId, "INFO", "waiting_for_emby", "源字幕已写入，等待 Emby 识别；前 60 秒每 5 秒只读检查", mediaPlan.targetPath());
+            markAwaitingEmby(uploadId, manifest.size(), mediaPlan);
         } catch (BusinessException exception) {
             cleanupUploadedFiles(uploadId, mediaPlan.targetPath(), uploadedNames);
             markFailed(uploadId, exception.getMessage());
             writeLog(uploadId, "ERROR", "failed", "字幕上传失败", exception.getMessage());
         } catch (OpenListClientException exception) {
             cleanupUploadedFiles(uploadId, mediaPlan.targetPath(), uploadedNames);
-            String message = "OpenList 上传失败: " + safeMessage(exception);
+            String message = "云盘上传失败: " + safeMessage(exception);
             markFailed(uploadId, message);
             writeLog(uploadId, "ERROR", "failed", "字幕上传失败", message);
         } catch (RuntimeException exception) {
@@ -534,6 +535,7 @@ public class SubtitleUploadService {
             markFailed(uploadId, message);
             writeLog(uploadId, "ERROR", "failed", "字幕上传失败", message);
         } finally {
+            openListClient.releaseUploadReceipts();
             if (extractedPackage != null) {
                 archiveExtractor.deleteQuietly(extractedPackage.workDir());
             } else {
@@ -544,7 +546,7 @@ public class SubtitleUploadService {
 
     private void refreshAutoSymlink(String uploadId, MediaSubtitlePlan mediaPlan) {
         try {
-            writeLog(uploadId, "INFO", "refreshing_as", "正在触发 AutoSymlink 刷新", null);
+            writeLog(uploadId, "INFO", "refreshing_as", "正在提交 SmartStrm 字幕复制与位置刷新", null);
             AutoSymlinkRefreshService.RefreshOutcome outcome = autoSymlinkRefreshService.refreshAfterSubtitleUpload(
                     "SERIES".equals(mediaPlan.mediaType()) ? "TV" : "MOVIE", mediaPlan.targetPath());
             String level = outcome.status() == AutoSymlinkRefreshService.Status.SUBMITTED ? "INFO" : "WARN";
@@ -552,7 +554,7 @@ public class SubtitleUploadService {
         } catch (Exception exception) {
             log.warn("Subtitle AutoSymlink refresh failed uploadId={} mediaType={}", uploadId, mediaPlan.mediaType(), exception);
             try {
-                writeLog(uploadId, "WARN", "refreshing_as", "AutoSymlink 刷新任务提交失败，已跳过", null);
+                writeLog(uploadId, "WARN", "refreshing_as", "字幕复制与位置刷新未确认，请查看刷新结果；不会自动重复提交", null);
             } catch (Exception logException) {
                 log.warn("Subtitle AutoSymlink refresh log write failed uploadId={}", uploadId, logException);
             }
@@ -912,15 +914,16 @@ public class SubtitleUploadService {
                 .set(SubtitleUpload::getUpdatedAt, LocalDateTime.now()));
     }
 
-    private void markSucceeded(String uploadId, int fileCount) {
+    private void markAwaitingEmby(String uploadId, int fileCount, MediaSubtitlePlan plan) {
+        boolean observable = targetRegistry.bindingForPath("MOVIE".equals(plan.mediaType()) ? "MOVIE" : "TV", plan.targetPath()).isPresent();
         subtitleUploadMapper.update(new LambdaUpdateWrapper<SubtitleUpload>()
                 .eq(SubtitleUpload::getId, uploadId)
                 .set(SubtitleUpload::getStatus, "WAITING_FOR_AS")
-                .set(SubtitleUpload::getStage, "waiting_for_as")
+                .set(SubtitleUpload::getStage, observable ? "waiting_for_emby" : "waiting_for_as")
                 .set(SubtitleUpload::getFileCount, fileCount)
                 .set(SubtitleUpload::getErrorMessage, null)
                 .set(SubtitleUpload::getUpdatedAt, LocalDateTime.now())
-                .set(SubtitleUpload::getFinishedAt, LocalDateTime.now()));
+                .set(SubtitleUpload::getFinishedAt, null));
     }
 
     private void markFailed(String uploadId, String errorMessage) {
@@ -937,11 +940,13 @@ public class SubtitleUploadService {
         if (uploadedNames.isEmpty()) {
             return;
         }
-        try {
-            openListClient.remove(targetPath, uploadedNames);
-            writeLog(uploadId, "WARN", "failed", "已回滚本批次已上传字幕文件", String.join(", ", uploadedNames));
-        } catch (RuntimeException cleanupException) {
-            writeLog(uploadId, "WARN", "failed", "回滚本批次已上传字幕文件失败", String.join(", ", uploadedNames));
+        for (String name : uploadedNames) {
+            try {
+                openListClient.cleanupUploadedFile(openListClient.joinPath(targetPath, name));
+                writeLog(uploadId, "WARN", "failed", "已回滚本批次字幕文件", name);
+            } catch (RuntimeException cleanupException) {
+                writeLog(uploadId, "WARN", "failed", "本批次字幕清理未确认，保留文件待核对", name);
+            }
         }
     }
 

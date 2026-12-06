@@ -41,6 +41,7 @@ class OpenListClientPatTest {
     private volatile int taskListStatus = 200;
     private volatile String activeTaskUrl = "";
     private volatile boolean transferFails;
+    private volatile boolean folderCreateFails;
     private final List<String> fileWrites = new CopyOnWriteArrayList<>();
     private volatile String userBody = "{\"sub\":\"real-id\",\"email\":\" Real@Example.Test \"}";
     private volatile boolean videoTrashed;
@@ -207,6 +208,41 @@ class OpenListClientPatTest {
     }
 
     @Test
+    void adultChildDirectoriesUsePatWithoutOpenListAndDoNotRepeatCreates() {
+        OpenListProperties openList = new OpenListProperties();
+        openList.setTimeout(Duration.ofSeconds(2));
+        PikPakPatProperties patProperties = properties("media-b-token", "adult-token");
+        patProperties.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+        OpenListClient client = new OpenListClient(openList, objectMapper,
+                new PikPakPatClient(patProperties, openList, objectMapper));
+        String parent = "/pikpak/Media/Adult/JAV/12.4";
+        client.ensureDirectoryReady(parent, "/pikpak/Media");
+
+        client.ensureChildDirectoriesReady(parent, List.of("adult-task-01", "adult-task-02"));
+        client.ensureChildDirectoriesReady(parent, List.of("adult-task-01", "adult-task-02"));
+
+        assertThat(client.listFiles(parent).stream().map(OpenListFileInfo::name))
+                .containsExactlyInAnyOrder("adult-task-01", "adult-task-02");
+        assertThat(createdNames).containsExactlyInAnyOrder("Adult", "JAV", "12.4", "adult-task-01", "adult-task-02");
+        assertThat(folderCreates).hasValue(5);
+        assertThat(offlineBodies).isEmpty();
+        assertThatThrownBy(() -> client.ensureChildDirectoriesReady(parent, List.of("../outside")))
+                .isInstanceOf(OpenListDirectoryPrepareException.class);
+        assertThat(folderCreates).hasValue(5);
+    }
+
+    @Test
+    void patMkdirDoesNotRepeatUnknownCreate() {
+        OpenListClient client = client("media-b-token", "adult-token");
+        folderCreateFails = true;
+        assertThatThrownBy(() -> client.mkdir("/pikpak/Media/unknown"))
+                .isInstanceOf(OpenListClientException.class).hasMessageContaining("结果未知");
+        assertThatThrownBy(() -> client.mkdir("/pikpak/Media/unknown"))
+                .isInstanceOf(OpenListClientException.class).hasMessageContaining("结果未知");
+        assertThat(folderCreates).hasValue(1);
+    }
+
+    @Test
     void patFileWritesUseOfficialIdRoutesAndNeverIncludeSourceUrls() {
         PikPakPatProperties p = properties("media-b-token", "adult-token");
         p.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
@@ -226,6 +262,7 @@ class OpenListClientPatTest {
         var pat = new PikPakPatClient(p, new OpenListProperties(), objectMapper);
         var targets = org.mockito.Mockito.mock(com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.class);
         org.mockito.Mockito.when(targets.organizationNamespaceProof()).thenReturn("registry");
+        org.mockito.Mockito.when(targets.matchesOrganizationNamespaceProof("registry")).thenReturn(true);
         org.mockito.Mockito.when(targets.toCloudDrivePath(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString()))
                 .thenAnswer(c -> "/cloud" + c.getArgument(0));
         var organizer = new com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer(pat, targets,
@@ -488,6 +525,10 @@ class OpenListClientPatTest {
         }
         if ("drive#folder".equals(body.path("kind").asText())) {
             String id = "folder-" + folderCreates.incrementAndGet();
+            if (folderCreateFails) {
+                respond(exchange, 503, "{}");
+                return;
+            }
             String name = body.path("name").asText();
             createdNames.add(name);
             folders.computeIfAbsent(body.path("parent_id").asText(), key -> new CopyOnWriteArrayList<>())

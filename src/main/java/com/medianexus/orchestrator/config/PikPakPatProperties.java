@@ -18,6 +18,17 @@ public class PikPakPatProperties {
 
     private String adultToken = "";
 
+    private String uploadExecutable;
+    private String uploadStateDirectory;
+    private java.time.Duration uploadTimeout;
+
+    public String getUploadExecutable() { return uploadExecutable; }
+    public void setUploadExecutable(String value) { uploadExecutable = value; }
+    public String getUploadStateDirectory() { return uploadStateDirectory; }
+    public void setUploadStateDirectory(String value) { uploadStateDirectory = value; }
+    public java.time.Duration getUploadTimeout() { return uploadTimeout; }
+    public void setUploadTimeout(java.time.Duration value) { uploadTimeout = value; }
+
     public String getApiBase() {
         return apiBase;
     }
