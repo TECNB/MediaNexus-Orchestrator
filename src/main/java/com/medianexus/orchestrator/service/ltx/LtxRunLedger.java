@@ -38,6 +38,7 @@ public class LtxRunLedger implements ApplicationRunner {
     public void save(RunRow row) { mapper.saveRun(row); }
     public void save(ItemRow row) { mapper.saveItem(row); }
     public List<ItemRow> unresolved() { return mapper.unresolvedItems(); }
+    public ItemRow taskItem(String taskId) { return mapper.taskItem(taskId); }
 
     public RunRow begin(String scope, LtxReplacement.Settings config) {
         RunRow row = new RunRow(); row.id = UUID.randomUUID().toString(); row.scope = scope;

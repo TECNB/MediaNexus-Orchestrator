@@ -43,6 +43,8 @@ public interface LtxRunMapper {
     List<ItemRow> items(String runId);
     @Select("SELECT * FROM ltx_replacement_items WHERE candidate_key=#{key}")
     List<ItemRow> candidateItems(String key);
+    @Select("SELECT * FROM ltx_replacement_items WHERE task_id=#{taskId}")
+    ItemRow taskItem(String taskId);
 
     @Insert("""
         INSERT INTO ltx_replacement_runs

@@ -56,6 +56,8 @@ class LtxReplacementApiTest {
                 .filter(row -> Objects.equals(row.candidateKey, call.getArgument(0))).toList());
         when(mapper.unresolvedItems()).thenAnswer(call -> items.values().stream()
                 .filter(row -> row.taskId != null && !"DONE".equals(row.stage)).toList());
+        when(mapper.taskItem(anyString())).thenAnswer(call -> items.values().stream()
+                .filter(row -> Objects.equals(row.taskId, call.getArgument(0))).findFirst().orElse(null));
         when(tasks.insert(any(com.medianexus.orchestrator.model.AdultMagnetIngestTask.class))).thenAnswer(call -> {
             var task = (com.medianexus.orchestrator.model.AdultMagnetIngestTask) call.getArgument(0);
             taskRows.put(task.getId(), task); return 1;
@@ -171,7 +173,8 @@ class LtxReplacementApiTest {
         Files.write(Path.of(p.mountFile), new byte[32]);
         when(files.list("/cloud/download", true)).thenReturn(List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/download/new.mp4", 32, false)));
         var original = List.of(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 32, false));
-        when(files.list("/cloud/target", true)).thenReturn(original, original, List.of());
+        when(files.list("/cloud/target", true)).thenReturn(original, original, List.of(),
+                List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/target/new.mp4", 32, false)));
         when(delivery.status("ltx", "original-delivery")).thenReturn("COMPLETE");
         var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
         cloud.setCloudDrivePathPrefix("/cloud"); cloud.setMediaSourcePathPrefix(root.toString());
@@ -219,6 +222,63 @@ class LtxReplacementApiTest {
         good.candidateKey = first; good.outcome = "REPLACED";
         assertThat(ledger.previousCandidate(first, "new-item")).isSameAs(good);
         assertThat(ledger.previousCandidate(second, "new-item")).isNull();
+    }
+
+    @Test void waitsForMovedFileVisibilityBeforeSendingRename() throws Exception {
+        Files.createDirectories(root.resolve("Adult/JAV"));
+        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
+        var item = ledger.inspect(run, "12.6", "ABC-001", false);
+        var p = progress(); p.downloadedName = "new.mp4 LTX"; p.downloadedPath = "/cloud/download/new.mp4 LTX";
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
+        var moved = new CloudDrive2Files.Listed(p.downloadedName, "/cloud/target/" + p.downloadedName, 32, false);
+        when(files.list("/cloud/target", true)).thenReturn(List.of(), List.of(), List.of(moved));
+        doAnswer(call -> {
+            Files.write(Path.of(p.mountFile), new byte[32]); return null;
+        }).when(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
+        when(delivery.status("ltx", p.deliveryId)).thenReturn("COMPLETE");
+        service.start("DAILY");
+        assertThat(item.outcome).isEqualTo("REPLACED");
+        var order = inOrder(files);
+        order.verify(files, times(4)).list("/cloud/target", true);
+        order.verify(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
+        verify(pat, never()).submit(anyString(), anyString());
+    }
+
+    @Test void singleTaskRecoveryReusesCompletedRenameAndDoesNotTouchOtherItems() throws Exception {
+        var run = ledger.begin("WEEKLY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
+        var item = ledger.inspect(run, "11.11", "TYSF-026-C", false);
+        var p = progress(); p.downloadedName = "new.mp4 LTX"; p.downloadedPath = "/cloud/download/new.mp4 LTX";
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "RENAME_INTENT", "ORGANIZING", "fixture");
+        ledger.pause(item, "old failure");
+        var other = ledger.inspect(run, "11.12", "other", false);
+        ledger.attachTask(other, progress()); ledger.pause(other, "unrelated failure");
+        Files.write(Path.of(p.mountFile), new byte[32]);
+        when(files.list("/cloud/target", true)).thenReturn(List.of(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 32, false)));
+        when(delivery.status("ltx", p.deliveryId)).thenReturn("COMPLETE");
+        String taskId = item.taskId;
+        service.resumeTask(taskId);
+        assertThat(item.taskId).isEqualTo(taskId);
+        assertThat(item.outcome).isEqualTo("REPLACED");
+        assertThat(other.outcome).isEqualTo("FAILED");
+        assertThat(other.stage).isEqualTo("READY");
+        verify(files, never()).rename(anyString(), anyString());
+        verify(files, never()).move(anyString(), anyString());
+        verify(pat, never()).submit(anyString(), anyString());
+    }
+
+    @Test void preservesSanitizedCauseWhenTaskPauses() throws Exception {
+        Files.createDirectories(root.resolve("Adult/JAV"));
+        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
+        var item = ledger.inspect(run, "12.6", "ABC-001", false);
+        var p = progress(); p.downloadedName = "new.mp4"; p.downloadedPath = "/cloud/download/new.mp4";
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
+        when(files.list("/cloud/target", true)).thenReturn(List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/target/new.mp4", 32, false)));
+        doThrow(new IllegalStateException("CD2 rename rejected: source unavailable {\"password\":\"json-sensitive\"} https://example.invalid/a?token=secret authorization=hidden"))
+                .when(files).rename("/cloud/target/new.mp4", "old.mp4");
+        service.start("DAILY");
+        assertThat(item.detail).contains("CD2 rename rejected", "RENAME_INTENT")
+                .doesNotContain("secret", "hidden", "json-sensitive", "https://");
+        assertThat(item.stage).isEqualTo("RENAME_INTENT");
     }
 
     @Test void confirmedUnmovedDownloadRestoresOriginalWithoutReplayingMove() throws Exception {
@@ -302,6 +362,7 @@ class LtxReplacementApiTest {
         assertThatThrownBy(controller::get).hasMessage("admin required");
         assertThatThrownBy(() -> controller.run(new AdminLtxReplacementController.RunRequest("DAILY")))
                 .hasMessage("admin required");
+        assertThatThrownBy(() -> controller.resume("task-id")).hasMessage("admin required");
         assertThatThrownBy(() -> controller.items("id", null, null, null, 1, 10)).hasMessage("admin required");
     }
 }

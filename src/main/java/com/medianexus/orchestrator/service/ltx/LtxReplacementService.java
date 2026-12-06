@@ -171,6 +171,24 @@ public class LtxReplacementService {
         }
     }
 
+    public synchronized View resumeTask(String taskId) {
+        ItemRow item = ledger.taskItem(taskId);
+        if (item == null) throw new BusinessException(ErrorCode.NOT_FOUND, "LTX 任务不存在", HttpStatus.NOT_FOUND);
+        if ("DONE".equals(item.stage)) return view();
+        RunRow owner = ledger.find(item.runId);
+        if (owner == null) throw new BusinessException(ErrorCode.NOT_FOUND, "LTX 轮次不存在", HttpStatus.NOT_FOUND);
+        if (!running.compareAndSet(false, true))
+            throw new BusinessException(ErrorCode.CONFLICT, "已有一轮 LTX 替换在跑", HttpStatus.CONFLICT);
+        try {
+            View accepted = view();
+            runner.execute(() -> {
+                try { resumeSwap(item); }
+                finally { try { ledger.complete(owner); } finally { running.set(false); } }
+            });
+            return accepted;
+        } catch (RuntimeException failure) { running.set(false); throw failure; }
+    }
+
     @Scheduled(cron = "0 40 3 * * *", zone = "Asia/Shanghai")
     public void runDaily() {
         if (readSettings().enabled()) {
@@ -429,6 +447,7 @@ public class LtxReplacementService {
             }
             if ("MOVED".equals(item.stage)) {
                 if (!p.downloadedName.equals(name)) {
+                    awaitMovedFile(dir, p.downloadedName, p.expectedBytes);
                     if (listed(dir, name).isPresent()) throw new IOException("正式文件名发生冲突");
                     ledger.checkpoint(item, p, "RENAME_INTENT", "ORGANIZING", "正在恢复原媒体文件名");
                     files.rename(dir + "/" + p.downloadedName, name);
@@ -491,7 +510,10 @@ public class LtxReplacementService {
                     // Preserve RESTORE_ORIGINAL_INTENT if compensation itself has an unknown result.
                 }
             }
-            ledger.pause(item, "原任务暂停：远端操作或交付结果待核实，备份按原阶段保留；再次执行原范围可核实并续接，不重放未知写入");
+            String cause = safeFailure(failure);
+            log.warn("LTX task paused taskId={} stage={} cause={}", item.taskId, item.stage, cause);
+            ledger.pause(item, "原任务暂停（" + item.stage + "）：" + cause
+                    + "；备份按原阶段保留，可核实续接，不重放未知写入");
         }
     }
 
@@ -536,6 +558,28 @@ public class LtxReplacementService {
         Path mount = Path.of(p.mountFile); refreshMount(mount.getParent());
         if (!readable(mount, p.originalBytes)) throw new IOException("原文件恢复后暂不可读");
         ledger.finish(item, "FAILED", "ORIGINAL_RESTORED", "替换失败，原文件已恢复", "已确认新文件操作未完成并恢复原文件名；原路径可读，下载结果保留供排查");
+    }
+
+    private void awaitMovedFile(String directory, String name, long expectedBytes) throws IOException {
+        for (int attempt = 0; attempt < READ_TRIES; attempt++) {
+            if (matchesFile(directory, name, expectedBytes)) return;
+            if (attempt == READ_TRIES - 1) break;
+            try { Thread.sleep(250L); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("等待移动目标可见被中断", interrupted);
+            }
+        }
+        throw new IOException("移动目标尚未以预期名称和大小可见，未发送重命名请求");
+    }
+
+    private static String safeFailure(Exception failure) {
+        String message = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
+        message = message.replaceAll("(?i)(?:https?://|magnet:|ed2k:)[^\\s，；]*", "[链接已隐藏]")
+                .replaceAll("(?i)bearer\\s+[^\\s，；]+", "Bearer [已隐藏]")
+                .replaceAll("(?i)(?:token|authorization|cookie|password|api[_-]?key|secret|sign)[\\\"']?\\s*[=:]\\s*[^，；\\r\\n]*", "[凭据已隐藏]")
+                .replaceAll("[\\r\\n\\p{Cntrl}]", " ");
+        return message.length() > 600 ? message.substring(0, 600) + "…" : message;
     }
 
     private boolean matchesFile(String dir, String name, long bytes) {

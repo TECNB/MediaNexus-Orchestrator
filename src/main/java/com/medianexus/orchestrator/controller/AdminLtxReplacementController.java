@@ -62,6 +62,13 @@ public class AdminLtxReplacementController {
         return ApiResponse.success(service.start(request.scope()));
     }
 
+    @PostMapping("/tasks/{taskId}/resume")
+    @Operation(summary = "核实并续接原 LTX 单项任务", description = "沿用原下载和交付身份，不重新扫描或创建其他作品任务；未知写入只读核实，不重复提交。")
+    public ApiResponse<View> resume(@PathVariable String taskId) {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.resumeTask(taskId));
+    }
+
     public record SaveRequest(boolean enabled, @JsonProperty("daily_days") int dailyDays,
             @JsonProperty("weekly_days") int weeklyDays) {
     }
