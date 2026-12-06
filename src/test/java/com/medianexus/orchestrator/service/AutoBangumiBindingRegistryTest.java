@@ -90,6 +90,14 @@ class AutoBangumiBindingRegistryTest {
         verify(ab, never()).subscribe(any(), any());
     }
 
+    @Test void sourceSelectedSeasonDoesNotRequireCatalogSeasonDetails() {
+        rule.put("season",2);
+        clearInvocations(tmdb);
+        var intent=registry.verify(rule,7L);
+        assertThat(intent.season()).isEqualTo(2);
+        verify(tmdb,never()).getTvSeasonDetails(anyInt(),anyInt(),anyString());
+    }
+
     @Test void migratedIdentityPreservesOriginalTitleAndCustomSeasonWithoutCatalogRevalidation() throws Exception {
         rule.put("season",3).put("archived",true);
         when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("""

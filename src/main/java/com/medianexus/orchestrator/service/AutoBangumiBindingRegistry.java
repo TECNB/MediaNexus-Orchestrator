@@ -84,13 +84,6 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
         JsonNode details = tmdb.getTvDetails(id, "zh-CN");
         if (details == null || details.path("id").asInt(-1) != id || !exactTitle(details, title) || !matchesYear(details, year))
             throw bad("TMDB 详情与所选作品不一致，请修正标题或年份");
-        JsonNode seasonIdentity = null;
-        for (JsonNode item : details.path("seasons")) if (item.path("season_number").asInt(-1) == season) seasonIdentity = item;
-        JsonNode seasonDetails = tmdb.getTvSeasonDetails(id, season, "zh-CN");
-        if (seasonIdentity == null || !seasonIdentity.path("id").isIntegralNumber() || seasonDetails == null
-                || seasonDetails.path("id").asInt(-1) != seasonIdentity.path("id").asInt()
-                || seasonDetails.path("season_number").asInt(-1) != season)
-            throw bad("TMDB 季度身份未核实，请先修正 AutoBangumi 季度");
         String localized = details.path("name").asText("").strip(), original = details.path("original_name").asText("").strip();
         if (localized.isBlank() || original.isBlank() || localized.length() > 255 || original.length() > 255)
             throw bad("TMDB 标题不完整");
