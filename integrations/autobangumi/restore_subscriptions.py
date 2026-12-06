@@ -55,7 +55,9 @@ def prepare(db, plans, downloader):
     for plan in plans:
         rule_id = plan['rule_id']
         original = legacy(db, rule_id)
-        assert int(original['tmdb']) == int(plan['tmdb_id']) and int(original['season']) == plan['season'], 'identity changed'
+        tmdb = original['tmdb']
+        tmdb_id = tmdb['id'] if isinstance(tmdb, dict) else tmdb
+        assert int(tmdb_id) == int(plan['tmdb_id']) and int(original['season']) == plan['season'], 'identity changed'
         assert not original.get('match'), 'nonempty include policy requires explicit migration'
         rule = db.execute('SELECT * FROM bangumi WHERE id=?', (rule_id,)).fetchone()
         assert rule is not None and rule['episode_type'] == 'episode', 'not a regular episode rule'

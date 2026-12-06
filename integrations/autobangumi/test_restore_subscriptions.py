@@ -24,7 +24,7 @@ class RestoreTest(unittest.TestCase):
             db.execute('INSERT INTO rssitem VALUES (?,?,0,0,?)', (id, f'https://synthetic.invalid/{id}', 'migration-disabled'))
             db.execute('INSERT INTO plugin_kv(plugin_id,key,value) VALUES (?,?,?)', ('migration-block', f'ani-rule-{id}',
                        json.dumps({'sourceEnabled': enabled, 'abBangumiId': id, 'original': {
-                           'tmdb': '123', 'season': 1, 'offset': 0, 'notDownload': [1.0], 'match': [],
+                           'tmdb': {'id': 123, 'name': 'Synthetic'}, 'season': 1, 'offset': 0, 'notDownload': [1.0], 'match': [],
                            'exclude': ['720[Pp]', '合集']}})))
         plan = [{'rule_id': 16, 'tmdb_id': 123, 'season': 1, 'episode_offset': 0,
                  'existing_episodes': [1, 2, 3, 5], 'blocked_reason': None}]
