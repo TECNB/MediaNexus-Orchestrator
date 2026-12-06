@@ -152,7 +152,8 @@ public class AnimeFollowDashboardService {
 
         Integer migrationTotal = migration.path("season").asInt(-1) == season
                 ? validCount(migration.path("total_episodes")) : null;
-        Integer total = episodes != null && episodes.isArray() && !episodes.isEmpty() ? episodes.size() : migrationTotal;
+        Integer total = episodes != null && episodes.isArray() && !episodes.isEmpty()
+                ? Integer.valueOf(episodes.size()) : migrationTotal;
         Set<Integer> delivered = new HashSet<>();
         rows.stream().filter(row -> "SUCCEEDED".equals(row.status())).forEach(row -> delivered.add(row.episode()));
         boolean complete = total != null && IntStream.rangeClosed(1, total).allMatch(delivered::contains);

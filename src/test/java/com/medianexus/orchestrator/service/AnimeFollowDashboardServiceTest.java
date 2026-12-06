@@ -119,6 +119,26 @@ class AnimeFollowDashboardServiceTest {
         assertThatThrownBy(service::overview).isInstanceOf(AutoBangumiClient.ApiFailure.class);
     }
 
+    @Test void missingSeasonAndMigrationTotalsRemainUnknownWithoutThrowing() throws Exception {
+        when(ab.rules()).thenReturn(json.readTree("""
+                [{"id":110,"title_raw":"New Show","official_title":"New Show","season":2,
+                  "rss_link":"https://rss.example/new.xml","air_weekday":6}]
+                """));
+        when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("[]"));
+        when(reads.bindings()).thenReturn(List.of(new AnimeFollowReadMapper.BindingRow(110,"""
+                {"rssUrl":"https://rss.example/new.xml","tmdbId":42,"season":2,"sourceSeason":2,"episodeOffset":0}
+                """)));
+        when(reads.episodes()).thenReturn(List.of());
+        when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
+                {"season_number":2,"episodes":[]}
+                """));
+
+        var result = service.overview().subscriptions().get(0);
+
+        assertThat(result.totalEpisodes()).isNull();
+        assertThat(result.deliveredCount()).isNull();
+    }
+
     @Test void missingSeasonPosterFallsBackToTheSameBoundSeriesPoster() throws Exception {
         when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
                 {"season_number":2,"episodes":[{"episode_number":1,"air_date":"2026-12-01"}]}
