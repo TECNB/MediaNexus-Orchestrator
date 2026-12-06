@@ -85,21 +85,28 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 .setPath(path)
                 .setForceRefresh(forceRefresh)
                 .build();
-        try {
-            Iterator<SubFilesReply> replies = stub().getSubFiles(request);
-            List<CloudDrive2FileEntry> files = new ArrayList<>();
-            while (replies.hasNext()) {
-                replies.next().getSubFilesList().forEach(file -> files.add(new CloudDrive2FileEntry(
-                        file.getName(),
-                        file.getFullPathName(),
-                        file.getSize(),
-                        file.getIsDirectory(),
-                        file.getId()
-                )));
+        var reader = stub(); // Reuse one deadline across all read attempts.
+        for (int attempt = 1; ; attempt++) {
+            try {
+                Iterator<SubFilesReply> replies = reader.getSubFiles(request);
+                List<CloudDrive2FileEntry> files = new ArrayList<>();
+                while (replies.hasNext()) {
+                    replies.next().getSubFilesList().forEach(file -> files.add(new CloudDrive2FileEntry(
+                            file.getName(), file.getFullPathName(), file.getSize(), file.getIsDirectory(), file.getId())));
+                }
+                return files;
+            } catch (StatusRuntimeException exception) {
+                String description = exception.getStatus().getDescription();
+                boolean transientDavList = exception.getStatus().getCode() == io.grpc.Status.Code.INTERNAL
+                        && description != null && description.contains("list response code not 207");
+                if (!transientDavList || attempt >= 3 || reader.getCallOptions().getDeadline().isExpired())
+                    throw grpcFailure("CloudDrive2 list failed: " + path, exception);
+                try { Thread.sleep(500L * attempt); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new CloudDrive2ClientException("CloudDrive2 list interrupted", io.grpc.Status.Code.CANCELLED, interrupted);
+                }
             }
-            return files;
-        } catch (StatusRuntimeException exception) {
-            throw grpcFailure("CloudDrive2 list failed: " + path, exception);
         }
     }
 
