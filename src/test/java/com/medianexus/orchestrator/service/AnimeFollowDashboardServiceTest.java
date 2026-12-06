@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.config.TmdbProperties;
 import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
 import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
 import com.medianexus.orchestrator.mapper.AnimeFollowReadMapper;
@@ -18,9 +19,10 @@ class AnimeFollowDashboardServiceTest {
     private final AutoBangumiClient ab = mock(AutoBangumiClient.class);
     private final AuthService auth = mock(AuthService.class);
     private final TmdbClient tmdb = mock(TmdbClient.class);
+    private final TmdbProperties tmdbProperties = mock(TmdbProperties.class);
     private final AnimeFollowReadMapper reads = mock(AnimeFollowReadMapper.class);
     private final Clock clock = Clock.fixed(Instant.parse("2026-12-08T02:05:00Z"), ZoneId.of("Asia/Shanghai"));
-    private final AnimeFollowDashboardService service = new AnimeFollowDashboardService(ab, auth, reads, tmdb, json, clock);
+    private final AnimeFollowDashboardService service = new AnimeFollowDashboardService(ab, auth, reads, tmdb, tmdbProperties, json, clock);
 
     @BeforeEach void setup() throws Exception {
         when(ab.rules()).thenReturn(json.readTree("""
@@ -30,13 +32,22 @@ class AnimeFollowDashboardServiceTest {
                   "rss_link":"https://rss.example/new.xml","air_weekday":6}]
                 """));
         when(ab.read("rss")).thenReturn(json.readTree("[{\"url\":\"https://rss.example/new.xml\",\"enabled\":true}]"));
+        when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("""
+                [{"rule_id":109,"originally_enabled":true,"download_new":false,"current_episode":8,"total_episodes":12,"season":1,
+                  "poster":"/old-poster.jpg","tmdb_poster_path":"/old-tmdb.jpg"},
+                 {"rule_id":110,"download_new":true,"current_episode":7,"total_episodes":12,"season":2,
+                  "poster":"https://legacy.example/poster.jpg"}]
+                """));
+        when(tmdbProperties.snapshot()).thenReturn(tmdbProperties);
+        when(tmdbProperties.getImageBaseUrl()).thenReturn("https://images.example/t/w500/");
         when(reads.bindings()).thenReturn(List.of(new AnimeFollowReadMapper.BindingRow(110,"""
                 {"rssUrl":"https://rss.example/new.xml","tmdbId":42,"season":2,"sourceSeason":2,"episodeOffset":0}
                 """)));
         when(reads.episodes()).thenReturn(List.of(episode("receipt-1","task-1",1,"SUCCEEDED","2026-12-01T10:05:00"),
-                episode("receipt-2","task-2",2,"DOWNLOADING","2026-12-08T09:00:00")));
+                new EpisodeRow("110","receipt-2",2,LocalDateTime.parse("2026-12-08T09:00:00"),"task-2","ORGANIZING","strm_delivery",
+                        "Show - 02","old error",LocalDateTime.parse("2026-12-08T09:00:00"),LocalDateTime.parse("2026-12-08T09:30:00"))));
         when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
-                {"season_number":2,"episodes":[{"episode_number":1,"air_date":"2026-12-01"},
+                {"season_number":2,"poster_path":"/season.jpg","episodes":[{"episode_number":1,"air_date":"2026-12-01"},
                 {"episode_number":2,"air_date":"2026-12-08"},{"episode_number":3,"air_date":null}]}
                 """));
     }
@@ -45,14 +56,27 @@ class AnimeFollowDashboardServiceTest {
         var result = service.overview();
         assertThat(result.subscriptions()).hasSize(2);
         var old = result.subscriptions().get(0);
-        assertThat(old.originallyEnabled()).isNull();
+        assertThat(old.originallyEnabled()).isTrue();
         assertThat(old.currentEnabled()).isFalse();
         assertThat(old.status()).isEqualTo("PAUSED");
         assertThat(old.deliveredCount()).isNull();
+        assertThat(old.totalEpisodes()).isEqualTo(12);
+        assertThat(old.sourceEpisode()).isNull();
+        assertThat(old.sourceCollectedCount()).isEqualTo(8);
+        assertThat(old.migrationCover()).isEqualTo("https://images.example/t/w500/old-tmdb.jpg");
+        assertThat(old.coverFallback()).isNull();
         var current = result.subscriptions().get(1);
         assertThat(current.bindingStatus()).isEqualTo("BOUND");
         assertThat(current.totalEpisodes()).isEqualTo(3);
         assertThat(current.deliveredCount()).isEqualTo(1);
+        assertThat(current.deliveredEpisode()).isEqualTo(1);
+        assertThat(current.receivedEpisode()).isEqualTo(2);
+        assertThat(current.lastReceivedAt()).isEqualTo("2026-12-08T09:00:00+08:00");
+        assertThat(current.catalogAiredEpisode()).isEqualTo(1);
+        assertThat(current.cover()).isNull();
+        assertThat(current.migrationCover()).isEqualTo("https://legacy.example/poster.jpg");
+        assertThat(current.coverFallback()).isEqualTo("https://images.example/t/w500/season.jpg");
+        assertThat(current.history().get(0).errorMessage()).isNull();
         assertThat(current.deliveredEpisode()).isEqualTo(1);
         assertThat(current.receivedEpisode()).isEqualTo(2);
         assertThat(current.lastReceivedAt()).isEqualTo("2026-12-08T09:00:00+08:00");
@@ -93,6 +117,19 @@ class AnimeFollowDashboardServiceTest {
         assertThat(current.lastReceivedAt()).isEqualTo("2026-12-01T10:05:00+08:00");
         when(ab.rules()).thenThrow(new AutoBangumiClient.ApiFailure("HTTP_503"));
         assertThatThrownBy(service::overview).isInstanceOf(AutoBangumiClient.ApiFailure.class);
+    }
+
+    @Test void missingSeasonPosterFallsBackToTheSameBoundSeriesPoster() throws Exception {
+        when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
+                {"season_number":2,"episodes":[{"episode_number":1,"air_date":"2026-12-01"}]}
+                """));
+        when(tmdb.getTvDetails(42,"zh-CN")).thenReturn(json.readTree("""
+                {"id":42,"poster_path":"/series.jpg"}
+                """));
+
+        var subscription=service.overview().subscriptions().get(1);
+
+        assertThat(subscription.coverFallback()).isEqualTo("https://images.example/t/w500/series.jpg");
     }
 
     @Test void relativePosterCannotBreakTheWholeDashboard() throws Exception {

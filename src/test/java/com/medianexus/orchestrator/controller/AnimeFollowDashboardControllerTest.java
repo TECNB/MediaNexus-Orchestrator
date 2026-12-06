@@ -10,6 +10,8 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.service.AnimeFollowDashboardService;
 import com.medianexus.orchestrator.service.AuthService;
+import com.medianexus.orchestrator.config.TmdbProperties;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -30,7 +32,8 @@ class AnimeFollowDashboardControllerTest {
     @Test void rejectsNonAdminBeforeAnyUpstreamOrDatabaseReads() {
         var auth=mock(AuthService.class);
         when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN,"仅管理员可操作"));
-        var dashboard=new AnimeFollowDashboardService(null,auth,null,null,new ObjectMapper());
+        var dashboard=new AnimeFollowDashboardService(null,auth,null,mock(TmdbClient.class),
+                mock(TmdbProperties.class),new ObjectMapper());
         assertThatThrownBy(() -> new AnimeFollowDashboardController(dashboard).overview())
                 .isInstanceOf(BusinessException.class).hasMessage("仅管理员可操作");
     }

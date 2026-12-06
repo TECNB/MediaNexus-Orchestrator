@@ -147,11 +147,12 @@ async def check():
         torrent = Torrent(name='Synthetic history [01]', url='magnet:?xt=urn:btih:' + 'a' * 40,
                           bangumi_id=831)
         mapping = {'sourceId': 'synthetic-source', 'abBangumiId': 831, 'sourceEnabled': True,
-                   'original': {'tmdb': {'id': 123, 'name': 'Synthetic Show', 'originalName': 'Original'},
-                                'season': 3, 'offset': -12, 'currentEpisodeNumber': 7,
+                   'original': {'tmdb': {'id': 123, 'name': 'Synthetic Show', 'originalName': 'Original',
+                                         'posterPath': '/synthetic.jpg'},
+                                'season': 3, 'offset': -12, 'currentEpisodeNumber': 7, 'totalEpisodeNumber': 12,
                                 'notDownload': [1, 2], 'match': 'Synthetic', 'exclude': 'batch',
                                 'downloadNew': False, 'items': [{'episode': 3}, {'episode': 9}],
-                                'omit': False, 'poster': '/poster.png',
+                                'omit': False, 'poster': None,
                                 'lastDownloadTime': '2026-01-01', 'rss': 'https://secret.invalid/private',
                                 'password': 'never-return-this'}}
         async with Database() as db:
@@ -248,10 +249,10 @@ async def check():
                 extra['replacement']['episode_offset'] = 999
                 assert (await post(extra)).status_code == 422
                 assert await all_tables() == after_tables
-                legacy_before = await rows(PluginKV)
-                legacy = (await client.get(PREFIX + '/legacy')).json()
-                assert len(legacy) == 1 and legacy[0]['originally_enabled'] is True
+                assert legacy[0]['originally_enabled'] is True
                 assert legacy[0]['episode_offset'] == -12 and legacy[0]['excluded_episodes'] == [1, 2]
+                assert legacy[0]['current_episode'] == 2 and legacy[0]['download_new'] is False
+                assert legacy[0]['total_episodes'] == 12 and legacy[0]['tmdb_poster_path'] == '/synthetic.jpg'
                 assert legacy[0]['current_episode'] == 2 and legacy[0]['download_new'] is False
                 assert 'never-return-this' not in json.dumps(legacy) and 'secret.invalid' not in json.dumps(legacy)
                 assert 'original' not in legacy[0] and await rows(PluginKV) == legacy_before

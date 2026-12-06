@@ -162,9 +162,11 @@ def legacy_projection(mapping):
             'tmdb_id': tmdb_id, 'title': tmdb.get('name') or original.get('tmdbName'),
             'original_title': tmdb.get('originalName') or original.get('jpTitle'), 'season': original.get('season'),
             'episode_offset': original.get('offset'), 'current_episode': current_episode,
+            'total_episodes': original.get('totalEpisodeNumber'),
             'excluded_episodes': original.get('notDownload'), 'match': original.get('match'),
             'exclude': original.get('exclude'), 'download_new': original.get('downloadNew'),
             'omit': original.get('omit'), 'poster': original.get('poster'),
+            'tmdb_poster_path': tmdb.get('posterPath'),
             'last_download_time': original.get('lastDownloadTime')}
 
 
