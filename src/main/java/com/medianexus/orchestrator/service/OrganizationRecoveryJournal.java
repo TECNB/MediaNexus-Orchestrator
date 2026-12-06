@@ -227,6 +227,9 @@ public class OrganizationRecoveryJournal {
                         narrowRecovery(row, payload);
                         scheduler.enqueueOrganizationVerification(owner, row.taskId(), recoveryFiles(payload),
                                 payload.hash(), () -> recover(row.taskType(), row.taskId()));
+                    } else if (row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT")) {
+                        scheduler.enqueueOrganizationReconciliation(owner,row.taskId(),payload.directory(),
+                                recoveryActionFiles(payload),payload.hash(),()->recover(row.taskType(),row.taskId()));
                     } else scheduler.enqueueOrganizationRecovery(owner, row.taskId(), payload.snapshot().plan().targetDirectory(),
                             payload.hash(), () -> recover(row.taskType(), row.taskId()));
                 } catch (java.util.concurrent.RejectedExecutionException excluded) {
@@ -245,10 +248,19 @@ public class OrganizationRecoveryJournal {
 
     /** Translate captured final paths using the captured target mapping, never a live/guessed mount prefix. */
     private List<OpenListClient.OfflineDirectory> recoveryFiles(Payload payload) {
+        return mapRecoveryPaths(payload,payload.snapshot().files().stream().map(FileEvidence::finalPath).toList());
+    }
+
+    private List<OpenListClient.OfflineDirectory> recoveryActionFiles(Payload payload) {
+        return mapRecoveryPaths(payload,payload.snapshot().files().stream()
+                .flatMap(file->java.util.stream.Stream.of(file.originalPath(),file.renamedPath(),file.finalPath())).toList());
+    }
+
+    private List<OpenListClient.OfflineDirectory> mapRecoveryPaths(Payload payload,List<String> paths) {
         String target = LibraryOrganizationPlan.normalizePath(payload.snapshot().plan().targetDirectory());
         String relative = LibraryOrganizationPlan.normalizePath(payload.directory().relativePath());
-        List<OpenListClient.OfflineDirectory> files = payload.snapshot().files().stream().map(file -> {
-            String path = LibraryOrganizationPlan.normalizePath(file.finalPath());
+        List<OpenListClient.OfflineDirectory> files = paths.stream().map(value -> {
+            String path = LibraryOrganizationPlan.normalizePath(value);
             if (!path.startsWith(target.equals("/") ? "/" : target + "/") || path.equals(target))
                 throw new IllegalStateException("最终文件不在已捕获目标目录内");
             String suffix = path.substring(target.equals("/") ? 0 : target.length());

@@ -211,7 +211,18 @@ public class OfflineIngestScheduler implements AutoCloseable {
         enqueueRecovery(owner, List.copyOf(files), hash, recovery);
     }
 
+    /** Check only captured action paths while keeping an unresolved write's original parent exclusion. */
+    public void enqueueOrganizationReconciliation(String owner,String task,OpenListClient.OfflineDirectory parent,
+            Collection<OpenListClient.OfflineDirectory> actions,String hash,Runnable recovery) {
+        enqueueRecovery(owner,List.copyOf(actions),List.of(parent),hash,recovery);
+    }
+
     private void enqueueRecovery(String owner, List<OpenListClient.OfflineDirectory> directories, String hash, Runnable recovery) {
+        enqueueRecovery(owner,directories,directories,hash,recovery);
+    }
+
+    private void enqueueRecovery(String owner,List<OpenListClient.OfflineDirectory> directories,
+            List<OpenListClient.OfflineDirectory> retained,String hash,Runnable recovery) {
         String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
         synchronized (this) {
             if (closed || restartBlock != null || recoveryWorkers.size() >= 8 || recoveryWorkers.contains(owner))
@@ -226,7 +237,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                     && (!normalizedHash.isBlank() && normalizedHash.equals(claim.hash())
                             || directories.stream().anyMatch(directory -> directoriesConflict(directory, claim.directory())))))
                 throw new RejectedExecutionException("整理恢复与活动或等待任务认领冲突");
-            for (var directory : directories) {
+            for (var directory : retained) {
                 var exact = new RecoveryClaim(owner, normalizedHash, directory);
                 if (!organizationRecoveryClaims.contains(exact)) {
                     organizationRecoveryClaims.add(exact);

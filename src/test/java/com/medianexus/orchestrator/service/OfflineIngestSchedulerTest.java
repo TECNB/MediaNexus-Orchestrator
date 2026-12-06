@@ -924,6 +924,22 @@ class OfflineIngestSchedulerTest {
         } finally { release.countDown(); }
     }
 
+    @Test void unknownWriteReconcilesOwnActionPathsWithoutReleasingParentOrSiblingClaims() throws Exception {
+        var client=mappedClient();
+        try(var scheduler=new OfflineIngestScheduler(client)) {
+            var parent=new OpenListClient.OfflineDirectory("account","/","/show");
+            var sibling=new OpenListClient.OfflineDirectory("account","/","/show/E8.mkv");
+            var own=new OpenListClient.OfflineDirectory("account","/","/show/E9.mkv");
+            scheduler.retainOrganizationRecovery("anime:8",sibling,"hash8");
+            scheduler.retainOrganizationRecovery("anime:9",parent,"hash9");
+            var ran=new CountDownLatch(1);
+            scheduler.enqueueOrganizationReconciliation("anime:9","9",parent,java.util.List.of(own),"hash9",ran::countDown);
+            assertThat(ran.await(2,TimeUnit.SECONDS)).isTrue();
+            assertThat(scheduler.alternativeReleaseAvailable("/show/temp10","hash10")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/elsewhere","hash8")).isFalse();
+        }
+    }
+
     // Models owners whose callback mutates counters before a trailing JDBC log failure.
     private static class NonIdempotentDownload implements OfflineIngestScheduler.Download {
         final java.util.concurrent.atomic.AtomicInteger submitted = new java.util.concurrent.atomic.AtomicInteger();

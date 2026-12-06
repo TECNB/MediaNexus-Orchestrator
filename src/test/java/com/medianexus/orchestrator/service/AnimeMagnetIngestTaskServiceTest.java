@@ -452,7 +452,7 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(queued.taskId()).isEqualTo(setup.task().getId());
         assertThat(queued.status()).isEqualTo("QUEUED");
         verify(scheduler).enqueueOrganizationRecovery(eq("anime:" + setup.task().getId()), eq(setup.task().getId()),
-                eq(setup.task().getSavePath()), eq("hash"), callback.capture());
+                eq(setup.task().getTempPath()), eq("hash"), callback.capture());
         verify(setup.journal(), never()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
         callback.getValue().run();
 
@@ -480,7 +480,7 @@ class AnimeMagnetIngestTaskServiceTest {
         setup.task().setStatus("ORGANIZING"); setup.task().setStage("strm_delivery");
         assertThat(setup.worker().recoverEpisodeOrganization(setup.task().getId()).status()).isEqualTo("QUEUED");
         verify(scheduler).enqueueOrganizationRecovery(eq("anime:" + setup.task().getId()), eq(setup.task().getId()),
-                eq(setup.task().getSavePath()), eq("hash"), any());
+                eq(setup.task().getTempPath()), eq("hash"), any());
         verifyNoEpisodeRedownload(setup, scheduler);
     }
 
@@ -536,7 +536,7 @@ class AnimeMagnetIngestTaskServiceTest {
         verify(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), callback.capture());
         when(taskLogMapper.selectCount(any())).thenReturn(0L);
         callback.getValue().run();
-        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getSavePath(), "hash");
+        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getTempPath(), "hash");
         verify(setup.client(), never()).findFiles(anyString());
         verify(taskMapper).update(any());
         verifyNoEpisodeRedownload(setup, scheduler);
@@ -596,7 +596,7 @@ class AnimeMagnetIngestTaskServiceTest {
         setup.worker().recoverEpisodeOrganization(setup.task().getId());
         verify(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), callback.capture());
         callback.getValue().run();
-        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getSavePath(), "hash");
+        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getTempPath(), "hash");
         verify(setup.journal(), never()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
         var update = ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
         verify(taskMapper).update(update.capture());

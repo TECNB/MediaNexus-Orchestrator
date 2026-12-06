@@ -396,8 +396,9 @@ public class AnimeMagnetIngestTaskService {
         if (existing != null) return existing;
         requireEpisodeRecoveryEvidence(task);
         String save = task.getSavePath();
+        String recoveryPath=task.getTempPath();
         String hash = task.getMagnetHash();
-        offlineScheduler.enqueueOrganizationRecovery("anime:" + taskId, taskId, save, hash, () -> {
+        offlineScheduler.enqueueOrganizationRecovery("anime:" + taskId, taskId, recoveryPath, hash, () -> {
             try {
                 if (organizationJournal.status("anime", taskId) != null) return;
                 var current = getExistingTask(taskId);
@@ -409,12 +410,13 @@ public class AnimeMagnetIngestTaskService {
                         "original_status=" + current.getStatus() + ", original_stage=" + current.getStage()
                                 + ", original_error=" + current.getErrorMessage());
                 organizeEpisodeFiles(current);
+                offlineScheduler.refuseOrganizationAdmission("anime:"+taskId,recoveryPath,hash);
             } catch (RuntimeException failure) {
                 // Only positively absent durable evidence authorizes releasing the new admission.
                 // An unreadable journal retains its claim and owns any potentially committed file writes.
                 try {
                     if (organizationJournal.status("anime", taskId) == null) {
-                        offlineScheduler.refuseOrganizationAdmission("anime:" + taskId, save, hash);
+                        offlineScheduler.refuseOrganizationAdmission("anime:" + taskId, recoveryPath, hash);
                         markFailed(taskId, safeMessage(failure));
                     }
                 } catch (RuntimeException unavailable) {
