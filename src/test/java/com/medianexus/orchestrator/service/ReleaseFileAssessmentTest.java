@@ -187,6 +187,20 @@ class ReleaseFileAssessmentTest {
         assertThat(evidence.targetBytes()).isEqualTo(5000000000L);
     }
 
+    @Test void ghostReconRealFileTableMatchesChinesePunctuationVariant() {
+        var film = ReleaseTarget.of("幽灵行动：阿尔法", "Ghost Recon: Alpha", null, 2012, null, null);
+        var table = new TorrentFileTable(new PanSouMagnetIdentity("a46a79062cf5d12b5e63bf07c81e7da6d4e3f1da"),
+                "幽灵行动阿尔法.2012.BD1080P.AAC.H264.CHS.BTSJ6", List.of(
+                new TorrentFileTable.Entry("幽灵行动阿尔法.2012.BD1080P.AAC.H264.CHS.BT世界网.[www.btsj6.com].mp4", 1102446290L),
+                new TorrentFileTable.Entry("最新网址找回：www.btsj123.com 收藏不迷路.txt", 71)), 1102446361L);
+        var evidence = assessment.assess(film, List.of(), table).evidence();
+        assertThat(evidence.status()).as(evidence.reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(evidence.targetFiles()).isEqualTo(1);
+        assertThat(evidence.targetBytes()).isEqualTo(1102446290L);
+        assertThat(assessment.assess(ReleaseTarget.of("幽灵行动：阿尔法", "Ghost Recon: Alpha", null, 2013, null, null),
+                List.of(), table).evidence().status()).isEqualTo("UNSUITABLE");
+    }
+
     private TorrentFileTable sizedTable(String root, TorrentFileTable.Entry... files) {
         return new TorrentFileTable(new PanSouMagnetIdentity("a".repeat(40)), root,
                 List.of(files), java.util.Arrays.stream(files).mapToLong(TorrentFileTable.Entry::sizeBytes).sum());

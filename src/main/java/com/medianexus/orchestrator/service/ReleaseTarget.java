@@ -45,7 +45,9 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
         return titles.stream().map(ReleaseTarget::comparable).filter(alias -> !alias.isBlank()).anyMatch(alias -> {
             String suffix = alias.matches(".*[\\u3400-\\u9fff]$")
                     ? "(?=$|[^\\p{L}\\p{N}]|第|尝鲜|抢先|搶先|(?:18|19|20)\\d{2}(?!\\d)|\\d{1,3}(?:\\s|$))" : "(?![\\p{L}\\p{N}])";
-            var match = Pattern.compile("(?<![\\p{L}\\p{N}!])" + Pattern.quote(alias) + suffix).matcher(normalized);
+            String titlePattern = Pattern.quote(alias).replaceAll("(?<=\\p{IsHan})\\s*(?=\\p{IsHan})",
+                    java.util.regex.Matcher.quoteReplacement("\\E\\s*\\Q"));
+            var match = Pattern.compile("(?<![\\p{L}\\p{N}!])" + titlePattern + suffix).matcher(normalized);
             while (match.find()) {
                 String rest = normalized.substring(match.end()).stripLeading();
                 if (rest.startsWith("!")) continue;

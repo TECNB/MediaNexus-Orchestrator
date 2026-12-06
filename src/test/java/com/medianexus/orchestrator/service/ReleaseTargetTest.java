@@ -68,4 +68,19 @@ class ReleaseTargetTest {
         assertThat(ReleaseTarget.of("Show", null, null, null, 1, "1080p").matches("[Group] Show 01-12 1080p")).isTrue();
         assertThat(ReleaseTarget.of("Show", null, null, null, 1, "1080p").matches("Show Complete 1080p")).isTrue();
     }
+    @Test void chineseTitlePunctuationMatchesJoinedFilenameWithoutWeakeningIdentityBoundaries() {
+        var film = ReleaseTarget.of("幽灵行动：阿尔法", "Ghost Recon: Alpha", null, 2012, null, null);
+        assertThat(film.matches("幽灵行动阿尔法.2012.BD1080P.AAC.H264.CHS.BTSJ6")).isTrue();
+        assertThat(film.matches("幽灵行动 阿尔法.2012.1080p.mp4")).isTrue();
+        assertThat(film.matches("[字幕组] 幽灵行动阿尔法.2012.1080p.mp4")).isTrue();
+        assertThat(ReleaseTarget.of("幽灵行动阿尔法", null, null, 2012, null, null)
+                .matches("幽灵行动：阿尔法.2012.1080p.mp4")).isTrue();
+        assertThat(film.matches("幽灵行动：阿尔法2.2012.1080p.mp4")).isFalse();
+        assertThat(film.matches("新幽灵行动阿尔法.2012.1080p.mp4")).isFalse();
+        assertThat(film.matches("幽灵行动阿尔法续篇.2012.1080p.mp4")).isFalse();
+        assertThat(film.conflict("幽灵行动阿尔法.2013.1080p.mp4")).contains("年份");
+        assertThat(film.matches("Ghost.Recon.Alpha.2012.1080p.mp4")).isTrue();
+        assertThat(film.matches("GhostReconAlpha.2012.1080p.mp4")).isFalse();
+    }
+
 }

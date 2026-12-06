@@ -58,10 +58,10 @@ class ReleaseTitleTagParserTest {
     @Test
     void recognizesAttachedWebAndHdResolutionButNotArbitraryWords() {
         for (String text : java.util.List.of("隐秘的角落 全集 WEB1080P", "隐秘的角落 EP01-12 HD1080P",
-                "Show web1080p", "Show ＷＥＢ１０８０Ｐ")) {
+                "Show web1080p", "Show ＷＥＢ１０８０Ｐ", "幽灵行动阿尔法.2012.BD1080P", "Show ＢＤ１０８０Ｐ")) {
             assertThat(parser.parse(text).resolutionTags()).as(text).containsExactly("1080p");
         }
-        for (String text : java.util.List.of("Show FOO1080P", "Show MYWEB1080P", "Show HD1080Pfoo")) {
+        for (String text : java.util.List.of("Show FOO1080P", "Show MYWEB1080P", "Show HD1080Pfoo", "Show MYBD1080P", "Show BD1080Pfoo")) {
             assertThat(parser.parse(text).resolutionTags()).as(text).isEmpty();
         }
     }
