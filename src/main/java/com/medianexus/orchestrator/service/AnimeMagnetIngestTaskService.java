@@ -359,6 +359,72 @@ public class AnimeMagnetIngestTaskService {
     @Autowired
     private OrganizationRecoveryJournal organizationJournal;
 
+    /** Resumes only the existing AB episode's completed download; never submits a download or creates a task. */
+    public OrganizationRecoveryJournal.RecoveryStatus recoverEpisodeOrganization(String taskId) {
+        authService.requireAdminUser();
+        var task = getExistingTask(taskId);
+        requireAutoBangumiTask(task);
+        var existing = organizationJournal.status("anime", taskId);
+        if (existing != null) return existing;
+        requireEpisodeRecoveryEvidence(task);
+        String save = task.getSavePath();
+        String hash = task.getMagnetHash();
+        offlineScheduler.enqueueOrganizationRecovery("anime:" + taskId, taskId, save, hash, () -> {
+            try {
+                if (organizationJournal.status("anime", taskId) != null) return;
+                var current = getExistingTask(taskId);
+                requireEpisodeRecoveryEvidence(current);
+                if (!save.equals(current.getSavePath()) || !hash.equals(current.getMagnetHash()))
+                    throw new IllegalStateException("Bridge recovery task identity changed; files retained");
+                openListClient.requireOrganizationQueuesQuiet(save);
+                writeLog(taskId, "INFO", "organization_recovery", "续接原任务的已下载单集整理，不重新下载",
+                        "original_status=" + current.getStatus() + ", original_stage=" + current.getStage()
+                                + ", original_error=" + current.getErrorMessage());
+                organizeEpisodeFiles(current);
+            } catch (RuntimeException failure) {
+                // Only positively absent durable evidence authorizes releasing the new admission.
+                // An unreadable journal retains its claim and owns any potentially committed file writes.
+                try {
+                    if (organizationJournal.status("anime", taskId) == null) {
+                        offlineScheduler.refuseOrganizationAdmission("anime:" + taskId, save, hash);
+                        markFailed(taskId, safeMessage(failure));
+                    }
+                } catch (RuntimeException unavailable) {
+                    log.warn("AB episode recovery evidence unavailable; claim retained taskId={}", taskId);
+                }
+            }
+        });
+        var status = organizationJournal.status("anime", taskId);
+        return status != null ? status : new OrganizationRecoveryJournal.RecoveryStatus(
+                "anime", taskId, "organization_recovery", "QUEUED", 0, 0L, null);
+    }
+
+    private void requireAutoBangumiTask(AnimeMagnetIngestTask task) {
+        if (!"AUTOBANGUMI".equals(task.getSourceType()))
+            throw new BusinessException(ErrorCode.CONFLICT, "仅支持 AutoBangumi 单集原任务整理续接", HttpStatus.CONFLICT);
+    }
+
+    private void requireEpisodeRecoveryEvidence(AnimeMagnetIngestTask task) {
+        requireAutoBangumiTask(task);
+        var receipt = bridgeReceipts.find(task.getId());
+        if (!("FAILED".equals(task.getStatus()) || "INTERRUPTED".equals(task.getStatus())
+                || "ORGANIZING".equals(task.getStatus()) && "strm_delivery".equals(task.getStage()))
+                || receipt == null || !task.getId().equals(receipt.taskId())
+                || !StringUtils.hasText(task.getMagnetHash()) || !task.getMagnetHash().equalsIgnoreCase(receipt.btih())
+                || !Integer.valueOf(receipt.tmdbId()).equals(task.getTmdbId())
+                || !Integer.valueOf(receipt.seasonNumber()).equals(task.getSeasonNumber())
+                || receipt.rawEpisode() < 1 || receipt.expectedEpisode() < 1
+                || (long) receipt.rawEpisode() + receipt.episodeOffset() != receipt.expectedEpisode()
+                || !StringUtils.hasText(task.getSavePath()) || !StringUtils.hasText(task.getTempPath()))
+            throw new BusinessException(ErrorCode.CONFLICT, "原任务状态或单集接收凭据不匹配，禁止续接整理", HttpStatus.CONFLICT);
+        boolean completed = taskLogMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTaskLog>()
+                .eq(AnimeMagnetIngestTaskLog::getTaskId, task.getId())
+                .eq(AnimeMagnetIngestTaskLog::getStage, "organizing")
+                .eq(AnimeMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
+        if (!completed)
+            throw new BusinessException(ErrorCode.CONFLICT, "缺少原任务下载完成证据，禁止续接整理", HttpStatus.CONFLICT);
+    }
+
 
     /** Single-release planner: no unknown-file deletion, no season recursion, no destination overwrite. */
     private OrganizeResult organizeEpisodeFiles(AnimeMagnetIngestTask task) {
@@ -408,11 +474,14 @@ public class AnimeMagnetIngestTaskService {
                 .collect(java.util.stream.Collectors.toSet());
         var plan = new LibraryOrganizationPlan(save, renames, moves, List.of(), expected, Set.of(temp))
                 .preservingSourceFiles(protectedSources);
+        var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(task.getTitle(), task.getName(), null,
+                task.getTmdbId(), task.getSeasonNumber(), task.getReleaseTitle(),
+                "original_file=" + video.name() + ", original_stage=" + task.getStage()
+                        + ", original_error=" + task.getErrorMessage(), task.getStatus());
         updateTask(task.getId(), "ORGANIZING", "strm_delivery", null, null, null);
         organizationJournal.organize("anime", task.getId(), plan, expected.size(), files.size() - expected.size(),
                 1, task.getTmdbId(), task.getSeasonNumber(), task.getMagnetHash(),
-                new OrganizationRecoveryJournal.FrozenTaskEvidence(task.getTitle(), task.getName(), null,
-                        task.getTmdbId(), task.getSeasonNumber(), task.getReleaseTitle(), "original_file=" + video.name(), "ORGANIZING"));
+                evidence);
         organizationJournal.refreshAfterOrganization("anime", task.getId());
         return new OrganizeResult(expected.size(), files.size() - expected.size(), List.of(manifest));
     }

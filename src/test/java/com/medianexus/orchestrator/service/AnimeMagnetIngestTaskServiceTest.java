@@ -2,6 +2,7 @@ package com.medianexus.orchestrator.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -68,6 +69,8 @@ class AnimeMagnetIngestTaskServiceTest {
     void setUp() {
         com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
                 new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), AnimeMagnetIngestTask.class);
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(
+                new com.baomidou.mybatisplus.core.MybatisConfiguration(), ""), com.medianexus.orchestrator.model.AnimeMagnetIngestTaskLog.class);
         ReflectionTestUtils.setField(service, "strmDeliveryService", mock(StrmDeliveryService.class));
         User user = new User();
         user.setId(1L);
@@ -439,6 +442,188 @@ class AnimeMagnetIngestTaskServiceTest {
         org.mockito.Mockito.verifyNoInteractions(setup.organizer());
     }
 
+    @Test void bridgeEpisodeRecoveryResumesSameTaskOnlyOnOrganizationLaneAndFreezesFailure() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        var callback = ArgumentCaptor.forClass(Runnable.class);
+
+        var queued = setup.worker().recoverEpisodeOrganization(setup.task().getId());
+
+        assertThat(queued.taskId()).isEqualTo(setup.task().getId());
+        assertThat(queued.status()).isEqualTo("QUEUED");
+        verify(scheduler).enqueueOrganizationRecovery(eq("anime:" + setup.task().getId()), eq(setup.task().getId()),
+                eq(setup.task().getSavePath()), eq("hash"), callback.capture());
+        verify(setup.journal(), never()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
+        callback.getValue().run();
+
+        verify(setup.client()).requireOrganizationQueuesQuiet(setup.task().getSavePath());
+        var evidence = ArgumentCaptor.forClass(OrganizationRecoveryJournal.FrozenTaskEvidence.class);
+        verify(setup.journal()).organize(eq("anime"), eq(setup.task().getId()), any(), eq(1), eq(0), eq(1),
+                eq(42), eq(1), eq("hash"), evidence.capture());
+        assertThat(evidence.getValue().originalStatus()).isEqualTo("FAILED");
+        assertThat(evidence.getValue().releaseFileEvidence()).contains("original_stage=failed", "original_error=filename parse failed");
+        verify(setup.journal()).refreshAfterOrganization("anime", setup.task().getId());
+        var query = ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper.class);
+        verify(taskLogMapper, times(2)).selectCount(query.capture());
+        assertThat(query.getValue().getSqlSegment()).contains("task_id", "stage", "message");
+        assertThat(query.getValue().getParamNameValuePairs().values()).contains(
+                setup.task().getId(), "organizing", "离线下载完成，开始整理文件");
+        var logs = ArgumentCaptor.forClass(com.medianexus.orchestrator.model.AnimeMagnetIngestTaskLog.class);
+        verify(taskLogMapper).insert(logs.capture());
+        assertThat(logs.getValue().getDetail()).contains("original_status=FAILED", "filename parse failed");
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryAdoptsCompletedTaskIfJournalCreationWasInterrupted() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        setup.task().setStatus("ORGANIZING"); setup.task().setStage("strm_delivery");
+        assertThat(setup.worker().recoverEpisodeOrganization(setup.task().getId()).status()).isEqualTo("QUEUED");
+        verify(scheduler).enqueueOrganizationRecovery(eq("anime:" + setup.task().getId()), eq(setup.task().getId()),
+                eq(setup.task().getSavePath()), eq("hash"), any());
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryRequiresAdminAndCompletedDownloadEvidence() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        authService.currentUser.setRole("USER");
+        assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                .hasMessageContaining("仅管理员");
+        org.mockito.Mockito.verifyNoInteractions(scheduler, setup.journal());
+        authService.currentUser.setRole("ADMIN");
+        when(taskLogMapper.selectCount(any())).thenReturn(0L);
+        assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                .hasMessageContaining("下载完成证据");
+        org.mockito.Mockito.verifyNoInteractions(scheduler);
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryRejectsReceiptMismatchAndMissingReceipt() {
+        for (String mismatch : List.of("missing", "task", "hash", "tmdb", "season", "episode")) {
+            var setup = episodePlanner(List.of("Show - 02.mkv"));
+            var scheduler = prepareEpisodeRecovery(setup);
+            var receipt = new com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper.Receipt(
+                    mismatch.equals("task") ? "another-task" : setup.task().getId(), "oracle-ab", "109",
+                    mismatch.equals("hash") ? "other-hash" : "hash", 2, 1, mismatch.equals("episode") ? 4 : 3,
+                    mismatch.equals("tmdb") ? 43 : 42, mismatch.equals("season") ? 2 : 1);
+            when(setup.receipts().find(setup.task().getId())).thenReturn(mismatch.equals("missing") ? null : receipt);
+            assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                    .hasMessageContaining("凭据不匹配");
+            org.mockito.Mockito.verifyNoInteractions(scheduler);
+            verify(setup.journal(), never()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
+            verifyNoEpisodeRedownload(setup, scheduler);
+        }
+    }
+
+    @Test void bridgeEpisodeRecoveryReturnsExistingJournalWithoutAdmissionOrPlanning() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        setup.task().setStatus("ORGANIZING");
+        var existing = new OrganizationRecoveryJournal.RecoveryStatus("anime", setup.task().getId(), "FILES", "WAITING", 1, 0L, null);
+        when(setup.journal().status("anime", setup.task().getId())).thenReturn(existing);
+        assertThat(setup.worker().recoverEpisodeOrganization(setup.task().getId())).isSameAs(existing);
+        org.mockito.Mockito.verifyNoInteractions(scheduler);
+        verify(setup.receipts(), never()).find(anyString());
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryRechecksEvidenceInsideLaneBeforeAnyFiles() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        var callback = ArgumentCaptor.forClass(Runnable.class);
+        setup.worker().recoverEpisodeOrganization(setup.task().getId());
+        verify(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), callback.capture());
+        when(taskLogMapper.selectCount(any())).thenReturn(0L);
+        callback.getValue().run();
+        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getSavePath(), "hash");
+        verify(setup.client(), never()).findFiles(anyString());
+        verify(taskMapper).update(any());
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryRetainsClaimWhenJournalMayHaveBeenCommitted() {
+        for (boolean unreadable : List.of(false, true)) {
+            var setup = episodePlanner(List.of("Show - 02.mkv"));
+            var scheduler = prepareEpisodeRecovery(setup);
+            var callback = ArgumentCaptor.forClass(Runnable.class);
+            setup.worker().recoverEpisodeOrganization(setup.task().getId());
+            verify(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), callback.capture());
+            org.mockito.Mockito.doThrow(new IllegalStateException("journal checkpoint unavailable"))
+                    .when(setup.journal()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
+            var persisted = new OrganizationRecoveryJournal.RecoveryStatus("anime", setup.task().getId(), "FILES", "WAITING", 1, 0L, null);
+            var status = when(setup.journal().status("anime", setup.task().getId())).thenReturn(null);
+            if (unreadable) status.thenThrow(new IllegalStateException("database unavailable"));
+            else status.thenReturn(persisted);
+            callback.getValue().run();
+            verify(scheduler, never()).refuseOrganizationAdmission(anyString(), anyString(), anyString());
+            verifyNoEpisodeRedownload(setup, scheduler);
+        }
+    }
+
+    @Test void bridgeEpisodeRecoveryHonorsSchedulerPauseAndClaimRejection() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        org.mockito.Mockito.doThrow(new RejectedExecutionException("UNKNOWN pause or claim conflict"))
+                .when(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), any());
+        assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                .isInstanceOf(RejectedExecutionException.class);
+        verify(scheduler, never()).refuseOrganizationAdmission(anyString(), anyString(), anyString());
+        verify(taskMapper, never()).update(any());
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryRejectsNonAbAndActiveTasks() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        setup.task().setSourceType("MANUAL");
+        assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                .hasMessageContaining("AutoBangumi");
+        setup.task().setSourceType("AUTOBANGUMI"); setup.task().setStatus("DOWNLOADING");
+        assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                .hasMessageContaining("原任务状态");
+        org.mockito.Mockito.verifyNoInteractions(scheduler);
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    @Test void bridgeEpisodeRecoveryPlanningCollisionFailsSameTaskWithoutJournalOrRedownload() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        setup.task().setStatus("INTERRUPTED");
+        when(setup.client().listFiles(setup.task().getSavePath())).thenReturn(List.of(
+                new OpenListFileInfo("Show S01E03.mkv", 1024L, false, setup.task().getSavePath())));
+        var callback = ArgumentCaptor.forClass(Runnable.class);
+        setup.worker().recoverEpisodeOrganization(setup.task().getId());
+        verify(scheduler).enqueueOrganizationRecovery(anyString(), anyString(), anyString(), anyString(), callback.capture());
+        callback.getValue().run();
+        verify(scheduler).refuseOrganizationAdmission("anime:" + setup.task().getId(), setup.task().getSavePath(), "hash");
+        verify(setup.journal(), never()).organize(anyString(), anyString(), any(), anyInt(), anyInt(), anyInt(), anyInt(), any(), any(), any());
+        var update = ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
+        verify(taskMapper).update(update.capture());
+        assertThat(update.getValue().getSqlSegment()).contains("id");
+        assertThat(update.getValue().getParamNameValuePairs().values()).contains("FAILED", setup.task().getId());
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
+    private OfflineIngestScheduler prepareEpisodeRecovery(EpisodePlanner setup) {
+        authService.currentUser.setRole("ADMIN");
+        setup.task().setStatus("FAILED"); setup.task().setStage("failed");
+        setup.task().setErrorMessage("filename parse failed"); setup.task().setMagnetHash("hash");
+        when(taskMapper.selectById(setup.task().getId())).thenReturn(setup.task());
+        when(taskLogMapper.selectCount(any())).thenReturn(1L);
+        var scheduler = mock(OfflineIngestScheduler.class);
+        ReflectionTestUtils.setField(setup.worker(), "offlineScheduler", scheduler);
+        return scheduler;
+    }
+
+    private void verifyNoEpisodeRedownload(EpisodePlanner setup, OfflineIngestScheduler scheduler) {
+        verify(setup.client(), never()).addOfflineDownload(anyString(), anyString());
+        verify(taskMapper, never()).insert(any(AnimeMagnetIngestTask.class));
+        verify(setup.receipts(), never()).insert(any());
+        verify(scheduler, never()).enqueue(anyString(), anyString(), any(), any(), any());
+        assertThat(taskExecutor.executions).isZero();
+    }
+
     @Test void bridgePersistsIsolatedTaskWithoutSeasonAbsenceCheckOrAutomaticQueueReplay() {
         var worker = serviceWithAnimePathTemplate();
         String id = java.util.UUID.randomUUID().toString();
@@ -477,10 +662,11 @@ class AnimeMagnetIngestTaskServiceTest {
         var journal = mock(OrganizationRecoveryJournal.class);
         ReflectionTestUtils.setField(worker, "organizationJournal", journal);
         when(taskMapper.update(any())).thenReturn(1);
-        return new EpisodePlanner(worker, task, client, organizer, journal);
+        return new EpisodePlanner(worker, task, client, organizer, journal, receipts);
     }
     private record EpisodePlanner(AnimeMagnetIngestTaskService worker, AnimeMagnetIngestTask task,
-            OpenListClient client, com.medianexus.orchestrator.service.organization.LibraryOrganizer organizer, OrganizationRecoveryJournal journal) {}
+            OpenListClient client, com.medianexus.orchestrator.service.organization.LibraryOrganizer organizer,
+            OrganizationRecoveryJournal journal, com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper receipts) {}
 
     @Test
     void notifiesNewTaskOnceAfterQueueAcceptanceButNotForAnExistingTask() {
@@ -547,9 +733,11 @@ class AnimeMagnetIngestTaskServiceTest {
     private static class ControlledExecutor extends AbstractExecutorService {
 
         private boolean reject;
+        private int executions;
 
         @Override
         public void execute(Runnable command) {
+            executions++;
             if (reject) {
                 throw new RejectedExecutionException("executor stopped");
             }

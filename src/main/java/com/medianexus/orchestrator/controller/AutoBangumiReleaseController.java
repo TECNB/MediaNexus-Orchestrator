@@ -1,5 +1,9 @@
 package com.medianexus.orchestrator.controller;
 
+import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.service.AnimeMagnetIngestTaskService;
+import com.medianexus.orchestrator.service.OrganizationRecoveryJournal;
+import io.swagger.v3.oas.annotations.Operation;
 import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig;
 import com.medianexus.orchestrator.service.AutoBangumiReleaseService;
 import com.medianexus.orchestrator.service.AutoBangumiReleaseService.Request;
@@ -13,8 +17,10 @@ import org.springframework.web.server.ResponseStatusException;
 public class AutoBangumiReleaseController {
     private final AutoBangumiBridgeConfig config;
     private final AutoBangumiReleaseService releases;
-    public AutoBangumiReleaseController(AutoBangumiBridgeConfig config, AutoBangumiReleaseService releases) {
-        this.config = config; this.releases = releases;
+    private final AnimeMagnetIngestTaskService ingestTasks;
+    public AutoBangumiReleaseController(AutoBangumiBridgeConfig config, AutoBangumiReleaseService releases,
+            AnimeMagnetIngestTaskService ingestTasks) {
+        this.config = config; this.releases = releases; this.ingestTasks = ingestTasks;
     }
     @PostMapping("/releases")
     public Result accept(@RequestHeader(value="X-AutoBangumi-Key", required=false) String key, @RequestBody Request request) {
@@ -25,6 +31,11 @@ public class AutoBangumiReleaseController {
     public Result get(@RequestHeader(value="X-AutoBangumi-Key", required=false) String key, @PathVariable String taskId) {
         config.authenticate(key);
         return releases.get(taskId);
+    }
+    @Operation(summary = "管理员续接原 AutoBangumi 单集任务的已下载文件整理")
+    @PostMapping("/releases/{taskId}/organization-recovery")
+    public ApiResponse<OrganizationRecoveryJournal.RecoveryStatus> recoverOrganization(@PathVariable String taskId) {
+        return ApiResponse.success(ingestTasks.recoverEpisodeOrganization(taskId));
     }
     @GetMapping("/rules/{ruleId}")
     public java.util.Map<String, Boolean> bound(@RequestHeader(value="X-AutoBangumi-Key", required=false) String key,
