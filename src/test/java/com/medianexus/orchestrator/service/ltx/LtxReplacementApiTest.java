@@ -98,14 +98,29 @@ class LtxReplacementApiTest {
         verifyNoInteractions(tasks, logs);
     }
 
-    @Test void marksTemporaryDirectoriesWithoutTreatingThemAsMovieTitles() throws Exception {
+    @Test void excludesTemporaryDirectoriesButKeepsFormalTitlesInDailyAndWeeklyWindows() throws Exception {
         var today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
-        Files.createDirectories(root.resolve("Adult/JAV/" + today.getMonthValue() + "." + today.getDayOfMonth())
-                .resolve("adult-task-fixture-01"));
-        service.start("DAILY");
-        var run = service.view().lastRun();
-        assertThat(service.items(run.id(), "SKIPPED", "STRM_COUNT", null, 1, 10).items())
-                .singleElement().satisfies(item -> assertThat(item.isTemp()).isTrue());
+        for (String scope : List.of("DAILY", "WEEKLY")) {
+            var day = "DAILY".equals(scope) ? today : today.minusDays(10);
+            var date = root.resolve("Adult/JAV/" + day.getMonthValue() + "." + day.getDayOfMonth());
+            Files.createDirectories(date.resolve("adult-task-fixture-01"));
+            Files.createDirectories(date.resolve("adult-task-fixture-02/ABC-LTX"));
+            Files.createDirectories(date.resolve("__ltx_replace__"));
+            Files.createDirectories(date.resolve("__ltx_replace__-fixture"));
+            Files.createDirectories(date.resolve("IDPC-041"));
+            Files.createDirectories(date.resolve("ABC-001-LTX"));
+            service.start(scope);
+            var run = service.view().lastRun();
+            assertThat(run.skipped()).isEqualTo(2);
+            assertThat(run.failed()).isZero();
+            assertThat(service.items(run.id(), "SKIPPED", null, null, 1, 10).items())
+                    .extracting(LtxReplacementService.Item::folder)
+                    .containsExactly("ABC-001-LTX", "IDPC-041");
+            assertThat(service.items(run.id(), "SKIPPED", "STRM_COUNT", null, 1, 10).items())
+                    .singleElement().satisfies(item -> assertThat(item.folder()).isEqualTo("IDPC-041"));
+        }
+        verifyNoInteractions(tasks, logs);
+        verify(pat, never()).submit(anyString(), anyString());
     }
 
     @Test void startReturnsDurableIdentityBeforeWorkerRunsAndKeepsPriorCompletionSeparate() throws Exception {

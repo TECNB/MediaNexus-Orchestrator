@@ -230,8 +230,8 @@ public class LtxReplacementService {
                                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                                 String dateName = date.getFileName().toString(), folder = title.getFileName().toString();
                                 if (ledger.items(run.id).stream().anyMatch(i -> i.dateDir.equals(dateName) && i.folder.equals(folder))) continue;
-                                boolean temporary = folder.startsWith("adult-task-") || folder.startsWith("__ltx_replace__");
-                                ItemRow item = ledger.inspect(run, dateName, folder, temporary);
+                                if (folder.startsWith("adult-task-") || folder.startsWith("__ltx_replace__")) continue;
+                                ItemRow item = ledger.inspect(run, dateName, folder, false);
                                 askedJavdb = inspectTitle(title, adultPrefix, cookie, askedJavdb, item);
                             }
                         }
