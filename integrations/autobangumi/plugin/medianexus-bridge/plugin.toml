@@ -1,10 +1,10 @@
 [plugin]
 id = "medianexus-bridge"
 name = "MediaNexus 逐集任务交接"
-version = "0.1.0"
+version = "0.2.0"
 sdk = ">=0.6,<0.7"
 entry = "medianexus_bridge:MediaNexusBridge"
 description = "将已绑定番剧的单集资源交给 MediaNexus；不直接操作云盘、改名或通知 Emby。"
 authors = ["MediaNexus"]
 permissions = ["network"]
-extension_points = ["downloader", "torrent.adding"]
+extension_points = ["downloader", "torrent.adding", "torrent.filter", "api_router"]

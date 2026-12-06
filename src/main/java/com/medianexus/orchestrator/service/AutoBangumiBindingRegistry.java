@@ -33,6 +33,8 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
     private final AutoBangumiProperties config;
     private final TmdbClient tmdb;
     private volatile boolean ready;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AnimeFollowRssChanges rssChanges;
 
     public AutoBangumiBindingRegistry(JdbcTemplate jdbc, ObjectMapper json, AutoBangumiClient ab,
                                      AutoBangumiProperties config, TmdbClient tmdb) {
@@ -123,15 +125,17 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
         int id = Integer.parseInt(ruleId);
         JsonNode rule = readRule(id);
         Stored stored = load(key(origin(), rule.path("rss_link").asText("").strip()));
-        if (stored == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rule has no server binding");
-        Intent intent = stored.intent();
-        if (!Objects.equals(origin(), intent.origin()) || !Objects.equals(intent.rssUrl(), rule.path("rss_link").asText().strip())
-                || !Objects.equals(intent.rawTitle(), rule.path("title_raw").asText())
-                || !Objects.equals(intent.groupName(), rule.path("group_name").asText(""))
-                || intent.sourceSeason() != rule.path("season").asInt() || !Objects.equals(intent.rawSeason(), rawSeason(rule))
-                || intent.seasonOffset() != integerOffset(rule, "season_offset") || intent.season() != targetSeason(rule)
-                || intent.episodeOffset() != offset(rule) || !Objects.equals(intent.downloaderId(), rule.path("downloader_id").asText()))
-            throw bad("Rule differs from registered server intent");
+        Intent intent = stored == null ? null : stored.intent();
+        if (!matches(intent,rule) && rssChanges != null) {
+            var pending = rssChanges.pending(id);
+            if (pending != null && matches(pending.newIntent(),rule)) {
+                Intent next=pending.newIntent();
+                return new Binding(instance,ruleId,next.title(),next.originalTitle(),next.tmdbId(),next.season(),next.episodeOffset(),next.owner());
+            }
+        }
+        if (intent == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rule has no server binding");
+        if (!matches(intent,rule)) throw bad("Rule differs from registered server intent");
+        if (stored == null) return new Binding(instance,ruleId,intent.title(),intent.originalTitle(),intent.tmdbId(),intent.season(),intent.episodeOffset(),intent.owner());
         String key = key(intent.origin(), intent.rssUrl());
         jdbc.update("UPDATE autobangumi_bindings SET rule_id=? WHERE rss_key=? AND (rule_id IS NULL OR rule_id=?)", id, key, id);
         Stored claimed = load(key);
@@ -141,8 +145,14 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
 
     /** Existing rule binding never edits AB, starts downloads or adopts an arbitrary destination. */
     public Binding bindExisting(int id, long owner) {
-        JsonNode rule = readRule(id);
-        Intent intent = verify(rule, owner);
+        JsonNode rule = inspectRule(id);
+        Intent intent = intentForRule(rule, owner);
+        if (config.getDownloaderId()==null || config.getDownloaderId().isBlank() || "migration-disabled".equals(config.getDownloaderId()))
+            throw bad("追更下载器尚未配置");
+        if (!Objects.equals(intent.downloaderId(), config.getDownloaderId()))
+            intent = new Intent(intent.origin(), intent.rssUrl(), intent.rawTitle(), intent.groupName(), intent.season(),
+                    intent.sourceSeason(), intent.rawSeason(), intent.seasonOffset(), intent.episodeOffset(),
+                    config.getDownloaderId(), intent.title(), intent.originalTitle(), intent.tmdbId(), intent.owner());
         register(intent);
         String key = key(intent.origin(), intent.rssUrl());
         jdbc.update("UPDATE autobangumi_bindings SET rule_id=? WHERE rss_key=? AND (rule_id IS NULL OR rule_id=?)", id, key, id);
@@ -150,6 +160,77 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
         if (stored == null || !Objects.equals(stored.ruleId(), id)) throw bad("RSS 已绑定其他规则");
         return new Binding("oracle-ab", String.valueOf(id), intent.title(), intent.originalTitle(), intent.tmdbId(), intent.season(), intent.episodeOffset(), owner);
     }
+    public void recordRuleIntent(int ruleId,Intent intent) {
+        register(intent);
+        String rssKey=key(intent.origin(),intent.rssUrl());
+        jdbc.update("UPDATE autobangumi_bindings SET rule_id=? WHERE rss_key=? AND (rule_id IS NULL OR rule_id=?)",ruleId,rssKey,ruleId);
+        Stored stored=load(rssKey);
+        if (stored==null || !Objects.equals(stored.ruleId(),ruleId)) throw bad("RSS 已绑定其他规则");
+    }
+
+    /** Inspection preserves paused/archived state; it never enables a rule. */
+    public JsonNode inspectRule(int id) {
+        if (id <= 0) throw bad("规则 id 无效");
+        JsonNode rule=ab.read("bangumi/get/"+id);
+        if (rule == null || rule.path("id").asInt(-1)!=id || !"episode".equals(rule.path("episode_type").asText("episode")))
+            throw bad("规则身份不一致或不是常规剧集");
+        targetSeason(rule); offset(rule); rawSeason(rule);
+        return rule;
+    }
+
+    public Intent intentForRule(JsonNode rule,long owner) {
+        requireReady();
+        Stored known=load(key(origin(),rule.path("rss_link").asText("")));
+        if (known != null) {
+            if (!matches(known.intent(),rule)) throw bad("规则与原绑定不一致，请刷新后重试");
+            return known.intent();
+        }
+        JsonNode legacy=null;
+        for (JsonNode entry:ab.read("plugins/medianexus-bridge/legacy"))
+            if (entry.path("rule_id").asInt(-1)==rule.path("id").asInt()) legacy=entry;
+        if (legacy==null) return verify(rule,owner);
+        if (legacy.path("tmdb_id").asInt()<=0) throw bad("原规则缺少作品身份记录");
+        int tmdbId=legacy.path("tmdb_id").asInt(),season=targetSeason(rule);
+        JsonNode details=tmdb.getTvDetails(tmdbId,"zh-CN"),seasonDetails=tmdb.getTvSeasonDetails(tmdbId,season,"zh-CN");
+        String title=legacy.path("title").asText("");
+        if (details.path("id").asInt()!=tmdbId || !exactTitle(details,title)
+                || seasonDetails.path("season_number").asInt(-1)!=season || !seasonDetails.path("id").isIntegralNumber())
+            throw bad("旧订阅的作品或季度数据与目录不一致");
+        return new Intent(origin(),rule.path("rss_link").asText(),rule.path("title_raw").asText(),rule.path("group_name").asText(""),
+                season,rule.path("season").asInt(),rawSeason(rule),integerOffset(rule,"season_offset"),offset(rule),
+                rule.path("downloader_id").asText(""),details.path("name").asText(),details.path("original_name").asText(),tmdbId,owner);
+    }
+
+    public void requireRssAvailable(Intent oldIntent, Intent nextIntent, int ruleId) {
+        Stored current = load(key(nextIntent.origin(), nextIntent.rssUrl()));
+        if (current != null && !oldIntent.rssUrl().equals(nextIntent.rssUrl())
+                && !(current.intent().equals(nextIntent) && Objects.equals(current.ruleId(),ruleId)))
+            throw bad("新 RSS 已绑定其他规则");
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public void finishRssChange(AnimeFollowRssChanges.Change change) {
+        String oldKey=key(change.oldIntent().origin(),change.oldIntent().rssUrl());
+        String newKey=key(change.newIntent().origin(),change.newIntent().rssUrl());
+        Stored old=load(oldKey),current=load(newKey);
+        if (current!=null && current.intent().equals(change.newIntent()) && Objects.equals(current.ruleId(),change.ruleId())) return;
+        if (current!=null && !oldKey.equals(newKey)) throw bad("新 RSS 已绑定其他规则");
+        try {
+            if (old==null || !old.intent().equals(change.oldIntent())) throw bad("原规则绑定已变更");
+            int updated=jdbc.update("UPDATE autobangumi_bindings SET rss_key=?,intent_json=?,rule_id=? WHERE rss_key=? AND BINARY intent_json=?",
+                    newKey,json.writeValueAsString(change.newIntent()),change.ruleId(),oldKey,json.writeValueAsString(change.oldIntent()));
+            if (updated!=1) throw bad("规则绑定已变化，请核实原换源操作");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) { throw new IllegalStateException(invalid); }
+    }
+
+    public boolean matches(Intent intent,JsonNode rule) {
+        return intent != null && Objects.equals(origin(),intent.origin()) && Objects.equals(intent.rssUrl(),rule.path("rss_link").asText())
+                && Objects.equals(intent.rawTitle(),rule.path("title_raw").asText()) && Objects.equals(intent.groupName(),rule.path("group_name").asText(""))
+                && intent.sourceSeason()==rule.path("season").asInt() && Objects.equals(intent.rawSeason(),rawSeason(rule))
+                && intent.seasonOffset()==integerOffset(rule,"season_offset") && intent.season()==targetSeason(rule)
+                && intent.episodeOffset()==offset(rule) && Objects.equals(intent.downloaderId(),rule.path("downloader_id").asText(""));
+    }
+
     private Stored load(String key) {
         return jdbc.query("SELECT rule_id,intent_json FROM autobangumi_bindings WHERE rss_key=?", (rs, row) -> {
             try { return new Stored(rs.getObject("rule_id", Integer.class), json.readValue(rs.getString("intent_json"), Intent.class)); }

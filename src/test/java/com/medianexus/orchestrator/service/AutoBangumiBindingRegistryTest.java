@@ -34,6 +34,7 @@ class AutoBangumiBindingRegistryTest {
            "downloader_id":"medianexus-handoff"}
           """);
         when(ab.read("bangumi/get/109")).thenReturn(rule);
+        when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("[]"));
         when(tmdb.searchChartTitles("某暗部的少女共栖", "SERIES")).thenReturn(json.readTree("""
           [{"id":42,"name":"某暗部的少女共栖","original_name":"Original","first_air_date":"2025-10-01"}]
           """));
@@ -78,6 +79,33 @@ class AutoBangumiBindingRegistryTest {
         assertThatThrownBy(() -> registry.bindExisting(109, 7L)).hasMessageContaining("身份不一致");
         assertThat(stored.get()).isNull();
     }
+    @Test void legacyTmdbIdentityCanBindWhileArchivedWithoutEnablingOrDownloading() throws Exception {
+        rule.put("deleted", true).put("archived", true).put("needs_review", true);
+        when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("""
+                [{"rule_id":109,"tmdb_id":42,"title":"某暗部的少女共栖"}]
+                """));
+        assertThat(registry.bindExisting(109, 7L).tmdbId()).isEqualTo(42);
+        assertThat(rule.path("archived").asBoolean()).isTrue();
+        assertThatThrownBy(() -> registry.resolve("oracle-ab", "109")).hasMessageContaining("归档");
+        verify(ab, never()).subscribe(any(), any());
+    }
+
+    @Test void pendingRssIntentBridgesAbCommitBeforeLocalBindingFinalization() {
+        var old = registry.verify(rule, 7L); registry.register(old);
+        rule.put("rss_link", "https://new.invalid/rss");
+        var next = new AutoBangumiBindingRegistry.Intent(old.origin(), "https://new.invalid/rss", old.rawTitle(),
+                old.groupName(), old.season(), old.sourceSeason(), old.rawSeason(), old.seasonOffset(),
+                old.episodeOffset(), old.downloaderId(), old.title(), old.originalTitle(), old.tmdbId(), old.owner());
+        var pending = mock(AnimeFollowRssChanges.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(registry, "rssChanges", pending);
+        when(pending.pending(109)).thenReturn(new AnimeFollowRssChanges.Change("op", 109, 7L,
+                json.createObjectNode(), old, next, "SENDING"));
+        assertThat(registry.resolve("oracle-ab", "109").tmdbId()).isEqualTo(42);
+        assertThat(claimed.get()).isNull();
+        rule.put("episode_offset", 1);
+        assertThatThrownBy(() -> registry.resolve("oracle-ab", "109")).hasMessageContaining("differs");
+    }
+
     @Test void ambiguousYearMismatchAndWrongSeasonCannotChooseTarget() throws Exception {
         when(tmdb.searchChartTitles(anyString(), eq("SERIES"))).thenReturn(json.readTree("""
           [{"id":42,"name":"某暗部的少女共栖","first_air_date":"2025-01-01"},

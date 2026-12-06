@@ -86,6 +86,8 @@ public class AnimeEpisodeRenameService {
 
     /** Bridge boundary: exactly one regular integer episode, never a batch, decimal or special. */
     public Optional<Integer> regularEpisode(String title) {
+        if (title != null) title = title.replaceAll("(?i)\\bRanma 1-2\\b", "Ranma")
+                .replaceAll("(?i)\\b(?:Season\\s+|S)\\d{1,2}(?=\\s+-\\s+\\d)", "");
         if (title == null || Pattern.compile("(?i)(?:\\d\\s*[.．]\\s*\\d|\\d\\s*[-~～–—+]\\s*\\d|\\b(?:SP|OVA|OAD|NCOP|NCED|BATCH|COMPLETE)\\b|合集|总集|總集|特别篇|特別篇)").matcher(title).find())
             return Optional.empty();
         Matcher tokens = Pattern.compile("(?i)(?:S\\d{1,2})?E(?:P)?(\\d{1,3})(?!\\d)| - (\\d{1,3})(?!\\d)|[\\[【](\\d{1,3})(?:[ _-]?[vV]\\d)?(?: ?END| ?完| ?FIN)?[\\]】]|第(\\d{1,3})[话話集]").matcher(title);
@@ -118,6 +120,8 @@ public class AnimeEpisodeRenameService {
     }
 
     private boolean isExcluded(String name) {
+        name = name.replaceAll("(?i)\\bRanma 1-2\\b", "Ranma")
+                .replaceAll("(?i)\\b(?:Season\\s+|S)\\d{1,2}(?=\\s+-\\s+\\d)", "");
         String configuredPatterns = properties.getAnimeExcludePatterns();
         for (String pattern : configuredPatterns.split(",")) {
             String trimmed = pattern.trim();

@@ -1,0 +1,60 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+
+/** Durable rule-local changes survive response loss; payloads stay server-side. */
+@Component
+@Order(Ordered.LOWEST_PRECEDENCE)
+public class AnimeFollowRssChanges implements ApplicationRunner {
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+    public AnimeFollowRssChanges(JdbcTemplate jdbc,ObjectMapper json) { this.jdbc=jdbc;this.json=json; }
+    @Override public void run(ApplicationArguments args) {
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS anime_follow_rss_changes (
+                  operation_id CHAR(36) PRIMARY KEY, rule_id INT NOT NULL, owner_id BIGINT NOT NULL,
+                  payload LONGTEXT NOT NULL, old_intent LONGTEXT NOT NULL, new_intent LONGTEXT NOT NULL,
+                  status VARCHAR(24) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  pending_rule INT GENERATED ALWAYS AS (IF(status='SENDING',rule_id,NULL)) STORED,
+                  UNIQUE KEY uk_follow_change_pending(pending_rule),
+                  INDEX idx_follow_change_rule(rule_id,status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """);
+    }
+    public record Change(String operationId,int ruleId,long ownerId,JsonNode payload,
+                         AutoBangumiBindingRegistry.Intent oldIntent,AutoBangumiBindingRegistry.Intent newIntent,String status) {}
+    public Change pending(int ruleId) {
+        return rows("SELECT * FROM anime_follow_rss_changes WHERE rule_id=? AND status='SENDING' ORDER BY created_at",ruleId)
+                .stream().findFirst().orElse(null);
+    }
+    public Change get(String id) { return rows("SELECT * FROM anime_follow_rss_changes WHERE operation_id=?",id).stream().findFirst().orElse(null); }
+    public void cancelled(String id) { jdbc.update("UPDATE anime_follow_rss_changes SET status='CANCELLED' WHERE operation_id=? AND status='SENDING'",id); }
+    public void reserve(Change c) {
+        jdbc.update("INSERT INTO anime_follow_rss_changes(operation_id,rule_id,owner_id,payload,old_intent,new_intent,status) VALUES (?,?,?,?,?,?,'PREVIEW')",
+                c.operationId(),c.ruleId(),c.ownerId(),encode(c.payload()),encode(c.oldIntent()),encode(c.newIntent()));
+    }
+    public void confirmed(String id) { jdbc.update("UPDATE anime_follow_rss_changes SET status='CONFIRMED' WHERE operation_id=?",id); }
+    public void sending(String id) {
+        jdbc.update("UPDATE anime_follow_rss_changes SET status='SENDING' WHERE operation_id=? AND status='PREVIEW'",id);
+    }
+    private List<Change> rows(String sql,Object value) {
+        return jdbc.query(sql,(rs,n)-> {
+            try { return new Change(rs.getString("operation_id"),rs.getInt("rule_id"),rs.getLong("owner_id"),
+                    json.readTree(rs.getString("payload")),json.readValue(rs.getString("old_intent"),AutoBangumiBindingRegistry.Intent.class),
+                    json.readValue(rs.getString("new_intent"),AutoBangumiBindingRegistry.Intent.class),rs.getString("status")); }
+            catch(Exception invalid) { throw new IllegalStateException("换源操作记录不可读"); }
+        },value);
+    }
+    String encode(Object value) {
+        try { return json.writeValueAsString(value); }
+        catch(Exception invalid) { throw new IllegalStateException("换源操作记录不可保存"); }
+    }
+}

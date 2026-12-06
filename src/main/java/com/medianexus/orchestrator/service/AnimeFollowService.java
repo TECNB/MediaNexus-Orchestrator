@@ -113,6 +113,13 @@ public class AnimeFollowService {
         return new Subscription("bound", ruleId, "已绑定服务器验证的作品身份；未修改规则或启动下载");
     }
 
+    public synchronized ObjectNode replacementCandidate(String reference,long owner) {
+        Selection selection=selections.get(reference);
+        if (selection==null || selection.owner!=owner || selection.expiresAt.isBefore(Instant.now()))
+            throw bad("搜索候选已失效，请重新搜索后选择");
+        return selection.rule.deepCopy();
+    }
+
     private JsonNode findRule(JsonNode rules, JsonNode selected) {
         String rss = selected.path("rss_link").asText();
         for (JsonNode rule : rules) {

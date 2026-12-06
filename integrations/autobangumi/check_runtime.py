@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import urllib.parse
-import urllib.request
 
 config = json.loads(Path('/app/config/config.json').read_text())
 plugins = config['plugins']
@@ -15,10 +14,6 @@ assert options.get('key') and options.get('instance_id'), 'missing bridge config
 origin = urllib.parse.urlsplit(options['endpoint'])
 assert origin.scheme in ('http', 'https') and origin.hostname and not origin.username and not origin.password
 assert origin.path in ('', '/') and not origin.query and not origin.fragment
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-request = urllib.request.Request(options['endpoint'].rstrip('/') + '/api/v1/health')
-with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=15) as response:
-    assert json.load(response)['data']['status'] == 'UP', 'backend not healthy'
+# Installation also runs during a backend restart window. Check local wiring only;
+# the outer deployment owns the backend readiness gate after service startup.
 print('AB_RUNTIME_WIRING_OK')

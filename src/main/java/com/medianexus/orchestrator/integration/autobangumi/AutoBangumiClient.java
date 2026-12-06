@@ -84,6 +84,14 @@ public class AutoBangumiClient {
 
     public JsonNode read(String route) { return parse(new String(exchange("GET", route, null).body(), StandardCharsets.UTF_8)); }
 
+    public JsonNode applyRssChange(int ruleId,JsonNode payload) {
+        return parse(new String(exchange("POST","plugins/medianexus-bridge/rules/"+ruleId+"/rss",payload).body(),StandardCharsets.UTF_8));
+    }
+    public JsonNode rssOperation(String operationId) {
+        try { return read("plugins/medianexus-bridge/operations/"+java.util.UUID.fromString(operationId)); }
+        catch(ApiFailure failure) { if ("AutoBangumi HTTP_404".equals(failure.getMessage())) return null; throw failure; }
+    }
+
     private HttpResponse<byte[]> exchange(String method, String route, JsonNode payload) {
         if (!StringUtils.hasText(properties.getBaseUrl()) || !StringUtils.hasText(properties.getApiToken()))
             throw new ApiFailure("NOT_CONFIGURED");

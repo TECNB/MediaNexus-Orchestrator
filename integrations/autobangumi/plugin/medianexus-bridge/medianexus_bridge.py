@@ -10,9 +10,13 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from ab_sdk import Plugin, hook, points, provider, secret_field
+from ab_sdk import Plugin, Verdict, hook, points, provider, secret_field
 from ab_sdk.downloader import AddResult, DownloaderCapabilities
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
+from module.database import Database
+from module.models import Bangumi
+from module.models.plugin_kv import PluginKV
 
 
 class Options(BaseModel):
@@ -143,11 +147,13 @@ def torrent_hash(data):
 
 def release_episode(title):
     # No guessing of batches, decimals, special episodes or ambiguous episode markers.
-    if re.search(r'(?i)\b(?:SP|OVA|NCOP|NCED)\b|\d\s*[-~～]\s*\d|\b\d+\.\d+\b', title):
+    title = re.sub(r'(?i)\bRanma 1-2\b', 'Ranma', title)
+    range_title = re.sub(r'(?i)\b(?:Season\s+|S)\d{1,2}(?=\s+-\s+\d)', '', title)
+    if re.search(r'(?i)\b(?:SP|OVA|NCOP|NCED)\b|\d\s*[-~～]\s*\d|\b\d+\.\d+\b', range_title):
         raise ValueError('single regular episode required')
     matches = re.findall(r'(?i)S\d{1,2}E(\d{1,3})(?!\d)', title)
     if not matches:
-        matches = re.findall(r'\[(\d{1,3})(?:[vV]\d+)?\]|\s-\s(\d{1,3})(?:[vV]\d+)?(?:\s|\[|\.|$)', title)
+        matches = re.findall(r'\[(\d{1,3})(?:[vV]\d+)?\]|\s-\s(\d{1,3})(?:\(\d{1,3}\))?(?:[vV]\d+)?(?:\s|\[|\.|$)', title)
         matches = [a or b for a, b in matches]
     values = {int(v) for v in matches}
     if len(values) != 1 or next(iter(values)) <= 0:
@@ -227,10 +233,73 @@ class MediaNexusBridge(Plugin[Options]):
 
     async def setup(self):
         Path(self.ctx.data_dir).mkdir(parents=True, exist_ok=True)
+
+    async def migration_rejection(self, torrent, bangumi):
+        """Read-only guard shared by filtering and the final handoff boundary."""
+        try:
+            if bangumi.id is None:
+                return None
+            async with Database() as db:
+                migrated = (await db.session.execute(select(PluginKV).where(
+                    PluginKV.plugin_id == 'migration-block',
+                    PluginKV.key == 'ani-rule-' + str(bangumi.id)))).scalars().first()
+                if migrated is None:
+                    return None
+                policy = await self.ctx.kv.get('migration-policy:' + str(bangumi.id))
+                if not isinstance(policy, dict):
+                    return 'migration policy missing or invalid'
+                if 'blocked_reason' not in policy or policy['blocked_reason'] is not None:
+                    return 'migration policy blocked'
+                if policy.get('rss_id') != torrent.rss_id:
+                    return 'migration RSS identity mismatch'
+                fields = ('rss_link', 'title_raw', 'group_name', 'season',
+                          'season_offset', 'episode_offset', 'downloader_id', 'filter', 'title_aliases')
+                snapshot = policy.get('rule')
+                current = (await db.session.execute(select(Bangumi).where(
+                    Bangumi.id == bangumi.id))).scalars().first()
+                if (not isinstance(snapshot, dict) or current is None
+                        or any(field not in snapshot
+                               or type(snapshot[field]) is not type(getattr(current, field))
+                               or snapshot[field] != getattr(current, field) for field in fields)):
+                    return 'migration rule snapshot mismatch'
+                offset = current.episode_offset
+            existing = policy.get('existing_episodes')
+            excluded = policy.get('excluded_original_episodes')
+            original_offset = policy.get('original_episode_offset')
+            if (not isinstance(existing, list)
+                    or any(type(value) is not int or value <= 0 for value in existing)
+                    or not isinstance(excluded, list)
+                    or any(type(value) is not int for value in excluded)
+                    or type(original_offset) is not int or type(offset) is not int):
+                return 'migration policy missing or invalid'
+            try:
+                raw = release_episode(torrent.name)
+            except (ValueError, TypeError):
+                return 'migration episode invalid'
+            if raw + original_offset in excluded:
+                return 'migration original episode excluded'
+            canonical = raw + offset
+            if canonical <= 0:
+                return 'migration canonical episode invalid'
+            if canonical in existing:
+                return 'migration episode already exists'
+            return None
+        except Exception:
+            # Database/KV failures must never expose credentials or permit a handoff.
+            return 'migration policy unavailable'
+
+    @hook(points.TORRENT_FILTER)
+    async def filter_migrated_release(self, torrent, release, bangumi):
+        reason = await self.migration_rejection(torrent, bangumi)
+        return Verdict.reject(reason) if reason is not None else Verdict.ok()
+
     @hook(points.TORRENT_ADDING)
     async def capture_release(self, request):
         if request.bangumi.id is None or len(request.torrents) != 1:
             raise ValueError('missing rule or batch submission')
+        reason = await self.migration_rejection(request.torrents[0], request.bangumi)
+        if reason is not None:
+            raise ValueError(reason)
         bound = await asyncio.to_thread(self.rule_bound, request.bangumi.id)
         if not bound:
             raise ValueError('unbound rule')
@@ -245,6 +314,11 @@ class MediaNexusBridge(Plugin[Options]):
     @provider(points.DOWNLOADER, id='medianexus')
     def client(self):
         return lambda conn: BridgeClient(self)
+
+    @provider(points.API_ROUTER, id='subscription-routes')
+    def api_router(self):
+        from .subscription_routes import create_router
+        return create_router()
 
     def rule_bound(self, rule_id):
         query = urllib.parse.urlencode({'instanceId': self.config.instance_id})
