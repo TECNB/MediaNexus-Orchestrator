@@ -16,8 +16,9 @@ class OrganizationRecoveryAcceptanceTest {
     final EmbyClient emby = mock(EmbyClient.class);
     final IngestTargetRegistry targets = mock(IngestTargetRegistry.class);
     final LocalStrmDeletion links = mock(LocalStrmDeletion.class);
+    final AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
     final OrganizationRecoveryAcceptance acceptance = new OrganizationRecoveryAcceptance(emby, targets, links,
-            new CloudDrive2Properties(), mock(AutoSymlinkRefreshService.class), new MovieSeriesFileRenameService());
+            new CloudDrive2Properties(), refresh, new MovieSeriesFileRenameService());
     final OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
     final OrganizationRecoveryJournal.Payload payload;
     OrganizationRecoveryAcceptanceTest() {
@@ -56,6 +57,13 @@ class OrganizationRecoveryAcceptanceTest {
         assertThatThrownBy(() -> acceptance.recordCompletion("anime", "anime-bridge", payload)).hasMessageContaining("不存在");
     }
 
+    @Test void sharedSeriesTaskRefreshesAnimeBinding() {
+        var target = new IngestTargetRegistry.CategoryBinding("target", "B", "ANIME", "/ingest", "uuid", "{}", "/strm", "anime-library");
+        when(targets.ownsCategoryPath("ANIME", "/ingest/Show/Season 2")).thenReturn(true);
+        when(targets.bindingForPath("ANIME", "/ingest/Show/Season 2")).thenReturn(Optional.of(target));
+        acceptance.refresh("series", "/ingest/Show/Season 2");
+        verify(refresh).submitOrganizationRefresh("ANIME", "/ingest/Show/Season 2");
+    }
     @Test void mutatingPlanStillChecksOriginalDirectoryIdentityBeforeAnyAdmission() {
         var plan = new LibraryOrganizationPlan("/ingest/Movie", List.of(new LibraryOrganizationPlan.RenameOperation(
                 "/ingest/Movie/old.mkv", "video.mkv")), List.of(), List.of(), Set.of("video.mkv"), Set.of());

@@ -426,6 +426,16 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(plan.getValue().cleanupExcludedDirectories()).contains(setup.task().getTempPath());
     }
 
+    @Test void manualAnimeSeasonUsesPatJournalInsteadOfCd2Organizer() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        setup.task().setSourceType("MANUAL");
+        when(setup.client().usesPat(setup.task().getSavePath())).thenReturn(true);
+        ReflectionTestUtils.invokeMethod(setup.worker(), "organizeFiles", setup.task());
+        verify(setup.journal()).organize(eq("anime"), eq(setup.task().getId()), any(), anyInt(), anyInt(), anyInt(),
+                eq(42), eq(1), any(), any());
+        verify(setup.organizer(), never()).organize(any(), any());
+    }
+
     @Test void bridgeEpisodeRejectsWrongMultipleDecimalAndOccupiedVideoWithoutWrites() {
         for (var names : List.of(List.of("Show - 03.mkv"), List.of("Show - 02.mkv", "Show - 03.mkv"),
                 List.of("Show - 02.5.mkv"), List.of("Show - 01-02.mkv"))) {

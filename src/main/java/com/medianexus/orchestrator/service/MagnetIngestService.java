@@ -977,8 +977,9 @@ public class MagnetIngestService {
             };
         } else if ("series".equals(type)) {
             var task = getExistingSeriesTask(id);
-            if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())) throw new IllegalStateException("首版不接管动漫");
-            requireRecoverableOrganization(task.getStatus(), seriesLibraryOrganizer, task.getSavePath());
+            boolean anime = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType());
+            LibraryOrganizer organizer = anime ? animeLibraryOrganizer : seriesLibraryOrganizer;
+            requireRecoverableOrganization(task.getStatus(), organizer, task.getSavePath());
             boolean completed = seriesTaskLogMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>()
                     .eq(SeriesMagnetIngestTaskLog::getTaskId, id)
                     .eq(SeriesMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
@@ -1050,7 +1051,8 @@ public class MagnetIngestService {
     }
 
     private void validateLegacySeries(SeriesMagnetIngestTask task) {
-        targetRegistry.bindingForPath("TV", task.getSavePath()).orElseThrow(() -> new IllegalStateException("目标绑定未登记"));
+        String category = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? "ANIME" : "TV";
+        targetRegistry.bindingForPath(category, task.getSavePath()).orElseThrow(() -> new IllegalStateException("目标绑定未登记"));
         var metadata = new ReleaseIngestMetadata(task.getSourceType(), task.getReleaseTitle(), task.getReleaseIndexer(),
                 task.getReleaseSize(), task.getReleaseIndexerId(), task.getReleaseGuid(), List.of(), List.of());
         String originalEvidence = seriesTaskLogMapper.selectList(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>()
@@ -1254,8 +1256,9 @@ public class MagnetIngestService {
                                 markSeriesNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
-                            if (!ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
-                                    && durableOrganization(seriesLibraryOrganizer, task.getSavePath())) {
+                            LibraryOrganizer selectedOrganizer = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
+                                    ? animeLibraryOrganizer : seriesLibraryOrganizer;
+                            if (durableOrganization(selectedOrganizer, task.getSavePath())) {
                                 organizationJournal.refreshAfterOrganization("series", taskId);
                                 return;
                             }
@@ -1810,28 +1813,17 @@ public class MagnetIngestService {
             }
         }
 
-        if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())) {
-            executeOrganizationPlan(
-                    animeLibraryOrganizer,
-                    taskLogWriter,
-                    task.getSavePath(),
-                    plan,
-                    organized,
-                    skipped,
-                    selection.skippedDirectoryPaths()
-            );
-        } else {
-            executeOrganizationPlan(
-                    seriesLibraryOrganizer,
-                    taskLogWriter,
-                    task.getSavePath(),
-                    plan,
-                    organized,
-                    skipped,
-                    Set.of(), new OrganizationTask("series", task.getId(), task.getMagnetHash(), videoCount,
-                            task.getTmdbId(), task.getSeasonNumber())
-            );
-        }
+        executeOrganizationPlan(
+                ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? animeLibraryOrganizer : seriesLibraryOrganizer,
+                taskLogWriter,
+                task.getSavePath(),
+                plan,
+                organized,
+                skipped,
+                ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? selection.skippedDirectoryPaths() : Set.of(),
+                new OrganizationTask("series", task.getId(), task.getMagnetHash(), videoCount,
+                        task.getTmdbId(), task.getSeasonNumber())
+        );
         return new OrganizeResult(organized, skipped, videoCount, List.copyOf(videos));
     }
 

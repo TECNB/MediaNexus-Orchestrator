@@ -198,7 +198,8 @@ public class OrganizationRecoveryJournal {
                     && (!type.equals("movie") || !plan.renames().isEmpty() || !plan.moves().isEmpty() || !plan.deletions().isEmpty()))
                 throw new IllegalStateException("历史成功任务仅允许零文件变更的身份验收");
             acceptance.validateCapturedTarget(type, payload);
-            if (type.equals("anime") && snapshot.provider().equals("PIKPAK_PAT"))
+            if ("PIKPAK_PAT".equals(snapshot.provider())
+                    && (type.equals("anime") || acceptance.isAnimeTarget(payload)))
                 scheduler.requireOrganizationFilesAvailable(owner, recoveryFiles(payload), hash);
             if (mapper.insert(type, id, encode(payload), process) != 1) throw new IllegalStateException("整理计划未持久化");
             // Retain before mutation, including when a later error checkpoint cannot reach the database.
@@ -242,9 +243,10 @@ public class OrganizationRecoveryJournal {
                         narrowRecovery(row, payload);
                         scheduler.enqueueOrganizationVerification(owner, row.taskId(), recoveryFiles(payload),
                                 payload.hash(), () -> recover(row.taskType(), row.taskId()));
-                    } else if (row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT")) {
-                        scheduler.enqueueOrganizationReconciliation(owner,row.taskId(),payload.directory(),
-                                recoveryActionFiles(payload),payload.hash(),()->recover(row.taskType(),row.taskId()));
+                    } else if ("PIKPAK_PAT".equals(payload.snapshot().provider())
+                            && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload))) {
+                        scheduler.enqueueOrganizationReconciliation(owner, row.taskId(), payload.directory(),
+                                recoveryActionFiles(payload), payload.hash(), () -> recover(row.taskType(), row.taskId()));
                     } else scheduler.enqueueOrganizationRecovery(owner, row.taskId(), payload.snapshot().plan().targetDirectory(),
                             payload.hash(), () -> recover(row.taskType(), row.taskId()));
                 } catch (java.util.concurrent.RejectedExecutionException excluded) {
@@ -257,9 +259,11 @@ public class OrganizationRecoveryJournal {
     }
 
     private boolean finalFileRecovery(Row row, Payload payload) {
-        return row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT")
+        return "PIKPAK_PAT".equals(payload.snapshot().provider())
+                && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload))
                 && Set.of("REFRESH", "VERIFY").contains(row.phase());
     }
+
 
     /** Translate captured final paths using the captured target mapping, never a live/guessed mount prefix. */
     private List<OpenListClient.OfflineDirectory> recoveryFiles(Payload payload) {
@@ -435,7 +439,8 @@ public class OrganizationRecoveryJournal {
                 milestone(row, "delivery", "STRM 刷新已提交，正在验收交付", null);
             }
             if (payload.refreshSent() && row.phase().equals("VERIFY")) {
-                if (row.taskType().equals("anime") && !payload.animePhysicalDiscoverySent()) {
+                if ((row.taskType().equals("anime") || acceptance.isAnimeTarget(payload))
+                        && !payload.animePhysicalDiscoverySent()) {
                     Runnable discovery = acceptance.prepareAnimeLibraryDiscovery(payload);
                     Payload previous = payload;
                     payload = payload.withAnimePhysicalDiscoverySent();
@@ -467,7 +472,8 @@ public class OrganizationRecoveryJournal {
                 filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 save("COMPLETE", "COMPLETE", null);
-                if (row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT"))
+                if ("PIKPAK_PAT".equals(payload.snapshot().provider())
+                        && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload)))
                     scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), recoveryFiles(payload), payload.hash());
                 else scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
             }

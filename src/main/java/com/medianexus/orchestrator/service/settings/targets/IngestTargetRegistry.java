@@ -169,6 +169,16 @@ public class IngestTargetRegistry {
                 binding.asUuid(), binding.asRequestBodyJson(), binding.strmRootPath(), binding.embyLibraryId()));
     }
 
+    public boolean ownsCategoryPath(String category, String savePath) {
+        requireCategory(category);
+        String path = normalizePath(savePath);
+        IngestTargetState state = readState();
+        if (!state.managed()) return false;
+        IngestTargetState.Target target = targetForPath(state, path, IngestTargetState.Target::ingestPrefix);
+        return target.bindings().stream()
+                .anyMatch(binding -> binding.category().equals(category) && within(path, binding.rootPath()));
+    }
+
     /** 服务端消费类型；管理 GET 必须单独使用展示白名单 DTO，禁止直接序列化本记录。 */
     public record CategoryBinding(String targetId, String targetName, String category, String rootPath,
                                   String asUuid, String asRequestBodyJson, String strmRootPath, String embyLibraryId) {}

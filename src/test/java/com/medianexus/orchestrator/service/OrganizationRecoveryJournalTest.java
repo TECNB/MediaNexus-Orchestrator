@@ -1,5 +1,8 @@
 package com.medianexus.orchestrator.service;
 
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.medianexus.orchestrator.config.AutoSymlinkProperties;
@@ -148,6 +151,20 @@ class OrganizationRecoveryJournalTest {
         organize();
         verify(files, never()).capture(any());
         verify(pat).resume(any(), anyMap(), any());
+        assertThat(row.get().payload()).contains("PIKPAK_PAT");
+    }
+
+    @Test void sharedSeriesTaskUsesPatWhenTargetIsAnime() {
+        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
+        ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+        when(acceptance.isAnimeTarget(any())).thenReturn(true);
+        when(pat.matches(anyString())).thenReturn(true);
+        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(),
+                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        journal.organize("series", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        verify(pat).resume(any(), anyMap(), any());
+        verify(files, never()).capture(any());
+        assertThat(row.get().taskType()).isEqualTo("series");
         assertThat(row.get().payload()).contains("PIKPAK_PAT");
     }
 

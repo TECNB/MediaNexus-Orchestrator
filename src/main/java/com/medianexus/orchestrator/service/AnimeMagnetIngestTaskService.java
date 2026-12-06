@@ -691,7 +691,10 @@ public class AnimeMagnetIngestTaskService {
                                 markNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
-                            if (!"AUTOBANGUMI".equals(task.getSourceType())) enqueueDelivery(task, id, result);
+                            if (openListClient.usesPat(task.getSavePath())) {
+                                updateTask(taskId, "ORGANIZING", "organization_recovery", id, result, null);
+                                organizationJournal.refreshAfterOrganization("anime", taskId);
+                            } else if (!"AUTOBANGUMI".equals(task.getSourceType())) enqueueDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markFailed(taskId, safeMessage(failure)); }
                         public void stage(String message) { writeLog(taskId, "INFO", "scheduling", message, null); }
@@ -775,10 +778,9 @@ public class AnimeMagnetIngestTaskService {
     }
 
     private boolean awaitingDelivery(AnimeMagnetIngestTask task) {
-        return task != null && "strm_delivery".equals(task.getStage())
+        return task != null && Set.of("strm_delivery", "organization_recovery", "interrupted").contains(task.getStage())
                 && ("ORGANIZING".equals(task.getStatus()) || "INTERRUPTED".equals(task.getStatus()));
     }
-
     @EventListener
     public synchronized void onStrmDelivered(StrmDeliveryService.Delivered event) {
         var completion = event.completion();
@@ -960,10 +962,16 @@ public class AnimeMagnetIngestTaskService {
                 plannedTargetNames,
                 selection.skippedDirectoryPaths()
         ).preservingSourceFiles(subtitlePaths);
-        animeLibraryOrganizer.organize(
-                organizationPlan,
-                (message, detail) -> writeLog(task.getId(), "INFO", "organizing", message, detail)
-        );
+        if (openListClient.usesPat(task.getSavePath())) {
+            var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(task.getTitle(), task.getName(), null,
+                    task.getTmdbId(), task.getSeasonNumber(), task.getReleaseTitle(), null, task.getStatus());
+            updateTask(task.getId(), "ORGANIZING", "organization_recovery", null, null, null);
+            organizationJournal.organize("anime", task.getId(), organizationPlan, organized, skipped,
+                    videos.size(), task.getTmdbId(), task.getSeasonNumber(), task.getMagnetHash(), evidence);
+        } else {
+            animeLibraryOrganizer.organize(organizationPlan,
+                    (message, detail) -> writeLog(task.getId(), "INFO", "organizing", message, detail));
+        }
         return new OrganizeResult(organized, skipped, List.copyOf(videos));
     }
 
@@ -1144,7 +1152,8 @@ public class AnimeMagnetIngestTaskService {
             updateWrapper.set(AnimeMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         }
         int updated = taskMapper.update(updateWrapper);
-        if (("strm_delivery".equals(stage) || "succeeded".equals(stage) || "delivery_failed".equals(stage)) && updated != 1)
+        if (("strm_delivery".equals(stage) || "organization_recovery".equals(stage)
+                || "succeeded".equals(stage) || "delivery_failed".equals(stage)) && updated != 1)
             throw new IllegalStateException("动漫交付检查点未持久化");
         if (failedTask != null) {
             taskNotifier.failed("anime", taskId, failedTask.getCreatedByUserId(), failedTask.getTitle(), failedTask.getStage(), errorMessage);

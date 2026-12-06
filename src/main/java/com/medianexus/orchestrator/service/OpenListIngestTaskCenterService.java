@@ -258,9 +258,8 @@ public class OpenListIngestTaskCenterService {
         String type = normalizeTaskType(taskType);
         if (MOVIE_TASK_TYPE.equals(type)) getAccessibleMovieTask(taskId, user);
         else if (SERIES_TASK_TYPE.equals(type)) {
-            var task = getAccessibleSeriesTask(taskId, user);
-            if ("ANIME".equals(task.getTaskProductType())) throw badRequest("整理恢复首版仅支持电影和剧集");
-        } else throw badRequest("整理恢复首版仅支持电影和剧集");
+            getAccessibleSeriesTask(taskId, user);
+        } else throw badRequest("整理恢复仅支持电影和剧集");
         return magnetIngestService.recoverOrganization(type.toLowerCase(Locale.ROOT), taskId);
     }
 

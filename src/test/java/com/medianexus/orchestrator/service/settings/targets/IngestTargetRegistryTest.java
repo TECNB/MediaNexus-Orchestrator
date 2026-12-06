@@ -99,7 +99,18 @@ class IngestTargetRegistryTest {
                 .isInstanceOf(BusinessException.class).hasMessageNotContaining("sensitive-value");
     }
 
-    @Test void namespaceProofIsCanonicalAndAcceptsOnlyExactFullStateLegacyPermutations() throws Exception {
+    @Test
+    void categoryPathOwnershipIsExactAndFailsClosedOnUnknownTargets() throws Exception {
+        store(state("new"));
+        assertThat(registry.ownsCategoryPath("MOVIE", "/new/Media/Movie/Show")).isTrue();
+        assertThat(registry.ownsCategoryPath("TV", "/new/Media/Movie/Show")).isFalse();
+        assertThatThrownBy(() -> registry.ownsCategoryPath("ANIME", "/unknown/Media/Anime/Show"))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void namespaceProofIsCanonicalAndAcceptsOnlyExactFullStateLegacyPermutations() throws Exception {
+
         var fixture = new com.medianexus.orchestrator.support.IngestTargetFixtures();
         fixture.useDefault("old");
         var state = fixture.registry.readState();

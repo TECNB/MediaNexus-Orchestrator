@@ -27,17 +27,27 @@ public class OrganizationRecoveryAcceptance {
     }
 
     public AutoSymlinkRefreshService.RefreshOutcome refresh(String type, String path) {
-        return refresh.submitOrganizationRefresh(category(type), path);
+        return refresh.submitOrganizationRefresh(category(type, path), path);
     }
 
     public void validateAdoptionTarget(String type, String path, int tmdbId, Integer season) {
-        var binding = targets.bindingForPath(category(type), path)
+        var binding = targets.bindingForPath(category(type, path), path)
                 .orElseThrow(() -> new IllegalStateException("接管需要已登记媒体库映射"));
         String local = binding.strmRootPath() + path.substring(binding.rootPath().length());
         if (!type.equals("movie")) emby.requireOrganizationPathUnconflicted(binding.embyLibraryId(), local, tmdbId, season);
     }
 
-    private String category(String type) { return type.equals("movie") ? "MOVIE" : type.equals("anime") ? "ANIME" : "TV"; }
+    private String category(String type, String path) {
+        if (type.equals("movie")) return "MOVIE";
+        if (type.equals("anime")) return "ANIME";
+        return isAnimePath(path) ? "ANIME" : "TV";
+    }
+    public boolean isAnimeTarget(OrganizationRecoveryJournal.Payload payload) {
+        return isAnimePath(payload.snapshot().plan().targetDirectory());
+    }
+    private boolean isAnimePath(String path) {
+        return targets.ownsCategoryPath("ANIME", path);
+    }
     @org.springframework.beans.factory.annotation.Autowired
     private com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper animeTasks;
     @org.springframework.beans.factory.annotation.Autowired
@@ -63,7 +73,10 @@ public class OrganizationRecoveryAcceptance {
     public void recordCompletion(String type, String id, OrganizationRecoveryJournal.Payload payload) {
         if (type.equals("anime")) {
             var task = animeTasks.selectById(id);
-            if (task == null || !"AUTOBANGUMI".equals(task.getSourceType())) throw new IllegalStateException("追更原任务不存在");
+            if (task == null || (!"AUTOBANGUMI".equals(task.getSourceType())
+                    && (payload.taskEvidence() == null || !"ORGANIZING".equals(payload.taskEvidence().originalStatus())
+                        || !Set.of("ORGANIZING", "INTERRUPTED", "SUCCEEDED").contains(task.getStatus()))))
+                throw new IllegalStateException("动漫原任务不存在或状态已变化");
             events.publishEvent(new StrmDeliveryService.Delivered(new StrmDeliveryService.Completion(
                     "anime", id, "SUCCEEDED", payload.organized(), payload.skipped())));
             return;
@@ -190,7 +203,7 @@ public class OrganizationRecoveryAcceptance {
                                      Set<String> localPaths, Set<String> cloudPaths) {}
 
     private VerificationPaths verifiedPaths(String type, OrganizationRecoveryJournal.Payload payload) {
-        String category = category(type);
+        String category = category(type, payload.snapshot().plan().targetDirectory());
         String directory = payload.snapshot().plan().targetDirectory();
         var binding = targets.bindingForPath(category, directory)
                 .orElseThrow(() -> new IllegalStateException("严格验收需要已登记 STRM 与 Emby 映射"));
