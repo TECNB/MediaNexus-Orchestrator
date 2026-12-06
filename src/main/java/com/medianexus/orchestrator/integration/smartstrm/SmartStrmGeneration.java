@@ -166,16 +166,20 @@ public class SmartStrmGeneration {
 
     /** 原生夸克动漫仍使用同一存储；仅观察实际扫描的输出子树并通知 Emby。 */
     public void submitQuarkAnime(String savePath) {
-        JsonNode config = client.tasks().path("Quark-Anime").path("config");
-        String root = config.path("storage_path").asText();
-        if (!root.equals("/Anime") || !config.path("storage").asText().equals("QuarkTV")
-                || savePath == null || !(savePath.equals(root) || savePath.startsWith(root + "/"))
-                || !Path.of(savePath).normalize().toString().equals(savePath))
-            throw SmartStrmClient.failure("夸克动漫任务或扫描路径无效");
-        Path output = Path.of(properties.getOutputAliasRoot()).resolve("Quark-Anime")
-                .resolve(savePath.substring(root.length()).replaceFirst("^/", ""));
-        ObjectNode task = ((ObjectNode) config).deepCopy().put("name", "Quark-Anime")
-                .put("storage_path", savePath).put("incremental", true).put("keep_local_asset", true);
+        ObjectNode task = preflight(() -> {
+            JsonNode entry = client.tasks().path("Quark-Anime");
+            JsonNode config = entry.path("config");
+            String root = config.path("storage_path").asText();
+            if (!entry.path("running").isBoolean() || entry.path("running").asBoolean()
+                    || !root.equals("/Anime") || !config.path("storage").asText().equals("QuarkTV")
+                    || savePath == null || !(savePath.equals(root) || savePath.startsWith(root + "/"))
+                    || !Path.of(savePath).normalize().toString().equals(savePath))
+                throw SmartStrmClient.failure("夸克动漫任务或扫描路径无效");
+            return ((ObjectNode) config).deepCopy().put("name", "Quark-Anime")
+                    .put("storage_path", savePath).put("incremental", true).put("keep_local_asset", true);
+        });
+        Path output = preflight(() -> Path.of(properties.getOutputAliasRoot()).resolve("Quark-Anime")
+                .resolve(savePath.substring("/Anime".length()).replaceFirst("^/", "")));
         startAtOutput("Quark-Anime", output, task);
     }
 

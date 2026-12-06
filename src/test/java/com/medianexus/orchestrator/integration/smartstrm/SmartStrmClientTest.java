@@ -123,7 +123,9 @@ class SmartStrmClientTest {
         server.removeContext("/api/settings");
         server.createContext("/api/settings", exchange -> respond(exchange, 200,
                 "{\"webhook\":{\"url\":\"https://browser.invalid/api/tasks?secret=private\"}}"));
-        assertThatThrownBy(() -> client.run("example", "/")).hasMessageContaining("Webhook 设置无效").hasMessageNotContaining("private");
+        assertThatThrownBy(() -> client.run("example", "/"))
+                .isInstanceOf(AutoSymlinkClientException.NotSubmitted.class)
+                .hasMessageContaining("Webhook 设置无效").hasMessageNotContaining("private");
     }
 
     @Test void rejectsJsonFailureForWritesAndBrowseWithoutSensitiveBody() {
@@ -137,6 +139,22 @@ class SmartStrmClientTest {
                 .hasMessageContaining("SmartStrm").hasMessageNotContaining("private");
         assertThatThrownBy(() -> client.browse("example", "/")).hasMessageContaining("SmartStrm");
         assertThat(writes.get()).isEqualTo(1);
+    }
+
+    @Test void settingsAndLoginFailuresBeforeRunAreDefinitelyUnsent() {
+        AtomicInteger writes = new AtomicInteger();
+        server.createContext("/webhook/test-token", exchange -> {
+            writes.incrementAndGet(); respond(exchange, 200, "ok");
+        });
+        server.removeContext("/api/settings");
+        server.createContext("/api/settings", exchange -> respond(exchange, 503, "private settings"));
+        assertThatThrownBy(() -> client.run("example", "/"))
+                .isInstanceOf(AutoSymlinkClientException.NotSubmitted.class);
+        server.removeContext("/login");
+        server.createContext("/login", exchange -> respond(exchange, 403, "private password"));
+        assertThatThrownBy(() -> client.run("example", "/"))
+                .isInstanceOf(AutoSymlinkClientException.NotSubmitted.class).hasMessageNotContaining("private");
+        assertThat(writes.get()).isZero();
     }
 
     static void respond(HttpExchange exchange, int status, String body) throws IOException {

@@ -63,7 +63,9 @@ public class SmartStrmTaskMonitor {
             }
             Boolean running = task.path("running").isBoolean() ? task.path("running").booleanValue() : null;
             String label = (group + " · " + title).replaceAll("[\\p{Cntrl}]", "");
-            tasks.add(new Task(id, label.substring(0, Math.min(120, label.length())), group, running));
+            String sourcePath = displayPath(form.isObject() ? form.path("media_dir") : task.path("config").path("storage_path"));
+            String outputPath = form.isObject() ? displayPath(form.path("symlink_dir")) : null;
+            tasks.add(new Task(id, label.substring(0, Math.min(120, label.length())), group, running, sourcePath, outputPath));
         });
         tasks.sort(Comparator.comparingInt((Task t) -> List.of("原账号", "媒体盘 B", "夸克", "其他").indexOf(t.group())));
         cachedTasks = new TaskList(List.copyOf(tasks), clock.instant());
@@ -91,6 +93,14 @@ public class SmartStrmTaskMonitor {
         return result;
     }
 
+    private static String displayPath(JsonNode value) {
+        if (!value.isTextual()) return null;
+        String path = value.asText();
+        if (!path.startsWith("/") || path.startsWith("//") || path.length() > 4096
+                || path.chars().anyMatch(Character::isISOControl)) return null;
+        return path;
+    }
+
     private static BusinessException unavailable() {
         return new BusinessException(ErrorCode.BAD_GATEWAY, "SmartStrm 任务状态无法读取", HttpStatus.BAD_GATEWAY);
     }
@@ -99,7 +109,13 @@ public class SmartStrmTaskMonitor {
     public record TaskList(List<Task> tasks, Instant fetchedAt) {}
     @Schema(description = "中文任务摘要，不包含上游配置或凭据")
     public record Task(String id, String label, String group,
-                       @Schema(description = "是否运行；上游状态缺失时为 null", nullable = true) Boolean running) {}
+                       @Schema(description = "是否运行；上游状态缺失时为 null", nullable = true) Boolean running,
+                       @Schema(description = "实际扫描根路径；迁移任务来自 media_dir，原生任务来自 storage_path，缺失或非本地路径时为 null", nullable = true) String sourcePath,
+                       @Schema(description = "迁移任务输出根路径；原生任务或无法确认时为 null", nullable = true) String outputPath) {
+        public Task(String id, String label, String group, Boolean running) {
+            this(id, label, group, running, null, null);
+        }
+    }
     @Schema(description = "最近任务日志，已脱敏并限制长度")
     public record TaskLog(String taskId, String text, boolean truncated, Instant fetchedAt) {}
 }

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.SmartStrmProperties;
 import com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException;
+import com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException.NotSubmitted;
 import java.io.IOException;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
@@ -44,16 +45,21 @@ public class SmartStrmClient {
 
     /** 官方 a_task 一次提交；仅将设置中的 secret 路径用于已配置的 API origin。 */
     public void run(com.fasterxml.jackson.databind.node.ObjectNode task) {
-        String path = webhookPath;
-        if (path == null) {
-            String configured = readJson("/api/settings").path("webhook").path("url").asText();
-            try {
-                URI uri = URI.create(configured);
-                path = uri.getRawPath();
-                if (path == null || !path.matches("/webhook/[A-Za-z0-9_-]+") || uri.getRawQuery() != null || uri.getRawFragment() != null)
-                    throw new IllegalArgumentException();
-            } catch (IllegalArgumentException invalid) { throw failure("SmartStrm Webhook 设置无效"); }
-            webhookPath = path;
+        String path;
+        try {
+            path = webhookPath;
+            if (path == null) {
+                String configured = readJson("/api/settings").path("webhook").path("url").asText();
+                try {
+                    URI uri = URI.create(configured);
+                    path = uri.getRawPath();
+                    if (path == null || !path.matches("/webhook/[A-Za-z0-9_-]+") || uri.getRawQuery() != null || uri.getRawFragment() != null)
+                        throw new IllegalArgumentException();
+                } catch (IllegalArgumentException invalid) { throw failure("SmartStrm Webhook 设置无效"); }
+                webhookPath = path;
+            }
+        } catch (RuntimeException unsent) {
+            throw new NotSubmitted(unsent);
         }
         var payload = json.createObjectNode().put("event", "a_task").put("delay", 0).put("debounce", 0);
         payload.set("task", task);
@@ -81,7 +87,8 @@ public class SmartStrmClient {
     }
 
     private void write(String path, JsonNode body) {
-        ensureSession();
+        try { ensureSession(); }
+        catch (RuntimeException unsent) { throw new NotSubmitted(unsent); }
         HttpResponse<String> response = send("POST", path, body.toString(), "application/json");
         if (expired(response)) {
             authenticated = false;

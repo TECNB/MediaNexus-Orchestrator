@@ -81,7 +81,17 @@ class SmartStrmTaskMonitorTest {
         assertThat(monitor.tasks().tasks()).singleElement().satisfies(task -> {
             assertThat(task.group()).isEqualTo("原账号");
             assertThat(task.label()).isEqualTo("原账号 · 电影");
+            assertThat(task.sourcePath()).isEqualTo("/PikPak-Media-B-Play/Media/Movie");
+            assertThat(task.outputPath()).isEqualTo("/strm/Movie");
         });
+    }
+
+    @Test void exposesOnlyNativeRootPathAndDoesNotExposeStorageSecrets() throws Exception {
+        tasks = "{\"Quark-TV\":{\"running\":false,\"config\":{\"storage\":\"QuarkTV\",\"storage_path\":\"/TV\",\"token\":\"private\"}}}";
+        var task = monitor.tasks().tasks().get(0);
+        assertThat(task.sourcePath()).isEqualTo("/TV");
+        assertThat(task.outputPath()).isNull();
+        assertThat(new ObjectMapper().writeValueAsString(task)).doesNotContain("private", "storage", "token");
     }
 
     @Test void formatsAndRedactsLogsAndNeverServesExpiredSuccessAfterFailure() {
