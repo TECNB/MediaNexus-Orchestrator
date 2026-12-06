@@ -292,7 +292,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     }
 
     private void validateDurableMapping(Snapshot snapshot) {
-        if (!snapshot.namespaceProof().equals(targetRegistry.organizationNamespaceProof())) throw blocked();
+        if (!targetRegistry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())) throw blocked();
         snapshot.cloudPaths().forEach((path, cloud) -> { if (!cloud.equals(durableCloudPath(path))) throw blocked(); });
     }
 

@@ -176,10 +176,51 @@ public class IngestTargetRegistry {
     /** Opaque proof includes all bindings, without persisting protected refresh forms. */
     public String organizationNamespaceProof() {
         try {
-            String value = objectMapper.writeValueAsString(readState());
+            return namespaceHash(objectMapper.writer().with(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValueAsString(readState()));
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("目标映射证明生成失败");
+        }
+    }
+
+    /** Legacy proofs differ only in iteration order of the four validated category defaults. */
+    public boolean matchesOrganizationNamespaceProof(String proof) {
+        if (proof == null || !proof.matches("[0-9a-f]{64}")) return false;
+        IngestTargetState state = readState();
+        try {
+            if (proof.equals(namespaceHash(objectMapper.writer().with(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValueAsString(state)))) return true;
+            if (state.categoryDefaults().size() > 4 || !CATEGORIES.containsAll(state.categoryDefaults().keySet())) return false;
+            var current = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(objectMapper.writeValueAsString(state));
+            return matchesLegacyNamespace(proof, current, new ArrayList<>(state.categoryDefaults().keySet()), 0);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("目标映射证明生成失败");
+        }
+    }
+
+    private boolean matchesLegacyNamespace(String proof, com.fasterxml.jackson.databind.node.ObjectNode current,
+            List<String> keys, int index) throws JsonProcessingException {
+        if (index == keys.size()) {
+            var ordered = objectMapper.createObjectNode();
+            for (String key : keys) ordered.set(key, current.path("categoryDefaults").get(key));
+            var candidate = current.deepCopy();
+            candidate.set("categoryDefaults", ordered);
+            return proof.equals(namespaceHash(objectMapper.writeValueAsString(candidate)));
+        }
+        for (int next = index; next < keys.size(); next++) {
+            java.util.Collections.swap(keys, index, next);
+            boolean matched = matchesLegacyNamespace(proof, current, keys, index + 1);
+            java.util.Collections.swap(keys, index, next);
+            if (matched) return true;
+        }
+        return false;
+    }
+
+    private static String namespaceHash(String value) {
+        try {
             return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                     .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (java.security.NoSuchAlgorithmException | JsonProcessingException failure) {
+        } catch (java.security.NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("目标映射证明生成失败");
         }
     }

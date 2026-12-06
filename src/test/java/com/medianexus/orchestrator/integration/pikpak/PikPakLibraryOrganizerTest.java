@@ -27,6 +27,7 @@ class PikPakLibraryOrganizerTest {
         when(pat.directoryId("/pikpak/Media/sub")).thenReturn("source");
         when(pat.fileAtPath("/pikpak/Media/sub/old.mkv")).thenReturn(file("old.mkv", "source"));
         when(targets.organizationNamespaceProof()).thenReturn("registry");
+        when(targets.matchesOrganizationNamespaceProof("registry")).thenReturn(true);
         when(targets.toCloudDrivePath(anyString(), anyString(), anyString())).thenAnswer(c -> "/cloud" + c.getArgument(0));
     }
     PikPakPatClient.FileEntry file(String name, String parent) { return new PikPakPatClient.FileEntry("id", name, parent, 42, false, ""); }
@@ -96,10 +97,11 @@ class PikPakLibraryOrganizerTest {
 
     @Test void mappingChangeAndLegacySnapshotsNeverAuthorizePatWrites() {
         Snapshot snapshot = organizer.capture(plan);
-        when(targets.organizationNamespaceProof()).thenReturn("changed");
+        when(targets.matchesOrganizationNamespaceProof("registry")).thenReturn(false);
         assertThatThrownBy(() -> organizer.resume(snapshot, new HashMap<>(), (k,v) -> {})).isInstanceOf(RuntimeException.class);
         Snapshot legacy = new Snapshot(plan, "registry", snapshot.cloudPaths(), snapshot.files());
         assertThatThrownBy(() -> organizer.verifyFiles(legacy)).isInstanceOf(RuntimeException.class);
         verify(pat, never()).rename(anyString(), anyString(), anyString());
+        verify(targets).matchesOrganizationNamespaceProof(snapshot.namespaceProof());
     }
 }

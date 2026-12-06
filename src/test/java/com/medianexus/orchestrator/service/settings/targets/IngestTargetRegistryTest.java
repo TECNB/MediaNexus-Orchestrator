@@ -99,6 +99,67 @@ class IngestTargetRegistryTest {
                 .isInstanceOf(BusinessException.class).hasMessageNotContaining("sensitive-value");
     }
 
+    @Test void namespaceProofIsCanonicalAndAcceptsOnlyExactFullStateLegacyPermutations() throws Exception {
+        var fixture = new com.medianexus.orchestrator.support.IngestTargetFixtures();
+        fixture.useDefault("old");
+        var state = fixture.registry.readState();
+        store(state);
+        var full = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(json.writeValueAsString(state));
+        String canonical = registry.organizationNamespaceProof();
+        var sortedDefaults = json.createObjectNode();
+        for (String key : List.of("ADULT", "ANIME", "MOVIE", "TV")) sortedDefaults.set(key, full.path("categoryDefaults").get(key));
+        var sorted = full.deepCopy(); sorted.set("categoryDefaults", sortedDefaults);
+        assertThat(canonical).isEqualTo(hash(json.writeValueAsString(sorted)));
+        var legacyProofs = new java.util.HashSet<String>();
+        checkLegacyOrders(full, new java.util.ArrayList<>(List.of("ANIME", "ADULT", "TV", "MOVIE")), 0, canonical, legacyProofs);
+        assertThat(legacyProofs).hasSize(24);
+        assertThat(registry.matchesOrganizationNamespaceProof(null)).isFalse();
+        assertThat(registry.matchesOrganizationNamespaceProof("0".repeat(64))).isFalse();
+
+        var changedDefault = full.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) changedDefault.path("categoryDefaults")).put("ANIME", "new");
+        var changedTarget = full.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) changedTarget.path("targets").get(0)).put("displayName", "changed");
+        var changedVersion = full.deepCopy().put("version", state.version() + 1);
+        var reorderedTargets = full.deepCopy();
+        reorderedTargets.set("targets", json.createArrayNode().add(full.path("targets").get(1)).add(full.path("targets").get(0)));
+        var changedBinding = full.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) changedBinding.path("targets").get(0).path("bindings").get(0))
+                .put("embyLibraryId", "changed-library").set("embyLibraries", json.createArrayNode()
+                        .add(json.createObjectNode().put("libraryId", "changed-library").put("relativePath", "")));
+        for (var changed : List.of(changedDefault, changedTarget, changedVersion, reorderedTargets, changedBinding)) {
+            when(mapper.selectSettingValue(IngestTargetRegistry.SETTING_KEY)).thenReturn(changed.toString());
+            assertThat(registry.matchesOrganizationNamespaceProof(canonical)).isFalse();
+            for (String legacy : legacyProofs) assertThat(registry.matchesOrganizationNamespaceProof(legacy)).isFalse();
+        }
+    }
+
+    private void checkLegacyOrders(com.fasterxml.jackson.databind.node.ObjectNode full, List<String> keys, int index,
+            String canonical, java.util.Set<String> proofs) throws Exception {
+        if (index == keys.size()) {
+            var ordered = json.createObjectNode();
+            for (String key : keys) ordered.set(key, full.path("categoryDefaults").get(key));
+            var candidate = full.deepCopy(); candidate.set("categoryDefaults", ordered);
+            String legacy = hash(json.writeValueAsString(candidate));
+            proofs.add(legacy);
+            when(mapper.selectSettingValue(IngestTargetRegistry.SETTING_KEY)).thenReturn(candidate.toString());
+            assertThat(registry.organizationNamespaceProof()).isEqualTo(canonical);
+            assertThat(registry.matchesOrganizationNamespaceProof(legacy)).isTrue();
+            assertThat(registry.matchesOrganizationNamespaceProof(canonical)).isTrue();
+            return;
+        }
+        for (int next = index; next < keys.size(); next++) {
+            java.util.Collections.swap(keys, index, next);
+            checkLegacyOrders(full, keys, index + 1, canonical, proofs);
+            java.util.Collections.swap(keys, index, next);
+        }
+    }
+
+    private String hash(String value) throws Exception {
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
     private void store(IngestTargetState state) throws Exception {
         when(mapper.selectSettingValue(IngestTargetRegistry.SETTING_KEY)).thenReturn(json.writeValueAsString(state));
     }

@@ -70,7 +70,7 @@ public class PikPakLibraryOrganizer implements DurableLibraryOrganizer {
     }
     private void validate(Snapshot snapshot) {
         try (var round = pat.readRound()) {
-        if (!"PIKPAK_PAT".equals(snapshot.provider()) || !snapshot.namespaceProof().equals(targets.organizationNamespaceProof())) throw blocked();
+        if (!"PIKPAK_PAT".equals(snapshot.provider()) || !targets.matchesOrganizationNamespaceProof(snapshot.namespaceProof())) throw blocked();
         var account = pat.offlineDirectory(snapshot.plan().targetDirectory());
         if (!(account.account() + ":" + account.rootId()).equals(snapshot.accountProof())) throw blocked();
         snapshot.cloudPaths().forEach((path, mapped) -> {
