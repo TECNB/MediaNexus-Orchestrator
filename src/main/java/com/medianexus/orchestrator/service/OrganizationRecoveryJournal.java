@@ -183,6 +183,8 @@ public class OrganizationRecoveryJournal {
                     && (!type.equals("movie") || !plan.renames().isEmpty() || !plan.moves().isEmpty() || !plan.deletions().isEmpty()))
                 throw new IllegalStateException("历史成功任务仅允许零文件变更的身份验收");
             acceptance.validateCapturedTarget(type, payload);
+            if (type.equals("anime") && snapshot.provider().equals("PIKPAK_PAT"))
+                scheduler.requireOrganizationFilesAvailable(owner, recoveryFiles(payload), hash);
             if (mapper.insert(type, id, encode(payload), process) != 1) throw new IllegalStateException("整理计划未持久化");
             // Retain before mutation, including when a later error checkpoint cannot reach the database.
             scheduler.retainOrganizationRecovery(owner, directory, hash);
@@ -198,8 +200,8 @@ public class OrganizationRecoveryJournal {
         // Install every exclusion, including permanently isolated rows, before enabling the dispatcher.
         for (Row row : mapper.unfinished()) {
             Payload payload = decode(row.payload());
-            scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(),
-                    payload.directory(), payload.hash());
+            if (finalFileRecovery(row, payload)) narrowRecovery(row, payload);
+            else scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
         }
         ready = true;
     }
@@ -221,7 +223,11 @@ public class OrganizationRecoveryJournal {
                 synchronized (active) { if (active.contains(owner)) continue; }
                 Payload payload = decode(row.payload());
                 try {
-                    scheduler.enqueueOrganizationRecovery(owner, row.taskId(), payload.snapshot().plan().targetDirectory(),
+                    if (finalFileRecovery(row, payload)) {
+                        narrowRecovery(row, payload);
+                        scheduler.enqueueOrganizationVerification(owner, row.taskId(), recoveryFiles(payload),
+                                payload.hash(), () -> recover(row.taskType(), row.taskId()));
+                    } else scheduler.enqueueOrganizationRecovery(owner, row.taskId(), payload.snapshot().plan().targetDirectory(),
                             payload.hash(), () -> recover(row.taskType(), row.taskId()));
                 } catch (java.util.concurrent.RejectedExecutionException excluded) {
                     // Claims remain; a conflict never creates original-task success or consumes a download slot.
@@ -230,6 +236,31 @@ public class OrganizationRecoveryJournal {
         } catch (RuntimeException unavailable) {
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("整理恢复日志暂不可读；本轮未授权写入");
         }
+    }
+
+    private boolean finalFileRecovery(Row row, Payload payload) {
+        return row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT")
+                && Set.of("REFRESH", "VERIFY").contains(row.phase());
+    }
+
+    /** Translate captured final paths using the captured target mapping, never a live/guessed mount prefix. */
+    private List<OpenListClient.OfflineDirectory> recoveryFiles(Payload payload) {
+        String target = LibraryOrganizationPlan.normalizePath(payload.snapshot().plan().targetDirectory());
+        String relative = LibraryOrganizationPlan.normalizePath(payload.directory().relativePath());
+        List<OpenListClient.OfflineDirectory> files = payload.snapshot().files().stream().map(file -> {
+            String path = LibraryOrganizationPlan.normalizePath(file.finalPath());
+            if (!path.startsWith(target.equals("/") ? "/" : target + "/") || path.equals(target))
+                throw new IllegalStateException("最终文件不在已捕获目标目录内");
+            String suffix = path.substring(target.equals("/") ? 0 : target.length());
+            String mapped = LibraryOrganizationPlan.normalizePath((relative.equals("/") ? "" : relative) + suffix);
+            return new OpenListClient.OfflineDirectory(payload.directory().account(), payload.directory().rootId(), mapped);
+        }).distinct().toList();
+        if (files.isEmpty()) throw new IllegalStateException("最终文件证据为空，不能缩小目录认领");
+        return files;
+    }
+
+    private void narrowRecovery(Row row, Payload payload) {
+        scheduler.narrowOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash(), recoveryFiles(payload));
     }
 
     /** Spring destroys this dependent before scheduler/CD2 clients. No shutdown lease or cloud write is involved. */
@@ -322,6 +353,7 @@ public class OrganizationRecoveryJournal {
                 actionDiagnostic(key, state);
             });
             save("REFRESH", "WAITING", null);
+            if (finalFileRecovery(row, payload)) narrowRecovery(row, payload);
             milestone(row, "organizing", "文件整理完成", "organized=" + payload.organized() + ", skipped=" + payload.skipped());
         }
         void actionDiagnostic(String key, ActionState state) {
@@ -353,6 +385,7 @@ public class OrganizationRecoveryJournal {
         void accept() {
             if (Set.of("COMPLETE", "ISOLATED").contains(row.status())) return;
             if (row.phase().equals("FILES")) return;
+            if (finalFileRecovery(row, payload)) narrowRecovery(row, payload);
             if (!process.equals(row.ownerToken())) throw new IllegalStateException("刷新写权限不属于当前进程");
             filesFor(payload.snapshot());
             if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
@@ -407,7 +440,9 @@ public class OrganizationRecoveryJournal {
                 filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 save("COMPLETE", "COMPLETE", null);
-                scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
+                if (row.taskType().equals("anime") && payload.snapshot().provider().equals("PIKPAK_PAT"))
+                    scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), recoveryFiles(payload), payload.hash());
+                else scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
             }
         }
         void waiting(RuntimeException failure) {

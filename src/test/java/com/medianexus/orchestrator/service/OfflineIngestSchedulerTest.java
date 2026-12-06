@@ -847,6 +847,83 @@ class OfflineIngestSchedulerTest {
         }
     }
 
+    @Test void elevenSiblingDownloadsOrganizeWhileVerificationNeverCompletes() throws Exception {
+        var client = mappedClient();
+        when(client.offlineTaskInfo(anyString())).thenAnswer(call -> snapshot(call.getArgument(0), 2));
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            var completions = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+            var parent = new OpenListClient.OfflineDirectory("account", "/", "/show/season");
+            for (int episode = 1; episode <= 11; episode++) {
+                int number = episode;
+                try (var context = IngestStageTiming.task("anime", "episode-" + number)) {
+                    completions.add(scheduler.enqueue("/show/season/temp-" + number, "hash-" + number,
+                            Duration.ofSeconds(5), Duration.ofMillis(5), new DownloadStub() {
+                                public String submit() { return "upstream-" + number; }
+                                public void organize(String id) {
+                                    String owner = "anime:episode-" + number;
+                                    scheduler.retainOrganizationRecovery(owner, parent, "hash-" + number);
+                                    scheduler.narrowOrganizationRecovery(owner, parent, "hash-" + number,
+                                            java.util.List.of(new OpenListClient.OfflineDirectory("account", "/", "/show/season/E" + number + ".mkv")));
+                                }
+                            }));
+                }
+            }
+            java.util.concurrent.CompletableFuture.allOf(completions.toArray(java.util.concurrent.CompletableFuture[]::new)).get(3, TimeUnit.SECONDS);
+            var observations = new CountDownLatch(11);
+            // Workers never report completion or release a claim; all eleven hashes/files remain fenced.
+            for (int episode = 1; episode <= 11; episode++) {
+                int number = episode;
+                var observed = new CountDownLatch(1);
+                scheduler.enqueueOrganizationVerification("anime:episode-" + number, "episode-" + number,
+                        java.util.List.of(new OpenListClient.OfflineDirectory("account", "/", "/show/season/E" + number + ".mkv")),
+                        "hash-" + number, () -> { observations.countDown(); observed.countDown(); });
+                assertThat(observed.await(2, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(observations.getCount()).isZero();
+            assertThat(scheduler.alternativeReleaseAvailable("/show/season/temp-12", "hash-12")).isTrue();
+            for (int episode = 1; episode <= 11; episode++) {
+                assertThat(scheduler.alternativeReleaseAvailable("/unrelated", "hash-" + episode)).isFalse();
+                assertThat(scheduler.alternativeReleaseAvailable("/show/season/E" + episode + ".mkv", "other")).isFalse();
+            }
+            assertThatThrownBy(() -> scheduler.enqueueOrganizationVerification("anime:duplicate", "duplicate",
+                    java.util.List.of(new OpenListClient.OfflineDirectory("account", "/", "/show/season/E1.mkv")), "other", () -> {}))
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+            assertThatThrownBy(() -> scheduler.enqueueOrganizationRecovery("anime:duplicate", "duplicate", "/unrelated", "hash-1", () -> {}))
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+        }
+    }
+
+    @Test void narrowingAtomicallyReplacesActiveParentJobAndPreservesForeignOwners() throws Exception {
+        var client = mappedClient();
+        when(client.offlineTaskInfo(anyString())).thenAnswer(call -> snapshot(call.getArgument(0), 2));
+        var narrowed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var sibling = new CountDownLatch(1);
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            var parent = new OpenListClient.OfflineDirectory("account", "/", "/show");
+            var file = new OpenListClient.OfflineDirectory("account", "/", "/show/E11.mkv");
+            java.util.concurrent.CompletableFuture<Void> first;
+            try (var context = IngestStageTiming.task("anime", "11")) {
+                first = scheduler.enqueue("/show", "hash-11", Duration.ofSeconds(5), Duration.ofMillis(5), new DownloadStub() {
+                    public void organize(String id) {
+                        scheduler.retainOrganizationRecovery("anime:11", parent, "hash-11");
+                        scheduler.narrowOrganizationRecovery("anime:11", parent, "hash-11", java.util.List.of(file));
+                        narrowed.countDown(); await(release);
+                    }
+                });
+            }
+            assertThat(narrowed.await(2, TimeUnit.SECONDS)).isTrue();
+            var second = scheduler.enqueue("/show/temp-1", "hash-1", Duration.ofSeconds(5), Duration.ofMillis(5), submission("one", sibling));
+            assertThat(sibling.await(2, TimeUnit.SECONDS)).isTrue();
+            scheduler.retainOrganizationRecovery("anime:foreign", "/show/foreign", "foreign-hash");
+            scheduler.narrowOrganizationRecovery("anime:11", parent, "HASH-11", java.util.List.of(file));
+            assertThat(scheduler.alternativeReleaseAvailable("/show/foreign/child", "new")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/alias", "hash-11")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/show/E11.mkv", "new")).isFalse();
+            release.countDown(); first.get(2, TimeUnit.SECONDS); second.get(2, TimeUnit.SECONDS);
+        } finally { release.countDown(); }
+    }
+
     // Models owners whose callback mutates counters before a trailing JDBC log failure.
     private static class NonIdempotentDownload implements OfflineIngestScheduler.Download {
         final java.util.concurrent.atomic.AtomicInteger submitted = new java.util.concurrent.atomic.AtomicInteger();

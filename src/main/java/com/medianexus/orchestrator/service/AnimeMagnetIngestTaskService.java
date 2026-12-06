@@ -359,6 +359,34 @@ public class AnimeMagnetIngestTaskService {
     @Autowired
     private OrganizationRecoveryJournal organizationJournal;
 
+    /** Requeues only a proven never-submitted episode after restart, keeping its original receipt and task. */
+    public String resumeQueuedEpisode(String taskId) {
+        authService.requireAdminUser();
+        var task=getExistingTask(taskId);
+        requireAutoBangumiTask(task);
+        var receipt=bridgeReceipts.find(taskId);
+        if (!"INTERRUPTED".equals(task.getStatus()) || StringUtils.hasText(task.getOpenlistTaskId())
+                || receipt==null || !taskId.equals(receipt.taskId())
+                || !receipt.btih().equalsIgnoreCase(task.getMagnetHash())
+                || !Integer.valueOf(receipt.tmdbId()).equals(task.getTmdbId())
+                || !Integer.valueOf(receipt.seasonNumber()).equals(task.getSeasonNumber())
+                || receipt.expectedEpisode()<=0 || (long)receipt.rawEpisode()+receipt.episodeOffset()!=receipt.expectedEpisode()
+                || !openListClient.joinPath(task.getSavePath(),"autobangumi-"+UUID.fromString(taskId)).equals(task.getTempPath())
+                || taskLogMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTaskLog>()
+                    .eq(AnimeMagnetIngestTaskLog::getTaskId,taskId)
+                    .in(AnimeMagnetIngestTaskLog::getStage,List.of("submitted","downloading","organizing")))>0)
+            throw new BusinessException(ErrorCode.CONFLICT,"仅可续排有凭据且从未提交下载的中断单集",HttpStatus.CONFLICT);
+        int claimed=taskMapper.update(new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
+                .eq(AnimeMagnetIngestTask::getId,taskId).eq(AnimeMagnetIngestTask::getStatus,"INTERRUPTED")
+                .isNull(AnimeMagnetIngestTask::getOpenlistTaskId)
+                .set(AnimeMagnetIngestTask::getStatus,"PENDING").set(AnimeMagnetIngestTask::getStage,"created")
+                .set(AnimeMagnetIngestTask::getErrorMessage,null).set(AnimeMagnetIngestTask::getFinishedAt,null));
+        if(claimed!=1) throw new BusinessException(ErrorCode.CONFLICT,"原单集状态已变化，请刷新",HttpStatus.CONFLICT);
+        writeLog(taskId,"INFO","download_recovery","续排原未提交下载的单集任务",null);
+        scheduleEpisodeTask(taskId);
+        return taskId;
+    }
+
     /** Resumes only the existing AB episode's completed download; never submits a download or creates a task. */
     public OrganizationRecoveryJournal.RecoveryStatus recoverEpisodeOrganization(String taskId) {
         authService.requireAdminUser();
@@ -632,9 +660,9 @@ public class AnimeMagnetIngestTaskService {
     }
 
     private void runTask(String taskId) {
-        try {
+        try (var timing = IngestStageTiming.task("anime", taskId)) {
             AnimeMagnetIngestTask task = getExistingTask(taskId);
-            offlineScheduler.enqueue(task.getSavePath(), task.getMagnetHash(),
+            offlineScheduler.enqueue("AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
                         public void prepare() {

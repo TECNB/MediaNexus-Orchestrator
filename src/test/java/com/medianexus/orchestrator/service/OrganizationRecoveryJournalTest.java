@@ -189,6 +189,165 @@ class OrganizationRecoveryJournalTest {
         assertThat(row.get().phase()).isEqualTo("FILES");
     }
 
+    @Test void animePatNarrowsOnlyAfterRefreshCheckpointAndKeepsHashUntilAcceptance() {
+        patFiles();
+        doAnswer(call -> {
+            assertThat(row.get().phase()).isEqualTo("REFRESH");
+            return null;
+        }).when(lane).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        var parent = new OpenListClient.OfflineDirectory("account", "root", "/library");
+        var finals = List.of(new OpenListClient.OfflineDirectory("account", "root", "/library/video.mkv"));
+        verify(lane).narrowOrganizationRecovery("anime:id", parent, "hash", finals);
+        verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
+        verify(lane, never()).completeOrganizationRecovery(anyString(), anyCollection(), anyString());
+    }
+
+    @Test void failedFilesToRefreshCheckpointRetainsParentClaim() {
+        patFiles();
+        doReturn(0).when(db).checkpoint(any(), anyString(), eq("REFRESH"), anyString(), anyLong(), anyInt(), nullable(String.class));
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        assertThat(row.get().phase()).isEqualTo("FILES");
+        verify(lane).retainOrganizationRecovery("anime:id", new OpenListClient.OfflineDirectory("account", "root", "/library"), "hash");
+        verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+        journal.refreshAfterOrganization("anime", "id");
+        verify(acceptance, never()).refresh(anyString(), anyString());
+    }
+
+    @Test void unknownAnimePatSentRetainsParentClaim() {
+        var pat = patFiles();
+        doAnswer(call -> {
+            Checkpoint checkpoint = call.getArgument(2);
+            checkpoint.save("move", ActionState.SENT);
+            throw new IllegalStateException("response lost");
+        }).when(pat).resume(any(), anyMap(), any());
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        assertThat(row.get().phase()).isEqualTo("FILES");
+        assertThat(row.get().payload()).contains("SENT");
+        verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+    }
+
+    @Test void committedRefreshRepairsFailedClaimHandoffOnNextObservation() {
+        patFiles();
+        doThrow(new IllegalStateException("handoff failed")).doNothing().when(lane)
+                .narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        assertThat(row.get().phase()).isEqualTo("REFRESH");
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("STRM_PENDING", false)).when(acceptance).verify(anyString(), any());
+        journal.refreshAfterOrganization("anime", "id");
+        assertThat(row.get().phase()).isEqualTo("VERIFY");
+        verify(lane, times(2)).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+        verify(lane, never()).completeOrganizationRecovery(anyString(), anyCollection(), anyString());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"REFRESH,WAITING", "VERIFY,WAITING", "VERIFY,ISOLATED", "REFRESH,ISOLATED"})
+    void startupAndDispatchKeepFinalFilesWithoutReclaimingParentAndFenceForeignOwner(String phase, String status) throws Exception {
+        var pat = patFiles();
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        Row previous = row.get();
+        row.set(new Row("anime", "id", previous.payload(), phase, status, previous.version(), "foreign-owner", 0, 0, null));
+        when(db.unfinished()).thenAnswer(call -> List.of(row.get()));
+        when(db.due(anyLong(), anyString(), anyString())).thenAnswer(call -> List.of(row.get()));
+        clearInvocations(db, acceptance, pat);
+        var schedulerClient = mock(OpenListClient.class);
+        when(schedulerClient.offlineDirectoryForPath(anyString())).thenAnswer(call ->
+                new OpenListClient.OfflineDirectory("account", "root", call.getArgument(0)));
+        try (var scheduler = new OfflineIngestScheduler(schedulerClient)) {
+            var recovering = new OrganizationRecoveryJournal(db, json, scheduler, openList, files, acceptance);
+            ReflectionTestUtils.setField(recovering, "patOrganizer", pat);
+            recovering.startupGuardInstalled();
+            assertThat(scheduler.alternativeReleaseAvailable("/library/temp-1", "hash-1")).isTrue();
+            assertThat(scheduler.alternativeReleaseAvailable("/library/video.mkv", "hash-1")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/other", "hash")).isFalse();
+            recovering.dispatch();
+            if (!status.equals("ISOLATED")) verify(pat, timeout(2000)).verifyFiles(any());
+            assertThat(scheduler.alternativeReleaseAvailable("/library/temp-2", "hash-2")).isTrue();
+            assertThat(scheduler.alternativeReleaseAvailable("/library/video.mkv", "hash-2")).isFalse();
+            verify(db, never()).claim(any(), anyString());
+            verify(db, never()).checkpoint(any(), anyString(), anyString(), anyString(), anyLong(), anyInt(), nullable(String.class));
+            verify(acceptance, never()).refresh(anyString(), anyString());
+            verify(pat, never()).resume(any(), anyMap(), any());
+        }
+    }
+
+    @Test void finalFileClaimsUseCapturedMappingAndNormalizeBothPathSpaces() {
+        var pat = patFiles();
+        var mappedPlan = new LibraryOrganizationPlan("/mount//show/season/", List.of(), List.of(), List.of(), Set.of("E11.mkv"), Set.of());
+        var captured = new Snapshot(mappedPlan, "mapping", Map.of(),
+                List.of(new FileEvidence("/mount/show/season/temp/E11.mkv", "/mount/show/season/temp/E11.mkv",
+                        "/mount//show/season/E11.mkv", "official", "", 100)), "PIKPAK_PAT", Map.of(), "account:root");
+        when(pat.capture(mappedPlan)).thenReturn(captured);
+        var directory = new OpenListClient.OfflineDirectory("account", "root", "/cloud//season/");
+        when(openList.offlineDirectoryForPath(mappedPlan.targetDirectory())).thenReturn(directory);
+        journal.organize("anime", "id", mappedPlan, 1, 0, 1, 1, 1, "hash", evidence);
+        verify(lane).narrowOrganizationRecovery("anime:id", directory, "hash",
+                List.of(new OpenListClient.OfflineDirectory("account", "root", "/cloud/season/E11.mkv")));
+    }
+
+    @Test void otherTaskTypesAndCd2KeepParentClaimsAfterFiles() {
+        patFiles();
+        organize();
+        verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+        ReflectionTestUtils.setField(journal, "patOrganizer", null);
+        journal.organize("anime", "cd2", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
+    }
+    @Test void elevenAnimePatEpisodesFinishFilesWhileEveryEmbyVerificationStaysPending() throws Exception {
+        var pat = patFiles();
+        when(openList.offlineDirectoryForPath(anyString())).thenAnswer(call ->
+                new OpenListClient.OfflineDirectory("account", "root", call.getArgument(0)));
+        when(openList.offlineTaskInfo(anyString())).thenAnswer(call ->
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo(call.getArgument(0), 2, "done", 100, 100L, null));
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("EMBY_INDEX_PENDING", false)).when(acceptance).verify(anyString(), any());
+        when(acceptance.prepareAnimeLibraryDiscovery(any())).thenReturn(() -> {});
+        try (var scheduler = new OfflineIngestScheduler(openList)) {
+            var durable = new OrganizationRecoveryJournal(db, json, scheduler, openList, files, acceptance);
+            ReflectionTestUtils.setField(durable, "patOrganizer", pat);
+            for (int episode = 1; episode <= 11; episode++) {
+                String id = "episode-" + episode;
+                String hash = "hash-" + episode;
+                String name = "E" + episode + ".mkv";
+                var episodePlan = new LibraryOrganizationPlan("/library", List.of(), List.of(), List.of(), Set.of(name), Set.of());
+                String path = "/library/" + name;
+                when(pat.capture(episodePlan)).thenReturn(new Snapshot(episodePlan, "mapping", Map.of(),
+                        List.of(new FileEvidence(path, path, path, "file-" + episode, "", 100)), "PIKPAK_PAT", Map.of(), "account:root"));
+                try (var context = IngestStageTiming.task("anime", id)) {
+                    scheduler.enqueue("/library/temp-" + episode, hash, Duration.ofSeconds(5), Duration.ofMillis(5),
+                            new OfflineIngestScheduler.Download() {
+                                public void prepare() { }
+                                public String submit() { return id; }
+                                public void submitted(String upstream) { }
+                                public void progress(com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo info) { }
+                                public void organize(String upstream) {
+                                    durable.organize("anime", id, episodePlan, 1, 0, 1, 1, 1, hash, evidence);
+                                    durable.refreshAfterOrganization("anime", id);
+                                }
+                                public void failed(RuntimeException failure) { throw failure; }
+                                public void stage(String message) { }
+                            }).get(2, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                assertThat(row.get().phase()).isEqualTo("VERIFY");
+                assertThat(row.get().status()).isEqualTo("WAITING");
+                assertThat(scheduler.alternativeReleaseAvailable("/other", "hash-" + episode)).isFalse();
+                assertThat(scheduler.alternativeReleaseAvailable(path, "other")).isFalse();
+            }
+            clearInvocations(db, pat);
+            assertThatThrownBy(() -> durable.organize("anime", "duplicate", plan, 1, 0, 1, 1, 1, "hash-1", evidence))
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+            var duplicateTarget = new LibraryOrganizationPlan("/library", List.of(), List.of(), List.of(), Set.of("E1.mkv"), Set.of());
+            assertThatThrownBy(() -> durable.organize("anime", "same-target", duplicateTarget, 1, 0, 1, 1, 1, "new-hash", evidence))
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+            verify(db, never()).insert(anyString(), anyString(), anyString(), anyString());
+            verify(pat, never()).resume(any(), anyMap(), any());
+            verify(acceptance, times(11)).verify(eq("anime"), any());
+            verify(acceptance, never()).recordCompletion(anyString(), anyString(), any());
+        }
+    }
+
+
     @Test void ordinaryObservationFailureExhaustionRecordsIsolationOnce() {
         organize();
         when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));

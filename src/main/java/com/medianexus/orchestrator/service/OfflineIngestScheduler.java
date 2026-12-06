@@ -6,6 +6,7 @@ import com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -135,7 +136,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         synchronized (this) {
             return !closed && restartBlock == null && !directory.account().equals("unknown") && !directory.rootId().isBlank()
                     && java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).noneMatch(job ->
-                            job.directory == null || hash.equalsIgnoreCase(job.hash) || directoriesConflict(directory, job.directory))
+                            job.directory == null || hash.equalsIgnoreCase(job.hash) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))
                     && organizationRecoveryClaims.stream().noneMatch(claim -> hash.equalsIgnoreCase(claim.hash())
                             || directoriesConflict(directory, claim.directory()));
         }
@@ -152,34 +153,85 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     public void retainOrganizationRecovery(String owner, OpenListClient.OfflineDirectory directory, String hash) {
-        synchronized (this) {
+        retainOrganizationRecovery(owner, List.of(directory), hash);
+    }
+
+    public synchronized void retainOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
+        for (var directory : directories) {
             var claim = new RecoveryClaim(owner, hash == null ? "" : hash.toLowerCase(Locale.ROOT), directory);
             newRecoveryAdmissions.remove(claim);
             if (!organizationRecoveryClaims.contains(claim)) organizationRecoveryClaims.add(claim);
         }
     }
 
+    /** Called in the single organization lane before journaling a new PAT file mutation. */
+    public synchronized void requireOrganizationFilesAvailable(String owner,
+            Collection<OpenListClient.OfflineDirectory> files, String hash) {
+        String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
+        if (organizationRecoveryClaims.stream().anyMatch(claim -> !claim.owner().equals(owner)
+                && (!normalizedHash.isBlank() && normalizedHash.equals(claim.hash())
+                || files.stream().anyMatch(file -> directoriesConflict(file, claim.directory()))))
+                || java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
+                !(owner.equals(jobOwner(job)) && job.organizationStarted)
+                && (job.directory == null || !normalizedHash.isBlank() && normalizedHash.equals(job.hash)
+                || files.stream().anyMatch(file -> jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(file, scope))))))
+            throw new RejectedExecutionException("最终文件或 hash 已被其他任务认领");
+    }
+
+    /** A committed file phase replaces only this owner's parent exclusion, without releasing its hash. */
+    public synchronized void narrowOrganizationRecovery(String owner, OpenListClient.OfflineDirectory parent, String hash,
+            Collection<OpenListClient.OfflineDirectory> files) {
+        var scopes = List.copyOf(files);
+        String parentPath = normalizePath(parent.relativePath());
+        if (scopes.isEmpty() || scopes.stream().anyMatch(file -> !file.account().equals(parent.account())
+                || !file.rootId().equals(parent.rootId()) || file.relativePath().equals(parentPath)
+                || !file.relativePath().startsWith(parentPath.equals("/") ? "/" : parentPath + "/")))
+            throw new IllegalArgumentException("文件认领必须是原目录内的非空最终文件范围");
+        String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
+        var previous = new RecoveryClaim(owner, normalizedHash, parent);
+        // Validate everything before mutation. Re-entry repairs an interrupted post-checkpoint handoff.
+        retainOrganizationRecovery(owner, scopes, normalizedHash);
+        organizationRecoveryClaims.remove(previous);
+        newRecoveryAdmissions.remove(previous);
+        for (Job job : claimed) {
+            if (owner.equals(jobOwner(job)) && normalizedHash.equals(job.hash) && job.organizationStarted
+                    && !job.downloadSlot && !job.failureCheckpointPending) job.organizationDirectories = scopes;
+        }
+        drain();
+    }
+
     /** Recovery consumes only the single organization lane, and never ignores a global UNKNOWN pause. */
     public void enqueueOrganizationRecovery(String owner, String task, String path, String hash, Runnable recovery) {
-        var directory = client.offlineDirectoryForPath(normalizePath(path));
+        enqueueRecovery(owner, List.of(client.offlineDirectoryForPath(normalizePath(path))), hash, recovery);
+    }
+
+    /** Refresh/verification uses the same single lane with durable final-file exclusions. */
+    public void enqueueOrganizationVerification(String owner, String task,
+            Collection<OpenListClient.OfflineDirectory> files, String hash, Runnable recovery) {
+        enqueueRecovery(owner, List.copyOf(files), hash, recovery);
+    }
+
+    private void enqueueRecovery(String owner, List<OpenListClient.OfflineDirectory> directories, String hash, Runnable recovery) {
         String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
         synchronized (this) {
             if (closed || restartBlock != null || recoveryWorkers.size() >= 8 || recoveryWorkers.contains(owner))
                 throw new RejectedExecutionException("整理恢复暂停、已排队或队列已满");
-            if (directory.account().equals("unknown") || directory.rootId().isBlank())
+            if (directories.isEmpty() || directories.stream().anyMatch(directory -> directory.account().equals("unknown") || directory.rootId().isBlank()))
                 throw new RejectedExecutionException("整理恢复目标账号或根身份未知");
             if (java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
                     !(owner.equals(jobOwner(job)) && job.organizationStarted && job.completion.isDone() && !job.failureCheckpointPending)
                             && (job.directory == null || !normalizedHash.isBlank() && normalizedHash.equals(job.hash)
-                            || directoriesConflict(directory, job.directory)))
+                            || directories.stream().anyMatch(directory -> jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))))
                     || organizationRecoveryClaims.stream().anyMatch(claim -> !claim.owner().equals(owner)
                     && (!normalizedHash.isBlank() && normalizedHash.equals(claim.hash())
-                            || directoriesConflict(directory, claim.directory()))))
+                            || directories.stream().anyMatch(directory -> directoriesConflict(directory, claim.directory())))))
                 throw new RejectedExecutionException("整理恢复与活动或等待任务认领冲突");
-            var exact = new RecoveryClaim(owner, normalizedHash, directory);
-            if (!organizationRecoveryClaims.contains(exact)) {
-                organizationRecoveryClaims.add(exact);
-                newRecoveryAdmissions.add(exact);
+            for (var directory : directories) {
+                var exact = new RecoveryClaim(owner, normalizedHash, directory);
+                if (!organizationRecoveryClaims.contains(exact)) {
+                    organizationRecoveryClaims.add(exact);
+                    newRecoveryAdmissions.add(exact);
+                }
             }
             recoveryWorkers.add(owner);
             try {
@@ -214,8 +266,12 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     public void completeOrganizationRecovery(String owner, OpenListClient.OfflineDirectory directory, String hash) {
+        completeOrganizationRecovery(owner, List.of(directory), hash);
+    }
+
+    public void completeOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
         synchronized (this) {
-            organizationRecoveryClaims.remove(new RecoveryClaim(owner,
+            for (var directory : directories) organizationRecoveryClaims.remove(new RecoveryClaim(owner,
                     hash == null ? "" : hash.toLowerCase(Locale.ROOT), directory));
             for (Job job : List.copyOf(claimed)) {
                 if (owner.equals(jobOwner(job)) && job.organizationStarted && job.completion.isDone()
@@ -236,7 +292,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             Job job = waiting.get(i);
             if (!job.directoryResolved || claimed.stream().anyMatch(other -> conflicts(job, other))
                     || organizationRecoveryClaims.stream().anyMatch(other ->
-                    !job.hash.isBlank() && job.hash.equals(other.hash()) || directoriesConflict(job.directory, other.directory()))) {
+                    !job.hash.isBlank() && job.hash.equals(other.hash()) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(scope, other.directory())))) {
                 i++;
                 continue;
             }
@@ -252,7 +308,11 @@ public class OfflineIngestScheduler implements AutoCloseable {
         if (!left.hash.isBlank() && left.hash.equals(right.hash)) return true;
         if (left.directoryOwner == right.directoryOwner) return false;
         if (left.directory == null || right.directory == null) return true;
-        return directoriesConflict(left.directory, right.directory);
+        return jobDirectories(left).stream().anyMatch(a -> jobDirectories(right).stream().anyMatch(b -> directoriesConflict(a, b)));
+    }
+
+    private List<OpenListClient.OfflineDirectory> jobDirectories(Job job) {
+        return job.organizationDirectories == null ? List.of(job.directory) : job.organizationDirectories;
     }
 
     private boolean directoriesConflict(OpenListClient.OfflineDirectory a, OpenListClient.OfflineDirectory b) {
@@ -501,8 +561,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private void holdOrganization(Job job, RuntimeException cause) {
         synchronized (this) {
             job.unresolved = true;
-            var claim = new RecoveryClaim(jobOwner(job), job.hash, job.directory);
-            if (!organizationRecoveryClaims.contains(claim)) organizationRecoveryClaims.add(claim);
+            retainOrganizationRecovery(jobOwner(job), jobDirectories(job), job.hash);
         }
         fail(job, new OpenListClientException("[ORGANIZATION_UNRESOLVED] 整理结果未结清；保留目录/hash，禁止自动重放整理或下载", cause));
     }
@@ -552,8 +611,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             if (job.organizationStarted && !job.unresolved) {
                 synchronized (this) {
                     job.unresolved = true;
-                    var claim = new RecoveryClaim(jobOwner(job), job.hash, job.directory);
-                    if (!organizationRecoveryClaims.contains(claim)) organizationRecoveryClaims.add(claim);
+                    retainOrganizationRecovery(jobOwner(job), jobDirectories(job), job.hash);
                 }
                 failure = new OpenListClientException("[ORGANIZATION_UNRESOLVED] 整理失败且结清未持久化；保留目录/hash，禁止重放", failure);
             }
@@ -668,6 +726,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         int failedAttempts;
         boolean directoryResolved;
         OpenListClient.OfflineDirectory directory;
+        List<OpenListClient.OfflineDirectory> organizationDirectories;
         Job(String path, String hash, Duration timeout, Duration interval, Download download, Object directoryOwner) {
             this.directoryOwner = directoryOwner;
             this.path = path;

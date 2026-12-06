@@ -605,6 +605,28 @@ class AnimeMagnetIngestTaskServiceTest {
         verifyNoEpisodeRedownload(setup, scheduler);
     }
 
+    @Test void bridgeQueuedEpisodeResumesOnlyNeverSubmittedOriginalTaskInIsolatedDirectory() {
+        var setup=episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler=prepareEpisodeRecovery(setup);
+        setup.task().setStatus("INTERRUPTED"); setup.task().setOpenlistTaskId(null);
+        when(taskLogMapper.selectCount(any())).thenReturn(0L);
+        assertThat(setup.worker().resumeQueuedEpisode(setup.task().getId())).isEqualTo(setup.task().getId());
+        assertThat(taskExecutor.executions).isEqualTo(1);
+        verify(taskMapper,never()).insert(any(AnimeMagnetIngestTask.class));
+        verify(setup.receipts(),never()).insert(any());
+        ReflectionTestUtils.invokeMethod(setup.worker(),"runTask",setup.task().getId());
+        verify(scheduler).enqueue(eq(setup.task().getTempPath()),eq("hash"),any(),any(),any());
+        verify(setup.client(),never()).addOfflineDownload(anyString(),anyString());
+    }
+
+    @Test void bridgeQueuedEpisodeWithSubmissionEvidenceCannotBeReplayed() {
+        var setup=episodePlanner(List.of("Show - 02.mkv"));
+        prepareEpisodeRecovery(setup);setup.task().setStatus("INTERRUPTED");
+        assertThatThrownBy(()->setup.worker().resumeQueuedEpisode(setup.task().getId())).hasMessageContaining("从未提交");
+        assertThat(taskExecutor.executions).isZero();
+        verify(taskMapper,never()).update(any());
+    }
+
     private OfflineIngestScheduler prepareEpisodeRecovery(EpisodePlanner setup) {
         authService.currentUser.setRole("ADMIN");
         setup.task().setStatus("FAILED"); setup.task().setStage("failed");
