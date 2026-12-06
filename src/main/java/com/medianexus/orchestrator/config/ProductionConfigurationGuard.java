@@ -18,7 +18,7 @@ public class ProductionConfigurationGuard implements InitializingBean {
     private final Environment environment;
     private final DatabaseSshTunnelProperties sshTunnelProperties;
     private final AuthProperties authProperties;
-    private final AniRssProperties aniRssProperties;
+    private final AutoBangumiProperties autoBangumiProperties;
     private final CloudDrive2Properties cloudDrive2Properties;
     private final EmbyProperties embyProperties;
     private final OpenListProperties openListProperties;
@@ -34,7 +34,7 @@ public class ProductionConfigurationGuard implements InitializingBean {
             Environment environment,
             DatabaseSshTunnelProperties sshTunnelProperties,
             AuthProperties authProperties,
-            AniRssProperties aniRssProperties,
+            AutoBangumiProperties autoBangumiProperties,
             CloudDrive2Properties cloudDrive2Properties,
             EmbyProperties embyProperties,
             OpenListProperties openListProperties,
@@ -49,7 +49,7 @@ public class ProductionConfigurationGuard implements InitializingBean {
         this.environment = environment;
         this.sshTunnelProperties = sshTunnelProperties;
         this.authProperties = authProperties;
-        this.aniRssProperties = aniRssProperties;
+        this.autoBangumiProperties = autoBangumiProperties;
         this.cloudDrive2Properties = cloudDrive2Properties;
         this.embyProperties = embyProperties;
         this.openListProperties = openListProperties;
@@ -165,7 +165,7 @@ public class ProductionConfigurationGuard implements InitializingBean {
     private void validateSecretPlaceholders(List<String> violations) {
         rejectPlaceholder("spring.datasource.password", datasourcePassword, violations);
         rejectPlaceholder("medianexus.auth.registration-code", authProperties.getRegistrationCode(), violations);
-        rejectPlaceholder("medianexus.ani-rss.api-key", aniRssProperties.getApiKey(), violations);
+        rejectPlaceholder("medianexus.auto-bangumi.api-token", autoBangumiProperties.getApiToken(), violations);
         rejectPlaceholder(
                 "medianexus.emby.registration-password-secret",
                 embyProperties.getRegistrationPasswordSecret(),

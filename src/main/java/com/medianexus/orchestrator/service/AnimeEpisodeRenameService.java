@@ -84,6 +84,25 @@ public class AnimeEpisodeRenameService {
         return Optional.of(new RenameResult((int) episode, baseName + "." + extension));
     }
 
+    /** Bridge boundary: exactly one regular integer episode, never a batch, decimal or special. */
+    public Optional<Integer> regularEpisode(String title) {
+        if (title == null || Pattern.compile("(?i)(?:\\d\\s*[.．]\\s*\\d|\\d\\s*[-~～–—+]\\s*\\d|\\b(?:SP|OVA|OAD|NCOP|NCED|BATCH|COMPLETE)\\b|合集|总集|總集|特别篇|特別篇)").matcher(title).find())
+            return Optional.empty();
+        Matcher tokens = Pattern.compile("(?i)(?:S\\d{1,2})?E(?:P)?(\\d{1,3})(?!\\d)| - (\\d{1,3})(?!\\d)|[\\[【](\\d{1,3})(?:[ _-]?[vV]\\d)?(?: ?END| ?完| ?FIN)?[\\]】]|第(\\d{1,3})[话話集]").matcher(title);
+        Integer episode = null;
+        while (tokens.find()) {
+            if (episode != null) return Optional.empty();
+            for (int group = 1; group <= 4; group++) if (tokens.group(group) != null) episode = Integer.valueOf(tokens.group(group));
+        }
+        return episode != null && episode > 0 ? Optional.of(episode) : Optional.empty();
+    }
+
+    public Optional<RenameResult> renameRegularEpisode(String sourceName, String title, int season, int offset) {
+        var raw = regularEpisode(sourceName);
+        if (raw.isEmpty()) return Optional.empty();
+        return rename(sourceName, title, season, offset).filter(value -> value.episodeNumber() == raw.get() + offset);
+    }
+
     /**
      * 判断文件扩展名是否属于当前导入流程会整理的视频类型。
      */

@@ -5,8 +5,8 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.dto.magnet.response.AnimeMagnetSearchItem;
 import com.medianexus.orchestrator.dto.magnet.response.AnimeMagnetSearchResponse;
-import com.medianexus.orchestrator.integration.anirss.AniRssClient;
-import com.medianexus.orchestrator.integration.anirss.AniRssClientException;
+import com.medianexus.orchestrator.integration.bangumi.BangumiClient;
+import com.medianexus.orchestrator.integration.bangumi.BgmTmdbMappings;
 import java.util.ArrayList;
 import java.util.List;
 import org.slf4j.Logger;
@@ -22,10 +22,12 @@ public class AnimeMagnetSearchService {
     private static final String SEARCH_FAILED_MESSAGE = "动漫搜索失败，请稍后重试";
     private static final String BGM_SUBJECT_URL_PREFIX = "https://bgm.tv/subject/";
 
-    private final AniRssClient aniRssClient;
+    private final BangumiClient bangumi;
+    private final BgmTmdbMappings mappings;
 
-    public AnimeMagnetSearchService(AniRssClient aniRssClient) {
-        this.aniRssClient = aniRssClient;
+    public AnimeMagnetSearchService(BangumiClient bangumi, BgmTmdbMappings mappings) {
+        this.bangumi = bangumi;
+        this.mappings = mappings;
     }
 
     /**
@@ -41,14 +43,14 @@ public class AnimeMagnetSearchService {
 
         String normalizedTerm = term.trim();
         try {
-            JsonNode bgmNode = aniRssClient.searchBgm(normalizedTerm);
+            JsonNode bgmNode = bangumi.searchAnime(normalizedTerm);
             log.debug("Anime magnet search upstream response shape: term={}, array={}, size={}",
                     logValue(normalizedTerm),
                     bgmNode != null && bgmNode.isArray(),
                     bgmNode != null && bgmNode.isArray() ? bgmNode.size() : null);
             List<AnimeMagnetSearchItem> items = mapItems(bgmNode);
             return new AnimeMagnetSearchResponse(items, items.size());
-        } catch (AniRssClientException exception) {
+        } catch (BangumiClient.BangumiReadException exception) {
             log.warn(
                     "Anime magnet search upstream request failed term={} reason={}",
                     logValue(normalizedTerm),
@@ -67,38 +69,14 @@ public class AnimeMagnetSearchService {
         }
     }
 
-    /**
-     * 将手动动漫入口选中的 Bangumi 条目转换为统一使用的 TMDB 目录身份。
-     *
-     * 身份补全不应阻断原有 magnet 入库流程；Ani-RSS 暂时不可用或没有映射时返回 null，
-     * 后续仍可依靠标题进行宽松存在性检查。
-     */
+    /** Explicit BGM-to-TMDB series mapping only. Missing/ambiguous mappings never guess a title match. */
     public Integer resolveTmdbId(String bgmId) {
-        if (!StringUtils.hasText(bgmId)) {
-            return null;
-        }
-        String normalizedBgmId = bgmId.trim();
+        if (bgmId == null || !bgmId.trim().matches("[1-9][0-9]{0,17}")) return null;
         try {
-            JsonNode ani = aniRssClient.getAniBySubjectId(normalizedBgmId);
-            JsonNode tmdbIdNode = ani == null ? null : ani.path("tmdb").path("id");
-            Integer tmdbId = positiveIntegerOrNull(tmdbIdNode);
-            if (tmdbId == null) {
-                log.warn("Ani-RSS anime identity has no usable TMDB id bgmId={}", logValue(normalizedBgmId));
-            }
-            return tmdbId;
-        } catch (AniRssClientException exception) {
-            log.warn(
-                    "Ani-RSS anime identity lookup failed bgmId={} reason={}",
-                    logValue(normalizedBgmId),
-                    exception.getMessage()
-            );
-            return null;
-        } catch (RuntimeException exception) {
-            log.warn(
-                    "Ani-RSS anime identity mapping failed bgmId={} reason={}",
-                    logValue(normalizedBgmId),
-                    exception.getMessage()
-            );
+            var mapping = mappings.find(java.util.Set.of(Long.parseLong(bgmId.trim()))).get(Long.parseLong(bgmId.trim()));
+            return mapping != null && "SERIES".equals(mapping.mediaType()) ? mapping.tmdbId() : null;
+        } catch (BgmTmdbMappings.MappingUnavailableException unavailable) {
+            log.warn("BGM explicit media identity mapping unavailable");
             return null;
         }
     }

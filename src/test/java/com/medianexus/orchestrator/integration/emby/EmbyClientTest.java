@@ -33,6 +33,46 @@ class EmbyClientTest {
         server.stop(0);
     }
 
+    @Test void subtitleAcceptanceWaitsForExactExternalPathLanguageAndReadableContent() {
+        var mode = new AtomicReference<>("missing");
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var mapper = new ObjectMapper();
+        server.createContext("/Items", exchange -> {
+            var stream = new java.util.HashMap<String, Object>();
+            stream.put("Type", "Subtitle"); stream.put("Index", 3);
+            stream.put("IsExternal", !mode.get().equals("internal"));
+            stream.put("Language", mode.get().equals("language") ? "eng" : "chi");
+            stream.put("Path", mode.get().equals("path") ? "/other/Video.zh-CN.srt" : "/media/Video.zh-CN.srt");
+            var source = java.util.Map.of("Id", "source", "MediaStreams",
+                    mode.get().equals("missing") ? List.of() : List.of(stream));
+            var item = java.util.Map.of("Id", "item", "Path", "/media/Video.strm", "MediaSources", List.of(source));
+            byte[] bytes = mapper.writeValueAsBytes(java.util.Map.of("Items", List.of(item)));
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.createContext("/Videos/item/source/Subtitles/3/Stream.srt", exchange -> {
+            reads.incrementAndGet();
+            assertThat(exchange.getRequestHeaders().getFirst("X-Emby-Token")).isEqualTo("test");
+            byte[] bytes = "1\n00:00:01,000 --> 00:00:02,000\nsubtitle\n".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(mode.get().equals("read-failed") ? 503 : 200, bytes.length);
+            exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.start();
+        var properties = new EmbyProperties(); properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        properties.setApiKey("test"); properties.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(properties, mapper);
+        for (String value : List.of("missing", "internal", "path", "language")) {
+            mode.set(value);
+            assertThat(client.externalSubtitleReadable("/media/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")).isFalse();
+        }
+        assertThat(reads.get()).isZero();
+        mode.set("read-failed");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.externalSubtitleReadable(
+                "/media/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")).isInstanceOf(EmbyClientException.class);
+        mode.set("ready");
+        assertThat(client.externalSubtitleReadable("/media/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")).isTrue();
+        assertThat(client.externalSubtitleReadable("/wrong/Video.strm", Set.of("/media/Video.zh-CN.srt"), "zh-CN")).isFalse();
+    }
+
     @Test void organizationIdentityUsesItemsIdsContractAndRejectsWrongProvider() {
         AtomicReference<String> provider = new AtomicReference<>("1171145");
         server.createContext("/Items", exchange -> {
@@ -55,6 +95,54 @@ class EmbyClientTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requireOrganizationIdentity("movie", 1171145, null))
                 .isInstanceOf(EmbyClientException.class);
     }
+
+    @Test void physicalFolderResolutionUsesScopedCompletePaginationAndExactPath() {
+        var queries = new java.util.ArrayList<Set<String>>();
+        var mapper = new ObjectMapper();
+        server.createContext("/Items", exchange -> {
+            String query = exchange.getRequestURI().getRawQuery();
+            queries.add(queryParameters(query));
+            boolean first = queryParameters(query).contains("StartIndex=0");
+            var items = mapper.createArrayNode();
+            items.addObject().put("Id", first ? "old-folder" : "physical-folder").put("Type", "Folder")
+                    .put("Path", first ? "/strm/Anime" : "/strm/accounts/B/ANIME");
+            byte[] bytes = mapper.writeValueAsBytes(mapper.createObjectNode().put("TotalRecordCount", 2).set("Items", items));
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.start();
+        var properties = new EmbyProperties(); properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        properties.setApiKey("test"); properties.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(properties, mapper);
+        assertThat(client.requirePhysicalFolderId("library", "/strm/accounts/B/ANIME")).isEqualTo("physical-folder");
+        assertThat(queries).hasSize(2);
+        for (var query : queries) assertThat(query).contains("ParentId=library", "Recursive=true", "IncludeItemTypes=Folder", "Fields=Path", "Limit=100");
+        assertThat(queries.get(1)).contains("StartIndex=1");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"wrong-path", "duplicate-path", "wrong-type", "blank-id", "overflow", "incomplete"})
+    void physicalFolderResolutionRejectsUnprovenExactRoot(String mode) {
+        var mapper = new ObjectMapper();
+        server.createContext("/Items", exchange -> {
+            var items = mapper.createArrayNode();
+            items.addObject().put("Id", mode.equals("blank-id") ? "" : "physical")
+                    .put("Type", mode.equals("wrong-type") ? "CollectionFolder" : "Folder")
+                    .put("Path", mode.equals("wrong-path") ? "/strm/accounts/B/ANIME-other" : "/strm/accounts/B/ANIME");
+            if (mode.equals("duplicate-path")) items.addObject().put("Id", "other").put("Type", "Folder").put("Path", "/strm/accounts/B/ANIME");
+            var response = mapper.createObjectNode().put("TotalRecordCount", mode.equals("overflow") ? 2001 : items.size());
+            response.set("Items", items);
+            if (mode.equals("incomplete")) response.remove("TotalRecordCount");
+            byte[] bytes = mapper.writeValueAsBytes(response);
+            exchange.sendResponseHeaders(200, bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+        });
+        server.start();
+        var properties = new EmbyProperties(); properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        properties.setApiKey("test"); properties.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(properties, mapper);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requirePhysicalFolderId("library", "/strm/accounts/B/ANIME"))
+                .isInstanceOf(EmbyClientException.class);
+    }
+
 
     @Test
     void refreshesOnlyTheSelectedLibraryRecursively() {

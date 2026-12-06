@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -56,6 +58,27 @@ class SmartStrmGenerationTest {
         ObjectNode request() { return json.createObjectNode().put("media_dir", "/mount/Movies"); }
         ObjectNode tasks(boolean running) { var tasks = json.createObjectNode(); tasks.putObject(uuid).put("running", running); return tasks; }
         @Override public void close() { generation.close(); }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"request", "output", "timing", "snapshot", "log"})
+    void requiredPreflightFailuresAreDefinitelyUnsent(String stage) throws Exception {
+        try (var f = new Fixture()) {
+            ObjectNode request = f.request();
+            switch (stage) {
+                case "request" -> request.put("media_dir", "/outside");
+                case "output" -> when(f.outputs.verify(uuid, f.output.toString()))
+                        .thenThrow(new AutoSymlinkClientException("alias unavailable"));
+                case "timing" -> f.p.setCompletionTimeout(Duration.ZERO);
+                case "snapshot" -> when(f.outputs.verify(uuid, f.output.toString())).thenReturn(f.root.getParent());
+                case "log" -> when(f.client.taskLog(uuid)).thenThrow(new AutoSymlinkClientException("read unavailable"));
+                default -> throw new AssertionError(stage);
+            }
+            assertThatThrownBy(() -> f.generation.submit(uuid, request))
+                    .isInstanceOf(AutoSymlinkClientException.NotSubmitted.class);
+            verify(f.client, never()).run(any(ObjectNode.class));
+            assertThat((java.util.Map<?, ?>) ReflectionTestUtils.getField(f.generation, "pending")).isEmpty();
+        }
     }
 
     @Test void ltxVideoSuffixesApplyToNormalPublishedAndScheduledRunsWithoutChangingStoredConfiguration() throws Exception {

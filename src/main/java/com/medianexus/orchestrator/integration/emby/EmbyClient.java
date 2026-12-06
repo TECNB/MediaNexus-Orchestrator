@@ -234,6 +234,70 @@ public class EmbyClient {
         delete("/Users/" + encodePath(userId), Map.of());
     }
 
+    public JsonNode subtitleMetadataItem(String videoPath) {
+        JsonNode items = get("/Items", Map.of("Path", videoPath, "Recursive", "true",
+                "Fields", "Path,MediaSources,MediaStreams,Chapters,ProviderIds", "Limit", "4")).path("Items");
+        List<JsonNode> hits = new ArrayList<>();
+        for (JsonNode item : items) if (videoPath.equals(item.path("Path").asText())) hits.add(item);
+        if (hits.size() != 1 || hits.get(0).path("MediaSources").size() != 1)
+            throw new EmbyClientException("字幕同步需要唯一影片及唯一媒体源");
+        return hits.get(0);
+    }
+
+    /** Installed StrmAssistant admin API: import verified existing info and re-resolve external tracks. */
+    public void syncSubtitleMetadata(String id, String videoPath, JsonNode bundles) {
+        postJson("/Items/SyncMediaInfo", Map.of("Id", id, "Path", videoPath), writeJson(bundles));
+    }
+
+    public boolean isLibraryScanRunning() {
+        JsonNode tasks = get("/ScheduledTasks", Map.of());
+        if (!tasks.isArray()) throw new EmbyClientException("Emby task status unavailable");
+        for (JsonNode task : tasks) {
+            if ("RefreshLibrary".equals(task.path("Key").asText())
+                    && "Running".equals(task.path("State").asText())) return true;
+        }
+        return false;
+    }
+
+    /** Read-only subtitle acceptance. Identity comes from the registered STRM path, never a title. */
+    public boolean externalSubtitleReadable(String videoPath, Set<String> subtitlePaths, String language) {
+        JsonNode items = get("/Items", Map.of("Path", videoPath, "Recursive", "true",
+                "Fields", "Path,MediaSources,MediaStreams", "Limit", "4")).path("Items");
+        if (!items.isArray()) return false;
+        for (JsonNode item : items) {
+            if (!videoPath.equals(item.path("Path").asText())) continue;
+            for (JsonNode source : item.path("MediaSources")) {
+                for (JsonNode stream : source.path("MediaStreams")) {
+                    if (!"Subtitle".equals(stream.path("Type").asText()) || !stream.path("IsExternal").asBoolean()
+                            || !subtitlePaths.contains(stream.path("Path").asText())
+                            || !subtitleLanguageMatches(language, stream.path("Language").asText(""))) continue;
+                    String itemId = item.path("Id").asText(), sourceId = source.path("Id").asText();
+                    if (itemId.isBlank() || sourceId.isBlank() || !stream.path("Index").canConvertToInt()) continue;
+                    String subtitlePath = stream.path("Path").asText();
+                    String extension = subtitlePath.substring(subtitlePath.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+                    if (!Set.of("srt", "ass", "ssa", "vtt", "sup").contains(extension)) continue;
+                    validateConfiguration();
+                    var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(itemId) + "/" + encodePath(sourceId)
+                            + "/Subtitles/" + stream.path("Index").asInt() + "/Stream." + extension, Map.of()))
+                            .timeout(Duration.ofSeconds(10)).header("X-Emby-Token", cleanConfigValue(properties.getApiKey())).GET().build();
+                    byte[] content = sendBytes(request);
+                    if (content.length > 0 && content.length <= 64 * 1024 * 1024) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean subtitleLanguageMatches(String expected, String actual) {
+        String value = actual.toLowerCase(java.util.Locale.ROOT);
+        return switch (expected) {
+            case "zh-CN" -> Set.of("chi", "zho", "zh", "zh-cn", "chs", "zh-hans").contains(value);
+            case "zh-TW" -> Set.of("chi", "zho", "zh", "zh-tw", "cht", "zh-hant").contains(value);
+            case "und" -> value.isBlank() || "und".equals(value);
+            default -> false;
+        };
+    }
+
     /** Exact path lookup for ingest completion; never use potentially polluted titles as identity. */
     public List<EmbyItem> findVideoItemsByPath(String path) {
         return items(Map.of("Path", path, "Recursive", "true", "Fields", "Path,ProviderIds",
@@ -957,6 +1021,45 @@ public class EmbyClient {
         ));
     }
 
+    /** Resolve the physical root inside one library; aggregate CollectionFolder refreshes do not discover new series. */
+    public String requirePhysicalFolderId(String libraryId, String rootPath) {
+        if (!StringUtils.hasText(libraryId) || libraryId.contains(",") || !StringUtils.hasText(rootPath)
+                || !rootPath.startsWith("/") || !java.nio.file.Path.of(rootPath).normalize().toString().equals(rootPath))
+            throw new EmbyClientException("Emby physical folder binding is invalid");
+        Map<String, String> params = new LinkedHashMap<>(Map.of("ParentId", libraryId, "Recursive", "true",
+                "IncludeItemTypes", "Folder", "Fields", "Path", "SortBy", "Id", "SortOrder", "Ascending", "Limit", "100"));
+        Set<String> seenIds = new HashSet<>();
+        String selected = null;
+        Integer expectedTotal = null;
+        int offset = 0;
+        for (int page = 0; page < 20; page++) {
+            params.put("StartIndex", Integer.toString(offset));
+            JsonNode response = get("/Items", params);
+            JsonNode total = response.path("TotalRecordCount");
+            List<EmbyItem> folders = items(response);
+            if (!total.isIntegralNumber() || !total.canConvertToInt() || total.intValue() < 0 || total.intValue() > 2000
+                    || expectedTotal != null && expectedTotal != total.intValue() || folders.size() > 100
+                    || (long) offset + folders.size() > total.intValue() || folders.isEmpty() && offset < total.intValue())
+                throw new EmbyClientException("Emby physical folder pagination is incomplete or changed");
+            expectedTotal = total.intValue();
+            for (EmbyItem folder : folders) {
+                if (!seenIds.add(folder.id()) || folder.id().contains(",") || folder.id().equals(libraryId)
+                        || !"Folder".equals(folder.type()) || !StringUtils.hasText(folder.path()))
+                    throw new EmbyClientException("Emby physical folder identity or path is invalid");
+                if (rootPath.equals(folder.path())) {
+                    if (selected != null) throw new EmbyClientException("Emby physical folder path is ambiguous");
+                    selected = folder.id();
+                }
+            }
+            offset += folders.size();
+            if (offset == expectedTotal) {
+                if (selected == null) throw new EmbyClientException("Emby exact physical folder is absent");
+                return selected;
+            }
+        }
+        throw new EmbyClientException("Emby physical folder pagination exceeds bounded capacity");
+    }
+
     public void refreshLibrary(String libraryId) {
         postJson("/Items/" + encodePath(libraryId) + "/Refresh", Map.of(
                 "Recursive", "true",
@@ -1043,7 +1146,10 @@ public class EmbyClient {
     }
 
     private List<EmbyItem> items(String path, Map<String, String> params) {
-        JsonNode root = get(path, params);
+        return items(get(path, params));
+    }
+
+    private List<EmbyItem> items(JsonNode root) {
         JsonNode items = root.path("Items");
         if (!items.isArray()) {
             throw new EmbyClientException("Emby items response is incomplete");

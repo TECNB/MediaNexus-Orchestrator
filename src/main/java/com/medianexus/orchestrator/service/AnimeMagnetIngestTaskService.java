@@ -49,6 +49,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.MoveOperation;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.RenameOperation;
 @Service
 public class AnimeMagnetIngestTaskService {
 
@@ -174,6 +177,7 @@ public class AnimeMagnetIngestTaskService {
      * 当前任务执行器是单进程内存队列，重启后无法恢复已提交到 worker 的控制流；
      * 因此所有非终态任务必须显式标记为 INTERRUPTED，避免前端长期显示运行中。
      */
+    @org.springframework.core.annotation.Order(100)
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
         boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
@@ -320,6 +324,108 @@ public class AnimeMagnetIngestTaskService {
                 releaseMetadata,
                 retryReference
         );
+    }
+
+    /** Called only inside the bridge receipt transaction, with a server-selected user. */
+    public AnimeMagnetIngestTask persistEpisodeTask(String id, User user, AutoBangumiBridgeConfig.Binding binding,
+            String magnet, String hash, String releaseTitle) {
+        String savePath = renderAnimePath(binding.title(), binding.season());
+        targetRegistry.bindingForPath("ANIME", savePath);
+        userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
+        var task = new AnimeMagnetIngestTask();
+        task.setId(id); task.setAttemptGroupId(id);
+        task.setStatus("PENDING"); task.setStage("created");
+        task.setMagnet(magnet); task.setMagnetHash(hash);
+        task.setTmdbId(binding.tmdbId()); task.setTitle(binding.title());
+        task.setNameCn(binding.title()); task.setName(binding.originalTitle());
+        task.setSeasonNumber(binding.season()); task.setSourceType("AUTOBANGUMI");
+        task.setReleaseTitle(releaseTitle); task.setSavePath(savePath);
+        task.setTempPath(openListClient.joinPath(savePath, "autobangumi-" + UUID.fromString(id)));
+        task.setCreatedByUserId(user.getId()); task.setOrganizedCount(0); task.setSkippedCount(0);
+        task.setCreatedAt(LocalDateTime.now()); task.setUpdatedAt(task.getCreatedAt());
+        taskMapper.insert(task);
+        return task;
+    }
+
+    public void scheduleEpisodeTask(String id) {
+        try { executorService.submit(() -> runTask(id)); }
+        catch (RuntimeException failure) {
+            updateTask(id, "FAILED", "failed", null, null, "Bridge queue submission failed; task retained, no automatic retry");
+        }
+    }
+
+    @Autowired
+    private com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper bridgeReceipts;
+    @Autowired
+    private OrganizationRecoveryJournal organizationJournal;
+
+
+    /** Single-release planner: no unknown-file deletion, no season recursion, no destination overwrite. */
+    private OrganizeResult organizeEpisodeFiles(AnimeMagnetIngestTask task) {
+        var receipt = bridgeReceipts.find(task.getId());
+        if (receipt == null) throw new IllegalStateException("Missing bridge receipt; files retained");
+        String save = openListClient.normalizePath(task.getSavePath());
+        String temp = openListClient.normalizePath(task.getTempPath());
+        if (!temp.equals(openListClient.joinPath(save, "autobangumi-" + UUID.fromString(task.getId()))))
+            throw new IllegalStateException("Bridge task isolation mismatch; files retained");
+        List<OpenListFileInfo> files = openListClient.findFiles(temp);
+        for (var file : files) {
+            String path = openListClient.normalizePath(file.path());
+            if (!(path.equals(temp) || path.startsWith(temp + "/")) || path.contains("/../") || path.endsWith("/..")
+                    || file.name() == null || file.name().contains("/") || file.name().contains("\\"))
+                throw new IllegalStateException("File outside isolated task directory; files retained");
+        }
+        var videos = files.stream().filter(file -> renameService.isVideo(file.name())).toList();
+        if (videos.size() != 1) throw new IllegalStateException("Expected exactly one video; all files retained");
+        var video = videos.get(0);
+        var renamed = renameService.renameRegularEpisode(video.name(), task.getTitle(), task.getSeasonNumber(), receipt.episodeOffset())
+                .filter(value -> value.episodeNumber() == receipt.expectedEpisode())
+                .orElseThrow(() -> new IllegalStateException("Unrecognized or unexpected episode; all files retained"));
+        var manifest = plannedVideo(save, renamed.fileName(), video);
+        Set<String> occupied = openListClient.listFiles(save).stream().map(file -> file.name().toLowerCase(Locale.ROOT))
+                .collect(java.util.stream.Collectors.toSet());
+        if (occupied.contains(renamed.fileName().toLowerCase(Locale.ROOT)))
+            throw new IllegalStateException("Episode destination already exists; files retained, replacement disabled");
+        List<RenameOperation> renames = new ArrayList<>();
+        List<MoveOperation> moves = new ArrayList<>();
+        Set<String> expected = new HashSet<>();
+        addEpisodeOperation(video, renamed.fileName(), save, renames, moves, expected);
+        var subtitleQuality = new MovieSeriesFileRenameService();
+        for (var file : files) {
+            if (!renameService.isSubtitle(file.name())) continue;
+            var detected = renameService.renameRegularEpisode(file.name(), task.getTitle(), task.getSeasonNumber(), receipt.episodeOffset());
+            if (detected.isEmpty() || detected.get().episodeNumber() != receipt.expectedEpisode()
+                    || StringUtils.hasText(subtitleQuality.qualityFull(file.name()))) continue;
+            var target = SubtitleFilenamePlanner.automaticName(renamed.fileName().substring(0, renamed.fileName().lastIndexOf('.')),
+                    file.path() + "/" + file.name());
+            if (target.isEmpty() || occupied.contains(target.get().toLowerCase(Locale.ROOT))
+                    || expected.stream().anyMatch(name -> name.equalsIgnoreCase(target.get()))) continue;
+            if (!file.name().equals(target.get()) && openListClient.listFiles(file.path()).stream()
+                    .anyMatch(sibling -> sibling.name().equalsIgnoreCase(target.get()))) continue;
+            addEpisodeOperation(file, target.get(), save, renames, moves, expected);
+        }
+        var protectedSources = files.stream().map(file -> openListClient.joinPath(file.path(), file.name()))
+                .collect(java.util.stream.Collectors.toSet());
+        var plan = new LibraryOrganizationPlan(save, renames, moves, List.of(), expected, Set.of(temp))
+                .preservingSourceFiles(protectedSources);
+        updateTask(task.getId(), "ORGANIZING", "strm_delivery", null, null, null);
+        organizationJournal.organize("anime", task.getId(), plan, expected.size(), files.size() - expected.size(),
+                1, task.getTmdbId(), task.getSeasonNumber(), task.getMagnetHash(),
+                new OrganizationRecoveryJournal.FrozenTaskEvidence(task.getTitle(), task.getName(), null,
+                        task.getTmdbId(), task.getSeasonNumber(), task.getReleaseTitle(), "original_file=" + video.name(), "ORGANIZING"));
+        organizationJournal.refreshAfterOrganization("anime", task.getId());
+        return new OrganizeResult(expected.size(), files.size() - expected.size(), List.of(manifest));
+    }
+
+    private void addEpisodeOperation(OpenListFileInfo file, String name, String save, List<RenameOperation> renames,
+            List<MoveOperation> moves, Set<String> expected) {
+        if (!file.name().equals(name)) {
+            if (openListClient.listFiles(file.path()).stream().anyMatch(sibling -> sibling.name().equalsIgnoreCase(name)))
+                throw new IllegalStateException("Rename destination exists; files retained");
+            renames.add(new RenameOperation(openListClient.joinPath(file.path(), file.name()), name));
+        }
+        moves.add(new MoveOperation(openListClient.joinPath(file.path(), name), save));
+        expected.add(name);
     }
 
     private AnimeMagnetIngestTaskResponse insertTask(
@@ -474,12 +580,13 @@ public class AnimeMagnetIngestTaskService {
                         public void organize(String id) {
                             safeDeleteOpenListTask(taskId, id);
                             markOrganizing(taskId, id, task.getTempPath());
-                            OrganizeResult result = organizeFiles(getExistingTask(taskId));
+                            OrganizeResult result = "AUTOBANGUMI".equals(task.getSourceType())
+                                    ? organizeEpisodeFiles(getExistingTask(taskId)) : organizeFiles(getExistingTask(taskId));
                             if (result.organizedCount() < 1) {
                                 markNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
-                            enqueueDelivery(task, id, result);
+                            if (!"AUTOBANGUMI".equals(task.getSourceType())) enqueueDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markFailed(taskId, safeMessage(failure)); }
                         public void stage(String message) { writeLog(taskId, "INFO", "scheduling", message, null); }
@@ -491,12 +598,13 @@ public class AnimeMagnetIngestTaskService {
     }
 
     private void prepareDownloadRoot(AnimeMagnetIngestTask task) {
+        String downloadPath = "AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath();
         writeLog(task.getId(), "INFO", "created", "正在准备 OpenList 保存目录", task.getSavePath());
         var binding = targetRegistry.bindingForPath("ANIME", task.getSavePath());
         if (binding.isPresent()) {
-            openListClient.ensureDirectoryReady(task.getSavePath(), binding.get().rootPath());
+            openListClient.ensureDirectoryReady(downloadPath, binding.get().rootPath());
         } else {
-            openListClient.ensureDirectoryHierarchy(task.getSavePath());
+            openListClient.ensureDirectoryHierarchy(downloadPath);
         }
         writeLog(task.getId(), "INFO", "created", "OpenList 保存目录准备完成", task.getSavePath());
     }

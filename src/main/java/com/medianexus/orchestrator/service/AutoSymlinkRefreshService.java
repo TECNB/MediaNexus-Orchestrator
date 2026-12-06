@@ -164,7 +164,9 @@ public class AutoSymlinkRefreshService {
         try {
             autoSymlinkClient.submitSyncTask(task.getUuid(), body);
             return RefreshOutcome.submitted("持久整理刷新已提交");
-        } catch (AutoSymlinkClientException unknown) {
+        } catch (AutoSymlinkClientException.NotSubmitted notSubmitted) {
+            return RefreshOutcome.skipped("刷新准备不可用，未提交");
+        } catch (RuntimeException unknown) {
             return RefreshOutcome.failed("刷新结果未知，仅允许观察");
         }
     }

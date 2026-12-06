@@ -38,7 +38,7 @@ public class MagnetIngestAnimeController {
     }
 
     @GetMapping("/search")
-    @Operation(summary = "搜索 Bangumi 条目", description = "按关键词从 Ani-RSS 的 Bangumi 搜索能力获取整季导入需要的条目信息。")
+    @Operation(summary = "搜索 Bangumi 条目", description = "按关键词从官方 Bangumi 搜索接口获取整季导入需要的条目信息。")
     public ApiResponse<AnimeMagnetSearchResponse> search(
             @Parameter(description = "Bangumi 搜索关键词，不能为空")
             @RequestParam(name = "term", required = false) String term

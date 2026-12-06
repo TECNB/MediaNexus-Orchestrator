@@ -51,8 +51,8 @@ public final class SettingsIntegrationCatalog {
             new Software("wecom", "企业微信", WeComProperties.class,
                     List.of("enabled", "apiBaseUrl", "corpId", "agentId", "appSecret", "userId", "frontendBaseUrl", "timeout"),
                     List.of(), Set.of("appSecret")),
-            new Software("anirss", "Ani-RSS", AniRssProperties.class, List.of(),
-                    List.of("baseUrl", "apiKey", "timeout"), Set.of("apiKey")),
+            new Software("autobangumi", "AutoBangumi", AutoBangumiProperties.class, List.of(),
+                    List.of("baseUrl", "apiToken", "downloaderId", "timeout"), Set.of("apiToken")),
             new Software("telegram-worker", "Telegram Worker", TelegramWorkerProperties.class, List.of(),
                     List.of("baseUrl", "apiToken", "timeout"), Set.of("apiToken"))
     );

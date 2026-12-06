@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 /** Persistent write authority has no expiring lease. Foreign-process journals can only be observed. */
 @Service
 public class OrganizationRecoveryJournal {
+    private static final long EMBY_IDENTITY_WAIT_MILLIS = 5 * 60_000L;
     private final OrganizationJournalMapper mapper;
     private final ObjectMapper json;
     private final OfflineIngestScheduler scheduler;
@@ -72,7 +73,20 @@ public class OrganizationRecoveryJournal {
     public record Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash,
                           OpenListClient.OfflineDirectory directory, int organized, int skipped, int videos,
                           int tmdbId, Integer season, boolean refreshSent, FrozenTaskEvidence taskEvidence,
-                          IdentityRepair identityRepair, long observationStartedAt) {
+                          IdentityRepair identityRepair, long observationStartedAt, boolean animeLibraryDiscoverySent,
+                          boolean animePhysicalDiscoverySent) {
+        public Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash, OpenListClient.OfflineDirectory directory,
+                       int organized, int skipped, int videos, int tmdbId, Integer season, boolean refreshSent,
+                       FrozenTaskEvidence evidence, IdentityRepair repair, long observationStartedAt, boolean animeLibraryDiscoverySent) {
+            this(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent,
+                    evidence, repair, observationStartedAt, animeLibraryDiscoverySent, false);
+        }
+        public Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash, OpenListClient.OfflineDirectory directory,
+                       int organized, int skipped, int videos, int tmdbId, Integer season, boolean refreshSent,
+                       FrozenTaskEvidence evidence, IdentityRepair repair, long observationStartedAt) {
+            this(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent,
+                    evidence, repair, observationStartedAt, false);
+        }
         public Payload(Snapshot snapshot, Map<String, ActionState> actions, String hash, OpenListClient.OfflineDirectory directory,
                        int organized, int skipped, int videos, int tmdbId, Integer season, boolean refreshSent,
                        FrozenTaskEvidence evidence, IdentityRepair repair) {
@@ -83,14 +97,24 @@ public class OrganizationRecoveryJournal {
             this(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, evidence, null);
         }
         Payload withRefreshSent(boolean sent) {
-            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, sent, taskEvidence, identityRepair, observationStartedAt);
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, sent,
+                    taskEvidence, identityRepair, observationStartedAt, animeLibraryDiscoverySent, animePhysicalDiscoverySent);
         }
         Payload withIdentityRepair(IdentityRepair repair) {
-            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent, taskEvidence, repair, observationStartedAt);
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent,
+                    taskEvidence, repair, observationStartedAt, animeLibraryDiscoverySent, animePhysicalDiscoverySent);
         }
         Payload observing() {
             return observationStartedAt != 0 ? this : new Payload(snapshot, actions, hash, directory, organized, skipped, videos,
-                    tmdbId, season, refreshSent, taskEvidence, identityRepair, System.currentTimeMillis());
+                    tmdbId, season, refreshSent, taskEvidence, identityRepair, System.currentTimeMillis(), animeLibraryDiscoverySent, animePhysicalDiscoverySent);
+        }
+        Payload withAnimeLibraryDiscoverySent() {
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent,
+                    taskEvidence, identityRepair, observationStartedAt, true, animePhysicalDiscoverySent);
+        }
+        Payload withAnimePhysicalDiscoverySent() {
+            return new Payload(snapshot, actions, hash, directory, organized, skipped, videos, tmdbId, season, refreshSent,
+                    taskEvidence, identityRepair, observationStartedAt, animeLibraryDiscoverySent, true);
         }
     }
     public record RecoveryStatus(String taskType, String taskId, String phase, String status,
@@ -351,6 +375,15 @@ public class OrganizationRecoveryJournal {
                 milestone(row, "delivery", "STRM 刷新已提交，正在验收交付", null);
             }
             if (payload.refreshSent() && row.phase().equals("VERIFY")) {
+                if (row.taskType().equals("anime") && !payload.animePhysicalDiscoverySent()) {
+                    Runnable discovery = acceptance.prepareAnimeLibraryDiscovery(payload);
+                    Payload previous = payload;
+                    payload = payload.withAnimePhysicalDiscoverySent();
+                    try { save("VERIFY", "RUNNING", "ANIME_PHYSICAL_DISCOVERY_SENT"); }
+                    catch (RuntimeException failed) { payload = previous; throw failed; }
+                    // The durable marker authorizes one write; an unknown response only permits verification.
+                    discovery.run();
+                }
                 try { acceptance.verify(row.taskType(), payload); }
                 catch (OrganizationVerificationException mismatch) {
                     if (!row.taskType().equals("movie") || !mismatch.reason().equals("EMBY_IDENTITY_MISMATCH")) throw mismatch;
@@ -382,13 +415,19 @@ public class OrganizationRecoveryJournal {
             String error = classified == null ? "OBSERVATION_FAILED" : classified.reason();
             boolean normalPending = Set.of("STRM_PENDING", "EMBY_INDEX_PENDING", "EMBY_SERIES_INDEX_OR_IDENTITY_PENDING").contains(error);
             payload = payload.observing();
-            boolean shortObservation = normalPending && System.currentTimeMillis() - payload.observationStartedAt() < 60000;
+            long elapsed = System.currentTimeMillis() - payload.observationStartedAt();
+            boolean identityPending = "EMBY_IDENTITY_UNVERIFIED".equals(error);
+            // A new Emby item can be visible before its provider identity is saved.
+            boolean identityTimedOut = identityPending && elapsed >= EMBY_IDENTITY_WAIT_MILLIS;
+            if (identityTimedOut) error = "EMBY_IDENTITY_TIMEOUT";
+            boolean shortObservation = identityPending && !identityTimedOut || normalPending && elapsed < 60000;
             int attempt = row.attempt() + (shortObservation ? 0 : 1);
-            String status = classified != null && classified.isolated() || attempt >= 12 ? "ISOLATED" : "WAITING";
+            String status = identityTimedOut || classified != null && classified.isolated() || attempt >= 12 ? "ISOLATED" : "WAITING";
             if (status.equals("ISOLATED")) acceptance.recordIsolation(row.taskType(), row.taskId(), error);
             if (!Objects.equals(row.lastError(), error)) milestone(row, row.phase().equals("FILES") ? "organizing" : "delivery",
                     "等待验收：" + error, null);
-            if (shortObservation) persistAt(row.phase(), status, attempt, error, System.currentTimeMillis() + 3000);
+            if (shortObservation) persistAt(row.phase(), status, attempt, error, System.currentTimeMillis()
+                    + (identityPending ? Math.min(3000, EMBY_IDENTITY_WAIT_MILLIS - elapsed) : 3000));
             else persist(row.phase(), status, attempt, error);
         }
         void save(String phase, String status, String error) { persist(phase, status, row.attempt(), error); }

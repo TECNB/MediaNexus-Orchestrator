@@ -27,15 +27,21 @@ public class OrganizationRecoveryAcceptance {
     }
 
     public AutoSymlinkRefreshService.RefreshOutcome refresh(String type, String path) {
-        return refresh.submitOrganizationRefresh(type.equals("movie") ? "MOVIE" : "TV", path);
+        return refresh.submitOrganizationRefresh(category(type), path);
     }
 
     public void validateAdoptionTarget(String type, String path, int tmdbId, Integer season) {
-        var binding = targets.bindingForPath(type.equals("movie") ? "MOVIE" : "TV", path)
+        var binding = targets.bindingForPath(category(type), path)
                 .orElseThrow(() -> new IllegalStateException("接管需要已登记媒体库映射"));
         String local = binding.strmRootPath() + path.substring(binding.rootPath().length());
         if (!type.equals("movie")) emby.requireOrganizationPathUnconflicted(binding.embyLibraryId(), local, tmdbId, season);
     }
+
+    private String category(String type) { return type.equals("movie") ? "MOVIE" : type.equals("anime") ? "ANIME" : "TV"; }
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper animeTasks;
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.context.ApplicationEventPublisher events;
 
     @org.springframework.beans.factory.annotation.Autowired
     private com.medianexus.orchestrator.mapper.MovieMagnetIngestTaskLogMapper movieLogs;
@@ -55,6 +61,13 @@ public class OrganizationRecoveryAcceptance {
     /** Original success commits before journal COMPLETE/claim release. Re-entry is idempotent after a lost journal checkpoint. */
     @org.springframework.transaction.annotation.Transactional
     public void recordCompletion(String type, String id, OrganizationRecoveryJournal.Payload payload) {
+        if (type.equals("anime")) {
+            var task = animeTasks.selectById(id);
+            if (task == null || !"AUTOBANGUMI".equals(task.getSourceType())) throw new IllegalStateException("追更原任务不存在");
+            events.publishEvent(new StrmDeliveryService.Delivered(new StrmDeliveryService.Completion(
+                    "anime", id, "SUCCEEDED", payload.organized(), payload.skipped())));
+            return;
+        }
         boolean normal = payload.taskEvidence() != null && "ORGANIZING".equals(payload.taskEvidence().originalStatus());
         if (type.equals("movie")) {
             var task = movieTasks.selectById(id);
@@ -112,6 +125,15 @@ public class OrganizationRecoveryAcceptance {
     /** Idempotent terminal isolation; original historical states and per-work exclusions are preserved. */
     @org.springframework.transaction.annotation.Transactional
     public void recordIsolation(String type, String id, String reason) {
+        if (type.equals("anime")) {
+            animeTasks.update(new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<com.medianexus.orchestrator.model.AnimeMagnetIngestTask>()
+                    .eq(com.medianexus.orchestrator.model.AnimeMagnetIngestTask::getId, id)
+                    .in(com.medianexus.orchestrator.model.AnimeMagnetIngestTask::getStatus, java.util.List.of("ORGANIZING", "INTERRUPTED"))
+                    .set(com.medianexus.orchestrator.model.AnimeMagnetIngestTask::getStatus, "FAILED")
+                    .set(com.medianexus.orchestrator.model.AnimeMagnetIngestTask::getStage, "identity_isolated")
+                    .set(com.medianexus.orchestrator.model.AnimeMagnetIngestTask::getErrorMessage, reason));
+            return;
+        }
         if (type.equals("movie")) {
             if (movieLogs.selectCount(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog>()
                     .eq(com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog::getTaskId, id)
@@ -168,7 +190,7 @@ public class OrganizationRecoveryAcceptance {
                                      Set<String> localPaths, Set<String> cloudPaths) {}
 
     private VerificationPaths verifiedPaths(String type, OrganizationRecoveryJournal.Payload payload) {
-        String category = type.equals("movie") ? "MOVIE" : "TV";
+        String category = category(type);
         String directory = payload.snapshot().plan().targetDirectory();
         var binding = targets.bindingForPath(category, directory)
                 .orElseThrow(() -> new IllegalStateException("严格验收需要已登记 STRM 与 Emby 映射"));
@@ -205,6 +227,15 @@ public class OrganizationRecoveryAcceptance {
         return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected));
     }
 
+    /** Read-only preparation; the journal must commit discovery intent before invoking the returned write. */
+    public Runnable prepareAnimeLibraryDiscovery(OrganizationRecoveryJournal.Payload payload) {
+        VerificationPaths paths = verifiedPaths("anime", payload);
+        String libraryId = paths.binding().embyLibraryId();
+        if (libraryId == null || libraryId.isBlank()) throw new IllegalStateException("动漫目标缺少 Emby 媒体库映射");
+        String physicalId = emby.requirePhysicalFolderId(libraryId, paths.binding().strmRootPath());
+        return () -> emby.refreshLibrary(physicalId);
+    }
+
     public void verify(String type, OrganizationRecoveryJournal.Payload payload) {
         VerificationPaths paths = verifiedPaths(type, payload);
         if (type.equals("movie")) {
@@ -219,7 +250,7 @@ public class OrganizationRecoveryAcceptance {
                 return;
             }
             if (movie.tmdbId() == null || movie.tmdbId().isBlank())
-                throw new OrganizationVerificationException("EMBY_IDENTITY_UNVERIFIED", true);
+                throw new OrganizationVerificationException("EMBY_IDENTITY_UNVERIFIED", false);
             if (!movie.repairAllowed()) throw new OrganizationVerificationException("EMBY_IDENTITY_LOCKED_OR_INCOMPLETE", true);
             throw new OrganizationVerificationException("EMBY_IDENTITY_MISMATCH", false, movie, paths.localPaths());
         }

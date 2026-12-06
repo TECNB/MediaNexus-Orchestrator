@@ -3,7 +3,7 @@ package com.medianexus.orchestrator;
 import com.medianexus.orchestrator.config.AuthProperties;
 import com.medianexus.orchestrator.config.BangumiProperties;
 import com.medianexus.orchestrator.config.AutoSymlinkProperties;
-import com.medianexus.orchestrator.config.AniRssProperties;
+import com.medianexus.orchestrator.config.AutoBangumiProperties;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.config.DatabaseSshTunnelProperties;
 import com.medianexus.orchestrator.config.EmbyProperties;
@@ -25,7 +25,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 
 @MapperScan("com.medianexus.orchestrator.mapper")
 @EnableConfigurationProperties({
-        AniRssProperties.class,
+        AutoBangumiProperties.class,
         AuthProperties.class,
         BangumiProperties.class,
         AutoSymlinkProperties.class,
@@ -35,6 +35,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         OpenListProperties.class,
         PikPakPatProperties.class,
         PanSouProperties.class,
+        PikPakPatProperties.class,
         ProwlarrProperties.class,
         QasProperties.class,
         SubtitleUploadProperties.class,

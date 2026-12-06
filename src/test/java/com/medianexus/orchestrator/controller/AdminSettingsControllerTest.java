@@ -273,10 +273,11 @@ class AdminSettingsControllerTest {
     void subtitleUploadUsesNewLimitsWhileAlreadyStagedUploadRetainsItsSnapshot() throws Exception {
         MockMvc api = api(service(key));
         api.perform(put("/api/v1/admin/settings/groups/subtitle-upload").contentType(MediaType.APPLICATION_JSON)
-                .content("{\"version\":0,\"values\":{\"allowedExtensions\":[\".srt\"],\"maxUploadSize\":20,\"maxTextSubtitleSize\":20}}"))
+                .content("{\"version\":0,\"values\":{\"allowedExtensions\":[\".srt\"],\"maxUploadSize\":100,\"maxTextSubtitleSize\":100}}"))
                 .andExpect(status().isOk());
         var extractor = new com.medianexus.orchestrator.service.SubtitleArchiveExtractor(subtitles);
-        var file = new org.springframework.mock.web.MockMultipartFile("file", "example.srt", "text/plain", new byte[12]);
+        var file = new org.springframework.mock.web.MockMultipartFile("file", "example.srt", "text/plain",
+                "1\n00:00:00,000 --> 00:00:01,000\nSubtitle\n".getBytes(StandardCharsets.UTF_8));
         var staged = extractor.stage(file);
         try {
             api.perform(put("/api/v1/admin/settings/groups/subtitle-upload").contentType(MediaType.APPLICATION_JSON)
@@ -480,7 +481,7 @@ class AdminSettingsControllerTest {
                     restarted.settings.effectiveSnapshot("openlist", OpenListProperties.class), json);
             client.storageStatus();
             assertThat(authorization.get()).isEqualTo("next-openlist-token");
-            api(restarted.settings).perform(put("/api/v1/admin/settings/groups/anirss").contentType(MediaType.APPLICATION_JSON)
+            api(restarted.settings).perform(put("/api/v1/admin/settings/groups/autobangumi").contentType(MediaType.APPLICATION_JSON)
                     .content("{\"version\":0,\"values\":{\"baseUrl\":\"http://localhost/changed\"}}"))
                     .andExpect(status().isBadRequest());
         } finally { upstream.stop(0); }
@@ -557,6 +558,10 @@ class AdminSettingsControllerTest {
                     .withBean(jakarta.validation.Validator.class, () -> validator)
                     .withBean(PlatformTransactionManager.class, () -> transactions)
                     .withBean(DatabaseSshTunnelLifecycle.class, () -> mock(DatabaseSshTunnelLifecycle.class))
+                    .withBean(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.class,
+                            () -> mock(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.class))
+                    .withBean(com.medianexus.orchestrator.integration.smartstrm.SmartStrmAccountClient.class,
+                            () -> mock(com.medianexus.orchestrator.integration.smartstrm.SmartStrmAccountClient.class))
                     .withPropertyValues("MEDIANEXUS_SETTINGS_ENCRYPTION_KEY=" + key,
                             "medianexus.clouddrive2.organization-enabled=false")
                     .withInitializer(context -> {
@@ -578,8 +583,8 @@ class AdminSettingsControllerTest {
     @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
     @org.springframework.boot.context.properties.EnableConfigurationProperties({OpenListProperties.class, CloudDrive2Properties.class,
             AutoSymlinkProperties.class, EmbyProperties.class, ProwlarrProperties.class, PanSouProperties.class,
-            QasProperties.class, WeComProperties.class, AniRssProperties.class, TelegramWorkerProperties.class,
-            TmdbProperties.class, SubtitleUploadProperties.class, UserQuotaProperties.class})
+            QasProperties.class, WeComProperties.class, AutoBangumiProperties.class, TelegramWorkerProperties.class,
+            TmdbProperties.class, SubtitleUploadProperties.class, UserQuotaProperties.class, MagnetSearchProperties.class})
     @org.springframework.context.annotation.Import({com.medianexus.orchestrator.service.SettingsIntegrationBootstrap.class,
             com.medianexus.orchestrator.service.SettingsIntegrationRuntime.class, com.medianexus.orchestrator.service.SettingsConnectionProbe.class,
             com.medianexus.orchestrator.service.SettingsCipher.class, SettingsService.class,

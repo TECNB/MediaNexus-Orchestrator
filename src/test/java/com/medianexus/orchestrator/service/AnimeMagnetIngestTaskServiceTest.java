@@ -411,6 +411,77 @@ class AnimeMagnetIngestTaskServiceTest {
         return normalized;
     }
 
+    @Test void bridgeEpisodePlansOnlyExpectedVideoAndRetainsUnknownFiles() {
+        var setup = episodePlanner(List.of("[Group] Show - 02.mkv", "readme.txt", "[Group] Show - 03.chs.ass"));
+        ReflectionTestUtils.invokeMethod(setup.worker(), "organizeEpisodeFiles", setup.task());
+        var plan = ArgumentCaptor.forClass(com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.class);
+        verify(setup.journal()).organize(eq("anime"), eq(setup.task().getId()), plan.capture(), eq(1), eq(2), eq(1), eq(42), eq(1), any(), any());
+        verify(setup.journal()).refreshAfterOrganization("anime", setup.task().getId());
+        assertThat(plan.getValue().expectedTargetNames()).containsExactly("Show S01E03.mkv");
+        assertThat(plan.getValue().moves()).hasSize(1);
+        assertThat(plan.getValue().deletions()).isEmpty();
+        assertThat(plan.getValue().cleanupExcludedDirectories()).contains(setup.task().getTempPath());
+    }
+
+    @Test void bridgeEpisodeRejectsWrongMultipleDecimalAndOccupiedVideoWithoutWrites() {
+        for (var names : List.of(List.of("Show - 03.mkv"), List.of("Show - 02.mkv", "Show - 03.mkv"),
+                List.of("Show - 02.5.mkv"), List.of("Show - 01-02.mkv"))) {
+            var setup = episodePlanner(names);
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(setup.worker(), "organizeEpisodeFiles", setup.task()))
+                    .isInstanceOf(IllegalStateException.class);
+            org.mockito.Mockito.verifyNoInteractions(setup.organizer());
+        }
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        when(setup.client().listFiles(setup.task().getSavePath())).thenReturn(List.of(
+                new OpenListFileInfo("show S01e03.MKV", 1024L, false, setup.task().getSavePath())));
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(setup.worker(), "organizeEpisodeFiles", setup.task()))
+                .hasMessageContaining("already exists");
+        org.mockito.Mockito.verifyNoInteractions(setup.organizer());
+    }
+
+    @Test void bridgePersistsIsolatedTaskWithoutSeasonAbsenceCheckOrAutomaticQueueReplay() {
+        var worker = serviceWithAnimePathTemplate();
+        String id = java.util.UUID.randomUUID().toString();
+        var binding = new com.medianexus.orchestrator.config.AutoBangumiBridgeConfig.Binding("oracle-ab", "109", "Show", "Original", 42, 1, 0, 1L);
+        var task = worker.persistEpisodeTask(id, authService.currentUser, binding, "magnet:?xt=urn:btih:hash", "hash", "Show - 02");
+        assertThat(task.getSourceType()).isEqualTo("AUTOBANGUMI");
+        assertThat(task.getTempPath()).isEqualTo(task.getSavePath() + "/autobangumi-" + id);
+        verifyNoSeasonAbsenceCheck();
+        taskExecutor.reject = true;
+        worker.scheduleEpisodeTask(id);
+        verify(taskMapper, never()).deleteById(id);
+        verify(taskMapper).update(any());
+    }
+    private void verifyNoSeasonAbsenceCheck() { org.mockito.Mockito.verifyNoInteractions(mediaLibraryPresenceService); }
+
+    private EpisodePlanner episodePlanner(List<String> names) {
+        var properties = new OpenListProperties(); properties.setAnimeRenameTemplate("{title} S{seasonFormat}E{episodeFormat}");
+        properties.setAnimeExcludePatterns("");
+        var client = mock(OpenListClient.class);
+        when(client.normalizePath(anyString())).thenAnswer(call -> normalizePath(call.getArgument(0)));
+        when(client.joinPath(anyString(), anyString())).thenAnswer(call -> normalizePath(call.getArgument(0) + "/" + call.getArgument(1)));
+        var task = animeTask(); task.setId(java.util.UUID.randomUUID().toString()); task.setSourceType("AUTOBANGUMI"); task.setTmdbId(42);
+        task.setTempPath(task.getSavePath() + "/autobangumi-" + task.getId());
+        var files = names.stream().map(name -> new OpenListFileInfo(name, 1024L, false, task.getTempPath())).toList();
+        when(client.findFiles(task.getTempPath())).thenReturn(files);
+        when(client.listFiles(task.getTempPath())).thenReturn(files);
+        when(client.listFiles(task.getSavePath())).thenReturn(List.of());
+        var organizer = mock(com.medianexus.orchestrator.service.organization.LibraryOrganizer.class);
+        var worker = new AnimeMagnetIngestTaskService(taskMapper, taskLogMapper, client, properties,
+                new AnimeEpisodeRenameService(properties), organizer, authService, quotaService, null,
+                mediaLibraryPresenceService, taskExecutor, IngestTargetFixtures.legacy(), notifier);
+        var receipts = mock(com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper.class);
+        when(receipts.find(task.getId())).thenReturn(new com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper.Receipt(
+                task.getId(), "oracle-ab", "109", "hash", 2, 1, 3, 42, 1));
+        ReflectionTestUtils.setField(worker, "bridgeReceipts", receipts);
+        var journal = mock(OrganizationRecoveryJournal.class);
+        ReflectionTestUtils.setField(worker, "organizationJournal", journal);
+        when(taskMapper.update(any())).thenReturn(1);
+        return new EpisodePlanner(worker, task, client, organizer, journal);
+    }
+    private record EpisodePlanner(AnimeMagnetIngestTaskService worker, AnimeMagnetIngestTask task,
+            OpenListClient client, com.medianexus.orchestrator.service.organization.LibraryOrganizer organizer, OrganizationRecoveryJournal journal) {}
+
     @Test
     void notifiesNewTaskOnceAfterQueueAcceptanceButNotForAnExistingTask() {
         AnimeMagnetIngestTaskService worker = serviceWithAnimePathTemplate();

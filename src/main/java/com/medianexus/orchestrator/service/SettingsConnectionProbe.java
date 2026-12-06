@@ -52,7 +52,7 @@ public class SettingsConnectionProbe {
                 case "qas" -> quark((QasProperties) candidate, source);
                 case "smartstrm" -> result("UNSUPPORTED", "回调仅显示配置状态；连接检查不会调用整理回调", source, List.of());
                 case "wecom" -> wecom((WeComProperties) candidate, source);
-                case "anirss" -> anirss((AniRssProperties) candidate, source);
+                case "autobangumi" -> autobangumi((AutoBangumiProperties) candidate, source);
                 case "telegram-worker" -> telegram((TelegramWorkerProperties) candidate, source);
                 case "autosymlink" -> autosymlink((AutoSymlinkProperties) candidate, source);
                 case "clouddrive2" -> clouddrive((CloudDrive2Properties) candidate, source);
@@ -142,13 +142,12 @@ public class SettingsConnectionProbe {
         return result("OK", "应用认证通过；未发送真实消息", source, List.of());
     }
 
-    private Probe anirss(AniRssProperties p, String source) throws Exception {
-        configured(p.getBaseUrl(), p.getApiKey());
-        JsonNode response = request(p.getBaseUrl(), "/api/config", p.getTimeout(), Map.of("x-api-key", p.getApiKey()), json.createObjectNode());
-        apiSuccess(response);
-        JsonNode configuration = response.has("data") ? response.path("data") : response;
-        return result("OK", "已只读获取本站连接与追更配置，未修改订阅", source,
-                List.of(new Resource("download-paths", "追更保存位置", allow(configuration, "downloadPathTemplate", "uploadPathTarget"))));
+    private Probe autobangumi(AutoBangumiProperties p, String source) {
+        configured(p.getBaseUrl(), p.getApiToken());
+        var client = new com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient(p, json);
+        var sites = client.providers();
+        return result("OK", "AutoBangumi 认证与搜索源读取通过；未修改订阅或触发下载", source,
+                sites.stream().map(site -> new Resource(site, site, Map.of())).toList());
     }
 
     private Probe telegram(TelegramWorkerProperties p, String source) throws Exception {

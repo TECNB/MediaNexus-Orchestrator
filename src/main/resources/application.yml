@@ -55,10 +55,11 @@ medianexus:
       remote-port: ${MEDIANEXUS_DB_SSH_REMOTE_PORT:3306}
       strict-host-key-checking: ${MEDIANEXUS_DB_SSH_STRICT_HOST_KEY_CHECKING:false}
       connect-timeout: ${MEDIANEXUS_DB_SSH_CONNECT_TIMEOUT:15s}
-  ani-rss:
-    base-url: ${MEDIANEXUS_ANI_RSS_BASE_URL:http://example.invalid:7789}
-    api-key: ${MEDIANEXUS_ANI_RSS_API_KEY:}
-    timeout: ${MEDIANEXUS_ANI_RSS_TIMEOUT:10s}
+  auto-bangumi:
+    base-url: ${MEDIANEXUS_AUTO_BANGUMI_BASE_URL:}
+    api-token: ${MEDIANEXUS_AUTO_BANGUMI_API_TOKEN:}
+    downloader-id: ${MEDIANEXUS_AUTO_BANGUMI_DOWNLOADER_ID:}
+    timeout: ${MEDIANEXUS_AUTO_BANGUMI_TIMEOUT:60s}
   smartstrm:
     enabled: ${MEDIANEXUS_SMARTSTRM_ENABLED:false}
     base-url: ${MEDIANEXUS_SMARTSTRM_BASE_URL:}
@@ -160,6 +161,9 @@ medianexus:
     media-b-token: ${MEDIANEXUS_PIKPAK_PAT_MEDIA_B_TOKEN:}
     adult-prefix: ${MEDIANEXUS_PIKPAK_PAT_ADULT_PREFIX:}
     adult-token: ${MEDIANEXUS_PIKPAK_PAT_ADULT_TOKEN:}
+    upload-executable: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_EXECUTABLE:/opt/pikpak/pikpak}
+    upload-state-directory: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_STATE_DIRECTORY:/app/logs/pat-uploads}
+    upload-timeout: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_TIMEOUT:120s}
   clouddrive2:
     organization-enabled: ${MEDIANEXUS_CLOUDDRIVE2_ORGANIZATION_ENABLED:false}
     anime-organization-enabled: ${MEDIANEXUS_CLOUDDRIVE2_ANIME_ORGANIZATION_ENABLED:false}

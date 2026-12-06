@@ -37,6 +37,25 @@ class OrganizationRecoveryAcceptanceTest {
                 new EmbyMovieIdentitySnapshot("id", "/strm/Movie/video.strm", "1171145", 2026,
                         Set.of("/source/video.mkv"), true, "revision")));
     }
+    @Test void animeUsesOwnTargetAndEmitsExistingDeliveryCompletionOnlyFromJournalCallback() {
+        when(targets.bindingForPath("ANIME", "/ingest/Show/Season 01")).thenReturn(Optional.of(
+                new IngestTargetRegistry.CategoryBinding("target", "B", "ANIME", "/ingest", "uuid", "{}", "/strm", "anime-library")));
+        acceptance.validateAdoptionTarget("anime", "/ingest/Show/Season 01", 42, 1);
+        verify(emby).requireOrganizationPathUnconflicted("anime-library", "/strm/Show/Season 01", 42, 1);
+        var tasks = mock(com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper.class);
+        var events = mock(org.springframework.context.ApplicationEventPublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "animeTasks", tasks);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "events", events);
+        var task = new com.medianexus.orchestrator.model.AnimeMagnetIngestTask();
+        task.setId("anime-bridge"); task.setSourceType("AUTOBANGUMI"); task.setStage("strm_delivery"); task.setStatus("ORGANIZING");
+        when(tasks.selectById("anime-bridge")).thenReturn(task);
+        verifyNoInteractions(events);
+        acceptance.recordCompletion("anime", "anime-bridge", payload);
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(new StrmDeliveryService.Completion("anime", "anime-bridge", "SUCCEEDED", 1, 0)));
+        task.setSourceType("MANUAL");
+        assertThatThrownBy(() -> acceptance.recordCompletion("anime", "anime-bridge", payload)).hasMessageContaining("不存在");
+    }
+
     @Test void mutatingPlanStillChecksOriginalDirectoryIdentityBeforeAnyAdmission() {
         var plan = new LibraryOrganizationPlan("/ingest/Movie", List.of(new LibraryOrganizationPlan.RenameOperation(
                 "/ingest/Movie/old.mkv", "video.mkv")), List.of(), List.of(), Set.of("video.mkv"), Set.of());
@@ -90,6 +109,23 @@ class OrganizationRecoveryAcceptanceTest {
         when(emby.organizationMoviesAtPaths(anyString(), anySet())).thenReturn(List.of(new EmbyMovieIdentitySnapshot(
                 "id", "/strm/Movie/video.strm", "999", 2014, Set.of("/source/video.mkv"), false, "revision")));
         assertThatThrownBy(() -> acceptance.verify("movie", payload)).hasMessage("EMBY_IDENTITY_LOCKED_OR_INCOMPLETE");
+    }
+
+    @Test void missingIdentityWaitsAndLaterIdentityCompletesWithoutMetadataWrites() {
+        var pending = new EmbyMovieIdentitySnapshot("id", "/strm/Movie/video.strm", null, 2026,
+                Set.of("/source/video.mkv"), true, "revision");
+        when(emby.organizationMoviesAtPaths(anyString(), anySet())).thenReturn(List.of(pending));
+        assertThatThrownBy(() -> acceptance.verify("movie", payload))
+                .isInstanceOfSatisfying(OrganizationVerificationException.class, failure -> {
+                    assertThat(failure.reason()).isEqualTo("EMBY_IDENTITY_UNVERIFIED");
+                    assertThat(failure.isolated()).isFalse();
+                });
+        when(emby.organizationMoviesAtPaths(anyString(), anySet())).thenReturn(List.of(
+                new EmbyMovieIdentitySnapshot("id", pending.path(), "1171145", 2026,
+                        pending.mediaPaths(), true, "ready")));
+        acceptance.verify("movie", payload);
+        verify(emby).requireOrganizationIdentity("id", 1171145, null);
+        verify(emby, never()).applyRemoteMetadata(anyString(), any(), anyBoolean());
     }
 
     @Test void zeroBytePlaybackReadCannotCompleteDespiteCorrectIndex() {

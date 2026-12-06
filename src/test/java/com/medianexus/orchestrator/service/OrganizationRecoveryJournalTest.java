@@ -1,15 +1,30 @@
 package com.medianexus.orchestrator.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.medianexus.orchestrator.config.AutoSymlinkProperties;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.config.SmartStrmProperties;
+import com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClient;
+import com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException;
+import com.medianexus.orchestrator.integration.emby.EmbyClient;
+import com.medianexus.orchestrator.integration.onboarding.CloudDriveAccountClient;
+import com.medianexus.orchestrator.integration.smartstrm.*;
+import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.*;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -26,6 +41,7 @@ class OrganizationRecoveryJournalTest {
     final OrganizationRecoveryJournal.FrozenTaskEvidence evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence("title", "original", 2026, 1, null, "release", "frozen file table");
     final AtomicReference<Row> row = new AtomicReference<>();
     final OrganizationRecoveryJournal journal;
+    @TempDir Path temporary;
 
     OrganizationRecoveryJournalTest() {
         when(files.capture(plan)).thenReturn(snapshot);
@@ -76,6 +92,51 @@ class OrganizationRecoveryJournalTest {
         journal.refreshAfterOrganization("movie", "id");
         assertThat(row.get().attempt()).isEqualTo(1);
         assertThat(row.get().nextCheck() - System.currentTimeMillis()).isBetween(59000L, 60000L);
+    }
+
+    void observationAge(long age) throws Exception {
+        var payload = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(row.get().payload());
+        payload.put("observationStartedAt", System.currentTimeMillis() - age);
+        Row previous = row.get();
+        row.set(new Row(previous.taskType(), previous.taskId(), json.writeValueAsString(payload), previous.phase(),
+                previous.status(), previous.version(), previous.ownerToken(), previous.nextCheck(), previous.attempt(), previous.lastError()));
+    }
+
+    @Test void missingIdentityWaitsFiveMinutesThenReadyIdentityCompletes() throws Exception {
+        organize();
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("EMBY_IDENTITY_UNVERIFIED", false))
+                .when(acceptance).verify(anyString(), any());
+        journal.refreshAfterOrganization("movie", "id");
+        observationAge(298000);
+        journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().status()).isEqualTo("WAITING");
+        assertThat(row.get().attempt()).isZero();
+        assertThat(row.get().nextCheck() - System.currentTimeMillis()).isBetween(1000L, 3000L);
+        doNothing().when(acceptance).verify(anyString(), any());
+        journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().status()).isEqualTo("COMPLETE");
+        verify(acceptance, times(1)).refresh(anyString(), anyString());
+        verify(acceptance, times(1)).recordCompletion(eq("movie"), eq("id"), any());
+        verify(acceptance, never()).recordIsolation(anyString(), anyString(), anyString());
+        verify(files, times(1)).resume(any(), anyMap(), any());
+    }
+
+    @Test void missingIdentityAtFiveMinuteDeadlineIsolatesOnceWithoutCompletion() throws Exception {
+        organize();
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        doThrow(new OrganizationVerificationException("EMBY_IDENTITY_UNVERIFIED", false))
+                .when(acceptance).verify(anyString(), any());
+        journal.refreshAfterOrganization("movie", "id");
+        observationAge(300000);
+        journal.refreshAfterOrganization("movie", "id");
+        journal.refreshAfterOrganization("movie", "id");
+        assertThat(row.get().status()).isEqualTo("ISOLATED");
+        assertThat(row.get().lastError()).isEqualTo("EMBY_IDENTITY_TIMEOUT");
+        verify(acceptance, times(1)).recordIsolation("movie", "id", "EMBY_IDENTITY_TIMEOUT");
+        verify(acceptance, never()).recordCompletion(anyString(), anyString(), any());
+        verify(acceptance, times(1)).refresh(anyString(), anyString());
+        verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
     }
 
     @Test void configuredPatUsesFrozenProviderAndLegacyOverlapCannotRefresh() {
@@ -335,6 +396,252 @@ class OrganizationRecoveryJournalTest {
         assertThatThrownBy(this::organize).isInstanceOf(IllegalStateException.class);
         verify(acceptance, never()).refresh(anyString(), anyString());
     }
+    class AnimeDiscoveryFixture {
+        final EmbyClient emby = mock(EmbyClient.class);
+        final LocalStrmDeletion links = mock(LocalStrmDeletion.class);
+        final OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
+        final AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
+        final OrganizationRecoveryJournal discoveryJournal;
+        final String directory = "/library/Show/Season 01";
+        final String local = "/strm/Show/Season 01/video.strm";
+
+        AnimeDiscoveryFixture() {
+            var targets = mock(IngestTargetRegistry.class);
+            when(targets.bindingForPath("ANIME", directory)).thenReturn(Optional.of(
+                    new IngestTargetRegistry.CategoryBinding("mediaB", "B", "ANIME", "/library", "uuid", "{}", "/strm", "5273")));
+            when(targets.cloudMediaPaths(anyString(), anyString())).thenReturn(source -> "/cloud/video.mkv");
+            when(targets.ownsMediaSourcePath(anyString(), anyString())).thenReturn(true);
+            var properties = new CloudDrive2Properties();
+            properties.setMediaSourcePathPrefix("/source");
+            properties.setCloudDrivePathPrefix("/cloud");
+            var realAcceptance = new OrganizationRecoveryAcceptance(emby, targets, links, properties, refresh,
+                    new MovieSeriesFileRenameService());
+            ReflectionTestUtils.setField(realAcceptance, "readability", readability);
+            discoveryJournal = new OrganizationRecoveryJournal(db, json, lane, openList, files, realAcceptance);
+            var animePlan = new LibraryOrganizationPlan(directory, List.of(), List.of(), List.of(), Set.of("video.mkv"), Set.of());
+            var animeSnapshot = new Snapshot(animePlan, "mapping", Map.of(directory + "/video.mkv", "/cloud/video.mkv"),
+                    List.of(new FileEvidence(directory + "/video.mkv", directory + "/video.mkv", directory + "/video.mkv",
+                            "official", "a".repeat(40), 100)));
+            when(files.capture(animePlan)).thenReturn(animeSnapshot);
+            when(refresh.submitOrganizationRefresh("ANIME", directory))
+                    .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+            when(links.strmFiles(Path.of("/strm/Show/Season 01"))).thenReturn(List.of());
+            when(links.resolveOwnedMediaSourcePath(local)).thenReturn("/source/video.mkv");
+            when(emby.requirePhysicalFolderId("5273", "/strm")).thenReturn("physical-root");
+            discoveryJournal.organize("anime", "id", animePlan, 1, 0, 1, 42, 1, "hash", evidence);
+            // Simulate the deployed aggregate refresh; it must not suppress the corrected physical operation.
+            try {
+                Row previous = row.get();
+                ObjectNode persisted = (ObjectNode) json.readTree(previous.payload());
+                persisted.put("animeLibraryDiscoverySent", true);
+                persisted.remove("animePhysicalDiscoverySent");
+                row.set(new Row(previous.taskType(), previous.taskId(), persisted.toString(), previous.phase(), previous.status(),
+                        previous.version(), previous.ownerToken(), previous.nextCheck(), previous.attempt(), previous.lastError()));
+            } catch (java.io.IOException invalid) { throw new AssertionError(invalid); }
+            clearInvocations(emby); // Admission performs its existing identity conflict check.
+        }
+
+        void ready() { when(links.strmFiles(Path.of("/strm/Show/Season 01"))).thenReturn(List.of(local)); }
+        boolean marked() throws Exception { return json.readTree(row.get().payload()).path("animePhysicalDiscoverySent").asBoolean(); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void animeDiscoveryWaitsForReadableStrmAndSendsOnceEvenWhenResponseUnknown(boolean unknown) throws Exception {
+        var f = new AnimeDiscoveryFixture();
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(row.get().phase()).isEqualTo("VERIFY");
+        assertThat(f.marked()).isFalse();
+        verifyNoInteractions(f.emby);
+        f.ready();
+        doThrow(new IllegalStateException("source not ready")).when(f.readability).requireReadable("/source/video.mkv", 100L);
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(f.marked()).isFalse();
+        verifyNoInteractions(f.emby);
+        doNothing().when(f.readability).requireReadable("/source/video.mkv", 100L);
+        doAnswer(call -> {
+            assertThat(f.marked()).isTrue();
+            assertThat(row.get().phase()).isEqualTo("VERIFY");
+            if (unknown) throw new com.medianexus.orchestrator.integration.emby.EmbyClientException("unknown refresh response");
+            return null;
+        }).when(f.emby).refreshLibrary("physical-root");
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(f.marked()).isTrue();
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(f.marked()).isTrue();
+        verify(f.emby, times(1)).refreshLibrary("physical-root");
+        verify(f.emby, never()).refreshLibrary("5273");
+        verify(f.emby).requirePhysicalFolderId("5273", "/strm");
+        assertThat(json.readTree(row.get().payload()).path("animeLibraryDiscoverySent").asBoolean()).isTrue();
+        verify(f.emby, atLeastOnce()).requireOrganizationPathUnconflicted("5273", "/strm/Show/Season 01", 42, 1);
+        verify(f.refresh, times(1)).submitOrganizationRefresh("ANIME", f.directory);
+        verify(files, times(1)).resume(any(), anyMap(), any());
+        assertThat(row.get().status()).isEqualTo("WAITING");
+    }
+
+    @Test void animeDiscoveryCheckpointFailureAuthorizesNoWrite() throws Exception {
+        var f = new AnimeDiscoveryFixture();
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        f.ready();
+        doAnswer(call -> {
+            if (json.readTree(call.getArgument(1, String.class)).path("animePhysicalDiscoverySent").asBoolean())
+                throw new IllegalStateException("database unavailable");
+            Row previous = call.getArgument(0);
+            row.set(new Row(previous.taskType(), previous.taskId(), call.getArgument(1), call.getArgument(2), call.getArgument(3),
+                    previous.version() + 1, previous.ownerToken(), call.getArgument(4), call.getArgument(5), call.getArgument(6)));
+            return 1;
+        }).when(db).checkpoint(any(), anyString(), anyString(), anyString(), anyLong(), anyInt(), nullable(String.class));
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(f.marked()).isFalse();
+        verify(f.emby, never()).refreshLibrary(anyString());
+    }
+
+    @Test void animePhysicalResolutionFailureLeavesIntentUnsetAndIssuesNoRefresh() throws Exception {
+        var f = new AnimeDiscoveryFixture();
+        f.ready();
+        when(f.emby.requirePhysicalFolderId("5273", "/strm"))
+                .thenThrow(new com.medianexus.orchestrator.integration.emby.EmbyClientException("exact root absent"));
+        f.discoveryJournal.refreshAfterOrganization("anime", "id");
+        assertThat(f.marked()).isFalse();
+        assertThat(json.readTree(row.get().payload()).path("animeLibraryDiscoverySent").asBoolean()).isTrue();
+        verify(f.emby, never()).refreshLibrary(anyString());
+    }
+
+    @Test void oldPayloadDefaultsDiscoveryFalseAndMutatorsPreserveMarker() throws Exception {
+        organize();
+        ObjectNode old = (ObjectNode) json.readTree(row.get().payload());
+        old.remove("animeLibraryDiscoverySent");
+        old.remove("animePhysicalDiscoverySent");
+        var payload = json.treeToValue(old, OrganizationRecoveryJournal.Payload.class);
+        assertThat(payload.animeLibraryDiscoverySent()).isFalse();
+        assertThat(payload.animePhysicalDiscoverySent()).isFalse();
+        var marked = payload.withAnimePhysicalDiscoverySent().withAnimeLibraryDiscoverySent().withRefreshSent(true).withIdentityRepair(null).observing();
+        assertThat(marked.animePhysicalDiscoverySent()).isTrue();
+        assertThat(marked.animeLibraryDiscoverySent()).isTrue();
+        assertThat(json.readValue(json.writeValueAsString(marked), OrganizationRecoveryJournal.Payload.class)
+                .animeLibraryDiscoverySent()).isTrue();
+        assertThat(json.readValue(json.writeValueAsString(marked), OrganizationRecoveryJournal.Payload.class)
+                .animePhysicalDiscoverySent()).isTrue();
+        assertThat(new OrganizationRecoveryJournal.Payload(payload.snapshot(), payload.actions(), payload.hash(), payload.directory(),
+                1, 0, 1, 42, 1, false, null).animeLibraryDiscoverySent()).isFalse();
+        assertThat(new OrganizationRecoveryJournal.Payload(payload.snapshot(), payload.actions(), payload.hash(), payload.directory(),
+                1, 0, 1, 42, 1, false, null, null).animeLibraryDiscoverySent()).isFalse();
+        assertThat(new OrganizationRecoveryJournal.Payload(payload.snapshot(), payload.actions(), payload.hash(), payload.directory(),
+                1, 0, 1, 42, 1, false, null, null, 123).animeLibraryDiscoverySent()).isFalse();
+        var aggregateOnly = new OrganizationRecoveryJournal.Payload(payload.snapshot(), payload.actions(), payload.hash(), payload.directory(),
+                1, 0, 1, 42, 1, false, null, null, 123, true);
+        assertThat(aggregateOnly.animePhysicalDiscoverySent()).isFalse();
+        assertThat(aggregateOnly.animeLibraryDiscoverySent()).isTrue();
+    }
+
+
+    /** Real configuration/alias preflight through the legacy client seam; only network I/O is mocked. */
+    class SmartAnimeFixture implements AutoCloseable {
+        final String uuid = "b3da792f-c45e-427c-852b-3c18b0cf627a";
+        final SmartStrmClient client = mock(SmartStrmClient.class);
+        final SmartStrmGeneration generation;
+        final Path output;
+        final Path alias;
+        final AtomicReference<AutoSymlinkRefreshService.RefreshOutcome> outcome = new AtomicReference<>();
+
+        SmartAnimeFixture() throws Exception {
+            Path root = temporary.toRealPath();
+            output = Files.createDirectory(root.resolve("Anime"));
+            alias = Files.createDirectories(root.resolve("SmartStrm")).resolve(uuid);
+            Files.createDirectory(alias); // Production failure: an ordinary directory instead of the required symlink.
+            var properties = new SmartStrmProperties();
+            properties.setPermittedOutputRoot(root.toString());
+            properties.setOutputAliasRoot(alias.getParent().toString());
+            properties.setCompletionTimeout(Duration.ofSeconds(2));
+            properties.setPollInterval(Duration.ofHours(1));
+            var outputs = new SmartStrmOutputs(properties);
+            var accounts = new SmartStrmAccountClient(client, outputs, json);
+            ObjectNode form = json.createObjectNode().put("media_dir", "/mount/Anime").put("symlink_dir", output.toString())
+                    .put("symlink_mode", "strm").put("strm_mode", "local").put("symlink_creator", true)
+                    .put("symlink_ext", ".mkv").put("symlink_size", "0");
+            ObjectNode tasks = json.createObjectNode();
+            tasks.putObject(uuid).put("running", false).set("config", accounts.taskConfiguration(uuid, form));
+            when(client.tasks()).thenReturn(tasks);
+            when(client.storages()).thenReturn(json.createArrayNode().add(accounts.storageConfiguration(uuid, form)));
+            when(client.taskLog(uuid)).thenReturn("");
+            when(client.isEnabled()).thenReturn(true);
+            generation = new SmartStrmGeneration(client, accounts, outputs, properties, mock(EmbyClient.class));
+            var legacyProperties = new AutoSymlinkProperties();
+            legacyProperties.setTimeout(Duration.ofSeconds(1));
+            var legacy = new AutoSymlinkClient(legacyProperties, json);
+            ReflectionTestUtils.setField(legacy, "smartStrm", generation);
+            var targets = mock(IngestTargetRegistry.class);
+            when(targets.bindingForPath("ANIME", "/library")).thenReturn(Optional.of(
+                    new IngestTargetRegistry.CategoryBinding("anime", "anime", "ANIME", "/library", uuid,
+                            form.toString(), output.toString(), "anime-library")));
+            var service = new AutoSymlinkRefreshService(legacyProperties, legacy, json, targets);
+            ReflectionTestUtils.setField(service, "cloudDrive", mock(CloudDriveAccountClient.class));
+            ReflectionTestUtils.setField(service, "cloudDriveProperties", new CloudDrive2Properties());
+            when(acceptance.refresh("anime", "/library")).thenAnswer(call -> {
+                assertThat(json.readTree(row.get().payload()).path("refreshSent").asBoolean()).isTrue();
+                var result = service.submitOrganizationRefresh("ANIME", "/library");
+                outcome.set(result);
+                return result;
+            });
+            doThrow(new OrganizationVerificationException("STRM_PENDING", false)).when(acceptance).verify(eq("anime"), any());
+            journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        }
+
+        void validAlias() throws Exception {
+            Files.delete(alias);
+            Files.createSymbolicLink(alias, output);
+        }
+
+        @Override public void close() { generation.close(); }
+    }
+
+    @Test void smartAnimeBadAliasPreflightIsSkippedAndClearsRefreshSent() throws Exception {
+        try (var f = new SmartAnimeFixture()) {
+            journal.refreshAfterOrganization("anime", "id");
+            assertThat(f.outcome.get().status()).isEqualTo(AutoSymlinkRefreshService.Status.SKIPPED);
+            assertThat(row.get().phase()).isEqualTo("REFRESH");
+            assertThat(json.readTree(row.get().payload()).path("refreshSent").asBoolean()).isFalse();
+            verify(f.client, never()).run(any(ObjectNode.class));
+            assertThat(Files.isDirectory(f.alias)).isTrue();
+            assertThat(Files.isSymbolicLink(f.alias)).isFalse();
+            // A known-unsent preflight may be attempted after the configuration is repaired.
+            f.validAlias();
+            journal.refreshAfterOrganization("anime", "id");
+            assertThat(f.outcome.get().status()).isEqualTo(AutoSymlinkRefreshService.Status.SUBMITTED);
+            assertThat(row.get().phase()).isEqualTo("VERIFY");
+            assertThat(json.readTree(row.get().payload()).path("refreshSent").asBoolean()).isTrue();
+            verify(f.client, times(1)).run(any(ObjectNode.class));
+        }
+    }
+
+    @Test void smartAnimeUnknownRunIsFailedAndNeverReplayed() throws Exception {
+        try (var f = new SmartAnimeFixture()) {
+            f.validAlias();
+            doThrow(new AutoSymlinkClientException("unknown run response")).when(f.client).run(any(ObjectNode.class));
+            journal.refreshAfterOrganization("anime", "id");
+            assertThat(f.outcome.get().status()).isEqualTo(AutoSymlinkRefreshService.Status.FAILED);
+            assertThat(row.get().phase()).isEqualTo("VERIFY");
+            assertThat(json.readTree(row.get().payload()).path("refreshSent").asBoolean()).isTrue();
+            journal.refreshAfterOrganization("anime", "id");
+            verify(f.client, times(1)).run(any(ObjectNode.class));
+            verify(acceptance, times(1)).refresh("anime", "/library");
+        }
+    }
+
+    @Test void smartAnimeFailureAfterRunIsFailedAndNeverReplayed() throws Exception {
+        try (var f = new SmartAnimeFixture()) {
+            f.validAlias();
+            f.generation.close(); // Scheduling completion fails after run returns successfully.
+            journal.refreshAfterOrganization("anime", "id");
+            assertThat(f.outcome.get().status()).isEqualTo(AutoSymlinkRefreshService.Status.FAILED);
+            assertThat(row.get().phase()).isEqualTo("VERIFY");
+            assertThat(json.readTree(row.get().payload()).path("refreshSent").asBoolean()).isTrue();
+            journal.refreshAfterOrganization("anime", "id");
+            verify(f.client, times(1)).run(any(ObjectNode.class));
+            verify(acceptance, times(1)).refresh("anime", "/library");
+        }
+    }
+
     @Test void filesArePersistedBeforeRefreshAndOnlyKnownUnsentRefreshMayRetry() {
         organize();
         assertThat(row.get().phase()).isEqualTo("REFRESH");

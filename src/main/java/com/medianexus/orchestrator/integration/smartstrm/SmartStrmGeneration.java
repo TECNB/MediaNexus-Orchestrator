@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.integration.smartstrm;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.medianexus.orchestrator.config.SmartStrmProperties;
+import com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException.NotSubmitted;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
@@ -18,6 +19,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -71,8 +73,9 @@ public class SmartStrmGeneration {
     public boolean isEnabled() { return client.isEnabled(); }
 
     public void submit(String uuid, JsonNode request) {
-        ObjectNode form = accounts.readConfiguration(uuid);
-        start(uuid, form, configuredRun(uuid, request, form));
+        ObjectNode form = preflight(() -> accounts.readConfiguration(uuid));
+        ObjectNode task = preflight(() -> configuredRun(uuid, request, form));
+        start(uuid, form, task);
     }
 
     /** Published manifests own verification and notification; never notify an unverified directory snapshot. */
@@ -195,36 +198,48 @@ public class SmartStrmGeneration {
     }
 
     private void start(String uuid, ObjectNode form, ObjectNode task) {
-        Path output = outputs.verify(uuid, form.path("symlink_dir").asText())
-                .resolve(task.path("storage_path").asText().replaceFirst("^/", ""));
+        Path output = preflight(() -> outputs.verify(uuid, form.path("symlink_dir").asText())
+                .resolve(task.path("storage_path").asText().replaceFirst("^/", "")));
         startAtOutput(uuid, output, task);
     }
 
     private void startAtOutput(String uuid, Path output, ObjectNode task) {
-        if (properties.getCompletionTimeout() == null || properties.getCompletionTimeout().isNegative() || properties.getCompletionTimeout().isZero()
-                || properties.getPollInterval() == null || properties.getPollInterval().toMillis() < 1)
-            throw SmartStrmClient.failure("SmartStrm 完成观察时间配置无效");
         synchronized (pending) {
-            // 同名任务共享一个观察者；多个路径运行排队时合并核验范围，不丢弃后续字幕／入库请求。
-            Map<String, String> before = snapshot(output);
-            String baselineLog = client.taskLog(uuid);
-            Observation observation = pending.get(uuid);
-            if (observation == null) {
-                if (pending.size() >= 128) throw SmartStrmClient.failure("SmartStrm 完成观察容量已满，未提交");
-                observation = new Observation(System.nanoTime() + properties.getCompletionTimeout().toNanos(), baselineLog);
-                pending.put(uuid, observation);
-            }
-            if (!observation.before.containsKey(output) && observation.before.size() >= 128)
-                throw SmartStrmClient.failure("SmartStrm 完成观察路径容量已满，未提交");
+            Observation observation = preflight(() -> {
+                if (properties.getCompletionTimeout() == null || properties.getCompletionTimeout().isNegative() || properties.getCompletionTimeout().isZero()
+                        || properties.getPollInterval() == null || properties.getPollInterval().toMillis() < 1)
+                    throw SmartStrmClient.failure("SmartStrm 完成观察时间配置无效");
+                // 同名任务共享一个观察者；多个路径运行排队时合并核验范围，不丢弃后续字幕／入库请求。
+                Map<String, String> before = snapshot(output);
+                String baselineLog = client.taskLog(uuid);
+                Observation current = pending.get(uuid);
+                if (current == null) {
+                    if (pending.size() >= 128) throw SmartStrmClient.failure("SmartStrm 完成观察容量已满，未提交");
+                    current = new Observation(System.nanoTime() + properties.getCompletionTimeout().toNanos(), baselineLog);
+                }
+                if (!current.before.containsKey(output) && current.before.size() >= 128)
+                    throw SmartStrmClient.failure("SmartStrm 完成观察路径容量已满，未提交");
+                current.before.putIfAbsent(output, before);
+                current.idlePolls = 0;
+                current.lastIdle = null;
+                current.submissions++;
+                pending.put(uuid, current);
+                return current;
+            });
+            // Never translate failures during run or completion scheduling into an unsent result.
             try {
-                observation.before.putIfAbsent(output, before);
-                observation.idlePolls = 0;
-                observation.lastIdle = null;
-                observation.submissions++;
                 client.run(task);
             } finally {
                 if (!observation.scheduled) { observation.scheduled = true; schedule(uuid); }
             }
+        }
+    }
+
+    private static <T> T preflight(Supplier<T> check) {
+        try {
+            return check.get();
+        } catch (RuntimeException failure) {
+            throw new NotSubmitted(failure);
         }
     }
 

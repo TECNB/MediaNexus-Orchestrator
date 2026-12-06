@@ -94,6 +94,24 @@ public class BangumiClient {
         return List.copyOf(subjects);
     }
 
+    /** Official public subject search; no Ani-RSS dependency or local subscription side effects. */
+    public JsonNode searchAnime(String keyword) {
+        try {
+            String body = json.writeValueAsString(java.util.Map.of("keyword", keyword, "filter", java.util.Map.of("type", List.of(2))));
+            var request = HttpRequest.newBuilder(URI.create(properties.getBaseUrl().replaceAll("/+$", "") + "/v0/search/subjects?limit=25&offset=0"))
+                    .timeout(properties.getTimeout()).header("User-Agent", properties.getUserAgent())
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) throw failedRead("SEARCH_HTTP", response.statusCode(), null);
+            JsonNode payload = json.readTree(response.body());
+            if (payload == null || !payload.path("data").isArray()) throw failedRead("SEARCH_FORMAT", 200, null);
+            return payload.path("data");
+        } catch (IOException failure) { throw failedRead("SEARCH_TRANSPORT", null, failure); }
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt(); throw failedRead("SEARCH_INTERRUPTED", null, interrupted);
+        }
+    }
+
     private JsonNode get(String path) {
         HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getBaseUrl().replaceAll("/+$", "") + path))
                 .timeout(properties.getTimeout()).header("Accept", "application/json")
