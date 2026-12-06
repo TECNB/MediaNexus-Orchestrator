@@ -561,10 +561,12 @@ public class LtxReplacementService {
     }
 
     private void awaitMovedFile(String directory, String name, long expectedBytes) throws IOException {
-        for (int attempt = 0; attempt < READ_TRIES; attempt++) {
+        long deadline = System.nanoTime() + cloudDrive.getVisibilityTimeout().toNanos();
+        while (true) {
             if (matchesFile(directory, name, expectedBytes)) return;
-            if (attempt == READ_TRIES - 1) break;
-            try { Thread.sleep(250L); }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) break;
+            try { java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(remaining, cloudDrive.getVisibilityPollInterval().toNanos())); }
             catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IOException("等待移动目标可见被中断", interrupted);

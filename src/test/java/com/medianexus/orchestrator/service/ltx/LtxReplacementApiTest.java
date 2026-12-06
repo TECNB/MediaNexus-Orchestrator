@@ -231,7 +231,11 @@ class LtxReplacementApiTest {
         var p = progress(); p.downloadedName = "new.mp4 LTX"; p.downloadedPath = "/cloud/download/new.mp4 LTX";
         ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
         var moved = new CloudDrive2Files.Listed(p.downloadedName, "/cloud/target/" + p.downloadedName, 32, false);
-        when(files.list("/cloud/target", true)).thenReturn(List.of(), List.of(), List.of(moved));
+        var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
+        cloud.setVisibilityTimeout(java.time.Duration.ofSeconds(1));
+        cloud.setVisibilityPollInterval(java.time.Duration.ofMillis(1));
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        when(files.list("/cloud/target", true)).thenAnswer(call -> reads.incrementAndGet() <= 8 ? List.of() : List.of(moved));
         doAnswer(call -> {
             Files.write(Path.of(p.mountFile), new byte[32]); return null;
         }).when(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
@@ -239,8 +243,25 @@ class LtxReplacementApiTest {
         service.start("DAILY");
         assertThat(item.outcome).isEqualTo("REPLACED");
         var order = inOrder(files);
-        order.verify(files, times(4)).list("/cloud/target", true);
+        order.verify(files, times(10)).list("/cloud/target", true);
         order.verify(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
+        verify(pat, never()).submit(anyString(), anyString());
+    }
+
+    @Test void pausesUnseenMovedFileAtConfiguredDeadlineWithoutRenaming() throws Exception {
+        var run = ledger.begin("WEEKLY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
+        var item = ledger.inspect(run, "11.11", "not-visible", false);
+        var p = progress(); p.downloadedName = "new.mp4 LTX";
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
+        var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
+        cloud.setVisibilityTimeout(java.time.Duration.ofMillis(20));
+        cloud.setVisibilityPollInterval(java.time.Duration.ofMillis(1));
+        when(files.list("/cloud/target", true)).thenReturn(List.of());
+        service.resumeTask(item.taskId);
+        assertThat(item.stage).isEqualTo("MOVED");
+        assertThat(item.outcome).isEqualTo("FAILED");
+        verify(files, never()).rename(anyString(), anyString());
+        verify(files, never()).move(anyString(), anyString());
         verify(pat, never()).submit(anyString(), anyString());
     }
 
