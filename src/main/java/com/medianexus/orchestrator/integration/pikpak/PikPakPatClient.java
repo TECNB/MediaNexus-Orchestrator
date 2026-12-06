@@ -324,7 +324,7 @@ public class PikPakPatClient {
         requireSuccess(send("POST", "/drive/v1/files:batchTrash", account.token, write(Map.of("ids", List.of(id)))));
     }
 
-    /** 仅在已经发送回收后使用；400 本身不证明不存在，须在回收站找到确切 ID。 */
+    /** 仅在已经发送回收后使用；接受确切 ID 的明确回收状态，其他 400 仍须回收站证据。 */
     private boolean uploadObjectRemoved(String path, String id) {
         Account account = requiredAccount(path);
         HttpResult observed = send("GET", "/drive/v1/files/" + enc(id), account.token, null);
@@ -332,6 +332,8 @@ public class PikPakPatClient {
         if (observed.status >= 200 && observed.status < 300)
             return fileBody(observed.body).path("trashed").asBoolean(false);
         if (observed.status != 400) { requireSuccess(observed); return false; }
+        if (observed.body != null && "file_in_recycle_bin".equals(observed.body.path("error").asText())
+                && observed.body.path("error_code").asInt(-1) == 9) return true;
         String page = "";
         Set<String> pages = new HashSet<>();
         do {

@@ -44,6 +44,7 @@ class PikPakSubtitleUploadTest {
     private boolean concurrentConflict;
     private boolean trashedGetReturnsBadRequest;
     private boolean omitTrashEvidence;
+    private boolean explicitRecycleError;
 
     @BeforeEach
     void setup() throws Exception {
@@ -79,6 +80,16 @@ class PikPakSubtitleUploadTest {
     }
 
     @AfterEach void stop() { server.stop(0); }
+
+    @Test
+    void exactIdRecycleErrorConfirmsTrashEvenWhenListOmitsIt() {
+        files.put("old", file("old", "movie.zh.srt", "folder"));
+        explicitRecycleError = true;
+        omitTrashEvidence = true;
+        client.replaceFile(local, "/media-b/Media/movie.zh.srt", "old");
+        assertThat(trashed).containsExactly("old");
+        assertThat(files.get("new").get("name")).isEqualTo("movie.zh.srt");
+    }
 
     @Test
     void badRequestAfterTrashRequiresExactReadOnlyTrashEvidence() {
@@ -238,6 +249,12 @@ class PikPakSubtitleUploadTest {
             response = Map.of();
         } else if (path.startsWith("/drive/v1/files/")) {
             Map<String, Object> remote = files.get(path.substring(path.lastIndexOf('/') + 1));
+            if (remote == null && explicitRecycleError && trashed.contains(path.substring(path.lastIndexOf('/') + 1))) {
+                byte[] error = json.writeValueAsBytes(Map.of("error", "file_in_recycle_bin", "error_code", 9));
+                exchange.sendResponseHeaders(400, error.length);
+                try (var out = exchange.getResponseBody()) { out.write(error); }
+                return;
+            }
             if (remote == null) { exchange.sendResponseHeaders(trashedGetReturnsBadRequest && trashed.contains(path.substring(path.lastIndexOf('/') + 1)) ? 400 : 404, -1); exchange.close(); return; }
             if (method.equals("PATCH")) {
                 if (renameFails) { exchange.sendResponseHeaders(503, -1); exchange.close(); return; }
