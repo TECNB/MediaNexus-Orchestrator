@@ -17,7 +17,7 @@ key_rules:
 
 ## 按需规范导航
 
-- **认证、部署与 Matt 工作流**：[Media 专属工作约定](../rules/media-working-agreements.md)、[Matt 共用适配](../rules/matt-workflow.md)、[需求记录规范](../rules/requirements.md)、[本地 tracker](../rules/local-tracker.md)。
+- **认证、部署与通用工作流**：[Media 专属工作约定](../rules/media-working-agreements.md)；Matt 工作流、需求取证与本地 tracker 见全局 `~/.agents/rules/`。
 - **编码、值契约与严格设计规则**：写代码或审查前读取 [后端实施与审查规范](docs/agents/project/CODING_STANDARDS.md)（含 Value Contracts、Design Rules 与 Stop signals）。
 - **上游集成、日志与术语**：改外部调用读 [外部集成契约](docs/agents/project/external-integrations.md)，改日志读 [日志规范](docs/agents/project/logging-guidelines.md)，查领域词读 [GLOSSARY.md](GLOSSARY.md)。
 - **提交与集成**：[提交与集成规范](../rules/commit-standards.md)（`TECNB <3489044730@qq.com>` 与英文前缀 + 中文摘要已由本地 Git hooks 强制校验）。
