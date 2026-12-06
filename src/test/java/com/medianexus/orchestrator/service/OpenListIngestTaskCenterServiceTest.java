@@ -120,6 +120,53 @@ class OpenListIngestTaskCenterServiceTest {
     }
 
     @Test
+    void ltxSourceListsRealAdultTaskAndRejectsOrdinaryBatchRetry() {
+        authService.currentUser = user(1L, "ADMIN");
+        AdultMagnetIngestTask task = new AdultMagnetIngestTask();
+        task.setId("ltx-item-task"); task.setSourceType("LTX"); task.setCategory("JAV");
+        task.setStatus("FAILED"); task.setStage("LTX_UNKNOWN_WRITE");
+        task.setDateFolder("12.6"); task.setTargetPath("/adult/JAV/12.6/ABC-001");
+        task.setMagnetHashes(""); task.setMagnetCount(1); task.setSubmittedCount(1);
+        task.setSucceededCount(0); task.setFailedCount(1); task.setDuplicateCount(0);
+        task.setKeptCount(0); task.setDeletedCount(0);
+        task.setCreatedAt(LocalDateTime.parse("2026-12-06T10:00:00"));
+        task.setUpdatedAt(task.getCreatedAt()); task.setAttemptGroupId(task.getId());
+        when(adultTaskMapper.selectList(any())).thenReturn(List.of(task));
+        when(adultTaskMapper.selectById("ltx-item-task")).thenReturn(task);
+        var listed = service.listOpenListIngestTasks(null, "ADULT", "LTX", null, 1, 10);
+        assertThat(listed.total()).isEqualTo(1);
+        assertThat(listed.items().get(0).sourceType()).isEqualTo("LTX");
+        assertThat(listed.items().get(0).detailPath()).isEqualTo("/tasks/adult/ltx-item-task");
+        var detail = service.getOpenListIngestTaskDetail("adult", task.getId(), 0);
+        assertThat(detail.sourceType()).isEqualTo("LTX");
+        assertThat(detail.status()).isEqualTo("FAILED");
+        assertThat(detail.batchDownloadLinks()).isNull();
+        assertThatThrownBy(() -> service.retryAdultBatch(task.getId(),
+                new OpenListAdultBatchRetryRequest(List.of("magnet:?xt=urn:btih:0123456789012345678901234567890123456789"))))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("LTX");
+        assertThatThrownBy(() -> service.recoverOrganization("adult", task.getId()))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void ltxTitleSearchLoadsTargetPathInAdultSqlProjection() {
+        authService.currentUser = user(1L, "ADMIN");
+        AdultMagnetIngestTask task = new AdultMagnetIngestTask();
+        task.setId("ltx-search"); task.setSourceType("LTX"); task.setCategory("JAV");
+        task.setStatus("FAILED"); task.setStage("LTX_MOVE_INTENT"); task.setDateFolder("12.6");
+        task.setTargetPath("/adult/JAV/12.6/ABC-SEARCH/old.mp4");
+        task.setCreatedAt(LocalDateTime.now()); task.setUpdatedAt(task.getCreatedAt());
+        when(adultTaskMapper.selectList(any())).thenAnswer(call -> {
+            var query = (com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<?>) call.getArgument(0);
+            assertThat(query.getSqlSelect()).contains("target_path");
+            return List.of(task);
+        });
+        var listed = service.listOpenListIngestTasks(null, "ADULT", "LTX", "ABC-SEARCH", 1, 10);
+        assertThat(listed.total()).isEqualTo(1);
+        assertThat(listed.items().get(0).title()).contains("ABC-SEARCH");
+    }
+
+    @Test
     void listsMovieSeriesAndTwoAnimeSourcesByUpdatedAt() {
         authService.currentUser = user(1L, "ADMIN");
         when(movieTaskMapper.selectList(any())).thenReturn(List.of(

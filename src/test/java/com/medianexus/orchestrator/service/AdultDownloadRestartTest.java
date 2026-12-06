@@ -15,6 +15,26 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class AdultDownloadRestartTest {
+    @Test void ordinaryRestartNeverTakesOwnershipOfLtxTasks() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "adult"), AdultMagnetIngestTask.class);
+        var tasks = mock(AdultMagnetIngestTaskMapper.class);
+        var client = mock(OpenListClient.class);
+        var service = new AdultMagnetIngestService(tasks, null, client,
+                new OpenListProperties(), null, null, null, new com.fasterxml.jackson.databind.ObjectMapper(), null);
+        ReflectionTestUtils.setField(service, "tablesReady", true);
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
+            service.markUnfinishedTasksInterrupted();
+            verify(tasks).selectCount(argThat(query -> {
+                String sql = query.getSqlSegment();
+                return sql.contains("source_type <>") && ((com.baomidou.mybatisplus.core.conditions.AbstractWrapper<?, ?, ?>) query)
+                        .getParamNameValuePairs().containsValue("LTX");
+            }));
+            verify(tasks).update(any(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class));
+            verifyNoInteractions(client);
+        }
+    }
+
     @Test void terminalHistoricalErrorsDoNotRebuildClaimsOrPauseDownloads() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "adult"), AdultMagnetIngestTask.class);
         var tasks = mock(AdultMagnetIngestTaskMapper.class);

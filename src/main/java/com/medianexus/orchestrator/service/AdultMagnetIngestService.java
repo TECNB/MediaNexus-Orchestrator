@@ -210,10 +210,12 @@ public class AdultMagnetIngestService {
     public void markUnfinishedTasksInterrupted() {
         ensureTablesReady();
         boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .ne(AdultMagnetIngestTask::getSourceType, "LTX")
                 .in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
                 .ne(AdultMagnetIngestTask::getStage, "strm_delivery")) > 0;
         if (unresolved) offlineScheduler.blockUnresolvedRestart("Adult 存在重启中断的活动写入，需先核实云端状态");
         int interruptedCount = taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>()
+                .ne(AdultMagnetIngestTask::getSourceType, "LTX")
                 .in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .set(AdultMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(AdultMagnetIngestTask::getStage, "interrupted")

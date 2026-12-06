@@ -383,6 +383,9 @@ public class OpenListIngestTaskCenterService {
         }
         User user = authService.requireCurrentUser();
         AdultMagnetIngestTask originalTask = getAccessibleAdultTask(taskId, user);
+        if ("LTX".equals(originalTask.getSourceType())) {
+            throw badRequest("LTX 任务仅支持从原位替换页核实续接，不支持普通 Adult 重试");
+        }
         ensureRecoverableStatus(originalTask.getStatus());
         if (JAVDB_AUTOMATION_SOURCE.equals(sourceType(originalTask.getSourceType()))) {
             throw badRequest("JAVDB 自动化任务不支持手动更换磁力");
@@ -839,7 +842,7 @@ public class OpenListIngestTaskCenterService {
                 logs.hasNewer(),
                 isActive(task.getStatus()),
                 pendingExplanation(task.getStatus()),
-                adultDownloadLinks(task.getDownloadLinksJson()),
+                "LTX".equals(task.getSourceType()) ? null : adultDownloadLinks(task.getDownloadLinksJson()),
                 failedAdultMagnets(task.getFailedMagnetsJson()),
                 attemptChain(adultSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
@@ -1776,6 +1779,7 @@ public class OpenListIngestTaskCenterService {
                         AdultMagnetIngestTask::getStatus,
                         AdultMagnetIngestTask::getStage,
                         AdultMagnetIngestTask::getDateFolder,
+                        AdultMagnetIngestTask::getTargetPath,
                         AdultMagnetIngestTask::getAttemptGroupId,
                         AdultMagnetIngestTask::getRetryOfTaskType,
                         AdultMagnetIngestTask::getRetryOfTaskId,
@@ -2227,6 +2231,13 @@ public class OpenListIngestTaskCenterService {
     }
 
     private String adultTitle(AdultMagnetIngestTask task) {
+        if ("LTX".equals(task.getSourceType())) {
+            String target = task.getTargetPath();
+            int slash = target == null ? -1 : target.lastIndexOf('/');
+            String folder = slash <= 0 ? task.getDateFolder() : target.substring(0, slash);
+            int parent = folder == null ? -1 : folder.lastIndexOf('/');
+            return "LTX 原位替换 · " + (parent < 0 ? folder : folder.substring(parent + 1));
+        }
         String category = StringUtils.hasText(task.getCategory()) ? task.getCategory() : ADULT_PRODUCT_TYPE;
         if (!StringUtils.hasText(task.getDateFolder())) {
             return "%s 批量任务".formatted(category);
@@ -2322,12 +2333,10 @@ public class OpenListIngestTaskCenterService {
     }
 
     private boolean matchesSourceType(TaskCenterListingCandidate item, String sourceType) {
-        // Adult tasks historically only supported the ALL source view. Keep
-        // that behavior for manual source filters while exposing the new
-        // automation source as an explicit filter.
+        // Preserve historical manual Adult filtering while exposing explicit automation and LTX sources.
         if (ADULT_PRODUCT_TYPE.equals(item.response().productType())) {
             return ALL_FILTER.equals(sourceType)
-                    || (JAVDB_AUTOMATION_SOURCE.equals(sourceType)
+                    || ((JAVDB_AUTOMATION_SOURCE.equals(sourceType) || "LTX".equals(sourceType))
                     && sourceType.equals(item.originSourceType()));
         }
         return ALL_FILTER.equals(sourceType) || sourceType.equals(item.originSourceType());
