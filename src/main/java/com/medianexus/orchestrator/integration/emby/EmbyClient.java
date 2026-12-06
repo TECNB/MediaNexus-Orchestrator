@@ -259,6 +259,11 @@ public class EmbyClient {
         return false;
     }
 
+    /** 跨格式替换完成后，旧路径不得仍登记为外部字幕。 */
+    public boolean externalSubtitleAbsent(String videoPath, Set<String> subtitlePaths) {
+        return externalSubtitleTrack(videoPath, subtitlePaths) == null;
+    }
+
     /** Read-only legacy readability check; content acceptance uses externalSubtitleContentMatches. */
     public boolean externalSubtitleReadable(String videoPath, Set<String> subtitlePaths, String language) {
         var track = externalSubtitleTrack(videoPath, subtitlePaths);

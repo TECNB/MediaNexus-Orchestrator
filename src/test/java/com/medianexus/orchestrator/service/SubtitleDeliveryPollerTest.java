@@ -233,4 +233,36 @@ class SubtitleDeliveryPollerTest {
         assertThat(statuses).containsExactly("SUCCEEDED");
     }
 
+    @Test void crossFormatRemovesOnlyVerifiedOldOutputBeforeSynchronizing() throws Exception {
+        Path old = root.resolve("Movie/VIDEO.zh-CN.ass");
+        Files.writeString(old, "old ass");
+        String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(old)));
+        var manifest = json.readTree(upload.getFileManifest());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) manifest.get(0)).put("replaced", true).put("replacedName", "VIDEO.zh-CN.ass").put("replacedSha256", hash);
+        upload.setFileManifest(json.writeValueAsString(manifest));
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(poller, "metadataSync", direct);
+        doAnswer(call -> { assertThat(old).doesNotExist(); return null; }).when(direct).synchronize(anyString(), anyString());
+        when(emby.externalSubtitleContentMatches(anyString(), anySet(), anyString(), any())).thenReturn(true);
+        when(emby.externalSubtitleAbsent(anyString(), anySet())).thenReturn(true);
+        poller.poll(start.plusSeconds(5));
+        assertThat(old).doesNotExist();
+        verify(direct).synchronize("batch", root.resolve("Movie/Video.strm").toString());
+        assertThat(statuses).containsExactly("SUCCEEDED");
+    }
+
+    @Test void crossFormatPreservesChangedOldOutputAndDoesNotSynchronize() throws Exception {
+        Path old = root.resolve("Movie/Video.zh-CN.ass");
+        Files.writeString(old, "different content");
+        var manifest = json.readTree(upload.getFileManifest());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) manifest.get(0)).put("replaced", true).put("replacedName", "Video.zh-CN.ass").put("replacedSha256", "a".repeat(64));
+        upload.setFileManifest(json.writeValueAsString(manifest));
+        SubtitleMetadataSync direct = mock(SubtitleMetadataSync.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(poller, "metadataSync", direct);
+        poller.poll(start.plusSeconds(60));
+        assertThat(Files.readString(old)).isEqualTo("different content");
+        verifyNoInteractions(direct, emby);
+        assertThat(upload.getStatus()).isEqualTo("WAITING_FOR_AS");
+    }
+
 }

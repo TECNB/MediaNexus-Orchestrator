@@ -18,6 +18,7 @@ public record SubtitlePreparationResponse(
     public record File(
             String id, String originalPath, String originalName, String extension,
             String language, String languageSource, Integer episodeNumber, String videoName,
-            String finalName, long size, String sha256, String status, String conflictReason, List<String> warnings
+            String finalName, long size, String sha256, String status, String conflictReason, List<String> warnings,
+            @Schema(description = "同视频同语言的已有字幕文件名；默认保留，明确选择后才替换") List<String> replacementCandidates
     ) { }
 }

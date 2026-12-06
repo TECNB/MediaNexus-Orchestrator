@@ -823,6 +823,12 @@ public class OpenListClient {
         pikpakPat.replaceFile(localFile, remotePath, expectedId);
     }
 
+    /** 跨格式替换：新旧文件须在同一 PAT 媒体目录，旧对象按预览身份回收。 */
+    public void replaceSubtitle(Path localFile, String newPath, String oldPath, String expectedId) {
+        if (!usesPat(newPath) || !usesPat(oldPath)) throw new OpenListClientException("目标不支持 PAT 身份核验，未替换字幕");
+        pikpakPat.replaceSubtitle(localFile, newPath, oldPath, expectedId);
+    }
+
     public void readSubtitle(String remotePath, String expectedId, Path destination) {
         if (!usesPat(remotePath)) throw new OpenListClientException("目标不支持 PAT 内容核验，未替换字幕");
         pikpakPat.readSubtitle(remotePath, expectedId, destination);

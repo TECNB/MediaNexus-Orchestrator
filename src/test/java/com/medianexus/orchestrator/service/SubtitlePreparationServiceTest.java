@@ -191,6 +191,47 @@ class SubtitlePreparationServiceTest {
     }
 
     @Test
+    void crossFormatReplacementRequiresExplicitOldCandidateAndWritesNewExtension() throws Exception {
+        remote.add(new OpenListFileInfo("Actual.zh-CN.ass", 44L, false, MOVIE, "old-ass"));
+        var preview = prepare();
+        var file = json.readTree(json.writeValueAsString(preview)).path("files").get(0);
+        assertThat(file.path("replacement_candidates").toString()).isEqualTo("[\"Actual.zh-CN.ass\"]");
+        assertThat(file.path("status").asText()).isEqualTo("CONFLICT");
+        var request = json.readValue("{\"files\":[{\"id\":\"0\",\"overwrite\":true,\"replace_name\":\"Actual.zh-CN.ass\"}]}", SubtitleCommitRequest.class);
+        var response = service.commit(preview.id(), request);
+        assertThat(response.files().get(0).finalName()).isEqualTo("Actual.zh-CN.srt");
+        executor.runNext();
+        verify(openList).replaceSubtitle(any(), eq(MOVIE + "/Actual.zh-CN.srt"), eq(MOVIE + "/Actual.zh-CN.ass"), eq("old-ass"));
+        verify(openList, never()).uploadFile(any(), anyString(), anyBoolean());
+    }
+
+    @Test
+    void crossFormatRejectsStaleOldObjectAndOccupiedNewName() throws Exception {
+        remote.add(new OpenListFileInfo("Actual.zh-CN.ass", 44L, false, MOVIE, "old-ass"));
+        var preview = prepare();
+        var request = json.readValue("{\"files\":[{\"id\":\"0\",\"overwrite\":true,\"replace_name\":\"Actual.zh-CN.ass\"}]}", SubtitleCommitRequest.class);
+        remote.set(1, new OpenListFileInfo("Actual.zh-CN.ass", 44L, false, MOVIE, "other-id"));
+        String staleId = preview.id();
+        assertConflict(() -> service.commit(staleId, request));
+        expire(staleId);
+        remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "existing-srt"));
+        var occupied = prepare();
+        assertConflict(() -> service.commit(occupied.id(), request));
+        var forged = json.readValue("{\"files\":[{\"id\":\"0\",\"overwrite\":true,\"replace_name\":\"../other.ass\"}]}", SubtitleCommitRequest.class);
+        assertConflict(() -> service.commit(occupied.id(), forged));
+        verifyNoInteractions(uploads);
+    }
+
+    @Test
+    void sameNameSameSizeVideoWithDifferentIdentityRequiresNewPreview() {
+        remote.set(0, new OpenListFileInfo("Actual.mkv", 100L, false, MOVIE, "video-old"));
+        var preview = prepare();
+        remote.set(0, new OpenListFileInfo("Actual.mkv", 100L, false, MOVIE, "video-new"));
+        assertConflict(() -> service.commit(preview.id(), request("0", null, false)));
+        verifyNoInteractions(uploads);
+    }
+
+    @Test
     void perFileReplacementRejectsSameNameSameSizeIdentityDrift() throws Exception {
         remote.add(new OpenListFileInfo("Actual.zh-CN.srt", 44L, false, MOVIE, "old-id"));
         var preview = prepare();

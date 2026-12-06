@@ -181,13 +181,15 @@ public class SubtitleUploadService {
             String videoName = candidates.size() == 1 ? candidates.get(0).name() : null;
             String finalName = videoName == null ? null : filenamePlanner.finalName(videoName, language.language(), entry.extension());
             String status = candidates.isEmpty() ? "UNMATCHED" : candidates.size() > 1 ? "AMBIGUOUS" : "READY";
-            if (finalName != null && targetFiles.stream().anyMatch(remote -> remote.name().equalsIgnoreCase(finalName))) status = "CONFLICT";
+            List<String> replacementCandidates = finalName == null ? List.of() : targetFiles.stream()
+                    .filter(remote -> isReplacementCandidate(remote.name(), finalName)).map(OpenListFileInfo::name).distinct().sorted().toList();
+            if (!replacementCandidates.isEmpty()) status = "CONFLICT";
             List<String> warnings = new ArrayList<>();
             if ("unknown".equals(language.language())) warnings.add("未确认简繁语言；确认时可手动选择，unknown 将使用 .und 命名");
             if (videoName == null) warnings.add("请指定目标目录中的实际 video_name；00 不自动匹配特别篇");
             files.add(new SubtitlePreparationResponse.File(Integer.toString(index), entry.originalPath(), entry.originalName(),
                     entry.extension(), language.language(), language.source(), episode, videoName, finalName,
-                    entry.size(), entry.sha256(), status, "CONFLICT".equals(status) ? "REMOTE_EXISTS" : null, List.copyOf(warnings)));
+                    entry.size(), entry.sha256(), status, "CONFLICT".equals(status) ? "REMOTE_EXISTS" : null, List.copyOf(warnings), replacementCandidates));
         }
         Map<String, Long> counts = files.stream().filter(file -> file.finalName() != null)
                 .collect(java.util.stream.Collectors.groupingBy(file -> file.finalName().toLowerCase(Locale.ROOT), java.util.stream.Collectors.counting()));
@@ -195,7 +197,13 @@ public class SubtitleUploadService {
                 && counts.get(file.finalName().toLowerCase(Locale.ROOT)) > 1
                 ? new SubtitlePreparationResponse.File(file.id(), file.originalPath(), file.originalName(), file.extension(),
                 file.language(), file.languageSource(), file.episodeNumber(), file.videoName(), file.finalName(), file.size(),
-                file.sha256(), "CONFLICT", "DUPLICATE_CANDIDATE", List.of("多个字幕规划为同一目标文件名；请选择一项或修改语言")) : file).toList();
+                file.sha256(), "CONFLICT", "DUPLICATE_CANDIDATE", List.of("多个字幕规划为同一目标文件名；请选择一项或修改语言"), file.replacementCandidates()) : file).toList();
+    }
+
+    private boolean isReplacementCandidate(String name, String finalName) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 && Set.of("srt", "ass", "ssa", "vtt", "sup").contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))
+                && name.substring(0, dot).equalsIgnoreCase(finalName.substring(0, finalName.lastIndexOf('.')));
     }
 
     private boolean isTargetVideo(OpenListFileInfo file) {
@@ -225,7 +233,8 @@ public class SubtitleUploadService {
         if (!videoSnapshot(preparation.targetFiles()).equals(videoSnapshot(current))) throw conflict("目标视频已变化，请重新预览");
         Set<String> selectedIds = new HashSet<>();
         List<PlannedSubtitleFile> planned = new ArrayList<>();
-        Map<String, String> replacements = new LinkedHashMap<>();
+        Map<String, Replacement> replacements = new LinkedHashMap<>();
+        Set<String> replacedNames = new HashSet<>();
         for (SubtitleCommitRequest.Selection selection : request.files()) {
             if (selection == null || !selectedIds.add(selection.id())) throw badRequest("字幕选择 ID 不可重复或为空");
             SubtitlePreparationResponse.File preview = preparation.files().stream().filter(file -> file.id().equals(selection.id()))
@@ -242,17 +251,25 @@ public class SubtitleUploadService {
             if (current.stream().anyMatch(remote -> remote.name().equalsIgnoreCase(finalName) && Boolean.TRUE.equals(remote.isDir()))) {
                 throw conflict("目标文件名已被目录占用");
             }
+            if (selection.replaceName() != null && !selection.overwrite()) throw conflict("选择旧字幕后必须明确授权替换");
             if (selection.overwrite()) {
+                String oldName = selection.replaceName() == null ? finalName : selection.replaceName();
                 if (!"CONFLICT".equals(preview.status()) || !"REMOTE_EXISTS".equals(preview.conflictReason())
-                        || !Objects.equals(preview.finalName(), finalName))
-                    throw conflict("替换仅适用于原预览中的同名冲突目标，请重新预览");
+                        || !Objects.equals(preview.finalName(), finalName) || !Objects.equals(preview.videoName(), videoName)
+                        || !Objects.equals(preview.language(), language) || !preview.replacementCandidates().contains(oldName))
+                    throw conflict("替换仅适用于原预览中的旧字幕候选，请重新预览");
+                if (!nameSnapshot(preparation.targetFiles(), oldName).equals(nameSnapshot(current, oldName)))
+                    throw conflict("旧字幕身份已变化，请重新预览");
+                if (!oldName.equals(finalName) && !nameSnapshot(current, finalName).isEmpty())
+                    throw conflict("新字幕目标已经存在，请重新预览并选择同名目标");
                 List<OpenListFileInfo> originals = preparation.targetFiles().stream()
-                        .filter(file -> file.name().equalsIgnoreCase(finalName)).toList();
-                if (originals.size() != 1 || !finalName.equals(originals.get(0).name())
+                        .filter(file -> file.name().equalsIgnoreCase(oldName)).toList();
+                if (originals.size() != 1 || !oldName.equals(originals.get(0).name()) || Boolean.TRUE.equals(originals.get(0).isDir())
                         || !StringUtils.hasText(originals.get(0).identity()) || originals.get(0).size() == null
                         || originals.get(0).size() <= 0 || originals.get(0).size() > 64L * 1024 * 1024)
                     throw conflict("原字幕身份不唯一或无法核验，未替换");
-                replacements.put(finalName, originals.get(0).identity());
+                if (!replacedNames.add(oldName.toLowerCase(Locale.ROOT))) throw conflict("同一旧字幕不可重复替换");
+                replacements.put(finalName, new Replacement(oldName, originals.get(0).identity()));
             } else {
                 ensureNoRemoteConflict(current, List.of(new PlannedSubtitleFile(
                         preparation.extracted().entries().get(Integer.parseInt(preview.id())), finalName)), false);
@@ -260,6 +277,10 @@ public class SubtitleUploadService {
             planned.add(new PlannedSubtitleFile(preparation.extracted().entries().get(Integer.parseInt(preview.id())), finalName));
         }
         filenamePlanner.validateNoDuplicateFinalNames(planned);
+        for (var replacement : replacements.entrySet())
+            if (planned.stream().anyMatch(file -> !file.finalName().equals(replacement.getKey())
+                    && file.finalName().equalsIgnoreCase(replacement.getValue().name())))
+                throw conflict("批次中新旧字幕目标交叉，请分批处理");
         boolean hasReplacement = !replacements.isEmpty();
         preparations.remove(id);
         String uploadId = UUID.randomUUID().toString();
@@ -268,7 +289,8 @@ public class SubtitleUploadService {
             upload = createUpload(uploadId, user, preparation.location().mediaPlan(), preparation.extracted().sourceFileName(), hasReplacement);
             updateSource(uploadId, preparation.extracted());
             List<ManifestFile> manifest = manifestFiles(planned).stream().map(file -> new ManifestFile(file.originalPath(),
-                    file.originalName(), file.finalName(), file.size(), file.sha256(), replacements.containsKey(file.finalName()))).toList();
+                    file.originalName(), file.finalName(), file.size(), file.sha256(), replacements.containsKey(file.finalName()),
+                    replacements.containsKey(file.finalName()) ? replacements.get(file.finalName()).name() : null, null)).toList();
             updatePlan(uploadId, "已确认 " + planned.size() + " 个字幕", manifest);
             upload.setSelectedVideoName("已确认 " + planned.size() + " 个字幕");
             upload.setSourceSize(preparation.extracted().sourceSize());
@@ -287,7 +309,7 @@ public class SubtitleUploadService {
     }
 
     private List<String> videoSnapshot(List<OpenListFileInfo> files) {
-        return files.stream().filter(this::isTargetVideo).map(file -> file.name() + "\0" + file.size()).sorted().toList();
+        return files.stream().filter(this::isTargetVideo).map(file -> file.name() + "\0" + file.size() + "\0" + file.identity()).sorted().toList();
     }
 
     private List<String> nameSnapshot(List<OpenListFileInfo> files, String name) {
@@ -295,8 +317,10 @@ public class SubtitleUploadService {
                 .map(file -> file.name() + "\0" + file.size() + "\0" + file.isDir() + "\0" + file.identity()).sorted().toList();
     }
 
+    private record Replacement(String name, String id) { }
+
     private void processConfirmed(String uploadId, Preparation preparation, List<PlannedSubtitleFile> files,
-            Map<String, String> replacements, List<OpenListFileInfo> confirmedTarget) {
+            Map<String, Replacement> replacements, List<OpenListFileInfo> confirmedTarget) {
         String path = preparation.location().mediaPlan().targetPath();
         List<String> uploadedNames = new ArrayList<>();
         try {
@@ -305,25 +329,35 @@ public class SubtitleUploadService {
             for (PlannedSubtitleFile file : files) {
                 if (!nameSnapshot(confirmedTarget, file.finalName()).equals(nameSnapshot(current, file.finalName())))
                     throw conflict("目标字幕已变化，请重新预览");
+                Replacement replacement = replacements.get(file.finalName());
+                if (replacement != null && !nameSnapshot(confirmedTarget, replacement.name()).equals(nameSnapshot(current, replacement.name())))
+                    throw conflict("旧字幕已变化，请重新预览");
             }
             for (PlannedSubtitleFile file : files)
                 if (!replacements.containsKey(file.finalName())) ensureNoRemoteConflict(current, List.of(file), false);
+            Map<String, String> oldHashes = new HashMap<>();
             if (!replacements.isEmpty()) {
                 if (replacementCheck == null) throw conflict("字幕替换校验不可用，未写入");
                 for (PlannedSubtitleFile file : files) {
-                    if (replacements.containsKey(file.finalName())) replacementCheck.verify(
-                            preparation.location().mediaPlan().mediaType(), path, file.finalName(),
-                            replacements.get(file.finalName()), preparation.extracted().workDir());
+                    Replacement replacement = replacements.get(file.finalName());
+                    if (replacement != null) oldHashes.put(file.finalName(), replacementCheck.verify(
+                            preparation.location().mediaPlan().mediaType(), path, replacement.name(),
+                            replacement.id(), preparation.extracted().workDir()));
                 }
+                updatePlan(uploadId, "已确认 " + files.size() + " 个字幕", manifestFiles(files).stream().map(file -> new ManifestFile(
+                        file.originalPath(), file.originalName(), file.finalName(), file.size(), file.sha256(), replacements.containsKey(file.finalName()),
+                        replacements.containsKey(file.finalName()) ? replacements.get(file.finalName()).name() : null, oldHashes.get(file.finalName()))).toList());
             }
             markStage(uploadId, "PROCESSING", "uploading");
             for (PlannedSubtitleFile file : files) {
                 boolean created = nameSnapshot(current, file.finalName()).isEmpty();
                 String remotePath = openListClient.joinPath(path, file.finalName());
-                if (replacements.containsKey(file.finalName()))
-                    openListClient.replaceFile(file.entry().localPath(), remotePath, replacements.get(file.finalName()));
-                else openListClient.uploadFile(file.entry().localPath(), remotePath, false);
-                if (created) uploadedNames.add(file.finalName());
+                Replacement replacement = replacements.get(file.finalName());
+                if (replacement != null) {
+                    if (replacement.name().equals(file.finalName())) openListClient.replaceFile(file.entry().localPath(), remotePath, replacement.id());
+                    else openListClient.replaceSubtitle(file.entry().localPath(), remotePath, openListClient.joinPath(path, replacement.name()), replacement.id());
+                } else openListClient.uploadFile(file.entry().localPath(), remotePath, false);
+                if (created && replacement == null) uploadedNames.add(file.finalName());
                 writeLog(uploadId, "INFO", "uploading", "字幕文件上传完成", file.finalName());
             }
             refreshAutoSymlink(uploadId, preparation.location().mediaPlan());
@@ -1260,10 +1294,15 @@ public class SubtitleUploadService {
             String finalName,
             Long size,
             String sha256,
-            Boolean replaced
+            Boolean replaced,
+            String replacedName,
+            String replacedSha256
     ) {
+        public ManifestFile(String originalPath, String originalName, String finalName, Long size, String sha256, Boolean replaced) {
+            this(originalPath, originalName, finalName, size, sha256, replaced, null, null);
+        }
         public ManifestFile(String originalPath, String originalName, String finalName, Long size, String sha256) {
-            this(originalPath, originalName, finalName, size, sha256, null);
+            this(originalPath, originalName, finalName, size, sha256, null, null, null);
         }
     }
 

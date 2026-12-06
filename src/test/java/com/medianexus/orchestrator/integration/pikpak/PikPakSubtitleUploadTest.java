@@ -82,6 +82,16 @@ class PikPakSubtitleUploadTest {
     @AfterEach void stop() { server.stop(0); }
 
     @Test
+    void crossFormatVerifiesNewObjectBeforeRecyclingExactOldAss() throws IOException {
+        files.put("old", file("old", "movie.zh.ass", "folder"));
+        client.replaceSubtitle(local, "/media-b/Media/movie.zh.srt", "/media-b/Media/movie.zh.ass", "old");
+        assertThat(uploads).isEqualTo(1);
+        assertThat(trashed).containsExactly("old");
+        assertThat(files.get("new").get("name")).isEqualTo("movie.zh.srt");
+        assertThatThrownBy(() -> client.cleanupUploadedFile("/media-b/Media/movie.zh.srt")).hasMessageContaining("缺少本批次");
+    }
+
+    @Test
     void exactIdRecycleErrorConfirmsTrashEvenWhenListOmitsIt() {
         files.put("old", file("old", "movie.zh.srt", "folder"));
         explicitRecycleError = true;

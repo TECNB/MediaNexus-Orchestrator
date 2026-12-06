@@ -233,6 +233,16 @@ public class PikPakPatClient {
         uploadVerified(local, remotePath, previous);
     }
 
+    public synchronized void replaceSubtitle(java.nio.file.Path local, String newPath, String oldPath, String expectedId) {
+        String target = normalize(newPath), prior = normalize(oldPath);
+        String parent = target.substring(0, target.lastIndexOf('/'));
+        if (!parent.equals(prior.substring(0, prior.lastIndexOf('/'))) || target.equals(prior))
+            throw new OpenListClientException("PAT 跨格式字幕必须位于同一目录");
+        FileEntry previous = expectedSubtitle(prior, expectedId);
+        if (fileAtPath(target) != null) throw new OpenListClientException("PAT 新字幕目标已存在，未替换");
+        uploadVerified(local, target, previous);
+    }
+
     public synchronized void uploadFile(java.nio.file.Path local, String remotePath, boolean overwrite) {
         FileEntry previous = fileAtPath(remotePath);
         if (previous != null && (!overwrite || previous.directory() || !previous.completed()))
@@ -245,6 +255,7 @@ public class PikPakPatClient {
         Account account = requiredAccount(path);
         int slash = path.lastIndexOf('/');
         String parentPath = path.substring(0, slash), name = path.substring(slash + 1);
+        String previousPath = previous == null ? path : parentPath + "/" + previous.name();
         validateName(name);
         String parent = directoryId(parentPath);
         if (parent == null) throw new OpenListClientException("PAT 字幕目标目录不存在");
@@ -263,19 +274,22 @@ public class PikPakPatClient {
             if (!name.equals(created.name()) || current == null || !id.equals(current.id()))
                 throw new OpenListClientException("PAT 上传期间出现同名冲突，文件保留待核对");
         } else {
-            if (!previous.equals(current) || name.equals(created.name()))
-                throw new OpenListClientException("PAT 原字幕已变化，禁止覆盖");
+            if (!previous.equals(fileAtPath(previousPath)) || (previousPath.equals(path)
+                    ? !previous.equals(current) || name.equals(created.name())
+                    : !name.equals(created.name()) || current == null || !id.equals(current.id())))
+                throw new OpenListClientException("PAT 原字幕或新目标已变化，禁止覆盖");
             localUpload.backupPrevious(uploaded, previous.id(), previous.bytes(), account.token);
-            if (!previous.equals(fileAtPath(path))) throw new OpenListClientException("PAT 原字幕已变化，禁止覆盖");
+            if (!previous.equals(fileAtPath(previousPath)) || !java.util.Objects.equals(current, fileAtPath(path)))
+                throw new OpenListClientException("PAT 原字幕或新目标已变化，禁止覆盖");
             localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
                     "oldId", previous.id(), "oldName", previous.name(), "oldGcid", previous.gcid(),
                     "oldBytes", previous.bytes(), "newId", id, "phase", "TRASH_SENT"));
             trashUploadObject(account, previous.id());
-            if (!uploadObjectRemoved(path, previous.id()) || fileAtPath(path) != null)
+            if (!uploadObjectRemoved(previousPath, previous.id()) || fileAtPath(previousPath) != null)
                 throw new OpenListClientException("PAT 原字幕回收结果未确认，未重试");
             localUpload.checkpoint(uploaded, Map.of("account", accountId, "parent", parent, "name", name,
                     "oldId", previous.id(), "newId", id, "phase", "RENAME_SENT"));
-            try { rename(path, id, name); }
+            try { if (!name.equals(created.name())) rename(path, id, name); }
             catch (OpenListClientException outcomeUnknown) {
                 created = fileById(path, id);
                 FileEntry observed = fileAtPath(path);

@@ -141,6 +141,7 @@ public class SubtitleDeliveryPoller {
             checks.add(new SubtitleCheck(directory.resolve(video).toString(), Set.of(subtitle.toString(), sourceDirectory + "/" + name),
                     language, expected, file.replaced() == null ? Boolean.TRUE.equals(upload.getOverwriteEnabled()) : file.replaced()));
         }
+        var retiredPaths = retireCrossFormatOutputs(files, directory, realRoot, sourceDirectory);
         for (String videoPath : checks.stream().map(SubtitleCheck::videoPath).distinct().toList()) {
             boolean attempted = metadataSync != null && metadataSync.verifyPriorAttempt(upload.getId(), videoPath);
             var videoChecks = checks.stream().filter(c -> c.videoPath().equals(videoPath)).toList();
@@ -159,10 +160,41 @@ public class SubtitleDeliveryPoller {
                 if (metadataSync == null) return false;
                 throw new IllegalStateException("Emby 尚未返回本次字幕正文或时间轴，可能仍为同路径旧内容或格式转换待确认；仅核验，不重复同步");
             }
+            for (var check : videoChecks) {
+                Set<String> retired = retiredPaths.get(check.paths().stream().filter(p -> p.startsWith(directory.toString() + "/")).findFirst().orElseThrow());
+                if (retired != null && !emby.externalSubtitleAbsent(videoPath, retired))
+                    throw new IllegalStateException("Emby 仍保留被替换的旧格式字幕轨道，仅核验，不重复同步");
+            }
         }
         if (metadataSync != null)
             for (String videoPath : checks.stream().map(SubtitleCheck::videoPath).distinct().toList())
                 metadataSync.confirmReadable(upload.getId(), videoPath);
         return true;
+    }
+
+    private java.util.Map<String, Set<String>> retireCrossFormatOutputs(List<SubtitleUploadService.ManifestFile> files,
+            Path directory, Path realRoot, String sourceDirectory) throws Exception {
+        var retired = new java.util.LinkedHashMap<String, Set<String>>();
+        var outputs = new java.util.ArrayList<Path>();
+        for (var file : files) {
+            String oldName = file.replacedName();
+            if (oldName == null || oldName.equals(file.finalName())) continue;
+            if (!Boolean.TRUE.equals(file.replaced()) || metadataSync == null || file.replacedSha256() == null
+                    || !file.replacedSha256().matches("[0-9a-f]{64}") || oldName.contains("\\") || oldName.contains("/")
+                    || oldName.chars().anyMatch(Character::isISOControl) || oldName.lastIndexOf('.') <= 0
+                    || !Set.of("srt", "ass", "ssa", "vtt", "sup").contains(oldName.substring(oldName.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT))
+                    || !oldName.substring(0, oldName.lastIndexOf('.')).equalsIgnoreCase(file.finalName().substring(0, file.finalName().lastIndexOf('.')))
+                    || files.stream().anyMatch(other -> other.finalName().equalsIgnoreCase(oldName)))
+                throw new IllegalStateException("旧字幕替换清单无效，保留输出待确认");
+            Path old = directory.resolve(oldName);
+            if (Files.exists(old, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                if (!old.toRealPath().startsWith(realRoot) || !SubtitleContent.fromBytes(oldName, SubtitleContent.read(old)).rawSha256().equals(file.replacedSha256()))
+                    throw new IllegalStateException("旧格式输出内容已变化，未清理");
+                outputs.add(old);
+            }
+            retired.put(directory.resolve(file.finalName()).toString(), Set.of(old.toString(), sourceDirectory + "/" + oldName));
+        }
+        for (Path output : outputs) Files.deleteIfExists(output);
+        return retired;
     }
 }

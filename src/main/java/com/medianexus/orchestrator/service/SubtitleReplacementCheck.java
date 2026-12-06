@@ -25,7 +25,7 @@ public class SubtitleReplacementCheck {
         this.json = json;
     }
 
-    public void verify(String mediaType, String targetPath, String name, String expectedId, Path workDir) {
+    public String verify(String mediaType, String targetPath, String name, String expectedId, Path workDir) {
         var binding = targets.bindingForPath("MOVIE".equals(mediaType) ? "MOVIE" : "TV", targetPath)
                 .orElseThrow(() -> new IllegalStateException("字幕替换目标缺少已登记播放路径，未写入"));
         Path old = null;
@@ -43,6 +43,8 @@ public class SubtitleReplacementCheck {
             old = Files.createTempFile(workDir, "prior-subtitle-", "." + name.substring(name.lastIndexOf('.') + 1));
             cloud.readSubtitle(cloud.joinPath(targetPath, name), expectedId, old);
             emby.verifyExistingSubtitleContent(directory.resolve(video).toString(), Set.of(directory.resolve(name).toString(), source), old, language);
+            return com.medianexus.orchestrator.integration.emby.SubtitleContent.fromBytes(name,
+                    com.medianexus.orchestrator.integration.emby.SubtitleContent.read(old)).rawSha256();
         } catch (IOException failure) {
             throw new IllegalStateException("旧字幕内容校验失败，未写入", failure);
         } finally {
