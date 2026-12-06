@@ -82,12 +82,24 @@ class AutoBangumiBindingRegistryTest {
     @Test void legacyTmdbIdentityCanBindWhileArchivedWithoutEnablingOrDownloading() throws Exception {
         rule.put("deleted", true).put("archived", true).put("needs_review", true);
         when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("""
-                [{"rule_id":109,"tmdb_id":42,"title":"某暗部的少女共栖"}]
+                [{"rule_id":109,"tmdb_id":42,"title":"某暗部的少女共栖","original_title":"Original","season":1}]
                 """));
         assertThat(registry.bindExisting(109, 7L).tmdbId()).isEqualTo(42);
         assertThat(rule.path("archived").asBoolean()).isTrue();
         assertThatThrownBy(() -> registry.resolve("oracle-ab", "109")).hasMessageContaining("归档");
         verify(ab, never()).subscribe(any(), any());
+    }
+
+    @Test void migratedIdentityPreservesOriginalTitleAndCustomSeasonWithoutCatalogRevalidation() throws Exception {
+        rule.put("season",3).put("archived",true);
+        when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("""
+                [{"rule_id":109,"tmdb_id":42,"title":"原目录作品名","original_title":"Original","season":3}]
+                """));
+        clearInvocations(tmdb);
+        var binding=registry.bindExisting(109,7L);
+        assertThat(binding.title()).isEqualTo("原目录作品名");
+        assertThat(binding.season()).isEqualTo(3);
+        verifyNoInteractions(tmdb);
     }
 
     @Test void pendingRssIntentBridgesAbCommitBeforeLocalBindingFinalization() {

@@ -191,14 +191,13 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
         if (legacy==null) return verify(rule,owner);
         if (legacy.path("tmdb_id").asInt()<=0) throw bad("原规则缺少作品身份记录");
         int tmdbId=legacy.path("tmdb_id").asInt(),season=targetSeason(rule);
-        JsonNode details=tmdb.getTvDetails(tmdbId,"zh-CN"),seasonDetails=tmdb.getTvSeasonDetails(tmdbId,season,"zh-CN");
-        String title=legacy.path("title").asText("");
-        if (details.path("id").asInt()!=tmdbId || !exactTitle(details,title)
-                || seasonDetails.path("season_number").asInt(-1)!=season || !seasonDetails.path("id").isIntegralNumber())
-            throw bad("旧订阅的作品或季度数据与目录不一致");
+        String title=legacy.path("title").asText("").strip(),original=legacy.path("original_title").asText("").strip();
+        if (legacy.path("season").asInt(-1)!=season || title.isBlank() || original.isBlank()
+                || title.length()>255 || original.length()>255)
+            throw bad("旧订阅缺少完整身份或季度与原记录不一致");
         return new Intent(origin(),rule.path("rss_link").asText(),rule.path("title_raw").asText(),rule.path("group_name").asText(""),
                 season,rule.path("season").asInt(),rawSeason(rule),integerOffset(rule,"season_offset"),offset(rule),
-                rule.path("downloader_id").asText(""),details.path("name").asText(),details.path("original_name").asText(),tmdbId,owner);
+                rule.path("downloader_id").asText(""),title,original,tmdbId,owner);
     }
 
     public void requireRssAvailable(Intent oldIntent, Intent nextIntent, int ruleId) {
