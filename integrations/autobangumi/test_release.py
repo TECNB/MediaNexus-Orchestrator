@@ -59,15 +59,5 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual((plugin / 'plugin.toml').read_bytes(), original)
             self.assertIn('AB_PLUGIN_UPDATED', result.stdout)
 
-    def test_backend_queue_gate_fails_closed(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get('PI_SCRATCH_DIR')) as temporary:
-            docker = Path(temporary) / 'docker'
-            docker.write_text('#!/bin/sh\nprintf "anime\\t0\\nmovie\\t${MOVIE_COUNT:-0}\\nseries\\t0\\nadult\\t0\\njournal\\t0\\n"\n')
-            docker.chmod(0o755)
-            env = dict(os.environ, PATH=temporary + os.pathsep + os.environ['PATH'])
-            command = [os.sys.executable, str(ROOT / 'check_backend_idle.py')]
-            self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
-            self.assertNotEqual(subprocess.run(command, env=dict(env, MOVIE_COUNT='1'), capture_output=True).returncode, 0)
-
 if __name__ == '__main__':
     unittest.main()

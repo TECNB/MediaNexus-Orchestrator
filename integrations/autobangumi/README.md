@@ -17,11 +17,11 @@ AB_SRC=/absolute/path/to/AutoBangumi/src PI_SCRATCH_DIR=/private/scratch \
   python integrations/autobangumi/plugin/check_bridge.py
 ```
 
-发布接缝回归检查：`python integrations/autobangumi/test_release.py`（合成 Docker/临时目录，覆盖不重启、检查失败不切换、更新失败恢复和队列阻断）。
+发布接缝回归检查：`python integrations/autobangumi/test_release.py`（合成 Docker/临时目录，覆盖不重启、检查失败不切换和更新失败恢复）。
 
 ## 交付与回退
 
-后端构建前与切换前均检查持久化下载/整理队列与未完成 journal；存在占用即中止，保留原任务继续核实。验收优先只读核对既有任务、receipt、journal、云文件身份、STRM 和 Emby 精确路径；同 hash 幂等核验必须返回原任务。历史 E01–E07 排除、旧规则停用及 AB 原生管理关闭沿用运行配置，不因部署批量补下。
+正常部署允许存在业务任务及未完成的整理恢复记录，发布约定见 Media 根 `rules/media-working-agreements.md`。验收优先只读核对既有任务、receipt、整理恢复记录、云文件身份、STRM 和 Emby 精确路径；同 hash 幂等核验必须返回原任务。历史 E01–E07 排除、旧规则停用及 AB 原生管理关闭沿用运行配置，不因部署批量补下。
 
 后端旧镜像仍由 `website-stage1/images.env.bak.*` 保留；需要回退时核实无未知写入，再从原镜像恢复单服务。插件变更的回退资产在 AB runtime `releases/medianexus-bridge-*`：恢复该目录内的两个插件文件后重启 AB；私有配置只在确认实际被改动时恢复。不要用过期配置覆盖当前规则。
 
