@@ -249,11 +249,12 @@ async def check():
                 extra['replacement']['episode_offset'] = 999
                 assert (await post(extra)).status_code == 422
                 assert await all_tables() == after_tables
-                assert legacy[0]['originally_enabled'] is True
+                legacy_before = await rows(PluginKV)
+                legacy = (await client.get(PREFIX + '/legacy')).json()
+                assert len(legacy) == 1 and legacy[0]['originally_enabled'] is True
                 assert legacy[0]['episode_offset'] == -12 and legacy[0]['excluded_episodes'] == [1, 2]
                 assert legacy[0]['current_episode'] == 2 and legacy[0]['download_new'] is False
                 assert legacy[0]['total_episodes'] == 12 and legacy[0]['tmdb_poster_path'] == '/synthetic.jpg'
-                assert legacy[0]['current_episode'] == 2 and legacy[0]['download_new'] is False
                 assert 'never-return-this' not in json.dumps(legacy) and 'secret.invalid' not in json.dumps(legacy)
                 assert 'original' not in legacy[0] and await rows(PluginKV) == legacy_before
 
