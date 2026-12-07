@@ -51,6 +51,27 @@ class StrmDeliveryRecoveryTest {
         verifyNoMoreInteractions(openList);
     }
 
+    @Test void resumesLtxSuffixedFormalVideoWithoutRenaming() {
+        fixture();
+        when(openList.listFiles("/pikpak/Adult/JAV/12.1", true)).thenReturn(List.of(
+                new OpenListFileInfo("HMN-623.mp4 LTX", 7_543_852_206L, false, "/pikpak/Adult/JAV/12.1")));
+        recovery.recoverAdult("batch");
+        verify(delivery).resume("ADULT", "/pikpak/Adult/JAV/12.1", List.of(
+                new StrmDeliveryService.Video("/pikpak/Adult/JAV/12.1/HMN-623.mp4 LTX", 7_543_852_206L)),
+                new StrmDeliveryService.Completion("adult", "batch", "SUCCEEDED", 0, 0));
+        verify(openList).listFiles("/pikpak/Adult/JAV/12.1", true);
+        verifyNoMoreInteractions(openList);
+    }
+
+    @Test void unsupportedCompoundSuffixCannotStartRecovery() {
+        fixture();
+        when(openList.listFiles("/pikpak/Adult/JAV/12.1", true)).thenReturn(List.of(
+                new OpenListFileInfo("HMN-623.mp4.exe", 7_543_852_206L, false, "/pikpak/Adult/JAV/12.1")));
+        assertThatThrownBy(() -> recovery.recoverAdult("batch")).hasMessageContaining("正式视频缺失");
+        verifyNoInteractions(delivery);
+        verify(tasks, never()).update(any(com.baomidou.mybatisplus.core.conditions.Wrapper.class));
+    }
+
     @Test void missingFormalVideoCannotStartRecoveryOrChangeTask() {
         fixture(); when(openList.listFiles(anyString(), eq(true))).thenReturn(List.of());
         assertThatThrownBy(() -> recovery.recoverAdult("batch")).hasMessageContaining("正式视频缺失");

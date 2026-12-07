@@ -56,8 +56,9 @@ public class StrmDeliveryRecovery {
                     .filter(file -> {
                         int dot = file.name().lastIndexOf('.');
                         return dot > 0 && file.name().substring(0, dot).equals(stem)
-                                && Set.of("mp4", "mkv", "avi", "ts", "m2ts", "mov", "iso", "wmv", "rmvb", "mpg", "flv", "rm")
-                                .contains(file.name().substring(dot + 1).toLowerCase(java.util.Locale.ROOT));
+                                && (VideoFileExtensions.isVideo(file.name())
+                                    || Set.of("iso", "mpg", "rm").contains(
+                                            file.name().substring(dot + 1).toLowerCase(java.util.Locale.ROOT)));
                     }).toList();
             if (matches.size() != 1) throw new IllegalStateException("原正式视频缺失或同名多格式歧义，停止恢复");
             var file = matches.get(0);
