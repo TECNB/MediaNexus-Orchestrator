@@ -147,7 +147,9 @@ public class OrganizationRecoveryJournal {
         Row row=mapper.get("anime",id);
         if(row==null) throw new IllegalStateException("单集恢复记录不存在");
         Payload payload=decode(row.payload());
-        if(!"PIKPAK_PAT".equals(payload.snapshot().provider()) || !"FILES".equals(row.phase())) return status("anime",id);
+        if(!"PIKPAK_PAT".equals(payload.snapshot().provider())
+                || !Set.of("FILES","REFRESH","VERIFY").contains(row.phase())
+                || Set.of("COMPLETE","ISOLATED").contains(row.status())) return status("anime",id);
         filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
         if(!payload.directory().equals(openList.offlineDirectoryForPath(payload.snapshot().plan().targetDirectory())))
             throw new IllegalStateException("原单集目标映射已变化");

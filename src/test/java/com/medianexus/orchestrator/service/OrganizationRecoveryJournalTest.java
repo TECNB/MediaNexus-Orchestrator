@@ -244,20 +244,24 @@ class OrganizationRecoveryJournalTest {
         verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
     }
 
-    @Test void explicitEpisodeFileConfirmationRequiresFinalIdentityAndNeverReplaysActions() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"FILES", "REFRESH", "VERIFY"})
+    void explicitEpisodeFileConfirmationRequiresFinalIdentityAndNeverReplaysActions(String phase) {
         var pat=patFiles();
         doThrow(new IllegalStateException("unknown move")).when(pat).resume(any(),anyMap(),any());
         journal.organize("anime","id",plan,1,0,1,1,1,"hash",evidence);
         var old=row.get();
-        row.set(new Row("anime","id",old.payload(),"FILES","WAITING",old.version(),"old-container",0,1,"PAT_WRITE_OUTCOME_UNKNOWN"));
+        row.set(new Row("anime","id",old.payload(),phase,"WAITING",old.version(),"old-container",0,1,"OWNER_NOT_RETIRED"));
         when(db.confirmObservedFiles(any(),anyString())).thenAnswer(call->{
-            Row previous=call.getArgument(0);row.set(new Row("anime","id",previous.payload(),"REFRESH","WAITING",
+            Row previous=call.getArgument(0);row.set(new Row("anime","id",previous.payload(),
+                    previous.phase().equals("FILES") ? "REFRESH" : previous.phase(),"WAITING",
                     previous.version()+1,call.getArgument(1),0,1,null));return 1;});
         clearInvocations(pat);
         journal.confirmEpisodeFiles("id");
         verify(pat,atLeastOnce()).verifyFiles(any());
         verify(pat,never()).resume(any(),anyMap(),any());
-        assertThat(row.get().phase()).isEqualTo("REFRESH");
+        verify(db).confirmObservedFiles(any(),anyString());
+        assertThat(row.get().phase()).isEqualTo(phase.equals("FILES") ? "REFRESH" : phase);
     }
 
     @Test void explicitEpisodeConfirmationWithUnverifiedFileDoesNotClaimOrAdvance() {
