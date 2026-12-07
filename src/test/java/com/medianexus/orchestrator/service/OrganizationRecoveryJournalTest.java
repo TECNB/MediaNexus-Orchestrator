@@ -309,7 +309,7 @@ class OrganizationRecoveryJournalTest {
             assertThat(scheduler.alternativeReleaseAvailable("/library/video.mkv", "hash-1")).isFalse();
             assertThat(scheduler.alternativeReleaseAvailable("/other", "hash")).isFalse();
             recovering.dispatch();
-            if (!status.equals("ISOLATED")) verify(pat, timeout(2000)).verifyFiles(any());
+            verify(pat, never()).verifyFiles(any());
             assertThat(scheduler.alternativeReleaseAvailable("/library/temp-2", "hash-2")).isTrue();
             assertThat(scheduler.alternativeReleaseAvailable("/library/video.mkv", "hash-2")).isFalse();
             verify(db, never()).claim(any(), anyString());

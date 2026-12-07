@@ -239,6 +239,8 @@ public class OrganizationRecoveryJournal {
                 afterType = row.taskType(); afterId = row.taskId();
                 String owner = row.taskType() + ":" + row.taskId();
                 synchronized (active) { if (active.contains(owner)) continue; }
+                // Unknown owners need explicit file confirmation; repeated observations cannot fence their writes.
+                if (!process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken())) continue;
                 Payload payload = decode(row.payload());
                 try {
                     if (finalFileRecovery(row, payload)) {

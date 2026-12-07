@@ -92,7 +92,7 @@ class OfflineIngestSchedulerTest {
             scheduler.blockUnresolvedRestart("UNKNOWN");
             assertThatThrownBy(() -> scheduler.enqueueOrganizationRecovery("movie:one", "one", "/one", "hash", () -> {
                 throw new AssertionError("paused writer");
-            })).isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+            })).isInstanceOf(java.util.concurrent.RejectedExecutionException.class).hasMessage("UNKNOWN");
         }
     }
 

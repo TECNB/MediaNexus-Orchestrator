@@ -225,8 +225,10 @@ public class OfflineIngestScheduler implements AutoCloseable {
             List<OpenListClient.OfflineDirectory> retained,String hash,Runnable recovery) {
         String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
         synchronized (this) {
-            if (closed || restartBlock != null || recoveryWorkers.size() >= 8 || recoveryWorkers.contains(owner))
-                throw new RejectedExecutionException("整理恢复暂停、已排队或队列已满");
+            if (closed) throw new RejectedExecutionException("整理恢复已关闭");
+            if (restartBlock != null) throw new RejectedExecutionException(restartBlock);
+            if (recoveryWorkers.contains(owner)) throw new RejectedExecutionException("原任务整理恢复已排队");
+            if (recoveryWorkers.size() >= 8) throw new RejectedExecutionException("整理恢复队列已满，等待中的原任务数=" + recoveryWorkers.size());
             if (directories.isEmpty() || directories.stream().anyMatch(directory -> directory.account().equals("unknown") || directory.rootId().isBlank()))
                 throw new RejectedExecutionException("整理恢复目标账号或根身份未知");
             if (java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
