@@ -44,7 +44,7 @@ public class AnimeEpisodeRenameService {
             return Optional.empty();
         }
 
-        String normalizedTitle = sourceName
+        String normalizedTitle = episodeContext(sourceName)
                 .replace("+NCOPED", "")
                 .replace("\n", " ")
                 .replace("\t", " ")
@@ -131,7 +131,8 @@ public class AnimeEpisodeRenameService {
     }
 
     private String episodeContext(String name) {
-        return name.replaceAll("(?i)\\bRanma[ .]1-2\\b", "Ranma")
+        return name.replaceAll("(?i)\\[[0-9a-f]{8}\\](?=(?:\\.[a-z0-9]{2,5})?$)", "")
+                .replaceAll("(?i)\\bRanma[ .]1-2\\b", "Ranma")
                 .replaceAll("(?i)\\b(?:Season\\s+|S)\\d{1,2}(?=\\s+-\\s+\\d)", "")
                 .replaceAll("(?i)\\b(?:AAC|DDP|DD|DTS|FLAC|EAC3|AC3)[ ._-]?\\d+(?:\\.\\d+)*", "")
                 .replaceAll("(?i)\\b[Hx][ .]?26[45]\\b|\\b\\d{3,4}[pi]\\b", "");
