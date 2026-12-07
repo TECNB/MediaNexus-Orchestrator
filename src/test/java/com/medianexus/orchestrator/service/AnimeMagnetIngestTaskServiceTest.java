@@ -83,6 +83,30 @@ class AnimeMagnetIngestTaskServiceTest {
         });
     }
 
+    @Test void startupLeavesJournalOwnedAnimeWithItsDurableRecoveryInsteadOfBlockingAllDownloads() {
+        var scheduler = mock(OfflineIngestScheduler.class);
+        ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
+        when(taskMapper.selectCount(any())).thenAnswer(call -> {
+            com.baomidou.mybatisplus.core.conditions.Wrapper<?> query = call.getArgument(0);
+            return query.getSqlSegment().contains("NOT EXISTS") ? 0L : 1L;
+        });
+        service.markUnfinishedTasksInterrupted();
+        verify(scheduler, never()).blockUnresolvedRestart(anyString());
+        @SuppressWarnings("rawtypes")
+        ArgumentCaptor<com.baomidou.mybatisplus.core.conditions.Wrapper> update =
+                ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.Wrapper.class);
+        verify(taskMapper).update(update.capture());
+        assertThat(update.getValue().getSqlSegment()).contains("NOT EXISTS", "library_organization_journal", "task_type='anime'");
+    }
+
+    @Test void startupStillBlocksUnjournaledUncertainAnimeWrites() {
+        var scheduler = mock(OfflineIngestScheduler.class);
+        ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
+        when(taskMapper.selectCount(any())).thenReturn(1L);
+        service.markUnfinishedTasksInterrupted();
+        verify(scheduler).blockUnresolvedRestart(anyString());
+    }
+
     @Test
     void exposesOneExplicitSpringInjectionConstructor() {
         AutowiredAnnotationBeanPostProcessor processor = new AutowiredAnnotationBeanPostProcessor();

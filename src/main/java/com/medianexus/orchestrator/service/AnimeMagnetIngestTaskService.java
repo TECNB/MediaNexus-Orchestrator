@@ -171,22 +171,23 @@ public class AnimeMagnetIngestTaskService {
         this.executorService = executorService;
     }
 
-    /**
-     * 服务重启后中断未完成任务。
-     *
-     * 当前任务执行器是单进程内存队列，重启后无法恢复已提交到 worker 的控制流；
-     * 因此所有非终态任务必须显式标记为 INTERRUPTED，避免前端长期显示运行中。
-     */
+    /** Durable organization owns its file claims across restart; only unjournaled work is interrupted here. */
+    private static final String WITHOUT_ORGANIZATION_JOURNAL = "NOT EXISTS (SELECT 1 FROM library_organization_journal j "
+            + "WHERE j.task_type='anime' AND j.task_id=anime_magnet_ingest_tasks.id)";
+
     @org.springframework.core.annotation.Order(100)
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
         boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+                .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
                 || taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+                .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0;
         if (unresolved) offlineScheduler.blockUnresolvedRestart("独立动漫存在未核实的重启任务，需先核实云端状态");
         LambdaUpdateWrapper<AnimeMagnetIngestTask> updateWrapper = new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
+                .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .in(AnimeMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .set(AnimeMagnetIngestTask::getStatus, "INTERRUPTED")
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
