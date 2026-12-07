@@ -37,7 +37,7 @@ public class AutoBangumiReleaseController {
     public ApiResponse<OrganizationRecoveryJournal.RecoveryStatus> recoverOrganization(@PathVariable String taskId) {
         return ApiResponse.success(ingestTasks.recoverEpisodeOrganization(taskId));
     }
-    @Operation(summary = "管理员续排原未提交下载的中断单集")
+    @Operation(summary = "管理员续排原未提交下载的中断或准备失败单集")
     @PostMapping("/releases/{taskId}/download-recovery")
     public ApiResponse<String> resumeQueuedEpisode(@PathVariable String taskId) {
         return ApiResponse.success(ingestTasks.resumeQueuedEpisode(taskId));

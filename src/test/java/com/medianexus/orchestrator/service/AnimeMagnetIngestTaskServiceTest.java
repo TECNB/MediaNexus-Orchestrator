@@ -639,10 +639,12 @@ class AnimeMagnetIngestTaskServiceTest {
         verifyNoEpisodeRedownload(setup, scheduler);
     }
 
-    @Test void bridgeQueuedEpisodeResumesOnlyNeverSubmittedOriginalTaskInIsolatedDirectory() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"INTERRUPTED", "FAILED"})
+    void bridgeQueuedEpisodeResumesOnlyNeverSubmittedOriginalTaskInIsolatedDirectory(String status) {
         var setup=episodePlanner(List.of("Show - 02.mkv"));
         var scheduler=prepareEpisodeRecovery(setup);
-        setup.task().setStatus("INTERRUPTED"); setup.task().setOpenlistTaskId(null);
+        setup.task().setStatus(status); setup.task().setOpenlistTaskId(null);
         when(taskLogMapper.selectCount(any())).thenReturn(0L);
         assertThat(setup.worker().resumeQueuedEpisode(setup.task().getId())).isEqualTo(setup.task().getId());
         assertThat(taskExecutor.executions).isEqualTo(1);

@@ -360,13 +360,13 @@ public class AnimeMagnetIngestTaskService {
     @Autowired
     private OrganizationRecoveryJournal organizationJournal;
 
-    /** Requeues only a proven never-submitted episode after restart, keeping its original receipt and task. */
+    /** Requeues only a proven never-submitted episode after restart or preparation failure, keeping its original identity. */
     public String resumeQueuedEpisode(String taskId) {
         authService.requireAdminUser();
         var task=getExistingTask(taskId);
         requireAutoBangumiTask(task);
         var receipt=bridgeReceipts.find(taskId);
-        if (!"INTERRUPTED".equals(task.getStatus()) || StringUtils.hasText(task.getOpenlistTaskId())
+        if (!Set.of("INTERRUPTED","FAILED").contains(task.getStatus()) || StringUtils.hasText(task.getOpenlistTaskId())
                 || receipt==null || !taskId.equals(receipt.taskId())
                 || !receipt.btih().equalsIgnoreCase(task.getMagnetHash())
                 || !Integer.valueOf(receipt.tmdbId()).equals(task.getTmdbId())
@@ -376,9 +376,9 @@ public class AnimeMagnetIngestTaskService {
                 || taskLogMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTaskLog>()
                     .eq(AnimeMagnetIngestTaskLog::getTaskId,taskId)
                     .in(AnimeMagnetIngestTaskLog::getStage,List.of("submitted","downloading","organizing")))>0)
-            throw new BusinessException(ErrorCode.CONFLICT,"仅可续排有凭据且从未提交下载的中断单集",HttpStatus.CONFLICT);
+            throw new BusinessException(ErrorCode.CONFLICT,"仅可续排有凭据且从未提交下载的中断或失败单集",HttpStatus.CONFLICT);
         int claimed=taskMapper.update(new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
-                .eq(AnimeMagnetIngestTask::getId,taskId).eq(AnimeMagnetIngestTask::getStatus,"INTERRUPTED")
+                .eq(AnimeMagnetIngestTask::getId,taskId).eq(AnimeMagnetIngestTask::getStatus,task.getStatus())
                 .isNull(AnimeMagnetIngestTask::getOpenlistTaskId)
                 .set(AnimeMagnetIngestTask::getStatus,"PENDING").set(AnimeMagnetIngestTask::getStage,"created")
                 .set(AnimeMagnetIngestTask::getErrorMessage,null).set(AnimeMagnetIngestTask::getFinishedAt,null));
