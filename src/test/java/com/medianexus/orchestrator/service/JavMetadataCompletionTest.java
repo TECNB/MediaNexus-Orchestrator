@@ -54,6 +54,27 @@ class JavMetadataCompletionTest {
         verifyNoInteractions(writer, emby);
     }
 
+    @Test void verifiedJacPrefixPreservesFileAndMagnetIdentityChecks() {
+        when(targets.bindingForPath(eq("ADULT"), anyString())).thenReturn(Optional.empty());
+        when(queue.automationDetail("run", "hash", "JAC-040")).thenReturn("https://javdb.com/v/jac040");
+        worker.registerDownload("task", "hash", "magnet:?dn=390JAC-040-LTX", "run");
+        verify(queue).insertSource(anyString(), eq("task"), eq("hash"), eq("JAC-040"),
+                eq("https://javdb.com/v/jac040"), eq(false), eq(true));
+        clearInvocations(queue);
+        worker.publishedFile("task", "hash", "magnet:?dn=JAC-040-C", "run",
+                "/adult/JAV/390JAC-040_restored_wm.mp4 LTX");
+        verify(queue).insertSource(anyString(), eq("task"), eq("hash"), eq("JAC-040"),
+                eq("https://javdb.com/v/jac040"), eq(true), eq(true));
+        verify(queue).insertWaitingDeliveryTarget(anyString(), anyString(), eq("/strm/JAV/390JAC-040_restored_wm.strm"));
+        clearInvocations(queue);
+        worker.publishedFile("task", "hash", "magnet:?dn=390JAC-095-LTX", null,
+                "/adult/JAV/390JAC-040-LTX.mp4");
+        worker.publishedFile("task", "hash", "magnet:?dn=JAC-040", null,
+                "/adult/JAV/391JAC-040.mp4");
+        verify(queue, never()).insertSource(anyString(), anyString(), anyString(), anyString(), any(), anyBoolean(), anyBoolean());
+        verify(queue, never()).insertWaitingDeliveryTarget(anyString(), anyString(), anyString());
+    }
+
     @Test void publicationWaitsForDeliveryAndOnlyActivationStartsCompletionDeadline() {
         when(targets.bindingForPath(eq("ADULT"), anyString())).thenReturn(Optional.empty());
         worker.publishedFile("task", "hash", "magnet:?dn=JUQ-986-C", null,

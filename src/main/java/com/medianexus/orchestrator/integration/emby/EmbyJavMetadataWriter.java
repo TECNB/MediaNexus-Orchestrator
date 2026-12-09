@@ -39,7 +39,6 @@ public class EmbyJavMetadataWriter {
     private static final int MAX_BYTES = 24 * 1024 * 1024;
     private final EmbyProperties emby;
     private final String imageBaseUrl;
-    private final String crackedBadgeBase;
     private final Duration timeout;
     private final ObjectMapper mapper;
     private final HttpClient client;
@@ -57,7 +56,6 @@ public class EmbyJavMetadataWriter {
                           String badgeBaseUrl) {
         this.emby = emby;
         this.imageBaseUrl = imageBaseUrl.replaceAll("/+$", "");
-        this.crackedBadgeBase = badgeBaseUrl == null || badgeBaseUrl.isBlank() ? "" : badgeBaseUrl.replaceAll("/+$", "");
         this.timeout = timeout;
         this.mapper = mapper;
         this.client = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
@@ -71,7 +69,7 @@ public class EmbyJavMetadataWriter {
     }
 
     public byte[] preparePrimary(JavdbMetadataSnapshot source, boolean chineseSubtitles, boolean cracked) {
-        return prepareImage("Primary", source, badgeRef(chineseSubtitles, cracked));
+        return prepareImage("Primary", source, badge(chineseSubtitles, cracked));
     }
     public byte[] prepareThumb(JavdbMetadataSnapshot source) { return prepareImage("Thumb", source, null); }
     public byte[] prepareBackdrop(JavdbMetadataSnapshot source) { return prepareImage("Backdrop", source, null); }
@@ -83,11 +81,6 @@ public class EmbyJavMetadataWriter {
         return null;
     }
 
-    private String badgeRef(boolean subtitles, boolean cracked) {
-        String name = badge(subtitles, cracked);
-        if (name == null || "zimu.png".equals(name) || crackedBadgeBase.isEmpty()) return name;
-        return crackedBadgeBase + "/" + name;
-    }
 
     public void writeMetadataAndVerify(String itemId, String expectedStrmPath, JavdbMetadataSnapshot source,
                                        boolean chineseSubtitles, boolean cracked) {
@@ -100,11 +93,11 @@ public class EmbyJavMetadataWriter {
         String url = imageBaseUrl + "/v1/images/" + role.toLowerCase(java.util.Locale.ROOT) + "/JavBus/" + encode(source.sourceId())
                 + "?url=" + encode(source.coverUrl()) + "&pos=1"
                 + (role.equals("Primary") ? "&ratio=" + (2.0 / 3.0) : "")
-                + (role.equals("Primary") && badge != null ? "&badge=" + encode(badge) : "");
+                + (role.equals("Primary") && "zimu.png".equals(badge) ? "&badge=" + encode(badge) : "");
         HttpResponse<byte[]> response = exchange(HttpRequest.newBuilder(uri(url)).GET().build());
         if (!response.headers().firstValue("Content-Type").orElse("").toLowerCase(java.util.Locale.ROOT)
                 .startsWith("image/")) throw failure("Image content type rejected");
-        return jpeg(response.body());
+        return jpeg(response.body(), "u.png".equals(badge) || "uc.png".equals(badge) ? badge : null);
     }
 
     public void writeAndVerify(String itemId, String expectedStrmPath, JavdbMetadataSnapshot source,
@@ -300,12 +293,19 @@ public class EmbyJavMetadataWriter {
 
     private static void validateImage(byte[] bytes) { decode(bytes); }
 
-    private static byte[] jpeg(byte[] bytes) {
+    private static byte[] jpeg(byte[] bytes, String localBadge) {
         BufferedImage decoded = decode(bytes);
         BufferedImage rgb = new BufferedImage(decoded.getWidth(), decoded.getHeight(), BufferedImage.TYPE_INT_RGB);
         var graphics = rgb.createGraphics();
         try { graphics.setColor(Color.WHITE); graphics.fillRect(0, 0, rgb.getWidth(), rgb.getHeight());
-            graphics.drawImage(decoded, 0, 0, null); }
+            graphics.drawImage(decoded, 0, 0, null);
+            if (localBadge != null) {
+                BufferedImage badge = loadBadge(localBadge);
+                int height = Math.max(1, rgb.getHeight() / 5);
+                int width = Math.max(1, (int) Math.round((double) badge.getWidth() * height / badge.getHeight()));
+                graphics.drawImage(badge, 0, 0, width, height, null);
+            }
+        }
         finally { graphics.dispose(); }
         try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             if (!ImageIO.write(rgb, "jpeg", output)) throw failure("JPEG encoder unavailable");
@@ -313,6 +313,13 @@ public class EmbyJavMetadataWriter {
             if (jpeg.length > MAX_BYTES) throw failure("Image byte limit exceeded");
             return jpeg;
         } catch (IOException exception) { throw failure("Image encoding failed"); }
+    }
+
+    private static BufferedImage loadBadge(String name) {
+        try (var input = EmbyJavMetadataWriter.class.getResourceAsStream("/jav-badges/" + name)) {
+            if (input == null) throw failure("Bundled JAV badge missing");
+            return decode(input.readNBytes(MAX_BYTES + 1));
+        } catch (IOException exception) { throw failure("Bundled JAV badge unreadable"); }
     }
 
     private static BufferedImage decode(byte[] bytes) {

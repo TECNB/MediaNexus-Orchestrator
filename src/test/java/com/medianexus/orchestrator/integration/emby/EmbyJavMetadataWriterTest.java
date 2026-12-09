@@ -108,10 +108,10 @@ class EmbyJavMetadataWriterTest {
         assertThat(requests.get(0)).contains("badge=zimu.png").doesNotContain("badge=u.png", "badge=uc.png");
         requests.clear();
         writer.preparePrimary(source, false, true);
-        assertThat(requests.get(0)).contains("badge=u.png");
+        assertThat(requests.get(0)).doesNotContain("badge=");
         requests.clear();
         writer.preparePrimary(source, true, true);
-        assertThat(requests.get(0)).contains("badge=uc.png");
+        assertThat(requests.get(0)).doesNotContain("badge=");
         requests.clear();
         writer.preparePrimary(source, false, false);
         assertThat(requests.get(0)).doesNotContain("badge=");
@@ -122,13 +122,46 @@ class EmbyJavMetadataWriterTest {
         properties.setApiKey("private-test-key");
         var hosted = new EmbyJavMetadataWriter(properties, base, Duration.ofSeconds(2), mapper, "http://badges.example/jav-badges");
         hosted.preparePrimary(source, false, true);
-        assertThat(requests.get(0)).contains("badge=http://badges.example/jav-badges/u.png");
+        assertThat(requests.get(0)).doesNotContain("badge=", "badges.example");
         requests.clear();
         hosted.preparePrimary(source, true, true);
-        assertThat(requests.get(0)).contains("badge=http://badges.example/jav-badges/uc.png");
+        assertThat(requests.get(0)).doesNotContain("badge=", "badges.example");
         requests.clear();
         hosted.preparePrimary(source, true, false);
         assertThat(requests.get(0)).contains("badge=zimu.png").doesNotContain("badges.example");
+    }
+
+    @Test
+    void crackedPrimaryCompositesOriginalPngAtTopLeftAfterCropWithoutDoubleBadge() throws Exception {
+        image = png(600, 900);
+        for (boolean subtitles : new boolean[]{false, true}) {
+            String name = subtitles ? "uc.png" : "u.png";
+            byte[] original;
+            try (var input = EmbyJavMetadataWriter.class.getResourceAsStream("/jav-badges/" + name)) {
+                assertThat(input).isNotNull();
+                original = input.readAllBytes();
+            }
+            assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(original)))
+                    .isEqualTo(subtitles ? "01a494db61af09450349f7a44fda0f7b851ac6fd4789cc06b5bfbff5bc90599a"
+                            : "1a1b97788f2864020ad4dfd31f4d1136f69e821a536cfd0eaf2e07b9df51f62f");
+            var badgeImage = ImageIO.read(new java.io.ByteArrayInputStream(original));
+            var expected = ImageIO.read(new java.io.ByteArrayInputStream(image));
+            var graphics = expected.createGraphics();
+            try {
+                int height = expected.getHeight() / 5;
+                int width = (int) Math.round((double) badgeImage.getWidth() * height / badgeImage.getHeight());
+                graphics.drawImage(badgeImage, 0, 0, width, height, null);
+            } finally { graphics.dispose(); }
+            var output = new ByteArrayOutputStream();
+            ImageIO.write(expected, "jpeg", output);
+            requests.clear();
+            assertThat(writer.preparePrimary(source, subtitles, true)).containsExactly(output.toByteArray());
+            assertThat(requests).singleElement().satisfies(request -> assertThat(request)
+                    .contains("/primary/", "ratio=0.6666666666666666").doesNotContain("badge="));
+        }
+        requests.clear();
+        assertThat(writer.prepareThumb(source)).containsExactly(writer.prepareBackdrop(source));
+        assertThat(requests).hasSize(2).allSatisfy(request -> assertThat(request).doesNotContain("badge=", "ratio="));
     }
 
     @Test

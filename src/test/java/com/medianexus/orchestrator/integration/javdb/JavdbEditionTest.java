@@ -33,6 +33,20 @@ class JavdbEditionTest {
     }
 
     @Test
+    void normalizesOnlyVerified390JacPrefixInFilesAndMagnetDeclarations() {
+        for (String filename : new String[]{"390JAC-040_restored_wm.mp4 LTX", "489155.com@390JAC-095-LTX.mp4"}) {
+            String code = filename.contains("040") ? "JAC-040" : "JAC-095";
+            assertThat(JavdbEdition.parse(filename)).contains(new JavdbEdition(code, false, true));
+            assertThat(JavdbEdition.parse("magnet:?dn=" + URLEncoder.encode(filename, StandardCharsets.UTF_8)))
+                    .contains(new JavdbEdition(code, false, true));
+        }
+        for (String filename : new String[]{"391JAC-040.mp4", "390ABC-040.mp4", "1390JAC-040.mp4",
+                "390JAC-040 JAC-095.mp4", "X390JAC-040.mp4"}) {
+            assertThat(JavdbEdition.parse(filename)).isEmpty();
+        }
+    }
+
+    @Test
     void usesOnlyDecodedMagnetDisplayName() {
         String name = URLEncoder.encode("[中字] dsvr2009-UC.mkv", StandardCharsets.UTF_8);
         assertThat(JavdbEdition.parse("magnet:?xt=urn:btih:JQJ-007&dn=" + name

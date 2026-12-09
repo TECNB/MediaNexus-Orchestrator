@@ -62,6 +62,8 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
         }
         name = Normalizer.normalize(name, Normalizer.Form.NFKC).toUpperCase(Locale.ROOT);
         name = SITE_PREFIX.matcher(name).replaceAll(" ");
+        // Only this release prefix has been verified against the original site's work identity.
+        name = name.replaceAll("(?<![A-Z0-9])390JAC(?=[-_ ]*[0-9])", "JAC");
         Set<String> codes = new LinkedHashSet<>();
         Matcher matcher = CODE.matcher(name);
         while (matcher.find()) {

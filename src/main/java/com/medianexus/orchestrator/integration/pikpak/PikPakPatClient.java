@@ -606,7 +606,7 @@ public class PikPakPatClient {
         return "pat_folder_" + java.util.UUID.nameUUIDFromBytes((account.prefix + "\n" + parentId + "\n" + name).getBytes(StandardCharsets.UTF_8));
     }
 
-    private String folder(Account account, String parentId, String name, String walked) {
+    private synchronized String folder(Account account, String parentId, String name, String walked) {
         String cacheKey = account.key + "\n" + walked;
         String intent = folderIntent(account, parentId, name);
         String known = settings == null ? null : settings.selectSettingValue(intent);
