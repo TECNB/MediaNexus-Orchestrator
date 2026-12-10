@@ -434,6 +434,11 @@ public class EmbyClient {
                 "IncludeItemTypes", "Movie,Video,Episode", "GroupItemsIntoCollections", "false", "Limit", "3"));
     }
 
+    public List<EmbyItem> findLibraryVideoItemsByPath(String libraryId, String path) {
+        return items(Map.of("ParentId", libraryId, "Path", path, "Recursive", "true", "Fields", "Path,ProviderIds",
+                "IncludeItemTypes", "Movie,Video,Episode", "GroupItemsIntoCollections", "false", "Limit", "3"));
+    }
+
     public List<EmbyItem> listLibraryVideoItems(String libraryId) {
         return items(Map.of(
                 "ParentId", libraryId,

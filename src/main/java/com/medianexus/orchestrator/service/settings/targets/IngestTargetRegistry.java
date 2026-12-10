@@ -169,6 +169,19 @@ public class IngestTargetRegistry {
                 binding.asUuid(), binding.asRequestBodyJson(), binding.strmRootPath(), binding.embyLibraryId()));
     }
 
+    /** Resolve a named sub-library; the first binding need not own this subdirectory. */
+    public String requireAdultJavLibrary(String savePath) {
+        String path = normalizePath(savePath);
+        IngestTargetState state = readState();
+        IngestTargetState.Binding binding = bindingForPath(state, "ADULT", path);
+        List<String> matching = binding.embyLibraries().stream()
+                .filter(library -> "JAV".equals(library.relativePath()))
+                .map(IngestTargetState.LibraryBinding::libraryId).distinct().toList();
+        if (matching.size() != 1 || !within(path, binding.rootPath() + "/JAV"))
+            throw conflict("未登记唯一 Adult-JAV 媒体库");
+        return matching.get(0);
+    }
+
     public boolean ownsCategoryPath(String category, String savePath) {
         requireCategory(category);
         String path = normalizePath(savePath);

@@ -109,6 +109,24 @@ class IngestTargetRegistryTest {
     }
 
     @Test
+    void adultJavUsesItsOwnLibraryEvenWhenOtherIsFirst() throws Exception {
+        var fixture = new com.medianexus.orchestrator.support.IngestTargetFixtures();
+        fixture.useDefault("old");
+        var state = fixture.registry.readState();
+        var original = state.targets().get(0);
+        var bindings = original.bindings().stream().map(b -> !b.category().equals("ADULT") ? b :
+                new IngestTargetState.Binding(b.category(), b.rootPath(), b.animePathTemplate(), b.asUuid(),
+                        b.asRequestBodyJson(), b.strmRootPath(), "other", List.of(
+                        new IngestTargetState.LibraryBinding("other", "Other"), new IngestTargetState.LibraryBinding("jav", "JAV"))))
+                .toList();
+        var target = new IngestTargetState.Target(original.id(), original.displayName(), original.ingestPrefix(),
+                original.cloudDrivePrefix(), original.mediaSourcePrefix(), true, bindings);
+        store(new IngestTargetState(1, 2, true, List.of(target, state.targets().get(1)), state.categoryDefaults()));
+        assertThat(registry.requireAdultJavLibrary("/old/Adult/JAV/12.11")).isEqualTo("jav");
+        assertThatThrownBy(() -> registry.requireAdultJavLibrary("/old/Adult/Other/12.11")).isInstanceOf(BusinessException.class);
+    }
+
+    @Test
     void namespaceProofIsCanonicalAndAcceptsOnlyExactFullStateLegacyPermutations() throws Exception {
 
         var fixture = new com.medianexus.orchestrator.support.IngestTargetFixtures();

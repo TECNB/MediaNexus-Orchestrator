@@ -62,12 +62,11 @@ public class AdultRclonePilot {
         Path src = Path.of(properties.mountRoot());
         Path cloud = Path.of("/srv/media/CloudNAS");
         if (!src.isAbsolute() || !src.normalize().equals(src) || !src.startsWith(cloud) || src.equals(cloud)
-                || !java.nio.file.Files.isDirectory(src) || properties.smartTaskId().isBlank()
-                || binding.embyLibraryId() == null || binding.embyLibraryId().isBlank())
+                || !java.nio.file.Files.isDirectory(src) || properties.smartTaskId().isBlank())
             throw new IllegalStateException("ADULT_PILOT_RCLONE_MOUNT_REQUIRED");
         var account = pat.offlineDirectory(directory);
         Route route = new Route(account.account(), binding.rootPath(), src.toString(), binding.strmRootPath(),
-                properties.smartTaskId(), binding.embyLibraryId());
+                properties.smartTaskId(), targets.requireAdultJavLibrary(directory));
         validate(directory, route);
         return route;
     }
@@ -89,7 +88,7 @@ public class AdultRclonePilot {
         var binding = targets.bindingForPath("ADULT", directory).orElseThrow();
         if (!pat.usesAdultAccount(directory) || !saved.account().equals(pat.offlineDirectory(directory).account())
                 || !saved.root().equals(binding.rootPath()) || !saved.output().equals(binding.strmRootPath())
-                || !Objects.equals(saved.library(), binding.embyLibraryId()) || saved.smartTask().equals(binding.asUuid())
+                || !Objects.equals(saved.library(), targets.requireAdultJavLibrary(directory)) || saved.smartTask().equals(binding.asUuid())
                 || !saved.source().equals(properties.mountRoot()) || !saved.smartTask().equals(properties.smartTaskId()))
             throw new IllegalStateException("ADULT_PILOT_ROUTE_CHANGED");
         verifyNativeMount(Path.of(saved.source()));

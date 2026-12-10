@@ -212,14 +212,14 @@ public class StrmDeliveryService {
             case "NOTIFY" -> notifyNext(row, payload);
             case "NOTIFY_UNKNOWN" -> {
                 requireFrozenOutputs(payload);
-                if (exact(payload.paths().subList(payload.notified(), payload.unknownEnd()))) {
+                if (exact(m, payload.paths().subList(payload.notified(), payload.unknownEnd()))) {
                     Payload observed = new Payload(m, payload.paths(), payload.unknownEnd(), payload.unknownEnd());
                     checkpoint(row, observed, observed.notified() == observed.paths().size() ? "VERIFY" : "NOTIFY", null);
                 } else checkpoint(row, payload, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
             }
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
-                if (!exact(payload.paths())) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
+                if (!exact(m, payload.paths())) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
                 // Synchronous listeners own idempotent task completion. Never COMPLETE before they return.
                 events.publishEvent(new Delivered(m.completion()));
                 checkpoint(row, payload, "COMPLETE", null);
@@ -269,7 +269,7 @@ public class StrmDeliveryService {
 
     private void notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
-        if (exact(payload.paths())) { checkpoint(row, payload, "VERIFY", null); return; }
+        if (exact(payload.manifest(), payload.paths())) { checkpoint(row, payload, "VERIFY", null); return; }
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = new Payload(payload.manifest(), payload.paths(), payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", null);
@@ -279,11 +279,12 @@ public class StrmDeliveryService {
         checkpoint(saved, notified, end == payload.paths().size() ? "VERIFY" : "NOTIFY", null);
     }
 
-    private boolean exact(List<String> paths) {
+    private boolean exact(Manifest manifest, List<String> paths) {
         if (paths.isEmpty()) return false;
         Set<String> ids = new HashSet<>();
         for (String path : paths) {
-            var items = emby.findVideoItemsByPath(path);
+            var items = manifest.pilot() == null ? emby.findVideoItemsByPath(path)
+                    : emby.findLibraryVideoItemsByPath(manifest.libraryId(), path);
             if (items.size() != 1 || !path.equals(items.get(0).path()) || items.get(0).id() == null
                     || items.get(0).id().isBlank() || !ids.add(items.get(0).id())) return false;
         }
@@ -318,7 +319,7 @@ public class StrmDeliveryService {
         }
         List<Video> ordered = videos.stream().sorted(Comparator.comparing(Video::path)).toList();
         return new Manifest(category, directory, ordered, completion, binding.targetId(), root.toString(), source,
-                output.toString(), binding.embyLibraryId(), pilot);
+                output.toString(), pilot == null ? binding.embyLibraryId() : pilot.library(), pilot);
     }
 
     private static Path safePath(String value) {
