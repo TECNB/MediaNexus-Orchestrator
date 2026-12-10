@@ -1,5 +1,6 @@
 package com.medianexus.orchestrator;
 
+import com.medianexus.orchestrator.config.AdultRclonePilotProperties;
 import com.medianexus.orchestrator.config.AuthProperties;
 import com.medianexus.orchestrator.config.BangumiProperties;
 import com.medianexus.orchestrator.config.AutoSymlinkProperties;
@@ -25,6 +26,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 
 @MapperScan("com.medianexus.orchestrator.mapper")
 @EnableConfigurationProperties({
+        AdultRclonePilotProperties.class,
         AutoBangumiProperties.class,
         AuthProperties.class,
         BangumiProperties.class,

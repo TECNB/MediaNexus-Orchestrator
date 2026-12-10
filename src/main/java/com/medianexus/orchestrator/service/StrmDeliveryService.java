@@ -31,7 +31,8 @@ public class StrmDeliveryService {
     public record Failed(Completion completion, String reason) {}
 
     record Manifest(String category, String directory, List<Video> videos, Completion completion,
-                    String targetId, String ingestRoot, String sourceRoot, String outputRoot, String libraryId) {}
+                    String targetId, String ingestRoot, String sourceRoot, String outputRoot, String libraryId,
+                    AdultRclonePilot.Route pilot) {}
     record Payload(Manifest manifest, List<String> paths, int notified, int unknownEnd) {}
     private record Expected(String source, long bytes, Path parent) {}
     private static final int MAX_VIDEOS = 10_000;
@@ -45,6 +46,10 @@ public class StrmDeliveryService {
     private final EmbyClient emby;
     private final SmartStrmProperties properties;
     private final ApplicationEventPublisher events;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AdultRclonePilot adultPilot;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration smart;
     private final AtomicBoolean busy = new AtomicBoolean();
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "strm-delivery"); thread.setDaemon(true); return thread;
@@ -69,12 +74,23 @@ public class StrmDeliveryService {
     }
 
     public void enqueue(String category, String directory, List<Video> videos, Completion completion) {
+        enqueueManifest(manifest(category, directory, videos, completion, null));
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public void enqueueAdultPilot(String directory, List<Video> videos, Completion completion,
+            AdultRclonePilot.Route route, Runnable waitingCheckpoint) {
+        waitingCheckpoint.run();
+        enqueueManifest(manifest("ADULT", directory, videos, completion, route));
+    }
+
+    private void enqueueManifest(Manifest manifest) {
+        Completion completion = manifest.completion();
         if (completion == null || completion.type() == null || !completion.type().matches("[A-Za-z0-9_-]{1,32}")
                 || completion.taskId() == null || !completion.taskId().matches("[A-Za-z0-9_-]{1,64}")
                 || completion.terminalStatus() == null || completion.terminalStatus().isBlank()
                 || completion.organized() < 0 || completion.skipped() < 0)
             throw new IllegalArgumentException("DELIVERY_COMPLETION_INVALID");
-        Manifest manifest = manifest(category, directory, videos, completion);
         Row existing = mapper.get(completion.type(), completion.taskId());
         if (existing == null) {
             long deadline = Math.addExact(System.currentTimeMillis(), properties.getCompletionTimeout().toMillis());
@@ -90,10 +106,16 @@ public class StrmDeliveryService {
     @org.springframework.transaction.annotation.Transactional
     public void resume(String category, String directory, List<Video> videos, Completion completion) {
         enqueue(category, directory, videos, completion);
-        Row row = mapper.get(completion.type(), completion.taskId());
+        resumeSaved(completion.type(), completion.taskId());
+    }
+
+    void resumeSaved(String type, String id) {
+        Row row = mapper.get(type, id);
         if (row == null || !Set.of("FAILED", "COMPLETE").contains(row.phase())) return;
         Payload saved = decode(row);
-        String phase = saved.paths().isEmpty() ? "GENERATING"
+        String phase = saved.manifest().pilot() != null && saved.paths().size() < saved.manifest().videos().size()
+                ? (saved.unknownEnd() > saved.paths().size() ? "PILOT_GENERATING" : "PILOT_NEXT")
+                : saved.paths().isEmpty() ? "GENERATING"
                 : saved.unknownEnd() > saved.notified() ? "NOTIFY_UNKNOWN"
                 : saved.notified() == saved.paths().size() ? "VERIFY" : "NOTIFY";
         if (mapper.resume(row, phase, System.currentTimeMillis() + properties.getCompletionTimeout().toMillis()) != 1)
@@ -102,7 +124,7 @@ public class StrmDeliveryService {
 
     /** 单次只读验收；缺任何一个最终视频都失败，既不生成也不发送通知。 */
     public List<String> verifiedStrmPaths(String category, String directory, List<Video> videos) {
-        return verifyOutputs(manifest(category, directory, videos, null));
+        return verifyOutputs(manifest(category, directory, videos, null, null));
     }
 
     public long pendingCount() { return mapper.pendingCount(); }
@@ -159,11 +181,13 @@ public class StrmDeliveryService {
             checkpoint(row, payload, "FAILING", "DELIVERY_DEADLINE_EXCEEDED"); return;
         }
         Manifest m = payload.manifest();
-        if (!m.equals(manifest(m.category(), m.directory(), m.videos(), m.completion())))
+        if (m.pilot() != null) adultPilot.validate(m.directory(), m.pilot());
+        if (!m.equals(manifest(m.category(), m.directory(), m.videos(), m.completion(), m.pilot())))
             throw new IllegalStateException("DELIVERY_BINDING_CHANGED");
         switch (row.phase()) {
             case "PREPARE" -> {
                 requireSources(m);
+                if (m.pilot() != null) { checkpoint(row, payload, "PILOT_NEXT", null); return; }
                 List<String> existing;
                 try { existing = verifyOutputs(m); }
                 catch (IllegalStateException notReady) {
@@ -183,6 +207,8 @@ public class StrmDeliveryService {
                     checkpoint(generating, payload, "GENERATE", "DELIVERY_GENERATION_NOT_SUBMITTED");
             }
             case "GENERATING" -> checkpoint(row, new Payload(m, verifyOutputs(m), 0, 0), "NOTIFY", null);
+            case "PILOT_NEXT" -> submitPilotFile(row, payload);
+            case "PILOT_GENERATING" -> verifyPilotFile(row, payload);
             case "NOTIFY" -> notifyNext(row, payload);
             case "NOTIFY_UNKNOWN" -> {
                 requireFrozenOutputs(payload);
@@ -200,6 +226,45 @@ public class StrmDeliveryService {
             }
             default -> throw new IllegalStateException("DELIVERY_PHASE_INVALID");
         }
+    }
+
+    private void submitPilotFile(Row row, Payload payload) {
+        Manifest m = payload.manifest();
+        int index = payload.paths().size();
+        if (index == m.videos().size()) {
+            checkpoint(row, new Payload(m, verifyOutputs(m), 0, 0), "NOTIFY", null);
+            return;
+        }
+        Expected candidate = expected(m).get(index);
+        readability.requireReadable(candidate.source(), candidate.bytes());
+        smart.requirePublishedSources(m.pilot().smartTask(), Map.of(candidate.source(), candidate.bytes()));
+        if (candidate.source().equals(strm.resolveOwnedMediaSourcePath(pilotOutput(candidate).toString()))) {
+            verifyPilotFile(row, payload);
+            return;
+        }
+        Row sent = checkpoint(row, new Payload(m, payload.paths(), 0, index + 1), "PILOT_GENERATING", null);
+        if (sent == null) return;
+        try {
+            smart.submitPilotFile(m.pilot().smartTask(), m.sourceRoot(), m.outputRoot(), Path.of(candidate.source()));
+        } catch (com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException.NotSubmitted unsent) {
+            checkpoint(sent, payload, "PILOT_NEXT", "DELIVERY_GENERATION_NOT_SUBMITTED");
+        }
+    }
+
+    private void verifyPilotFile(Row row, Payload payload) {
+        Manifest m = payload.manifest();
+        Expected candidate = expected(m).get(payload.paths().size());
+        Path output = pilotOutput(candidate);
+        if (!candidate.source().equals(strm.resolveOwnedMediaSourcePath(output.toString())))
+            throw new IllegalStateException("DELIVERY_OUTPUT_PENDING");
+        List<String> paths = new ArrayList<>(payload.paths());
+        paths.add(output.toString());
+        checkpoint(row, new Payload(m, List.copyOf(paths), 0, 0), "PILOT_NEXT", null);
+    }
+
+    private static Path pilotOutput(Expected candidate) {
+        String source = Path.of(candidate.source()).getFileName().toString();
+        return candidate.parent().resolve(source.substring(0, source.lastIndexOf('.')) + ".strm");
     }
 
     private void notifyNext(Row row, Payload payload) {
@@ -230,7 +295,8 @@ public class StrmDeliveryService {
             throw new IllegalStateException("DELIVERY_OUTPUT_CHANGED");
     }
 
-    private Manifest manifest(String category, String directory, List<Video> videos, Completion completion) {
+    private Manifest manifest(String category, String directory, List<Video> videos, Completion completion,
+            AdultRclonePilot.Route pilot) {
         Path dir = safePath(directory);
         var binding = targets.bindingForPath(category, directory)
                 .orElseThrow(() -> new IllegalStateException("DELIVERY_REGISTERED_BINDING_REQUIRED"));
@@ -241,6 +307,7 @@ public class StrmDeliveryService {
         String source;
         try { source = json.readTree(binding.asRequestBodyJson()).path("media_dir").asText(); }
         catch (JsonProcessingException | NullPointerException invalid) { throw new IllegalStateException("DELIVERY_SOURCE_BINDING_INVALID"); }
+        if (pilot != null) source = pilot.source();
         safePath(source);
         Set<String> unique = new HashSet<>();
         for (Video video : videos) {
@@ -251,7 +318,7 @@ public class StrmDeliveryService {
         }
         List<Video> ordered = videos.stream().sorted(Comparator.comparing(Video::path)).toList();
         return new Manifest(category, directory, ordered, completion, binding.targetId(), root.toString(), source,
-                output.toString(), binding.embyLibraryId());
+                output.toString(), binding.embyLibraryId(), pilot);
     }
 
     private static Path safePath(String value) {
@@ -281,7 +348,8 @@ public class StrmDeliveryService {
         for (Expected e : expected(manifest)) readability.requireReadable(e.source(), e.bytes());
         Map<String, Long> files = new LinkedHashMap<>();
         for (Expected e : expected(manifest)) files.put(e.source(), e.bytes());
-        refresh.requireDeliverySources(manifest.category(), manifest.directory(), files);
+        if (manifest.pilot() == null) refresh.requireDeliverySources(manifest.category(), manifest.directory(), files);
+        else smart.requirePublishedSources(manifest.pilot().smartTask(), files);
     }
 
     private List<String> verifyOutputs(Manifest m) {

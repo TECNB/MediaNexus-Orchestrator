@@ -164,6 +164,34 @@ class StrmDeliveryServiceTest {
         assertEquals("COMPLETE", stored.get().phase());
     }
 
+    @Test void pilotGenerationRestartsWithTheFrozenSourceAndNeverReplaysAnUnknownWrite() throws Exception {
+        var generation = mock(com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration.class);
+        var pilot = mock(AdultRclonePilot.class);
+        var route = new AdultRclonePilot.Route("adult", "/ingest", mounted.toString(), root.toString(), "pilot", "library");
+        var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "ADULT", "/ingest", "cd2",
+                "{\"media_dir\":\"/old-cd2\"}", root.toString(), "library");
+        when(targets.bindingForPath("ADULT", "/ingest/Movie")).thenReturn(Optional.of(binding));
+        var done = new StrmDeliveryService.Completion("adult", "task", "SUCCEEDED", 0, 0);
+        var src = mounted.resolve("Movie/one.mkv");
+        doThrow(new IllegalStateException("reply lost"))
+                .when(generation).submitPilotFile("pilot", mounted.toString(), root.toString(), src);
+        for (int process = 0; process < 2; process++) {
+            delivery = service();
+            org.springframework.test.util.ReflectionTestUtils.setField(delivery, "smart", generation);
+            org.springframework.test.util.ReflectionTestUtils.setField(delivery, "adultPilot", pilot);
+            if (process == 0) delivery.enqueueAdultPilot("/ingest/Movie", List.of(videos.get(0)), done, route, () -> {});
+            tick(3);
+            assertEquals("PILOT_GENERATING", stored.get().phase());
+        }
+        verify(generation, times(1)).submitPilotFile("pilot", mounted.toString(), root.toString(), src);
+        Path path = pointer("one.strm", "one.mkv");
+        indexed(path);
+        tick(6);
+        assertEquals("COMPLETE", stored.get().phase());
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(done));
+        verifyNoInteractions(refresh);
+    }
+
     @Test void listenerMustSucceedBeforeCompleteAndDeadlinePublishesSafeFailure() throws Exception {
         Path one = pointer("one.strm", "one.mkv"); Path two = pointer("two.strm", "two.mp4");
         indexed(one); indexed(two);

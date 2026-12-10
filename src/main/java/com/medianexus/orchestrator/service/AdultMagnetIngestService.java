@@ -99,6 +99,12 @@ public class AdultMagnetIngestService {
     private StrmDeliveryService strmDeliveryService;
 
     @Autowired
+    private AdultRclonePilot rclonePilot;
+
+    @Autowired
+    private org.springframework.transaction.support.TransactionTemplate transactions;
+
+    @Autowired
     public AdultMagnetIngestService(
             AdultMagnetIngestTaskMapper taskMapper,
             AdultMagnetIngestTaskLogMapper taskLogMapper,
@@ -206,20 +212,30 @@ public class AdultMagnetIngestService {
         );
     }
 
+    @org.springframework.core.annotation.Order(100)
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
         ensureTablesReady();
-        boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AdultMagnetIngestTask>()
-                .ne(AdultMagnetIngestTask::getSourceType, "LTX")
-                .in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
-                .ne(AdultMagnetIngestTask::getStage, "strm_delivery")) > 0;
-        if (unresolved) offlineScheduler.blockUnresolvedRestart("Adult 存在重启中断的活动写入，需先核实云端状态");
+        for (var task : taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE)
+                .ne(AdultMagnetIngestTask::getStage, "strm_delivery")
+                .and(query -> query.in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
+                        .or().like(AdultMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")))) {
+            if ("LTX".equals(task.getSourceType()) || AdultRclonePilot.SOURCE.equals(task.getSourceType())
+                    || "strm_delivery".equals(task.getStage())) continue;
+            if (!OfflineIngestScheduler.uncertainRestartWrite(task.getStatus(), task.getErrorMessage())) continue;
+            String hashes = task.getMagnetHashes();
+            for (String hash : hashes == null || hashes.isBlank() ? List.of("") : hashes.lines().toList()) {
+                offlineScheduler.retainRestartClaim("adult:" + task.getId(), task.getTargetPath(), hash);
+            }
+        }
         int interruptedCount = taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>()
-                .ne(AdultMagnetIngestTask::getSourceType, "LTX")
+                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE)
                 .in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
+                .ne(AdultMagnetIngestTask::getStage, "strm_delivery")
+                .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)
                 .set(AdultMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(AdultMagnetIngestTask::getStage, "interrupted")
-                .set(AdultMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，Adult 任务已中断；云端状态待核实" : "服务重启，Adult 排队任务已中断")
                 .set(AdultMagnetIngestTask::getFinishedAt, LocalDateTime.now()));
         if (interruptedCount > 0) {
             log.info("Marked unfinished adult magnet ingest tasks interrupted count={}", interruptedCount);
@@ -227,10 +243,49 @@ public class AdultMagnetIngestService {
     }
 
 
-    public AdultMagnetIngestTaskResponse createTask(AdultMagnetIngestTaskCreateRequest request) {
+    public synchronized AdultMagnetIngestTaskResponse createTask(AdultMagnetIngestTaskCreateRequest request) {
         ensureTablesReady();
         User admin = authService.requireAdminUser();
         return createTaskRecord(request, null, admin.getId(), MANUAL_MAGNET_SOURCE, null);
+    }
+
+    public synchronized AdultMagnetIngestTaskResponse createRclonePilotTask(AdultMagnetIngestTaskCreateRequest request) {
+        User admin = authService.requireAdminUser();
+        if (!rclonePilot.enabled()) throw serviceUnavailable("Adult/JAV rclone 试点尚未启用");
+        ensureTablesReady();
+        String id = UUID.randomUUID().toString();
+        AdultTaskPlan plan = buildTaskPlan(request, id);
+        if (!"JAV".equals(plan.category()) || plan.duplicateCount() != 0 || request.magnets().size() != 5
+                || plan.items().stream().anyMatch(item -> !isEd2kDownloadLink(item.magnet()) && !singleBtih(item.magnet(), item.magnetHash()))
+                || !rclonePilot.allows(plan.items().stream().map(AdultMagnetItem::magnetHash).toList()))
+            throw badRequest("rclone 试点仅允许登记的五条 JAV 下载链接，每条恰好一次");
+        Set<String> keys = plan.items().stream().map(AdultMagnetItem::magnetHash)
+                .map(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient::canonicalBtih)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var prior : taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .eq(AdultMagnetIngestTask::getCategory, "JAV")
+                .and(q -> q.in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
+                        .or().eq(AdultMagnetIngestTask::getSourceType, AdultRclonePilot.SOURCE)))) {
+            if (prior.getMagnetHashes() != null && prior.getMagnetHashes().lines()
+                    .map(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient::canonicalBtih).anyMatch(keys::contains))
+                throw badRequest("登记资源已有活动或试点任务，请核实原任务，不要重复提交");
+        }
+        AdultRclonePilot.Route route;
+        try {
+            route = rclonePilot.prepare(plan.targetPath());
+        } catch (RuntimeException unavailable) {
+            throw serviceUnavailable("Adult/JAV rclone 挂载或 SmartSTRM 试点配置未通过核验");
+        }
+        var created = transactions.execute(status -> insertTask(plan, id, null, admin.getId(), AdultRclonePilot.SOURCE, null, task -> {
+            rclonePilot.persistRoute(id, route);
+            for (var item : plan.items()) rclonePilot.newDownload(id, item.index(), item.magnetHash(), item.tempPath());
+        }));
+        try {
+            executorService.submit(() -> runRclonePilot(getExistingTask(id), plan));
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            recordPilotWaiting(id, new IllegalStateException("ADULT_PILOT_LOCAL_QUEUE_UNAVAILABLE"));
+        }
+        return created;
     }
 
     /**
@@ -238,7 +293,7 @@ public class AdultMagnetIngestService {
      * does not read the current HTTP principal and leaves the creator empty so
      * the task center can identify it as a system generated task.
      */
-    public AdultMagnetIngestTaskResponse createAutomationTask(
+    public synchronized AdultMagnetIngestTaskResponse createAutomationTask(
             List<String> downloadLinks,
             String automationRunId
     ) {
@@ -331,9 +386,7 @@ public class AdultMagnetIngestService {
                 if (!link.equals(normalizeAdultDownloadLink(link))) throw badRequest("原下载链接证据无效");
                 String hash = extractAdultDownloadKey(link);
                 if (!isEd2kDownloadLink(link)) {
-                    var hashMatcher = Pattern.compile("(?i)(?:[?&])xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?=&|$)").matcher(link);
-                    if (!hashMatcher.find() || !hash.equals(hashMatcher.group(1).toLowerCase(Locale.ROOT)) || hashMatcher.find())
-                        throw badRequest("原 magnet hash 证据不唯一");
+                    if (!singleBtih(link, hash)) throw badRequest("原 magnet hash 证据不唯一");
                 }
                 if (links.putIfAbsent(hash, link) != null) {
                     throw badRequest("原下载链接 hash 证据不唯一");
@@ -347,6 +400,11 @@ public class AdultMagnetIngestService {
             throw badRequest("原下载链接证据无法解析");
         }
         return links;
+    }
+
+    private boolean singleBtih(String link, String hash) {
+        var matches = Pattern.compile("(?i)(?:[?&])xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?=&|$)").matcher(link);
+        return matches.find() && hash.equalsIgnoreCase(matches.group(1)) && !matches.find();
     }
 
     private void validateFullRefusalCoverage(AdultMagnetIngestTask task, Map<String, String> links) {
@@ -378,12 +436,14 @@ public class AdultMagnetIngestService {
             throw badRequest("重试来源不能为空");
         }
         AdultMagnetIngestTask original = taskMapper.selectById(retryReference.taskId());
+        if (original != null && AdultRclonePilot.SOURCE.equals(original.getSourceType()))
+            throw badRequest("试点任务必须沿原路线核实或恢复，不允许发起新的下载");
         if (original != null && ("strm_delivery".equals(original.getStage()) || "delivery_failed".equals(original.getStage())))
             throw badRequest("视频已发布，请恢复交付验收，无需重新下载");
         return createTask(new AdultMagnetIngestTaskCreateRequest(category, downloadLinks), retryReference);
     }
 
-    private AdultMagnetIngestTaskResponse createTask(
+    private synchronized AdultMagnetIngestTaskResponse createTask(
             AdultMagnetIngestTaskCreateRequest request,
             TaskRetryReference retryReference
     ) {
@@ -403,10 +463,27 @@ public class AdultMagnetIngestService {
         AdultTaskPlan plan = retryReference == null
                 ? buildTaskPlan(request, taskId)
                 : buildRetryPlan(request, taskId, retryReference);
-        if (plan.items().isEmpty()) {
-            throw badRequest("没有可提交的 Adult 下载链接");
-        }
+        if (rclonePilot != null) rejectPilotReplay(plan);
+        return insertTask(plan, taskId, retryReference, createdByUserId, sourceType, automationRunId,
+                task -> executorService.submit(() -> runTask(taskId, plan.items(), plan.rootPath())));
+    }
 
+    private void rejectPilotReplay(AdultTaskPlan plan) {
+        Set<String> keys = plan.items().stream().map(AdultMagnetItem::magnetHash)
+                .map(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient::canonicalBtih)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var prior : taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .eq(AdultMagnetIngestTask::getSourceType, AdultRclonePilot.SOURCE))) {
+            if (prior.getMagnetHashes() != null && prior.getMagnetHashes().lines()
+                    .map(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient::canonicalBtih).anyMatch(keys::contains))
+                throw badRequest("链接已属于原 rclone 试点任务，不允许通过旧入口重复下载");
+        }
+    }
+
+    private AdultMagnetIngestTaskResponse insertTask(AdultTaskPlan plan, String taskId, TaskRetryReference retryReference,
+            Long createdByUserId, String sourceType, String automationRunId,
+            java.util.function.Consumer<AdultMagnetIngestTask> schedule) {
+        if (plan.items().isEmpty()) throw badRequest("没有可提交的 Adult 下载链接");
         LocalDateTime now = LocalDateTime.now();
         AdultMagnetIngestTask task = new AdultMagnetIngestTask();
         task.setId(taskId);
@@ -440,8 +517,9 @@ public class AdultMagnetIngestService {
             if (plan.duplicateCount() > 0) {
                 writeLog(taskId, "WARN", "created", "已忽略本批次内重复的 Adult 下载链接", "count=" + plan.duplicateCount());
             }
-            executorService.submit(() -> runTask(taskId, plan.items(), plan.rootPath()));
+            schedule.accept(task);
         } catch (RuntimeException exception) {
+            if (AdultRclonePilot.SOURCE.equals(sourceType)) rclonePilot.deleteUnscheduled(taskId);
             removeUnscheduledTask(taskId);
             throw serviceUnavailable("Adult 批量任务调度失败，请稍后重试");
         }
@@ -534,8 +612,208 @@ public class AdultMagnetIngestService {
                 taskMapper.addFailedMagnetsJsonColumn();
             }
             taskLogMapper.createTableIfNotExists();
+            if (rclonePilot != null) rclonePilot.initialize();
             tablesReady = true;
         }
+    }
+
+    @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
+    @EventListener(ApplicationReadyEvent.class)
+    public void resumeRclonePilots() {
+        if (rclonePilot == null) return;
+        for (var task : taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
+                .eq(AdultMagnetIngestTask::getSourceType, AdultRclonePilot.SOURCE)
+                .and(q -> q.in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
+                        .or().like(AdultMagnetIngestTask::getErrorMessage, "ADULT_PILOT_REMOTE_STATE_UNSETTLED")))) {
+            if (!AdultRclonePilot.SOURCE.equals(task.getSourceType()) || "strm_delivery".equals(task.getStage())) continue;
+            try {
+                var links = exactPersistedMagnets(task);
+                for (String hash : links.keySet())
+                    offlineScheduler.retainRestartClaim("adult:" + task.getId(), task.getTargetPath(), hash);
+                var plan = buildTaskItems(new AdultMagnetIngestTaskCreateRequest("JAV", List.copyOf(links.values())),
+                        task.getId(), "JAV", rclonePilot.route(task.getId()).root(), task.getDateFolder(), task.getTargetPath());
+                executorService.submit(() -> runRclonePilot(task, plan));
+            } catch (RuntimeException unavailable) {
+                recordPilotWaiting(task.getId(), unavailable);
+            }
+        }
+    }
+
+    private void runRclonePilot(AdultMagnetIngestTask task, AdultTaskPlan plan) {
+        String id = task.getId();
+        try (var timing = IngestStageTiming.task("adult", id)) {
+            rclonePilot.validate(plan.targetPath(), rclonePilot.route(id));
+            var current = rclonePilot.items(id).stream().collect(java.util.stream.Collectors.toMap(
+                    com.medianexus.orchestrator.mapper.AdultRclonePilotMapper.Item::itemIndex, java.util.function.Function.identity()));
+            if (current.size() != plan.items().size()) throw new IllegalStateException("ADULT_PILOT_ITEM_CHECKPOINT_MISSING");
+            var requests = new ArrayList<OfflineIngestScheduler.DownloadRequest>();
+            for (var item : plan.items()) {
+                var row = current.get(item.index());
+                var saved = rclonePilot.download(row);
+                if (!saved.key().equals(item.magnetHash()) || !saved.staging().equals(item.tempPath()))
+                    throw new IllegalStateException("ADULT_PILOT_ITEM_CHECKPOINT_CONFLICT");
+                switch (row.phase()) {
+                    case "QUEUED", "ACCEPTED" -> requests.add(pilotDownload(task, plan, item, row));
+                    case "FILES", "DOWNLOADED" -> {
+                        // Run the frozen file operation in the same single organization lane as downloads.
+                        requests.add(OfflineIngestScheduler.DownloadRequest.finished(plan.targetPath(), item.magnetHash(),
+                                () -> publishPilotItem(id, item, row)));
+                    }
+                    case "CANCEL_SENT" -> {
+                        var stopped = openListClient.offlineTaskInfo(saved.upstreamId());
+                        if (saved.upstreamId().equals(stopped.id()) && List.of(4, 7).contains(stopped.state()))
+                            rclonePilot.checkpoint(id, row, "FAILED", saved);
+                        else if (saved.upstreamId().equals(stopped.id()) && Integer.valueOf(2).equals(stopped.state())
+                                && Integer.valueOf(100).equals(stopped.progress())) {
+                            var downloaded = rclonePilot.checkpoint(id, row, "DOWNLOADED", saved);
+                            requests.add(OfflineIngestScheduler.DownloadRequest.finished(plan.targetPath(), item.magnetHash(),
+                                    () -> publishPilotItem(id, item, downloaded)));
+                        }
+                    }
+                    case "SUBMIT_SENT", "PUBLISHED", "FAILED" -> { }
+                    default -> throw new IllegalStateException("ADULT_PILOT_PHASE_INVALID");
+                }
+            }
+            var completions = offlineScheduler.enqueueBatch(requests);
+            offlineScheduler.finishBatchAfter(completions, () -> finishRclonePilot(id));
+        } catch (RuntimeException unavailable) {
+            recordPilotWaiting(id, unavailable);
+        }
+    }
+
+    private OfflineIngestScheduler.DownloadRequest pilotDownload(AdultMagnetIngestTask task, AdultTaskPlan plan,
+            AdultMagnetItem item, com.medianexus.orchestrator.mapper.AdultRclonePilotMapper.Item savedRow) {
+        String id = task.getId();
+        var saved = rclonePilot.download(savedRow);
+        return new OfflineIngestScheduler.DownloadRequest(plan.targetPath(), item.magnetHash(),
+                openListProperties.getAdultOfflineTimeout(), openListProperties.getPollInterval(),
+                new OfflineIngestScheduler.DiscardableDownload() {
+                    private com.medianexus.orchestrator.mapper.AdultRclonePilotMapper.Item row = savedRow;
+                    public void prepare() {
+                        rclonePilot.validate(plan.targetPath(), rclonePilot.route(id));
+                        prepareTargetDirectories(task, List.of(item), plan.rootPath());
+                        updateStatus(id, "SUBMITTED", "submitted", null);
+                    }
+                    public String submit() {
+                        row = rclonePilot.checkpoint(id, row, "SUBMIT_SENT", saved);
+                        return openListClient.addOfflineDownload(item.tempPath(), item.magnet(), offlineToolForAdultLink(item.magnet()));
+                    }
+                    public void submitted(String upstreamId) {
+                        row = rclonePilot.checkpoint(id, row, "ACCEPTED", new AdultRclonePilot.Download(saved.key(), saved.staging(), upstreamId, null));
+                        updateStatus(id, "DOWNLOADING", "downloading", null);
+                        writeLog(id, "INFO", "submitted", "Adult 试点离线任务已保存上游 ID", "index=" + item.index() + ", upstreamId=" + upstreamId);
+                    }
+                    public void recoverSubmittedCheckpoint(String upstreamId) {
+                        if (row.phase().equals("ACCEPTED")) return;
+                        var latest = rclonePilot.items(id).stream().filter(current -> current.itemIndex() == item.index()).findFirst().orElseThrow();
+                        if (latest.phase().equals("ACCEPTED") && upstreamId.equals(rclonePilot.download(latest).upstreamId())) row = latest;
+                        else row = rclonePilot.checkpoint(id, row, "ACCEPTED", new AdultRclonePilot.Download(saved.key(), saved.staging(), upstreamId, null));
+                    }
+                    public void progress(OpenListOfflineTaskInfo snapshot) {
+                        writeLog(id, "INFO", "downloading", offlineProgressMessage(snapshot.progress()),
+                                "index=" + item.index() + ", totalBytes=" + snapshot.totalBytes());
+                    }
+                    public void organize(String upstreamId) {
+                        row = rclonePilot.checkpoint(id, row, "DOWNLOADED", rclonePilot.download(row));
+                        publishPilotItem(id, item, row);
+                    }
+                    public String discard(String upstreamId) {
+                        row = rclonePilot.checkpoint(id, row, "CANCEL_SENT", rclonePilot.download(row));
+                        offlineScheduler.retainRestartClaim("adult:" + id, item.targetPath(), item.magnetHash());
+                        openListClient.cancelOfflineTask(upstreamId);
+                        var stopped = openListClient.offlineTaskInfo(upstreamId);
+                        if (upstreamId.equals(stopped.id()) && List.of(4, 7).contains(stopped.state())) {
+                            row = rclonePilot.checkpoint(id, row, "FAILED", rclonePilot.download(row));
+                            offlineScheduler.completeRestartClaim("adult:" + id, item.magnetHash());
+                        }
+                        return "cancel=ACKNOWLEDGED; 保留源目录";
+                    }
+                    public void failed(RuntimeException failure) {
+                        if (row.phase().equals("QUEUED") || row.phase().equals("ACCEPTED") && safeMessage(failure).contains("离线任务终止"))
+                            row = rclonePilot.checkpoint(id, row, "FAILED", rclonePilot.download(row));
+                        else if (row.phase().equals("SUBMIT_SENT") || row.phase().equals("ACCEPTED"))
+                            offlineScheduler.retainRestartClaim("adult:" + id, item.targetPath(), item.magnetHash());
+                        writeLog(id, "WARN", "download_unsettled", "Adult 试点下载未完成，未重发", "index=" + item.index());
+                    }
+                    public void stage(String message) { writeLog(id, "INFO", "scheduling", message, "index=" + item.index()); }
+                }, saved.upstreamId());
+    }
+
+    private void publishPilotItem(String taskId, AdultMagnetItem item, com.medianexus.orchestrator.mapper.AdultRclonePilotMapper.Item row) {
+        try {
+            rclonePilot.validate(item.targetPath(), rclonePilot.route(taskId));
+            rclonePilot.publish(taskId, row, item.targetPath(), plan -> {
+                writeLog(taskId, "INFO", "organizing", "PAT 正式发布清单已按文件 ID 核实",
+                        "index=" + item.index() + ", videos=" + plan.videos().size());
+                if (javMetadataCompletion != null && javMetadataProperties.isEnabled()) {
+                    try {
+                        javMetadataCompletion.registerDownload(taskId, item.magnetHash(), item.magnet(), null);
+                        for (var file : plan.videos()) javMetadataCompletion.publishedFile(taskId, item.magnetHash(), item.magnet(), null, file.path());
+                    } catch (RuntimeException failure) {
+                        writeLog(taskId, "WARN", "jav_metadata", "资料补全目标登记失败，视频发布继续", failure.getClass().getSimpleName());
+                    }
+                }
+            });
+        } catch (RuntimeException unavailable) {
+            offlineScheduler.retainRestartClaim("adult:" + taskId, item.targetPath(), item.magnetHash());
+            recordPilotWaiting(taskId, unavailable);
+        }
+    }
+
+    private void finishRclonePilot(String id) {
+        try {
+            var task = getExistingTask(id);
+            var rows = rclonePilot.items(id);
+            if (rows.size() != safeInt(task.getMagnetCount())) throw new IllegalStateException("ADULT_PILOT_ITEM_CHECKPOINT_MISSING");
+            var failedLinks = exactPersistedMagnets(task);
+            var failures = rows.stream().filter(row -> !row.phase().equals("PUBLISHED")
+                            || rclonePilot.download(row).publication().plan().videos().isEmpty())
+                    .map(row -> {
+                        String link = failedLinks.get(rclonePilot.download(row).key());
+                        return new AdultMagnetFailureResponse(adultNumber(link, row.itemIndex()), link);
+                    }).toList();
+            taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>().eq(AdultMagnetIngestTask::getId, id)
+                    .set(AdultMagnetIngestTask::getFailedMagnetsJson, objectMapper.writeValueAsString(failures)));
+            var published = rows.stream().filter(row -> row.phase().equals("PUBLISHED"))
+                    .map(row -> rclonePilot.download(row).publication().plan()).toList();
+            List<StrmDeliveryService.Video> videos = published.stream().flatMap(p -> p.videos().stream())
+                    .map(v -> new StrmDeliveryService.Video(v.path(), v.bytes())).toList();
+            int succeeded = (int) published.stream().filter(p -> !p.videos().isEmpty()).count();
+            String upstreamIds = rows.stream().map(rclonePilot::download).filter(d -> d.upstreamId() != null)
+                    .map(d -> d.key() + "=" + d.upstreamId()).collect(java.util.stream.Collectors.joining("\n"));
+            updateCounts(id, (int) rows.stream().map(rclonePilot::download).filter(d -> d.upstreamId() != null).count(),
+                    succeeded, rows.size() - succeeded, published.stream().mapToInt(com.medianexus.orchestrator.integration.pikpak.AdultPatPublication.Plan::kept).sum(),
+                    published.stream().mapToInt(com.medianexus.orchestrator.integration.pikpak.AdultPatPublication.Plan::deleted).sum(), upstreamIds);
+            for (var row : rows) {
+                var evidence = rclonePilot.download(row);
+                if (List.of("SUBMIT_SENT", "CANCEL_SENT", "DOWNLOADED", "FILES", "ACCEPTED").contains(row.phase()))
+                    offlineScheduler.retainRestartClaim("adult:" + id, task.getTargetPath(), evidence.key());
+                else offlineScheduler.completeRestartClaim("adult:" + id, evidence.key());
+            }
+            if (rows.stream().anyMatch(row -> !List.of("FAILED", "PUBLISHED").contains(row.phase()))) {
+                recordPilotWaiting(id, new IllegalStateException("ADULT_PILOT_REMOTE_STATE_UNSETTLED"));
+                return;
+            }
+            if (videos.isEmpty()) {
+                markFinished(id, "FAILED", "failed", "试点没有新发布的正式视频");
+                return;
+            }
+            String terminal = succeeded == rows.size() ? "SUCCEEDED" : "PARTIAL_SUCCESS";
+            strmDeliveryService.enqueueAdultPilot(task.getTargetPath(), videos,
+                    new StrmDeliveryService.Completion("adult", id, terminal, 0, 0), rclonePilot.route(id), () -> {
+                        updateStatus(id, "ORGANIZING", "strm_delivery", null);
+                        writeLog(id, "INFO", "strm_delivery", "PAT 发布已核对，等待 rclone、正式 STRM 与 Emby 交付", "videos=" + videos.size());
+                    });
+        } catch (RuntimeException | JsonProcessingException unavailable) {
+            recordPilotWaiting(id, new IllegalStateException(safeMessage(unavailable)));
+        }
+    }
+
+    private void recordPilotWaiting(String id, RuntimeException unavailable) {
+        String reason = safeMessage(unavailable);
+        if (!reason.matches("ADULT_[A-Z_]+")) reason = "ADULT_PILOT_CHECK_PENDING";
+        updateStatus(id, "ORGANIZING", "pilot_reconciliation", reason);
+        writeLog(id, "WARN", "pilot_reconciliation", "Adult 试点原任务保留待核实，未重放远端写入", reason);
     }
 
     void ensureTablesReadyForInternalUse() {
@@ -543,7 +821,7 @@ public class AdultMagnetIngestService {
     }
 
     private void runTask(String taskId, List<AdultMagnetItem> items, String rootPath) {
-        try {
+        try (var timing = IngestStageTiming.task("adult", taskId)) {
             AdultMagnetIngestTask task = getExistingTask(taskId);
             if ("JAV".equals(task.getCategory()) && javMetadataCompletion != null && javMetadataProperties.isEnabled()) {
                 for (AdultMagnetItem item : items) {

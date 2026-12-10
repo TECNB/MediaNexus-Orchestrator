@@ -130,6 +130,26 @@ class SmartStrmGenerationTest {
         }
     }
 
+    @Test void pilotRunUsesOnlyFrozenFilenameWithinItsOwnDirectory() throws Exception {
+        try (var f = new Fixture()) {
+            f.form.put("sync_scheduled", false);
+            String name = "ABC-123 [測試]+, cut.mkv";
+            f.generation.submitPilotFile(uuid, "/mount/Movies", f.output.toString(), Path.of("/mount/Movies/Day", name));
+            var run = ArgumentCaptor.forClass(ObjectNode.class);
+            verify(f.client).run(run.capture());
+            assertThat(run.getValue().path("storage_path").asText()).isEqualTo("/Day");
+            var skip = run.getValue().path("plugins").path("skip_keyword");
+            String expression = skip.path("keywords").asText();
+            assertThat(expression).isEqualTo("^(?!ABC-123 \\[測試\\]\\+\\x2c cut\\.mkv$).+$");
+            var regex = java.util.regex.Pattern.compile(expression);
+            assertThat(regex.matcher(name).find()).isFalse();
+            for (String other : List.of("ABC-123 [測試]+, cut.mp4", "ABC-123", name + ".extra", "Other directory"))
+                assertThat(regex.matcher(other).find()).isTrue();
+            assertThat(skip.path("filter_mode").asBoolean()).isFalse();
+            verify(f.client, never()).saveTask(anyString(), any());
+        }
+    }
+
     @Test void formalSourceMustBeVisibleInTheGeneratorsOwnDirectoryView() throws Exception {
         try (var f = new Fixture()) {
             var listing = json.createObjectNode().put("success", true);

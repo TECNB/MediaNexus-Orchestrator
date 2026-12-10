@@ -25,7 +25,7 @@ class AdultDownloadRestartTest {
         try (var scheduler = new OfflineIngestScheduler(client)) {
             ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
             service.markUnfinishedTasksInterrupted();
-            verify(tasks).selectCount(argThat(query -> {
+            verify(tasks).selectList(argThat(query -> {
                 String sql = query.getSqlSegment();
                 return sql.contains("source_type <>") && ((com.baomidou.mybatisplus.core.conditions.AbstractWrapper<?, ?, ?>) query)
                         .getParamNameValuePairs().containsValue("LTX");
@@ -35,7 +35,7 @@ class AdultDownloadRestartTest {
         }
     }
 
-    @Test void terminalHistoricalErrorsDoNotRebuildClaimsOrPauseDownloads() {
+    @Test void restartKeepsConflictingAdultResourcesAndDoesNotPauseOtherDates() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "adult"), AdultMagnetIngestTask.class);
         var tasks = mock(AdultMagnetIngestTaskMapper.class);
         var client = mock(OpenListClient.class);
@@ -47,12 +47,15 @@ class AdultDownloadRestartTest {
         try (var scheduler = new OfflineIngestScheduler(client)) {
             ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
             service.markUnfinishedTasksInterrupted();
-            assertThat(scheduler.submissionPauseReason()).isNull();
             assertThat(scheduler.alternativeReleaseAvailable("/adult/old-day", "original-hash")).isTrue();
-            verify(tasks, never()).selectList(any());
-            when(tasks.selectCount(any())).thenReturn(1L);
+            var original = new AdultMagnetIngestTask();
+            original.setId("original"); original.setStatus("DOWNLOADING");
+            original.setTargetPath("/adult/old-day"); original.setMagnetHashes("original-hash\nsecond-hash");
+            when(tasks.selectList(any())).thenReturn(java.util.List.of(original));
             service.markUnfinishedTasksInterrupted();
-            assertThat(scheduler.submissionPauseReason()).isNotBlank();
+            assertThat(scheduler.alternativeReleaseAvailable("/adult/old-day", "another")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/adult/new-day", "second-hash")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/adult/new-day", "another")).isTrue();
             verify(client, never()).cancelOfflineTask(anyString());
         }
     }

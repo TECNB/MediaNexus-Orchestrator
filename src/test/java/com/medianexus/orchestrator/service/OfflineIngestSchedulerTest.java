@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.service;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -87,12 +88,24 @@ class OfflineIngestSchedulerTest {
         } finally { release.countDown(); }
     }
 
-    @Test void durableRecoveryCannotBypassUnknownRestartPause() {
-        try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(mappedClient())) {
-            scheduler.blockUnresolvedRestart("UNKNOWN");
-            assertThatThrownBy(() -> scheduler.enqueueOrganizationRecovery("movie:one", "one", "/one", "hash", () -> {
-                throw new AssertionError("paused writer");
-            })).isInstanceOf(java.util.concurrent.RejectedExecutionException.class).hasMessage("UNKNOWN");
+    @Test void unknownRestartIdentityProtectsItsPathAndHashWithoutPausingOtherWork() throws Exception {
+        var client = mappedClient();
+        when(client.offlineDirectoryForPath("/old")).thenReturn(new OpenListClient.OfflineDirectory("unknown", "", "/"));
+        when(client.offlineTaskInfo("fresh")).thenReturn(snapshot("fresh", 2));
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            scheduler.retainRestartClaim("movie:original", "/old", "old-hash");
+            var wronglySubmitted = new CountDownLatch(1);
+            scheduler.enqueue("/old/child", "other-hash", Duration.ofSeconds(5), Duration.ofMillis(5), submission("blocked", wronglySubmitted));
+            scheduler.enqueue("/alias", "old-hash", Duration.ofSeconds(5), Duration.ofMillis(5), submission("blocked", wronglySubmitted));
+            assertThatThrownBy(() -> scheduler.enqueueOrganizationRecovery("movie:other", "other", "/old/other", "write", () -> {}))
+                    .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+            var recovered = new CountDownLatch(1);
+            scheduler.enqueueOrganizationRecovery("anime:other", "other", "/anime", "anime-hash", recovered::countDown);
+            scheduler.enqueue("/new", "new-hash", Duration.ofSeconds(5), Duration.ofMillis(5), new DownloadStub() {
+                public String submit() { return "fresh"; }
+            }).get(2, TimeUnit.SECONDS);
+            assertThat(recovered.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(wronglySubmitted.getCount()).isEqualTo(1);
         }
     }
 
@@ -232,7 +245,9 @@ class OfflineIngestSchedulerTest {
             assertThat(unknown.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(cancelled.await(2, TimeUnit.SECONDS)).isTrue();
             scheduler.enqueue("/third", "third", Duration.ofSeconds(5), Duration.ofMillis(5), submission("third", third));
-            assertThat(third.await(100, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(third.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(scheduler.alternativeReleaseAvailable("/unknown", "different")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/alias", "unknown")).isFalse();
             assertThat(attempts.get()).isEqualTo(1);
             verify(client, times(1)).cancelOfflineTask("canceling");
             verify(client, never()).deleteOfflineTask(anyString());
@@ -632,6 +647,13 @@ class OfflineIngestSchedulerTest {
             assertThat(submits.get()).isEqualTo(1);
             verify(client, never()).offlineTaskInfo(anyString());
             verify(client, never()).cancelOfflineTask(anyString());
+
+            var independent = new CountDownLatch(2);
+            for (String path : List.of("/independent/a", "/independent/b")) {
+                scheduler.enqueue(path, path, Duration.ofSeconds(5), Duration.ofSeconds(4), submission(path, independent));
+            }
+            assertThat(independent.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(blocked.getCount()).isEqualTo(1);
         }
     }
 

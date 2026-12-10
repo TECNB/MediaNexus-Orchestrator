@@ -86,6 +86,37 @@ public class SmartStrmGeneration {
         client.run(task);
     }
 
+    public void requirePilotBinding(String uuid, String source, String output) {
+        ObjectNode form = accounts.readConfiguration(uuid);
+        if (!source.equals(form.path("media_dir").asText()) || !output.equals(form.path("symlink_dir").asText())
+                || form.path("sync_scheduled").asBoolean())
+            throw SmartStrmClient.failure("rclone 试点绑定须使用指定本地源、同一正式输出且不启用常规扫描");
+        outputs.verify(uuid, output);
+    }
+
+    /** Each invocation includes exactly one published file's parent and basename. */
+    public void submitPilotFile(String uuid, String source, String output, Path file) {
+        ObjectNode task = preflight(() -> {
+            requirePilotBinding(uuid, source, output);
+            ObjectNode form = accounts.readConfiguration(uuid);
+            if (!file.isAbsolute() || !file.normalize().equals(file) || !file.startsWith(Path.of(source))
+                    || file.equals(Path.of(source))) throw SmartStrmClient.failure("rclone 试点文件超出登记源");
+            ObjectNode request = form.objectNode().put("media_dir", file.getParent().toString()).put("metadata_copyer", false);
+            ObjectNode run = configuredRun(uuid, request, form);
+            var plugins = (ObjectNode) run.path("plugins");
+            if (plugins.path("skip_keyword").path("enabled").asBoolean())
+                throw SmartStrmClient.failure("rclone 试点不能覆盖既有文件过滤规则");
+            // SmartSTRM v0.5.1 uses Python regex and splits keywords on commas.
+            String name = file.getFileName().toString();
+            String regex = "^(?!" + name.replaceAll("([\\\\.\\[\\]{}()*+?^$|])", "\\\\$1")
+                    .replace(",", "\\x2c") + "$).+$";
+            plugins.putObject("skip_keyword").put("enabled", true).put("regex_mode", true)
+                    .put("filter_mode", false).put("only_dir", false).put("keywords", regex);
+            return run;
+        });
+        client.run(task);
+    }
+
     /** Check the generator's own directory view, not only the host FUSE stat cache. */
     public void requirePublishedSources(String uuid, Map<String, Long> mountedFiles) {
         ObjectNode form = accounts.readConfiguration(uuid);

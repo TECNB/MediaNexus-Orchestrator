@@ -26,6 +26,15 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private static final int CAPACITY = 2;
     private static final int QUEUE_LIMIT = 128;
     private static final int CHECKPOINT_ATTEMPTS = 3;
+    // Apply before the status assignment: MySQL single-table UPDATE evaluates assignments left to right.
+    static final String RESTART_INTERRUPTION_ERROR = "error_message = CASE WHEN error_message LIKE '%OFFLINE_UNRESOLVED%' THEN error_message "
+            + "WHEN status IN ('SUBMITTED','DOWNLOADING','ORGANIZING') THEN '[OFFLINE_UNRESOLVED] 服务重启，云端状态待核实' "
+            + "ELSE '服务重启，排队任务已中断' END";
+
+    static boolean uncertainRestartWrite(String status, String error) {
+        return "SUBMITTED".equals(status) || "DOWNLOADING".equals(status) || "ORGANIZING".equals(status)
+                || error != null && error.contains("[OFFLINE_UNRESOLVED]");
+    }
     private final OpenListClient client;
     private final ExecutorService submissions = Executors.newFixedThreadPool(2, threads("offline-submit"));
     private final ExecutorService queries = Executors.newFixedThreadPool(2, threads("offline-query"));
@@ -36,11 +45,12 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private final List<RecoveryClaim> organizationRecoveryClaims = new ArrayList<>();
 
     private record RecoveryClaim(String owner, String hash, OpenListClient.OfflineDirectory directory) {}
+    private record RestartClaim(String owner, String hash, String path, OpenListClient.OfflineDirectory directory) {}
+    private final List<RestartClaim> restartClaims = new ArrayList<>();
     private final java.util.Set<String> recoveryWorkers = new java.util.HashSet<>();
     private final java.util.Set<RecoveryClaim> newRecoveryAdmissions = new java.util.HashSet<>();
     private int activeDownloads;
     private volatile boolean closed;
-    private String restartBlock;
 
     /** Media-specific persistence and organization stay with the entrypoint that owns them. */
     public interface Download {
@@ -79,18 +89,29 @@ public class OfflineIngestScheduler implements AutoCloseable {
         return enqueueBatch(List.of(new DownloadRequest(path, hash, timeout, interval, download))).get(0);
     }
 
-    public record DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download) { }
+    public record DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download,
+                                  String acceptedUpstreamId, Runnable finishedOrganization) {
+        public DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download) {
+            this(path, hash, timeout, interval, download, null, null);
+        }
+        public DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download, String acceptedUpstreamId) {
+            this(path, hash, timeout, interval, download, acceptedUpstreamId, null);
+        }
+        public static DownloadRequest finished(String path, String hash, Runnable organization) {
+            return new DownloadRequest(path, hash, Duration.ZERO, Duration.ZERO, null, null, organization);
+        }
+    }
 
     /** A batch shares its final directory, but never its hash claim, with its own independent temp downloads. */
     public synchronized List<CompletableFuture<Void>> enqueueBatch(List<DownloadRequest> requests) {
         if (closed || waiting.size() + claimed.size() + requests.size() > QUEUE_LIMIT) {
             throw new RejectedExecutionException("离线调度队列已满或已关闭");
         }
-        if (restartBlock != null) throw new RejectedExecutionException(restartBlock);
         Object directoryOwner = new Object();
         List<Job> jobs = requests.stream().map(request -> new Job(normalizePath(request.path()),
-                request.hash() == null ? "" : request.hash().toLowerCase(Locale.ROOT),
-                request.timeout(), request.interval(), request.download(), directoryOwner)).toList();
+                downloadKey(request.hash()),
+                request.timeout(), request.interval(), request.download(), directoryOwner,
+                request.acceptedUpstreamId(), request.finishedOrganization())).toList();
         for (Job job : jobs) {
             recordStage(job, "等待共享下载名额（全局/保守账号桶各 2），并认领目录和 hash");
         }
@@ -117,27 +138,55 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
         } catch (RuntimeException exception) {
             synchronized (this) { waiting.remove(job); }
-            fail(job, exception);
+            if (job.finishedOrganization != null) job.completion.completeExceptionally(exception);
+            else fail(job, exception);
             release(job);
         }
     }
 
-    /** Restart does not recover a lost submission outcome, even if /undone happens to be empty. */
-    public synchronized void blockUnresolvedRestart(String reason) {
-        restartBlock = reason;
-        log.warn("Offline submissions blocked: {}", reason);
+    /** A lost receipt is neither proof of a write nor permission to repeat it. */
+    public void retainRestartClaim(String owner, String path, String hash) {
+        String logicalPath = path == null || path.isBlank() ? null : normalizePath(path);
+        OpenListClient.OfflineDirectory directory = null;
+        if (logicalPath != null) {
+            try {
+                var resolved = client.offlineDirectoryForPath(logicalPath);
+                if (resolved != null && knownDirectory(resolved)) directory = resolved;
+            } catch (RuntimeException unavailable) {
+                log.warn("Restart claim identity unavailable; retaining recorded path and resource key owner={}", owner);
+            }
+        }
+        retainRestartClaim(owner, logicalPath, hash, directory);
     }
 
-    public synchronized String submissionPauseReason() { return restartBlock; }
+    private synchronized void retainRestartClaim(String owner, String logicalPath, String hash, OpenListClient.OfflineDirectory directory) {
+        var claim = new RestartClaim(owner, downloadKey(hash), logicalPath, directory);
+        if (!restartClaims.contains(claim)) restartClaims.add(claim);
+        drain();
+    }
+
+    public synchronized void completeRestartClaim(String owner, String hash) {
+        restartClaims.removeIf(claim -> claim.owner().equals(owner) && downloadKey(hash).equals(claim.hash()));
+        drain();
+    }
+
+    private boolean restartConflict(String owner, String hash, String path, OpenListClient.OfflineDirectory directory) {
+        return restartClaims.stream().anyMatch(claim -> (owner.isBlank() || !claim.owner().equals(owner))
+                && (!hash.isBlank() && hash.equals(claim.hash())
+                || claim.path() != null && path != null && pathsOverlap(path, claim.path())
+                || claim.directory() != null && knownDirectory(directory) && directoriesConflict(directory, claim.directory())));
+    }
 
     /** Automatic alternatives must wait until every lifecycle/checkpoint claim has been released. */
     public boolean alternativeReleaseAvailable(String path, String hash) {
-        var directory = client.offlineDirectoryForPath(normalizePath(path));
+        String logicalPath = normalizePath(path);
+        var directory = client.offlineDirectoryForPath(logicalPath);
+        String key = downloadKey(hash);
         synchronized (this) {
-            return !closed && restartBlock == null && !directory.account().equals("unknown") && !directory.rootId().isBlank()
+            return !closed && knownDirectory(directory) && !restartConflict("", key, logicalPath, directory)
                     && java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).noneMatch(job ->
-                            job.directory == null || hash.equalsIgnoreCase(job.hash) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))
-                    && organizationRecoveryClaims.stream().noneMatch(claim -> hash.equalsIgnoreCase(claim.hash())
+                            job.directory == null || key.equals(job.hash) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))
+                    && organizationRecoveryClaims.stream().noneMatch(claim -> key.equals(claim.hash())
                             || directoriesConflict(directory, claim.directory()));
         }
     }
@@ -148,8 +197,14 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     public void retainOrganizationRecovery(String owner, String path, String hash) {
-        var directory = client.offlineDirectoryForPath(normalizePath(path));
-        retainOrganizationRecovery(owner, directory, hash);
+        String logicalPath = normalizePath(path);
+        try {
+            var directory = client.offlineDirectoryForPath(logicalPath);
+            if (knownDirectory(directory)) retainOrganizationRecovery(owner, directory, hash);
+            else retainRestartClaim(owner, logicalPath, hash, null);
+        } catch (RuntimeException unavailable) {
+            retainRestartClaim(owner, logicalPath, hash, null);
+        }
     }
 
     public void retainOrganizationRecovery(String owner, OpenListClient.OfflineDirectory directory, String hash) {
@@ -158,7 +213,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     public synchronized void retainOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
         for (var directory : directories) {
-            var claim = new RecoveryClaim(owner, hash == null ? "" : hash.toLowerCase(Locale.ROOT), directory);
+            var claim = new RecoveryClaim(owner, downloadKey(hash), directory);
             newRecoveryAdmissions.remove(claim);
             if (!organizationRecoveryClaims.contains(claim)) organizationRecoveryClaims.add(claim);
         }
@@ -167,8 +222,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
     /** Called in the single organization lane before journaling a new PAT file mutation. */
     public synchronized void requireOrganizationFilesAvailable(String owner,
             Collection<OpenListClient.OfflineDirectory> files, String hash) {
-        String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
-        if (organizationRecoveryClaims.stream().anyMatch(claim -> !claim.owner().equals(owner)
+        String normalizedHash = downloadKey(hash);
+        if (files.stream().anyMatch(file -> restartConflict(owner, normalizedHash, file.ingestPath(), file))
+                || organizationRecoveryClaims.stream().anyMatch(claim -> !claim.owner().equals(owner)
                 && (!normalizedHash.isBlank() && normalizedHash.equals(claim.hash())
                 || files.stream().anyMatch(file -> directoriesConflict(file, claim.directory()))))
                 || java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
@@ -187,7 +243,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 || !file.rootId().equals(parent.rootId()) || file.relativePath().equals(parentPath)
                 || !file.relativePath().startsWith(parentPath.equals("/") ? "/" : parentPath + "/")))
             throw new IllegalArgumentException("文件认领必须是原目录内的非空最终文件范围");
-        String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
+        String normalizedHash = downloadKey(hash);
         var previous = new RecoveryClaim(owner, normalizedHash, parent);
         // Validate everything before mutation. Re-entry repairs an interrupted post-checkpoint handoff.
         retainOrganizationRecovery(owner, scopes, normalizedHash);
@@ -200,9 +256,11 @@ public class OfflineIngestScheduler implements AutoCloseable {
         drain();
     }
 
-    /** Recovery consumes only the single organization lane, and never ignores a global UNKNOWN pause. */
+    /** Recovery consumes only the single organization lane and respects conflicting restart claims. */
     public void enqueueOrganizationRecovery(String owner, String task, String path, String hash, Runnable recovery) {
-        enqueueRecovery(owner, List.of(client.offlineDirectoryForPath(normalizePath(path))), hash, recovery);
+        String logicalPath = normalizePath(path);
+        var directory = client.offlineDirectoryForPath(logicalPath);
+        enqueueRecovery(owner, List.of(directory.withIngestPath(logicalPath)), List.of(directory), hash, recovery);
     }
 
     /** Refresh/verification uses the same single lane with durable final-file exclusions. */
@@ -223,15 +281,15 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private void enqueueRecovery(String owner,List<OpenListClient.OfflineDirectory> directories,
             List<OpenListClient.OfflineDirectory> retained,String hash,Runnable recovery) {
-        String normalizedHash = hash == null ? "" : hash.toLowerCase(Locale.ROOT);
+        String normalizedHash = downloadKey(hash);
         synchronized (this) {
             if (closed) throw new RejectedExecutionException("整理恢复已关闭");
-            if (restartBlock != null) throw new RejectedExecutionException(restartBlock);
             if (recoveryWorkers.contains(owner)) throw new RejectedExecutionException("原任务整理恢复已排队");
             if (recoveryWorkers.size() >= 8) throw new RejectedExecutionException("整理恢复队列已满，等待中的原任务数=" + recoveryWorkers.size());
-            if (directories.isEmpty() || directories.stream().anyMatch(directory -> directory.account().equals("unknown") || directory.rootId().isBlank()))
+            if (directories.isEmpty() || directories.stream().anyMatch(directory -> !knownDirectory(directory)))
                 throw new RejectedExecutionException("整理恢复目标账号或根身份未知");
-            if (java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
+            if (directories.stream().anyMatch(directory -> restartConflict(owner, normalizedHash, directory.ingestPath(), directory))
+                    || java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
                     !(owner.equals(jobOwner(job)) && job.organizationStarted && job.completion.isDone() && !job.failureCheckpointPending)
                             && (job.directory == null || !normalizedHash.isBlank() && normalizedHash.equals(job.hash)
                             || directories.stream().anyMatch(directory -> jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))))
@@ -251,7 +309,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 organizations.execute(() -> {
                     try {
                         synchronized (OfflineIngestScheduler.this) {
-                            if (closed || restartBlock != null) return;
+                            if (closed) return;
                         }
                         recovery.run();
                     } finally {
@@ -264,7 +322,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     /** Only a newly admitted, still-unjournaled exclusion may be discarded after a proven pre-write refusal. */
     public void refuseOrganizationAdmission(String owner, String path, String hash) {
-        var claim = new RecoveryClaim(owner, hash == null ? "" : hash.toLowerCase(Locale.ROOT),
+        var claim = new RecoveryClaim(owner, downloadKey(hash),
                 client.offlineDirectoryForPath(normalizePath(path)));
         synchronized (this) {
             if (newRecoveryAdmissions.remove(claim)) organizationRecoveryClaims.remove(claim);
@@ -285,7 +343,8 @@ public class OfflineIngestScheduler implements AutoCloseable {
     public void completeOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
         synchronized (this) {
             for (var directory : directories) organizationRecoveryClaims.remove(new RecoveryClaim(owner,
-                    hash == null ? "" : hash.toLowerCase(Locale.ROOT), directory));
+                    downloadKey(hash), directory));
+            restartClaims.removeIf(claim -> claim.owner().equals(owner) && downloadKey(hash).equals(claim.hash()));
             for (Job job : List.copyOf(claimed)) {
                 if (owner.equals(jobOwner(job)) && job.organizationStarted && job.completion.isDone()
                         && !job.failureCheckpointPending) {
@@ -299,11 +358,13 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
 
     private synchronized void drain() {
-        if (restartBlock != null || closed) return;
+        if (closed) return;
         // ponytail: all accounts share the conservative bucket; mount/category IDs prove no account separation.
-        for (int i = 0; i < waiting.size() && activeDownloads < CAPACITY;) {
+        for (int i = 0; i < waiting.size();) {
             Job job = waiting.get(i);
-            if (!job.directoryResolved || claimed.stream().anyMatch(other -> conflicts(job, other))
+            if ((activeDownloads >= CAPACITY && job.finishedOrganization == null) || !job.directoryResolved
+                    || restartConflict(jobOwner(job), job.hash, job.path, job.directory)
+                    || claimed.stream().anyMatch(other -> conflicts(job, other))
                     || organizationRecoveryClaims.stream().anyMatch(other ->
                     !job.hash.isBlank() && job.hash.equals(other.hash()) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(scope, other.directory())))) {
                 i++;
@@ -311,9 +372,19 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
             waiting.remove(i);
             claimed.add(job);
-            job.downloadSlot = true;
-            activeDownloads++;
-            submissions.execute(() -> submit(job));
+            if (job.finishedOrganization != null) {
+                organizations.execute(() -> {
+                    try (var binding = IngestStageTiming.bind(job.timingContext)) {
+                        job.finishedOrganization.run();
+                        job.completion.complete(null);
+                    } catch (RuntimeException failure) { job.completion.completeExceptionally(failure); }
+                    finally { release(job); }
+                });
+            } else {
+                job.downloadSlot = true;
+                activeDownloads++;
+                submissions.execute(() -> submit(job));
+            }
         }
     }
 
@@ -332,12 +403,31 @@ public class OfflineIngestScheduler implements AutoCloseable {
         if (a.account().equals("unknown") || b.account().equals("unknown")) return true;
         if (!a.account().equals(b.account())) return false;
         if (a.rootId().isBlank() || b.rootId().isBlank() || !a.rootId().equals(b.rootId())) return true;
-        return a.relativePath().equals(b.relativePath())
-                || a.relativePath().startsWith(b.relativePath().equals("/") ? "/" : b.relativePath() + "/")
-                || b.relativePath().startsWith(a.relativePath().equals("/") ? "/" : a.relativePath() + "/");
+        return pathsOverlap(a.relativePath(), b.relativePath());
+    }
+
+    private static boolean knownDirectory(OpenListClient.OfflineDirectory directory) {
+        return !directory.account().equals("unknown") && !directory.rootId().isBlank();
+    }
+
+    private static boolean pathsOverlap(String a, String b) {
+        return a.equals(b) || a.startsWith(b.equals("/") ? "/" : b + "/") || b.startsWith(a.equals("/") ? "/" : a + "/");
+    }
+
+    private static String downloadKey(String hash) {
+        return hash == null ? "" : com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.canonicalBtih(hash);
     }
 
     private void submit(Job job) {
+        if (job.upstreamId != null) {
+            job.startedAt = System.nanoTime();
+            try (var binding = IngestStageTiming.bind(job.timingContext)) {
+                job.downloadTiming = IngestStageTiming.start("download", "existing upstream task; resumed observation", null);
+                job.queueTiming.finish("ACCEPTED", "resumed existing upstream task");
+            }
+            scheduleQuery(job);
+            return;
+        }
         try (var binding = IngestStageTiming.bind(job.timingContext)) {
             recordStage(job, "已取得共享下载名额；排队耗时 ms=" + elapsed(job.enqueuedAt));
             client.requireOfflineResourceAvailable(job.path, job.hash);
@@ -360,7 +450,8 @@ public class OfflineIngestScheduler implements AutoCloseable {
             timing.finish("ACCEPTED", "upstreamId=" + job.upstreamId + ";not actual transfer start");
             job.queueTiming.finish("ACCEPTED", "upstreamId=" + job.upstreamId + ";scheduler enqueue-to-upstream acceptance; task insertion event provides earlier boundary");
         } catch (RuntimeException exception) {
-            hold(job, "提交结果未知，保留下载额度及目录/hash 认领；禁止自动重发", exception);
+            hold(job, "提交结果未知，保留目录/hash 认领；禁止自动重发", exception);
+            releaseUnknownDownloadSlot(job);
             return;
         }
         checkpointSubmitted(job);
@@ -377,11 +468,21 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 log.warn("Accepted offline identity checkpoint unavailable; retrying checkpoint only attempt={}", job.submittedAttempts);
                 scheduleCheckpoint(job, () -> checkpointSubmitted(job), job.submittedAttempts);
             } else {
-                hold(job, "上游已受理但身份检查点未确认；保留下载额度及目录/hash，禁止重发或轮询", exception);
+                hold(job, "上游已受理但身份检查点未确认；保留目录/hash，禁止重发", exception);
+                releaseUnknownDownloadSlot(job);
             }
             return;
         }
         scheduleQuery(job);
+    }
+
+    private synchronized void releaseUnknownDownloadSlot(Job job) {
+        // Keep the resource exclusions without charging an unobservable write a permanent global slot.
+        if (job.downloadSlot) {
+            activeDownloads--;
+            job.downloadSlot = false;
+        }
+        drain();
     }
 
     private synchronized void scheduleCheckpoint(Job job, Runnable checkpoint, int attempt) {
@@ -464,6 +565,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         } catch (RuntimeException exception) {
             if (!isTransientJdbcFailure(exception)) {
                 hold(job, "进度检查点异常，保留认领待核实", exception);
+                releaseUnknownDownloadSlot(job);
                 return;
             }
             log.warn("Offline progress telemetry unavailable; continuing deadline and polling");
@@ -478,29 +580,33 @@ public class OfflineIngestScheduler implements AutoCloseable {
             try { result = discardable.discard(job.upstreamId); }
             catch (RuntimeException failure) { result = "cleanup=FAILED; " + failure.getMessage(); }
             fail(job, new OpenListClientException("[DOWNLOAD_TIMEOUT] 下载超时，已结束本次尝试；" + result));
+            releaseUnknownDownloadSlot(job);
             return;
         }
         job.cancelRequested = true;
         try {
             client.cancelOfflineTask(job.upstreamId);
         } catch (RuntimeException exception) {
-            hold(job, "离线下载超时，取消请求结果未知；保留源文件、下载额度及目录/hash 认领", exception);
+            hold(job, "离线下载超时，取消请求结果未知；保留源文件、目录/hash 认领", exception);
+            releaseUnknownDownloadSlot(job);
             scheduleHeldRecheck(job);
             return;
         }
         try {
             OpenListOfflineTaskInfo snapshot = client.offlineTaskInfo(job.upstreamId);
             if (stoppedAfterCancellation(job, snapshot)) {
-                hold(job, "离线下载超时，取消未确认；保留源文件、下载额度及目录/hash 认领", null);
+                hold(job, "离线下载超时，保留源文件及目录/hash 认领，等待结清", null);
                 settleCancellation(job, snapshot);
                 return;
             }
         } catch (RuntimeException exception) {
-            hold(job, "离线下载超时，取消未确认；保留源文件、下载额度及目录/hash 认领", exception);
+            hold(job, "离线下载超时，取消未确认；保留源文件、目录/hash 认领", exception);
+            releaseUnknownDownloadSlot(job);
             scheduleHeldRecheck(job);
             return;
         }
-        hold(job, "离线下载超时，取消未确认；保留源文件、下载额度及目录/hash 认领", null);
+        hold(job, "离线下载超时，取消未确认；保留源文件、目录/hash 认领", null);
+        releaseUnknownDownloadSlot(job);
         scheduleHeldRecheck(job);
     }
 
@@ -580,6 +686,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     private void recordStage(Job job, String message) {
+        if (job.download == null) return;
         try {
             job.download.stage(message);
         } catch (RuntimeException exception) {
@@ -721,6 +828,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         final Duration timeout;
         final Duration interval;
         final Download download;
+        final Runnable finishedOrganization;
         final IngestStageTiming.Context timingContext = IngestStageTiming.context();
         final IngestStageTiming.Span queueTiming = IngestStageTiming.start("download_queue", "shared offline scheduler", null);
         IngestStageTiming.Span downloadTiming;
@@ -740,8 +848,11 @@ public class OfflineIngestScheduler implements AutoCloseable {
         boolean directoryResolved;
         OpenListClient.OfflineDirectory directory;
         List<OpenListClient.OfflineDirectory> organizationDirectories;
-        Job(String path, String hash, Duration timeout, Duration interval, Download download, Object directoryOwner) {
+        Job(String path, String hash, Duration timeout, Duration interval, Download download, Object directoryOwner,
+                String acceptedUpstreamId, Runnable finishedOrganization) {
             this.directoryOwner = directoryOwner;
+            this.finishedOrganization = finishedOrganization;
+            this.upstreamId = acceptedUpstreamId;
             this.path = path;
             this.hash = hash;
             this.timeout = timeout;

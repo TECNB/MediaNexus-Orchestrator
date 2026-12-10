@@ -101,6 +101,11 @@ public class PikPakPatClient {
         return match(normalize(path)) != null;
     }
 
+    public boolean usesAdultAccount(String path) {
+        Account selected = match(normalize(path));
+        return selected != null && "adult".equals(selected.key);
+    }
+
     /** Email uses the same opaque UUID as historical OpenList username claims; aliases never prove identity. */
     public com.medianexus.orchestrator.integration.openlist.OpenListClient.OfflineDirectory offlineDirectory(String path) {
         Account account = requiredAccount(path);
@@ -333,6 +338,16 @@ public class PikPakPatClient {
 
     public void releaseUploadReceipts() { uploadedFiles.remove(); }
 
+    public void trashById(String path, String id) {
+        validateId(id);
+        trashUploadObject(requiredAccount(path), id);
+    }
+
+    public boolean confirmTrashed(String path, String id) {
+        validateId(id);
+        return uploadObjectRemoved(path, id);
+    }
+
     private void trashUploadObject(Account account, String id) {
         if (readRound.get() != null) readRound.get().clear();
         requireSuccess(send("POST", "/drive/v1/files:batchTrash", account.token, write(Map.of("ids", List.of(id)))));
@@ -427,7 +442,7 @@ public class PikPakPatClient {
         return "";
     }
 
-    private String canonicalBtih(String hash) {
+    public static String canonicalBtih(String hash) {
         if (!hash.matches("(?i)[a-z2-7]{32}")) return hash.toLowerCase(java.util.Locale.ROOT);
         byte[] bytes = new byte[20];
         int buffer = 0, bits = 0, index = 0;

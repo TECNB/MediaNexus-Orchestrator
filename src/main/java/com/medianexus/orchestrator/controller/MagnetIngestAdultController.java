@@ -36,6 +36,15 @@ public class MagnetIngestAdultController {
         return ApiResponse.success(adultMagnetIngestService.createTask(request));
     }
 
+    @PostMapping("/tasks/rclone-pilot")
+    @Operation(summary = "创建 Adult/JAV rclone 试点任务",
+            description = "仅管理员可用，须显式启用且提交配置中登记的整批链接；按服务端当天目录，以 PikPak PAT 整理并通过 rclone 交付。")
+    public ApiResponse<AdultMagnetIngestTaskResponse> createRclonePilotTask(
+            @Valid @RequestBody AdultMagnetIngestTaskCreateRequest request
+    ) {
+        return ApiResponse.success(adultMagnetIngestService.createRclonePilotTask(request));
+    }
+
     @GetMapping("/tasks")
     @Operation(summary = "列出最近 Adult 导入任务", description = "仅管理员可用，返回最近创建的 Adult 批量下载链接导入任务。")
     public ApiResponse<AdultMagnetIngestTaskListResponse> listTasks() {

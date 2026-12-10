@@ -56,9 +56,12 @@ class MagnetRestartReconciliationTest {
         when(client.offlineTaskInfo("upstream-4")).thenThrow(new IllegalStateException("read unavailable"));
         when(client.offlineTaskInfo("upstream-5")).thenReturn(new OpenListOfflineTaskInfo("upstream-5", 2, "Complete", 100, null, null));
         when(client.offlineTaskInfo("upstream-3")).thenReturn(new OpenListOfflineTaskInfo("another-id", 7, "Failed", 76, null, null));
-        when(series.selectCount(any())).thenReturn(0L, 1L);
+        when(series.update(any(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class))).thenReturn(1);
+        when(series.selectList(any())).thenReturn(List.of(), List.of(stopped, running, mismatched, missing, unavailable, completed, canceledIncomplete, responseLost),
+                List.of(running, mismatched, missing, unavailable, completed));
         service.markUnfinishedTasksInterrupted();
-        verify(scheduler).blockUnresolvedRestart(anyString());
+        for (var unresolved : List.of(running, mismatched, missing, unavailable, completed))
+            verify(scheduler).retainRestartClaim("series:" + unresolved.getId(), null, null);
         var captured = org.mockito.ArgumentCaptor.forClass(SeriesMagnetIngestTaskLog.class);
         verify(logs, times(3)).insert(captured.capture());
         assertThat(captured.getAllValues()).extracting(SeriesMagnetIngestTaskLog::getTaskId).containsExactly("stopped", "canceled-incomplete", "response-lost");
@@ -68,11 +71,10 @@ class MagnetRestartReconciliationTest {
         verify(client, never()).cancelOfflineTask(anyString());
         verify(client, never()).addOfflineDownload(anyString(), anyString());
         verifyNoInteractions(executor);
-        when(series.selectList(any())).thenReturn(List.of(stopped));
-        when(series.selectCount(any())).thenReturn(0L);
+        when(series.selectList(any())).thenReturn(List.of(), List.of(stopped), List.of());
         clearInvocations(scheduler);
         service.markUnfinishedTasksInterrupted();
-        verify(scheduler, never()).blockUnresolvedRestart(anyString());
+        verify(scheduler, never()).retainRestartClaim(anyString(), nullable(String.class), nullable(String.class));
     }
 
     @Test void onlyPristinePendingTasksResumeOnceWithoutCreatingNewAttempts() {
@@ -120,8 +122,8 @@ class MagnetRestartReconciliationTest {
         var show = task("original-series", "series-upstream"); show.setStatus("FAILED");
         show.setSavePath("/series"); show.setMagnetHash("series-hash");
         show.setErrorMessage("[OFFLINE_UNRESOLVED] 离线下载超时，取消请求结果未知；原始失败");
-        when(movies.selectList(any())).thenReturn(List.of(movie));
-        when(series.selectList(any())).thenReturn(List.of(show));
+        when(movies.selectList(any())).thenReturn(List.of(), List.of(movie), List.of());
+        when(series.selectList(any())).thenReturn(List.of(), List.of(show), List.of());
         when(movies.selectById(movie.getId())).thenReturn(movie);
         when(series.selectById(show.getId())).thenReturn(show);
         when(client.offlineTaskInfo("movie-upstream")).thenReturn(new OpenListOfflineTaskInfo("movie-upstream", 2, "Complete", 100, null, null));
@@ -149,7 +151,7 @@ class MagnetRestartReconciliationTest {
         verify(movieLogs).insert(movieLog.capture()); verify(seriesLogs).insert(seriesLog.capture());
         assertThat(movieLog.getValue().getDetail()).contains(movie.getErrorMessage());
         assertThat(seriesLog.getValue().getDetail()).contains(show.getErrorMessage());
-        verify(scheduler, never()).blockUnresolvedRestart(anyString());
+        verify(scheduler, never()).retainRestartClaim(anyString(), nullable(String.class), nullable(String.class));
         verify(client, times(1)).offlineTaskInfo("movie-upstream");
         verify(client, times(1)).offlineTaskInfo("series-upstream");
         verifyNoMoreInteractions(client);

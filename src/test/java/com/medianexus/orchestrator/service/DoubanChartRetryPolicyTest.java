@@ -197,7 +197,7 @@ class DoubanChartRetryPolicyTest {
         assertThat(f.inserted).isEmpty(); verifyNoInteractions(f.quota);
     }
 
-    @Test void schedulerRetainedClaimsAndRestartBlockPreventAlternativeAdmission() {
+    @Test void schedulerRetainedClaimsPreventOnlyConflictingAlternativeAdmission() {
         var client = mock(OpenListClient.class);
         when(client.offlineDirectoryForPath(anyString())).thenAnswer(call -> new OpenListClient.OfflineDirectory("account", "root", call.getArgument(0)));
         try (var scheduler = new OfflineIngestScheduler(client)) {
@@ -207,8 +207,9 @@ class DoubanChartRetryPolicyTest {
             assertThat(scheduler.alternativeReleaseAvailable("/other", "oldhash")).isFalse();
             scheduler.completeOrganizationRecovery("movie:old", "/title", "oldhash");
             assertThat(scheduler.alternativeReleaseAvailable("/title", "newhash")).isTrue();
-            scheduler.blockUnresolvedRestart("unknown submission");
+            scheduler.retainRestartClaim("movie:unknown", "/title", "oldhash");
             assertThat(scheduler.alternativeReleaseAvailable("/title", "newhash")).isFalse();
+            assertThat(scheduler.alternativeReleaseAvailable("/other", "newhash")).isTrue();
         }
     }
 
@@ -342,7 +343,7 @@ class DoubanChartRetryPolicyTest {
             when(eligibility.completeRelease(any(), any())).thenReturn(true);
             store = new DoubanChartStore(mapper, json, tx); chart = newChart();
         }
-        DoubanChartService newChart() { return new DoubanChartService(store, client, eligibility, gateway, locks, auth, users, downloads,
+        DoubanChartService newChart() { return new DoubanChartService(store, client, eligibility, gateway, locks, auth, users,
                 Clock.fixed(Instant.parse("2026-01-03T00:00:00Z"), DoubanChartStore.ZONE)); }
         String proof() { return "已核实取消后上游停止；保留原 FAILED 和源文件，未重试或整理；upstream=up-original;state=4;progress=0"; }
         MovieMagnetIngestTask attempt(String id, String hash, int day) {

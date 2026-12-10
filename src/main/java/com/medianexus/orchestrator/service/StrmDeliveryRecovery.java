@@ -39,6 +39,14 @@ public class StrmDeliveryRecovery {
         AdultMagnetIngestTask task = tasks.selectById(taskId);
         if (task == null || !Set.of("SUCCEEDED", "PARTIAL_SUCCESS", "FAILED", "INTERRUPTED").contains(task.getStatus()))
             throw new IllegalStateException("原任务不存在或仍在执行，不允许恢复交付");
+        if (AdultRclonePilot.SOURCE.equals(task.getSourceType())) {
+            String saved = delivery.status("adult", taskId);
+            if (!Set.of("FAILED", "COMPLETE").contains(saved == null ? "" : saved))
+                throw new IllegalStateException("试点尚无可恢复的正式交付清单；请先核实原任务的下载或整理");
+            markRecovering(task, "原 rclone 交付清单");
+            delivery.resumeSaved("adult", taskId);
+            return;
+        }
         var binding = targets.bindingForPath("ADULT", task.getTargetPath()).orElseThrow();
         var registered = metadata.targetsForTask(taskId);
         if (registered.isEmpty()) throw new IllegalStateException("原任务没有正式发布清单，不允许猜测交付文件");
@@ -67,6 +75,13 @@ public class StrmDeliveryRecovery {
             videos.add(new StrmDeliveryService.Video(source, file.size()));
         }
         String terminal = task.getFailedCount() != null && task.getFailedCount() > 0 ? "PARTIAL_SUCCESS" : "SUCCEEDED";
+        markRecovering(task, "formalVideos=" + videos.size());
+        delivery.resume("ADULT", task.getTargetPath(), videos,
+                new StrmDeliveryService.Completion("adult", taskId, terminal, 0, 0));
+    }
+
+    private void markRecovering(AdultMagnetIngestTask task, String detail) {
+        String taskId = task.getId();
         String original = task.getStatus();
         if (tasks.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>()
                 .eq(AdultMagnetIngestTask::getId, taskId).eq(AdultMagnetIngestTask::getStatus, original)
@@ -77,11 +92,9 @@ public class StrmDeliveryRecovery {
         AdultMagnetIngestTaskLog event = new AdultMagnetIngestTaskLog();
         event.setTaskId(taskId); event.setLevel("INFO"); event.setStage("delivery_recovery");
         event.setMessage("管理员恢复正式交付；未重新下载或移动文件");
-        event.setDetail("previousStatus=" + original + ", formalVideos=" + videos.size());
+        event.setDetail("previousStatus=" + original + ", " + detail);
         event.setCreatedAt(LocalDateTime.now()); logs.insert(event);
         metadata.recoverFailedTask(taskId);
         metadata.recoverFailedSources(taskId);
-        delivery.resume("ADULT", task.getTargetPath(), videos,
-                new StrmDeliveryService.Completion("adult", taskId, terminal, 0, 0));
     }
 }

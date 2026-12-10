@@ -86,12 +86,9 @@ class AnimeMagnetIngestTaskServiceTest {
     @Test void startupLeavesJournalOwnedAnimeWithItsDurableRecoveryInsteadOfBlockingAllDownloads() {
         var scheduler = mock(OfflineIngestScheduler.class);
         ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
-        when(taskMapper.selectCount(any())).thenAnswer(call -> {
-            com.baomidou.mybatisplus.core.conditions.Wrapper<?> query = call.getArgument(0);
-            return query.getSqlSegment().contains("NOT EXISTS") ? 0L : 1L;
-        });
         service.markUnfinishedTasksInterrupted();
-        verify(scheduler, never()).blockUnresolvedRestart(anyString());
+        verify(taskMapper).selectList(org.mockito.ArgumentMatchers.argThat(query -> query.getSqlSegment().contains("NOT EXISTS")));
+        verify(scheduler, never()).retainRestartClaim(anyString(), anyString(), anyString());
         @SuppressWarnings("rawtypes")
         ArgumentCaptor<com.baomidou.mybatisplus.core.conditions.Wrapper> update =
                 ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.Wrapper.class);
@@ -99,12 +96,14 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(update.getValue().getSqlSegment()).contains("NOT EXISTS", "library_organization_journal", "task_type='anime'");
     }
 
-    @Test void startupStillBlocksUnjournaledUncertainAnimeWrites() {
+    @Test void startupRetainsUnjournaledAnimePathAndResourceKey() {
         var scheduler = mock(OfflineIngestScheduler.class);
         ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
-        when(taskMapper.selectCount(any())).thenReturn(1L);
+        var task = new AnimeMagnetIngestTask();
+        task.setId("original"); task.setStatus("DOWNLOADING"); task.setSavePath("/anime/title"); task.setMagnetHash("known-hash");
+        when(taskMapper.selectList(any())).thenReturn(List.of(task));
         service.markUnfinishedTasksInterrupted();
-        verify(scheduler).blockUnresolvedRestart(anyString());
+        verify(scheduler).retainRestartClaim("anime:original", "/anime/title", "known-hash");
     }
 
     @Test

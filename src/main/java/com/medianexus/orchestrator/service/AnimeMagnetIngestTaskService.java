@@ -178,21 +178,22 @@ public class AnimeMagnetIngestTaskService {
     @org.springframework.core.annotation.Order(100)
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
-        boolean unresolved = taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+        for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
-                .in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
-                || taskMapper.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
-                .apply(WITHOUT_ORGANIZATION_JOURNAL)
-                .like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0;
-        if (unresolved) offlineScheduler.blockUnresolvedRestart("独立动漫存在未核实的重启任务，需先核实云端状态");
+                .and(query -> query.in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
+                        .or().like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")))) {
+            if (!OfflineIngestScheduler.uncertainRestartWrite(task.getStatus(), task.getErrorMessage())
+                    || "strm_delivery".equals(task.getStage())) continue;
+            offlineScheduler.retainRestartClaim("anime:" + task.getId(), task.getSavePath(), task.getMagnetHash());
+        }
         LambdaUpdateWrapper<AnimeMagnetIngestTask> updateWrapper = new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .in(AnimeMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
-                .set(AnimeMagnetIngestTask::getStatus, "INTERRUPTED")
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
+                .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)
+                .set(AnimeMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(AnimeMagnetIngestTask::getStage, "interrupted")
-                .set(AnimeMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
                 .set(AnimeMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         int interruptedCount = taskMapper.update(updateWrapper);
         if (interruptedCount > 0) {

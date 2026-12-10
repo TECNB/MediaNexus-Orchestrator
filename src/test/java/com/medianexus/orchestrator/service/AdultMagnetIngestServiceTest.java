@@ -84,6 +84,32 @@ class AdultMagnetIngestServiceTest {
         when(taskMapper.selectById(anyString())).thenAnswer(invocation -> insertedTask.get());
     }
 
+    @Test void pilotRejectsNonAdminAndDisabledRouteBeforeCreatingWork() {
+        var pilot = mock(AdultRclonePilot.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "rclonePilot", pilot);
+        var request = new com.medianexus.orchestrator.dto.magnet.request.AdultMagnetIngestTaskCreateRequest("JAV", List.of());
+        User ordinary = new User(); ordinary.setRole("USER");
+        User admin = authService.admin;
+        authService.admin = ordinary;
+        assertThatThrownBy(() -> service.createRclonePilotTask(request)).isInstanceOf(BusinessException.class)
+                .hasMessageContaining("管理员");
+        org.mockito.Mockito.verifyNoInteractions(pilot);
+        authService.admin = admin;
+        assertThatThrownBy(() -> service.createRclonePilotTask(request)).isInstanceOf(BusinessException.class)
+                .hasMessageContaining("尚未启用");
+        org.mockito.Mockito.verifyNoInteractions(taskMapper);
+    }
+
+    @Test void oldEndpointRemainsManualAndDoesNotRequireThePilotMount() {
+        var pilot = mock(AdultRclonePilot.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "rclonePilot", pilot);
+        var request = new com.medianexus.orchestrator.dto.magnet.request.AdultMagnetIngestTaskCreateRequest("JAV",
+                List.of("magnet:?xt=urn:btih:1234567890123456789012345678901234567890&dn=ABC-123"));
+        service.createTask(request);
+        assertThat(insertedTask.get().getSourceType()).isEqualTo("MANUAL_MAGNET");
+        org.mockito.Mockito.verify(pilot, org.mockito.Mockito.never()).prepare(anyString());
+    }
+
     private static final String PRE_SUBMIT_REFUSAL = "OpenList 存在未接管离线/传输任务，需人工核实后重启调度";
 
     private AdultMagnetIngestTask refusedAutomationTask(int count) throws Exception {
@@ -975,6 +1001,8 @@ class AdultMagnetIngestServiceTest {
 
         @Override
         public User requireAdminUser() {
+            if (!"ADMIN".equals(admin.getRole())) throw new BusinessException(
+                    com.medianexus.orchestrator.common.exception.ErrorCode.FORBIDDEN, "仅管理员可操作", org.springframework.http.HttpStatus.FORBIDDEN);
             return admin;
         }
     }

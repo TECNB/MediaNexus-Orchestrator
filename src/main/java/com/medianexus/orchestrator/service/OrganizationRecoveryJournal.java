@@ -226,7 +226,7 @@ public class OrganizationRecoveryJournal {
 
     @Scheduled(fixedDelay = 2000, initialDelay = 2000)
     public synchronized void dispatch() {
-        if (stopping || !ready || scheduler.submissionPauseReason() != null) return;
+        if (stopping || !ready) return;
         try {
             List<Row> page = mapper.due(System.currentTimeMillis(), afterType, afterId);
             if (page.isEmpty()) {
@@ -288,7 +288,7 @@ public class OrganizationRecoveryJournal {
                 throw new IllegalStateException("最终文件不在已捕获目标目录内");
             String suffix = path.substring(target.equals("/") ? 0 : target.length());
             String mapped = LibraryOrganizationPlan.normalizePath((relative.equals("/") ? "" : relative) + suffix);
-            return new OpenListClient.OfflineDirectory(payload.directory().account(), payload.directory().rootId(), mapped);
+            return new OpenListClient.OfflineDirectory(payload.directory().account(), payload.directory().rootId(), mapped, path);
         }).distinct().toList();
         if (files.isEmpty()) throw new IllegalStateException("最终文件证据为空，不能缩小目录认领");
         return files;

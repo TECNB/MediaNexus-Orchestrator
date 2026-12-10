@@ -164,6 +164,11 @@ medianexus:
     upload-executable: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_EXECUTABLE:/opt/pikpak/pikpak}
     upload-state-directory: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_STATE_DIRECTORY:/app/logs/pat-uploads}
     upload-timeout: ${MEDIANEXUS_PIKPAK_PAT_UPLOAD_TIMEOUT:120s}
+  adult-rclone-pilot:
+    enabled: ${MEDIANEXUS_ADULT_RCLONE_PILOT_ENABLED:false}
+    download-keys: ${MEDIANEXUS_ADULT_RCLONE_PILOT_DOWNLOAD_KEYS:}
+    mount-root: ${MEDIANEXUS_ADULT_RCLONE_PILOT_MOUNT_ROOT:}
+    smart-task-id: ${MEDIANEXUS_ADULT_RCLONE_PILOT_SMART_TASK_ID:}
   clouddrive2:
     organization-enabled: ${MEDIANEXUS_CLOUDDRIVE2_ORGANIZATION_ENABLED:false}
     anime-organization-enabled: ${MEDIANEXUS_CLOUDDRIVE2_ANIME_ORGANIZATION_ENABLED:false}

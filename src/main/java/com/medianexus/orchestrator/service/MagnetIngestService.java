@@ -242,30 +242,31 @@ public class MagnetIngestService {
     public void markUnfinishedTasksInterrupted() {
         retainRestartOrganizations();
         reconcileStoppedRestartTasks();
-        boolean unresolved = movieTaskMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTask>()
-                .and(query -> query.isNull(MovieMagnetIngestTask::getStage).or().ne(MovieMagnetIngestTask::getStage, "strm_delivery"))
-                .in(MovieMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
-                || seriesTaskMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
-                .and(query -> query.isNull(SeriesMagnetIngestTask::getStage).or().ne(SeriesMagnetIngestTask::getStage, "strm_delivery"))
-                .in(SeriesMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))) > 0
-                || movieTaskMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTask>()
-                .like(MovieMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0
-                || seriesTaskMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
-                .like(SeriesMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")) > 0;
-        if (unresolved) offlineScheduler.blockUnresolvedRestart("电影/剧集存在未核实的重启任务，需先核实云端状态");
+        for (var task : movieTaskMapper.selectList(new LambdaQueryWrapper<MovieMagnetIngestTask>()
+                .in(MovieMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING"))
+                .or().like(MovieMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED"))) {
+            if (!OfflineIngestScheduler.uncertainRestartWrite(task.getStatus(), task.getErrorMessage())) continue;
+            offlineScheduler.retainRestartClaim("movie:" + task.getId(), task.getSavePath(), task.getMagnetHash());
+        }
+        for (var task : seriesTaskMapper.selectList(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
+                .in(SeriesMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING"))
+                .or().like(SeriesMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED"))) {
+            if (!OfflineIngestScheduler.uncertainRestartWrite(task.getStatus(), task.getErrorMessage())) continue;
+            offlineScheduler.retainRestartClaim("series:" + task.getId(), task.getSavePath(), task.getMagnetHash());
+        }
         int movieInterruptedCount = movieTaskMapper.update(new LambdaUpdateWrapper<MovieMagnetIngestTask>()
                 .in(MovieMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .and(query -> query.isNull(MovieMagnetIngestTask::getStage).or().ne(MovieMagnetIngestTask::getStage, "strm_delivery"))
+                .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)
                 .set(MovieMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(MovieMagnetIngestTask::getStage, "interrupted")
-                .set(MovieMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
                 .set(MovieMagnetIngestTask::getFinishedAt, LocalDateTime.now()));
         int seriesInterruptedCount = seriesTaskMapper.update(new LambdaUpdateWrapper<SeriesMagnetIngestTask>()
                 .in(SeriesMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .and(query -> query.isNull(SeriesMagnetIngestTask::getStage).or().ne(SeriesMagnetIngestTask::getStage, "strm_delivery"))
+                .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)
                 .set(SeriesMagnetIngestTask::getStatus, "INTERRUPTED")
                 .set(SeriesMagnetIngestTask::getStage, "interrupted")
-                .set(SeriesMagnetIngestTask::getErrorMessage, unresolved ? "[OFFLINE_UNRESOLVED] 服务重启，任务已中断；云端状态待核实" : "服务重启，排队任务已中断")
                 .set(SeriesMagnetIngestTask::getFinishedAt, LocalDateTime.now()));
         if (movieInterruptedCount > 0 || seriesInterruptedCount > 0) {
             log.info(
@@ -279,7 +280,7 @@ public class MagnetIngestService {
     @EventListener(ApplicationReadyEvent.class)
     @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
     public synchronized void restorePendingRestartTasks() {
-        if (pendingRestartRestored || offlineScheduler.submissionPauseReason() != null) return;
+        if (pendingRestartRestored) return;
         pendingRestartRestored = true;
         for (var task : movieTaskMapper.selectList(new LambdaQueryWrapper<MovieMagnetIngestTask>()
                 .eq(MovieMagnetIngestTask::getStatus, "PENDING").isNull(MovieMagnetIngestTask::getOpenlistTaskId)

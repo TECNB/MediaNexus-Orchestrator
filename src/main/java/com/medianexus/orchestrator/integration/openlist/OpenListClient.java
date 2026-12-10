@@ -180,7 +180,15 @@ public class OpenListClient {
     }
 
     /** No credential material leaves this adapter; different cloud roots cannot be assumed disjoint. */
-    public record OfflineDirectory(String account, String rootId, String relativePath) { }
+    public record OfflineDirectory(String account, String rootId, String relativePath, String ingestPath) {
+        public OfflineDirectory(String account, String rootId, String relativePath) {
+            this(account, rootId, relativePath, null);
+        }
+
+        public OfflineDirectory withIngestPath(String path) {
+            return new OfflineDirectory(account, rootId, relativePath, path);
+        }
+    }
 
     public OfflineDirectory offlineDirectoryForPath(String path) {
         if (usesPat(path)) return pikpakPat.offlineDirectory(path);
