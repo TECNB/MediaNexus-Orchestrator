@@ -43,6 +43,7 @@ final class ManualReleaseFiles {
     private final Set<String> paths = new HashSet<>();
     private final Set<String> names = new HashSet<>();
     private final Map<Integer, RenameResult> videos = new HashMap<>();
+    private final Set<Integer> duplicateVideos = new HashSet<>();
     private final List<File> subtitles = new ArrayList<>();
     private final List<File> sites = new ArrayList<>();
     private final List<Entry> entries = new ArrayList<>();
@@ -158,8 +159,10 @@ final class ManualReleaseFiles {
         } else {
             video = rename.movieVideo(name, fileTitle, target.year());
         }
-        if (videos.putIfAbsent(video.episodeNumber(), video) != null)
+        if (videos.putIfAbsent(video.episodeNumber(), video) != null) {
+            duplicateVideos.add(video.episodeNumber());
             episodeConflicts.add(series ? "第 " + video.episodeNumber() + " 集有多个版本" : "存在多个候选正片，不能自动择优");
+        }
         entries.add(keep(file, "VIDEO", video.fileName(), video.episodeNumber(), series ? "按目标季和集号命名" : "正片候选"));
     }
 
@@ -185,7 +188,7 @@ final class ManualReleaseFiles {
         String name = file.name();
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
-        if (video == null || !episodeConflicts.isEmpty())
+        if (video == null || duplicateVideos.contains(video.episodeNumber()))
             return file.entry("UNKNOWN", null, null, "字幕无法唯一对应正片");
         var normalized = SubtitleFilenamePlanner.automaticName(video.baseName(), name);
         return keep(file, "SUBTITLE", normalized.orElse(name), video.episodeNumber(),

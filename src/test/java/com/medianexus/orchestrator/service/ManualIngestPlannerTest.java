@@ -81,6 +81,13 @@ class ManualIngestPlannerTest {
         assertThat(decision.checks().get(2).reason()).contains("重复");
     }
 
+    @Test void duplicateEpisodeOnlyBlocksItsOwnSubtitleMapping() {
+        var result = plan(series, "01.mkv", "01.mp4", "01.chs.srt", "02.mkv", "02.chs.srt");
+        assertThat(result.verdict()).isEqualTo("STOP");
+        assertThat(result.plan().publication().entries()).filteredOn(e -> e.sourcePath().endsWith(".srt"))
+                .extracting(Entry::kind).containsExactly("UNKNOWN", "SUBTITLE");
+    }
+
     @Test void submissionRootResolvesIdentityOnlyForMatchingFilesAndBytes() {
         String evidence = "MANUAL; reason=受理; preview=false; camera=false; root=Show S01; sourceTitles=[]; file_table_source=缓存"
                 + "\noriginal_file=Show S01/01.mkv; bytes=" + BYTES + "; preview=false; camera=false";
