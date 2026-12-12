@@ -173,6 +173,18 @@ class SmartStrmGenerationTest {
         }
     }
 
+    @Test void publishedPreflightIsUnsentButLostRunReceiptIsUnknown() throws Exception {
+        try (var f = new Fixture()) {
+            assertThatThrownBy(() -> f.generation.submitPublished(uuid, f.request().put("media_dir", "/outside")))
+                    .isInstanceOf(AutoSymlinkClientException.NotSubmitted.class);
+            verify(f.client, never()).run(any(ObjectNode.class));
+            var lost = new AutoSymlinkClientException("reply lost");
+            doThrow(lost).when(f.client).run(any(ObjectNode.class));
+            assertThatThrownBy(() -> f.generation.submitPublished(uuid, f.request())).isSameAs(lost);
+            verify(f.client).run(any(ObjectNode.class));
+        }
+    }
+
     @Test void publishedManifestRunPreservesExistingAssetsAndDoesNotNotifyUnverifiedScope() throws Exception {
         try (var f = new Fixture()) {
             Files.writeString(f.output.resolve("temporary.strm"), "/mount/Movies/adult-task-old/video.mp4");

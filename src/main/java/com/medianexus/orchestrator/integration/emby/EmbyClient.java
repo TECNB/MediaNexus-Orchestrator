@@ -715,6 +715,86 @@ public class EmbyClient {
         return true;
     }
 
+    public record ReplacementItem(String id, String path, Integer index, Integer end, List<String> sources) {}
+
+    public List<ReplacementItem> replacementMovies(int tmdbId) {
+        return replacementTitles("Movie", tmdbId);
+    }
+
+    public List<ReplacementItem> replacementSeries(int tmdbId) {
+        return replacementTitles("Series", tmdbId);
+    }
+
+    private List<ReplacementItem> replacementTitles(String type, int tmdbId) {
+        return replacementItems(type, Map.of("Recursive", "true", "AnyProviderIdEquals", "tmdb." + tmdbId), item -> {
+            if (!Integer.toString(tmdbId).equals(organizationTmdbId(item.path("ProviderIds"))))
+                throw new EmbyClientException("Emby 返回的 TMDB 身份与查询不符");
+        });
+    }
+
+    public List<ReplacementItem> replacementSeasons(String seriesId) {
+        return replacementItems("Season", Map.of("ParentId", seriesId), item -> {
+            if (!seriesId.equals(item.path("ParentId").textValue()))
+                throw new EmbyClientException("Emby 季度所属剧集不明");
+        });
+    }
+
+    public List<ReplacementItem> replacementEpisodes(String seasonId, int season) {
+        return replacementItems("Episode", Map.of("ParentId", seasonId, "Recursive", "true"), item -> {
+            if (!seasonId.equals(item.path("ParentId").textValue())
+                    || !item.path("ParentIndexNumber").isInt() || item.path("ParentIndexNumber").intValue() != season)
+                throw new EmbyClientException("Emby 单集所属季度不明");
+        });
+    }
+
+    /** 替换只接受完整的精确查询结果。缺失或截断不能证明未收录，也不能用于计算旧集号。 */
+    private List<ReplacementItem> replacementItems(String type, Map<String, String> scope, Consumer<JsonNode> identity) {
+        Map<String, String> params = new LinkedHashMap<>(scope);
+        params.put("IncludeItemTypes", type);
+        params.put("GroupItemsIntoCollections", "false");
+        params.put("Fields", "ProviderIds,Path,ParentId,MediaSources");
+        params.put("Limit", "10000");
+        JsonNode response = get("/Items", params);
+        JsonNode items = response.path("Items");
+        JsonNode total = response.path("TotalRecordCount");
+        if (!items.isArray() || !total.isInt() || items.size() != total.intValue())
+            throw new EmbyClientException("Emby 替换查询清单不完整");
+        Set<String> ids = new HashSet<>();
+        List<ReplacementItem> matches = new ArrayList<>();
+        for (JsonNode item : items) {
+            String id = item.path("Id").textValue();
+            String path = item.path("Path").textValue();
+            if (!StringUtils.hasText(id) || id.contains(",") || !ids.add(id) || !type.equals(item.path("Type").textValue())
+                    || !StringUtils.hasText(path)) throw new EmbyClientException("Emby 替换条目重复或身份、路径不明");
+            identity.accept(item);
+            Integer index = null;
+            Integer end = null;
+            if (type.equals("Season") || type.equals("Episode")) {
+                JsonNode number = item.path("IndexNumber");
+                if (!number.isInt() || number.intValue() < 0) throw new EmbyClientException("Emby 季集编号不明");
+                index = number.intValue();
+                if (type.equals("Episode") && item.hasNonNull("IndexNumberEnd")) {
+                    JsonNode last = item.path("IndexNumberEnd");
+                    if (!last.isInt() || last.intValue() < index || last.intValue() - index > 10000)
+                        throw new EmbyClientException("Emby 多集文件范围不明");
+                    end = last.intValue();
+                }
+            }
+            List<String> sources = new ArrayList<>();
+            if (type.equals("Movie") || type.equals("Episode")) {
+                JsonNode versions = item.path("MediaSources");
+                if (!versions.isArray() || versions.isEmpty()) throw new EmbyClientException("Emby 媒体版本清单缺失");
+                for (JsonNode source : versions) {
+                    String value = source.path("Path").textValue();
+                    if (!StringUtils.hasText(value)) throw new EmbyClientException("Emby 媒体源路径缺失");
+                    sources.add(value);
+                }
+            }
+            matches.add(new ReplacementItem(id, path, index, end, List.copyOf(sources)));
+        }
+        return List.copyOf(matches);
+    }
+
     public List<EmbyCatalogItem> findMoviesByTmdbId(int tmdbId) {
         return catalogItems(Map.of(
                 "Recursive", "true",

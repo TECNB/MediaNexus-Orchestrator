@@ -142,6 +142,24 @@ class AutoSymlinkRefreshServiceTest {
         org.mockito.Mockito.verify(client, org.mockito.Mockito.times(1)).submitSyncTask(org.mockito.ArgumentMatchers.eq("movie-task"), org.mockito.ArgumentMatchers.any());
     }
 
+    @Test void deliveryOnlyRetriesWhenSmartStrmProvesNoSubmission() {
+        var client = org.mockito.Mockito.mock(AutoSymlinkClient.class);
+        org.mockito.Mockito.when(client.isSmartStrmEnabled()).thenReturn(true);
+        var targets = new IngestTargetFixtures(); targets.useDefault("old");
+        var service = new AutoSymlinkRefreshService(completeProperties(), client, objectMapper, targets.registry);
+        var smart = org.mockito.Mockito.mock(com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "smartGeneration", smart);
+        org.mockito.Mockito.doThrow(new AutoSymlinkClientException.NotSubmitted(new IllegalStateException("preflight")))
+                .doThrow(new AutoSymlinkClientException("unknown"))
+                .when(smart).submitPublished(org.mockito.ArgumentMatchers.eq("old-MOVIE"), org.mockito.ArgumentMatchers.any());
+        assertThat(service.submitDeliveryRefresh("MOVIE", "/old/Movies/Film").status())
+                .isEqualTo(AutoSymlinkRefreshService.Status.SKIPPED);
+        assertThat(service.submitDeliveryRefresh("MOVIE", "/old/Movies/Film").status())
+                .isEqualTo(AutoSymlinkRefreshService.Status.FAILED);
+        org.mockito.Mockito.verify(smart, org.mockito.Mockito.times(2))
+                .submitPublished(org.mockito.ArgumentMatchers.eq("old-MOVIE"), org.mockito.ArgumentMatchers.any());
+    }
+
     @Test void smartOrganizationRefreshKeepsOneShotAndUsesResolvedSubdirectory() {
         var properties = completeProperties(); properties.setBaseUrl(""); properties.setCookie("");
         var client = org.mockito.Mockito.mock(AutoSymlinkClient.class);

@@ -1,0 +1,108 @@
+package com.medianexus.orchestrator.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.ManualIngestPlanner.Decision;
+import com.medianexus.orchestrator.service.ManualIngestPlanner.Input;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class ManualIngestPlannerTest {
+    private static final String STAGE = "/B/MediaNexus-Ingest/task";
+    private static final long BYTES = 210_000_000L;
+    private final SeriesReleaseAliases aliases = mock(SeriesReleaseAliases.class);
+    private final ManualIngestPlanner planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(),
+            new ReleaseTitleTagParser(), mock(MovieReleaseAliases.class), aliases);
+    private final Input series = new Input("TV", null, "剧名", "Show", null, 1, "Show S01", null);
+
+    @Test void scatteredBareEpisodesAndSubtitlesShareTheVideoBaseAndStableOrdinals() {
+        var decision = plan(series, "part2/02.mkv", "a/01.chs.srt", "b/01.mkv", "Extras/推广说明.txt");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.checks()).extracting(ManualIngestPlanner.Check::key)
+                .containsExactly("identity", "episodes", "keep", "extra");
+        var entries = decision.plan().publication().entries();
+        assertThat(entries).extracting(Entry::ordinal).containsExactly(1, 2, 3, 4);
+        assertThat(entries).extracting(Entry::kind).containsExactly("DISCARD", "SUBTITLE", "VIDEO", "VIDEO");
+        assertThat(entries).extracting(Entry::episode).containsExactly(null, 1, 1, 2);
+        assertThat(entries.get(1).sourcePath()).isEqualTo(STAGE + "/a/01.chs.srt");
+        assertThat(entries.get(2).bytes()).isEqualTo(BYTES);
+        assertThat(decision.plan().expectedTargetNames()).containsExactlyInAnyOrder(
+                "Show - S01E01.mkv", "Show - S01E02.mkv", "Show - S01E01.zh-CN.srt");
+    }
+
+    @Test void verifiedAliasAndDirectoryResolveSeasonWithoutOriginalTitleOrQualityInFilenames() {
+        var target = ReleaseTarget.of("剧名", null, null, null, 2, null);
+        when(aliases.enrich(18, target)).thenReturn(ReleaseTarget.of("剧名", "Example Series", null, null, 2, null));
+        var decision = plan(new Input("ANIME", 18, "剧名", null, null, 2, null, null),
+                "Example Series/Season 2/03.mkv", "Example Series/Season 2/04.mkv");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.plan().expectedTargetNames()).containsExactlyInAnyOrder("剧名 - S02E03.mkv", "剧名 - S02E04.mkv");
+    }
+
+    @Test void onlyExecutableIdentityAmbiguityCanAskForConfirmation() {
+        var unknown = new Input("TV", null, "剧名", null, null, 1, null, null);
+        var decision = plan(unknown, "01.mkv");
+        assertThat(decision.verdict()).isEqualTo("CONFIRM");
+        assertThat(decision.checks().get(0).result()).isEqualTo("WARN");
+        assertThat(decision.plan().expectedTargetNames()).containsExactly("剧名 - S01E01.mkv");
+        for (String file : List.of("S02/02.mkv", "第2季/E02.mkv", "Other.S01E02.mkv", "Show.S01E02E03.mkv",
+                "Show.S01E01.2160p.mkv", "Extras/unknown.mkv", "Extras/notes.txt", "../02.mkv", "02.chs.ass")) {
+            var blocked = plan(series, "01.mkv", file);
+            assertThat(blocked.verdict()).as(file).isEqualTo("STOP");
+            assertThat(blocked.plan().publication().entries()).hasSize(2);
+            assertThat(blocked.checks()).extracting(ManualIngestPlanner.Check::result).contains("CONFLICT");
+        }
+    }
+
+    @Test void unknownExtrasAndCollidingSubtitleTargetsAreNeverDiscarded() {
+        var decision = plan(series, "01.mkv", "Extras/广告.url", "Extras/unknown.mp4", "01.chs.srt", "01.简体.srt");
+        assertThat(decision.verdict()).isEqualTo("STOP");
+        assertThat(decision.plan().publication().entries()).filteredOn(e -> e.sourcePath().contains("Extras"))
+                .extracting(Entry::kind).containsExactlyInAnyOrder("UNKNOWN", "DISCARD");
+        assertThat(decision.checks().get(2).reason()).contains("重复");
+    }
+
+    @Test void submissionRootResolvesIdentityOnlyForMatchingFilesAndBytes() {
+        String evidence = "MANUAL; reason=受理; preview=false; camera=false; root=Show S01; sourceTitles=[]; file_table_source=缓存"
+                + "\noriginal_file=Show S01/01.mkv; bytes=" + BYTES + "; preview=false; camera=false";
+        var request = new Input("TV", null, "Show", null, null, 1, null, evidence);
+        assertThat(plan(request, "01.mkv").verdict()).isEqualTo("PASS");
+        assertThat(plan(request, "02.mkv").verdict()).isEqualTo("STOP");
+        assertThat(plan(request, "01.mkv", "02.mkv").verdict()).isEqualTo("STOP");
+        var mismatch = planner.plan(STAGE, "/B/target", List.of(new OpenListFileInfo("01.mkv", BYTES - 1, false, STAGE)), request);
+        assertThat(mismatch.verdict()).isEqualTo("STOP");
+    }
+
+    @Test void movieKeepsKnownCatalogYearWithoutGuessingQualityOrChoosingBetweenVersions() {
+        var movie = new Input("MOVIE", null, "降临", "Arrival", 2016, null, null, null);
+        var decision = plan(movie, "Arrival.mkv", "Arrival.chs.srt");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.plan().expectedTargetNames()).containsExactlyInAnyOrder("Arrival (2016).mkv", "Arrival (2016).zh-CN.srt");
+        for (String name : List.of("Arrival.2017.mkv", "Arrival.S01E01.mkv", "Arrival.CAM.mkv"))
+            assertThat(plan(movie, name).verdict()).as(name).isEqualTo("STOP");
+        assertThat(plan(movie, "Arrival.720p.mkv", "Arrival.2160p.mp4").verdict()).isEqualTo("STOP");
+    }
+
+    @Test void adultNumberPreservesEditionAndOtherKeepsSourceName() {
+        var adult = new Input("ADULT", null, "ABC-123-LTX", null, null, null, null, null);
+        var decision = plan(adult, "abc-123-ltx.mp4");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.plan().expectedTargetNames()).containsExactly("ABC-123-LTX.mp4");
+        assertThat(plan(adult, "ABC-124.mp4").verdict()).isEqualTo("STOP");
+        var other = new Input("ADULT", null, "OTHER", null, null, null, null, null);
+        assertThat(plan(other, "original.mp4").plan().expectedTargetNames()).containsExactly("original.mp4");
+    }
+
+    private Decision plan(Input input, String... names) {
+        var files = java.util.Arrays.stream(names).map(path -> {
+            int slash = path.lastIndexOf('/');
+            return new OpenListFileInfo(path.substring(slash + 1), BYTES, false,
+                    slash < 0 ? STAGE : STAGE + "/" + path.substring(0, slash));
+        }).toList();
+        return planner.plan(STAGE, "/B/target", files, input);
+    }
+}

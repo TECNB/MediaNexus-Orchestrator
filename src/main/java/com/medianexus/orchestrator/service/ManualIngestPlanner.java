@@ -1,0 +1,87 @@
+package com.medianexus.orchestrator.service;
+
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import java.util.Comparator;
+import java.util.List;
+import java.util.regex.Pattern;
+import org.springframework.stereotype.Component;
+
+/** 只根据受理证据和本次独立目录的完整清单规划，不读取正式库或执行文件操作。 */
+@Component
+public class ManualIngestPlanner {
+    public record Input(String category, Integer tmdbId, String title, String originalTitle, Integer year,
+                        Integer season, String releaseTitle, String submissionEvidence) {}
+    public record Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict) {}
+    public record Check(String key, String label, String result, String reason) {}
+
+    private static final Pattern TITLES = Pattern.compile("; sourceTitles=\\[(.*)](?:; file_table_source=|; preview=|$)");
+    private static final Pattern ORIGINAL = Pattern.compile("original_file=(.+); bytes=(\\d+); preview=(?:true|false); camera=false");
+    private final MovieSeriesFileRenameService rename;
+    private final ReleaseTitleTagParser tags;
+    private final MovieReleaseAliases movieAliases;
+    private final SeriesReleaseAliases seriesAliases;
+
+    public ManualIngestPlanner(MovieSeriesFileRenameService rename, ReleaseTitleTagParser tags,
+                               MovieReleaseAliases movieAliases, SeriesReleaseAliases seriesAliases) {
+        this.rename = rename;
+        this.tags = tags;
+        this.movieAliases = movieAliases;
+        this.seriesAliases = seriesAliases;
+    }
+
+    public Decision plan(String stagingDirectory, String targetDirectory, List<OpenListFileInfo> files, Input input) {
+        ReleaseTarget target = ReleaseTarget.of(input.title(), input.originalTitle(), null, input.year(), input.season(), null);
+        if (input.tmdbId() != null) {
+            target = switch (input.category()) {
+                case "MOVIE" -> movieAliases.enrich(input.tmdbId(), target);
+                case "TV", "ANIME" -> seriesAliases.enrich(input.tmdbId(), target);
+                default -> target;
+            };
+        }
+        String fileTitle = !"TV".equals(input.category()) && !"MOVIE".equals(input.category())
+                || input.originalTitle() == null || input.originalTitle().isBlank()
+                ? target.titles().get(0) : input.originalTitle().strip();
+        var inventory = new ManualReleaseFiles(rename, tags, target, input.category(), fileTitle);
+        inventory.declaration(input.releaseTitle(), "发布标题");
+        if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());
+        String root = LibraryOrganizationPlan.normalizePath(stagingDirectory);
+        for (var file : files.stream().sorted(Comparator.comparing(OpenListFileInfo::path)
+                .thenComparing(OpenListFileInfo::name)).toList()) {
+            String path = file.path() + "/" + file.name();
+            if (!path.startsWith(root + "/") || file.name().contains("/") || path.contains("\\")
+                    || path.contains("//") || path.contains("/../") || path.contains("/./")
+                    || file.name().isBlank() || file.name().equals(".") || file.name().equals("..")
+                    || !Boolean.FALSE.equals(file.isDir()) || file.size() == null || file.size() < 0) {
+                inventory.invalid(path, file.size() == null ? -1 : file.size(), "文件路径、类型或字节数无效");
+                continue;
+            }
+            inventory.add(path, path.substring(root.length() + 1), file.size());
+        }
+        var result = inventory.finish();
+        return new Decision(LibraryOrganizationPlan.publish(root, targetDirectory, result.entries()),
+                result.checks(), result.verdict());
+    }
+
+    private void readSubmission(ManualReleaseFiles inventory, String evidence) {
+        var lines = evidence.lines().iterator();
+        if (!lines.hasNext()) return;
+        String header = lines.next();
+        var titles = TITLES.matcher(header);
+        if (titles.find()) {
+            int root = header.indexOf("; root=");
+            if (root >= 0 && root + 7 < titles.start()) inventory.declaration(header.substring(root + 7, titles.start()), "发布根目录");
+            for (String title : titles.group(1).split(", ")) inventory.declaration(title, "受理标题");
+        }
+        if (!header.contains("; file_table_source=")) return;
+        if (!lines.hasNext()) inventory.conflict("受理文件表缺失");
+        while (lines.hasNext()) {
+            var original = ORIGINAL.matcher(lines.next());
+            if (!original.matches()) {
+                inventory.conflict("受理文件表不完整或含枪版声明");
+                return;
+            }
+            inventory.expect(original.group(1), original.group(2));
+        }
+    }
+}

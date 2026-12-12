@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -64,6 +65,11 @@ class StrmDeliveryServiceTest {
             stored.set(new StrmDeliveryMapper.Row(old.taskType(), old.taskId(), inv.getArgument(1), inv.getArgument(2),
                     old.deadline(), old.version()+1, inv.getArgument(3), inv.getArgument(4))); return 1;
         });
+        when(mapper.resume(any(), anyString(), anyLong())).thenAnswer(call -> {
+            var old = stored.get();
+            stored.set(new StrmDeliveryMapper.Row(old.taskType(), old.taskId(), old.payload(), call.getArgument(1),
+                    call.getArgument(2), old.version()+1, 0, "DELIVERY_ADMIN_RESUMED")); return 1;
+        });
         delivery = service();
     }
 
@@ -82,16 +88,121 @@ class StrmDeliveryServiceTest {
         when(emby.findVideoItemsByPath(path.toString())).thenReturn(List.of(new EmbyItem("id-" + path.getFileName(), "", "Movie", path.toString(), null, null)));
     }
 
+    private StrmDeliveryService.Evidence evidence() {
+        return delivery.evidence(completion.type(), completion.taskId());
+    }
+
+    private void expire() {
+        var row = stored.get();
+        stored.set(new StrmDeliveryMapper.Row(row.taskType(), row.taskId(), row.payload(), row.phase(), 0,
+                row.version(), row.nextCheck(), row.lastError()));
+        tick(2);
+        assertEquals("FAILED", stored.get().phase());
+    }
+
+    @Test void manualMountAndUnsentFailuresResumeTheRightStepWithoutInventingAcceptance() throws Exception {
+        completion = new StrmDeliveryService.Completion("manual_movie", "task", "SUCCEEDED", 2, 0);
+        assertNull(evidence());
+        doThrow(new IllegalStateException("private failure")).doNothing().when(readability)
+                .requireReadable(mounted + "/Movie/one.mkv", 32);
+        when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.skipped("unsent"),
+                        AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        enqueue(); tick(1); expire();
+        assertEquals("MOUNT", evidence().phase());
+        assertEquals("DELIVERY_MOUNT_PENDING", evidence().error());
+        assertTrue(evidence().milestones().isEmpty());
+        assertEquals("FAILED", evidence().files().get(0).mount());
+        assertEquals("VERIFIED", evidence().files().get(1).mount());
+        verifyNoInteractions(refresh, emby);
+        delivery = service();
+        delivery.resumeSaved(completion.type(), completion.taskId());
+        assertEquals("PREPARE", stored.get().phase());
+        tick(2); expire();
+        assertEquals("STRM", evidence().phase());
+        assertEquals("DELIVERY_GENERATION_NOT_SUBMITTED", evidence().error());
+        assertEquals(Set.of("T5"), evidence().milestones().keySet());
+        long mountedAt = evidence().milestones().get("T5");
+        delivery.resumeSaved(completion.type(), completion.taskId());
+        assertEquals("GENERATE", stored.get().phase());
+        tick(1);
+        assertEquals(mountedAt, evidence().milestones().get("T5").longValue());
+        assertEquals(Set.of("T5", "T6"), evidence().milestones().keySet());
+        Path one = pointer("z.strm", "one.mkv");
+        Path two = pointer("a.strm", "two.mp4");
+        indexed(one);
+        tick(3); expire();
+        assertEquals("EMBY", evidence().phase());
+        assertEquals("VERIFIED", evidence().files().get(0).emby());
+        assertEquals("PENDING", evidence().files().get(1).emby());
+        assertEquals(Set.of("T5", "T6", "T7"), evidence().milestones().keySet());
+        indexed(two);
+        delivery.resumeSaved(completion.type(), completion.taskId());
+        assertEquals("VERIFY", stored.get().phase());
+        tick(1);
+        assertEquals("COMPLETE", evidence().phase());
+        assertEquals(Set.of("T5", "T6", "T7", "T8"), evidence().milestones().keySet());
+        verify(refresh, times(2)).submitDeliveryRefresh(anyString(), anyString());
+        verify(emby).notifyMediaCreated(any());
+    }
+
+    @Test void adultSubdirectoriesShareOneGenerationAndKeepIndependentPointerAndIndexEvidence() throws Exception {
+        completion = new StrmDeliveryService.Completion("adult", "task", "SUCCEEDED", 2, 0);
+        var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "ADULT", "/ingest", "uuid",
+                new ObjectMapper().writeValueAsString(java.util.Map.of("media_dir", mounted.toString())), root.toString(), "library");
+        when(targets.bindingForPath("ADULT", "/ingest/day")).thenReturn(Optional.of(binding));
+        var batch = List.of(new StrmDeliveryService.Video("/ingest/day/A/main.mkv", 32),
+                new StrmDeliveryService.Video("/ingest/day/B/main.mkv", 64));
+        when(refresh.submitDeliveryRefresh("ADULT", "/ingest/day"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        delivery.enqueue("ADULT", "/ingest/day", batch, completion);
+        tick(2);
+        Path b = Files.writeString(Files.createDirectories(root.resolve("day/B")).resolve("main.strm"),
+                mounted + "/day/B/main.mkv");
+        tick(1);
+        assertEquals("PENDING", evidence().files().get(0).strm());
+        assertEquals(new StrmDeliveryService.FileStatus(batch.get(1).path(), "VERIFIED", "VERIFIED", "PENDING"),
+                evidence().files().get(1));
+        assertFalse(evidence().milestones().containsKey("T7"));
+        verifyNoInteractions(emby);
+        Path a = Files.writeString(Files.createDirectories(root.resolve("day/A")).resolve("main.strm"),
+                mounted + "/day/A/main.mkv");
+        indexed(a); indexed(b); // same basename, same item ID, two paths
+        tick(3);
+        assertTrue(evidence().files().stream().allMatch(f -> f.emby().equals("FAILED")));
+        assertFalse(evidence().milestones().containsKey("T8"));
+        when(emby.findVideoItemsByPath(b.toString())).thenReturn(List.of(new EmbyItem("b", "", "Movie", b.toString(), null, null)));
+        tick(1);
+        assertEquals("COMPLETE", evidence().phase());
+        verify(refresh).submitDeliveryRefresh("ADULT", "/ingest/day");
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
+    }
+
+    @Test void historicalUnknownGenerationOnlyObservesAndLeavesMissingEvidenceUnknown() throws Exception {
+        enqueue();
+        var row = stored.get();
+        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) new ObjectMapper().readTree(row.payload());
+        legacy.remove("progress");
+        stored.set(new StrmDeliveryMapper.Row(row.taskType(), row.taskId(), legacy.toString(), "FAILED",
+                row.deadline(), row.version(), 0, "DELIVERY_DEADLINE_EXCEEDED"));
+        assertTrue(evidence().milestones().isEmpty());
+        assertEquals(new StrmDeliveryService.FileStatus(videos.get(0).path(), "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+                evidence().files().get(0));
+        delivery.resumeSaved(completion.type(), completion.taskId());
+        tick(2);
+        assertEquals("GENERATING", stored.get().phase());
+        indexed(pointer("one.strm", "one.mkv")); indexed(pointer("two.strm", "two.mp4"));
+        tick(3);
+        assertEquals("COMPLETE", evidence().phase());
+        assertFalse(evidence().milestones().containsKey("T6"));
+        verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
+    }
+
     @Test void adminResumesFailedObservationWithoutReplayingUnknownGeneration() throws Exception {
         enqueue(); tick(3);
         var row = stored.get();
         stored.set(new StrmDeliveryMapper.Row(row.taskType(), row.taskId(), row.payload(), "FAILED",
                 row.deadline(), row.version(), 0, "expired"));
-        when(mapper.resume(any(), anyString(), anyLong())).thenAnswer(call -> {
-            var old = stored.get();
-            stored.set(new StrmDeliveryMapper.Row(old.taskType(), old.taskId(), old.payload(), call.getArgument(1),
-                    call.getArgument(2), old.version()+1, 0, "DELIVERY_ADMIN_RESUMED")); return 1;
-        });
         clearInvocations(refresh);
         delivery.resume("MOVIE", "/ingest/Movie", videos, completion);
         assertEquals("GENERATING", stored.get().phase());

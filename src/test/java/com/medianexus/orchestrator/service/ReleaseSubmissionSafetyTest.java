@@ -128,6 +128,47 @@ class ReleaseSubmissionSafetyTest {
                 .contains("UNVERIFIED").contains("显式接受");
     }
 
+    @Test void manualSubmissionAcceptsDatedOrUndatedIdentityWithoutRelaxingAutomaticAdmission() {
+        var title = metadata("Arrival", false);
+        assertThat(safety.checkManualMovie(null, MAGNET, movie, title)).contains("sourceTitles=[Arrival]");
+        assertThatThrownBy(() -> safety.checkMovie(null, MAGNET, movie, title)).hasMessageContaining("accept_unverified_risk");
+        cacheTable("Arrival", "Arrival.mkv");
+        assertThat(safety.checkManualMovie(null, MAGNET, movie, title)).contains("original_file=Arrival.mkv");
+        assertThatThrownBy(() -> safety.checkMovie(null, MAGNET, movie, title)).hasMessageContaining("accept_unverified_risk");
+    }
+
+    @Test void manualBareEpisodesUseSourceEvidenceAndRemainStrictAboutDuplicateAndCrossSeasonFiles() {
+        cacheTable("Show S01", "01.mkv", "02.mkv", "01.chs.srt");
+        var release = ReleaseIngestMetadata.manual();
+        String evidence = safety.checkManualSeries(null, MAGNET, series, release);
+        assertThat(evidence).contains("root=Show S01", "original_file=01.mkv", "original_file=02.mkv");
+        assertThatThrownBy(() -> safety.checkSeries(null, MAGNET, series, release)).hasMessageContaining("不能执行");
+        assertThat(safety.checkManualSeries(null, MAGNET, series, release)).contains("original_file=01.mkv");
+        for (String conflict : List.of("S02E02.mkv", "S01E01.mkv", "Show CAM E02.mkv")) {
+            setUp();
+            cacheTable("Show S01", "01.mkv", conflict);
+            assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, series, release.withUnverifiedRisk(true)))
+                    .hasMessageContaining("提交安全检查拒绝");
+        }
+    }
+
+    @Test void numberOnlyDisplayNameNeedsTableOrRiskConsentAndDoesNotOverrideTheAutomaticGuard() {
+        var release = metadata("01.mkv", false);
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, series, release)).hasMessageContaining("accept_unverified_risk");
+        cacheTable("Show S01", "01.mkv");
+        assertThat(safety.checkManualSeries(null, MAGNET, series, release)).contains("original_file=01.mkv");
+        assertThatThrownBy(() -> safety.checkSeries(null, MAGNET, series, release)).hasMessageContaining("身份冲突");
+    }
+
+    @Test void manualMissingIdentityStillNeedsConsentAndInvalidTablesRemainFatal() {
+        var release = ReleaseIngestMetadata.manual();
+        assertThatThrownBy(() -> safety.checkManualMovie(null, MAGNET, movie, release)).hasMessageContaining("accept_unverified_risk");
+        assertThat(safety.checkManualMovie(null, MAGNET, movie, release.withUnverifiedRisk(true))).contains("显式接受");
+        safety.rememberInvalidFileTable(MAGNET);
+        assertThatThrownBy(() -> safety.checkManualMovie(null, MAGNET, movie, metadata("Arrival", true)))
+                .hasMessageContaining("文件表安全校验失败");
+    }
+
     @Test void textualSeasonDeclarationsCannotPassMovieSubmission() {
         for (String season : List.of("第一季", "2nd Season")) {
             assertThatThrownBy(() -> safety.check(MAGNET, movie,

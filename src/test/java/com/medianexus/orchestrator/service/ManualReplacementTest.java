@@ -1,0 +1,232 @@
+package com.medianexus.orchestrator.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Files;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Files.Listed;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
+import com.medianexus.orchestrator.integration.emby.EmbyClient;
+import com.medianexus.orchestrator.integration.emby.EmbyClient.ReplacementItem;
+import com.medianexus.orchestrator.service.ManualReplacement.Conflict;
+import com.medianexus.orchestrator.service.ManualReplacement.Existing;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
+import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.CategoryBinding;
+import com.medianexus.orchestrator.support.IngestTargetFixtures;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class ManualReplacementTest {
+    private static final String STAGE = "/new/MediaNexus-Ingest/task";
+    private static final String TARGET = "/new/TV/Show/Season 01";
+    private static final String SOURCE = "/NewCloud/TV/Show/Season 01";
+    private static final String ROOT = "/NewCloud/MediaNexus-Backup";
+    private static final String TASK = ROOT + "/task";
+    private static final String BACKUP = TASK + "/Season 01";
+    private final EmbyClient emby = mock(EmbyClient.class);
+    private final CloudDrive2Files cd2 = mock(CloudDrive2Files.class);
+    private final CloudDrive2LibraryOrganizer organizer = mock(CloudDrive2LibraryOrganizer.class);
+    private final OrganizationMediaReadability reads = mock(OrganizationMediaReadability.class);
+    private final Map<String, List<Listed>> directories = new HashMap<>();
+    private final Map<String, ActionState> actions = new HashMap<>();
+    private final ObjectMapper json = new ObjectMapper();
+    private final LibraryOrganizationPlan plan = LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(
+            new Entry(1, STAGE + "/a.mkv", "01.mkv", 101, 1, "VIDEO", ""),
+            new Entry(2, STAGE + "/sub/b.mkv", "03.mkv", 102, 3, "VIDEO", ""),
+            new Entry(3, STAGE + "/two.srt", "02.srt", 50, 2, "SUBTITLE", "")));
+    @TempDir Path output;
+    private Path folder;
+    private ManualReplacement replacement;
+
+    @BeforeEach
+    void setup() throws IOException {
+        output = output.toRealPath();
+        var fixtures = new IngestTargetFixtures();
+        fixtures.useDefault("new");
+        var targets = spy(fixtures.registry);
+        var binding = targets.bindingForPath("TV", TARGET).orElseThrow();
+        doReturn(Optional.of(new CategoryBinding(binding.targetId(), binding.targetName(), "TV", binding.rootPath(),
+                binding.asUuid(), binding.asRequestBodyJson(), output.toString(), binding.embyLibraryId())))
+                .when(targets).bindingForPath("TV", TARGET);
+        var properties = new CloudDrive2Properties();
+        properties.setStrmPathPrefix(output.toString());
+        var strm = new LocalStrmDeletion(properties);
+        var archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
+        replacement = new ManualReplacement(emby, targets, properties, json, reads, strm, archive);
+        folder = output.resolve("Show/Season 01");
+        when(cd2.list(anyString(), eq(true))).thenAnswer(call -> {
+            String path = call.getArgument(0);
+            if (!directories.containsKey(path)) throw new AssertionError("Unexpected list " + path);
+            return directories.get(path);
+        });
+        directories.put("/NewCloud/TV", List.of(directory("/NewCloud/TV/Show")));
+        directories.put("/NewCloud/TV/Show", List.of());
+    }
+
+    private static Listed directory(String path) {
+        return new Listed(Path.of(path).getFileName().toString(), path, 0, true);
+    }
+
+    private static List<Listed> files(String parent) {
+        return List.of(new Listed("one.mkv", parent + "/one.mkv", 111, false),
+                new Listed("two.mkv", parent + "/two.mkv", 222, false),
+                new Listed("two.srt", parent + "/two.srt", 30, false));
+    }
+
+    private ReplacementItem episode(String name, int index) throws IOException {
+        Path pointer = Files.writeString(folder.resolve(name + ".strm"), "/mount/new/TV/Show/Season 01/" + name + ".mkv\n");
+        return new ReplacementItem(name, pointer.toString(), index, null, List.of(pointer.toString()));
+    }
+
+    private void oldSeason() throws IOException {
+        Files.createDirectories(folder);
+        var show = new ReplacementItem("show", folder.getParent().toString(), null, null, List.of());
+        var season = new ReplacementItem("season", folder.toString(), 1, null, List.of());
+        var one = episode("one", 1);
+        var two = episode("two", 2);
+        when(emby.replacementSeries(42)).thenReturn(List.of(show));
+        when(emby.replacementSeasons("show")).thenReturn(List.of(season));
+        when(emby.replacementEpisodes("season", 1)).thenReturn(List.of(two, one), List.of(one, two));
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
+        directories.put(SOURCE, files(SOURCE));
+        directories.put("/NewCloud", List.of(directory(ROOT)));
+        directories.put(ROOT, List.of(directory(TASK)));
+        directories.put(TASK, List.of());
+    }
+
+    private Existing inspect() { return replacement.inspect("TV", 42, 1, plan); }
+
+    @Test
+    void probesAllStagedVideosBeforeAllowingAdditionAndRejectsOccupiedTargets() {
+        assertThat(inspect()).isNull();
+        verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
+        verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
+        assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
+        verifyNoInteractions(organizer);
+    }
+
+    @Test
+    void unreadableMountNeverStartsReplacement() {
+        doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).when(reads)
+                .requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
+        assertThatThrownBy(this::inspect).hasMessageContaining("挂载尚未读对");
+        verifyNoInteractions(emby, cd2, organizer);
+    }
+
+    @Test
+    void rejectsOrphanPointersAndChangedContentsBeforeMovingAnything() throws Exception {
+        oldSeason();
+        Existing old = inspect();
+        Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/one.mkv\n/other.mkv");
+        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).isInstanceOf(Conflict.class);
+        when(emby.replacementSeries(42)).thenReturn(List.of());
+        directories.put("/NewCloud/TV/Show", List.of());
+        assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
+        verify(cd2, never()).move(anyString(), anyString());
+    }
+
+    @Test
+    void bangumiOnlyAnimeAllowsOnlyVacantAdditionAfterAdmission() {
+        var anime = LibraryOrganizationPlan.publish(STAGE, "/new/Anime/Show/Season 01", plan.publication().entries());
+        directories.put("/NewCloud/Anime", List.of());
+        assertThat(replacement.inspect("ANIME", null, 1, anime)).isNull();
+        directories.put("/NewCloud/Anime", List.of(directory("/NewCloud/Anime/Show")));
+        directories.put("/NewCloud/Anime/Show", List.of(directory("/NewCloud/Anime/Show/Season 01")));
+        assertThatThrownBy(() -> replacement.inspect("ANIME", null, 1, anime)).isInstanceOf(Conflict.class);
+        verifyNoInteractions(emby, organizer);
+    }
+
+    @Test
+    void rejectsCrossDriveOrMultipleMovieTargets() {
+        var movie = new ReplacementItem("m", "/strm/old/Movies/Film/v.strm", null, null, List.of("/mount/old/Movies/Film/v.mkv"));
+        when(emby.replacementMovies(42)).thenReturn(List.of(movie), List.of(movie, movie));
+        var film = LibraryOrganizationPlan.publish(STAGE, "/new/Movies/Film", List.of(plan.publication().entries().get(0)));
+        assertThatThrownBy(() -> replacement.inspect("MOVIE", 42, null, film)).isInstanceOf(Conflict.class).hasMessageContaining("跨盘");
+        assertThatThrownBy(() -> replacement.inspect("MOVIE", 42, null, film)).isInstanceOf(Conflict.class).hasMessageContaining("多个");
+        verifyNoInteractions(cd2, organizer);
+    }
+
+    @Test
+    void preservesExactDifferenceAndStableEvidenceAcrossReorderingAndPersistence() throws Exception {
+        oldSeason();
+        Existing old = inspect();
+        assertThat(old.missingEpisodes()).containsExactly(2);
+        assertThat(json.readValue(json.writeValueAsString(old), Existing.class)).isEqualTo(inspect());
+        Files.writeString(folder.resolve("other.strm"), "/mount/new/TV/unrelated.mkv");
+        assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
+        verify(cd2, never()).move(anyString(), anyString());
+    }
+
+    @Test
+    void neverReissuesUnconfirmedBackupDirectoryCreation() throws Exception {
+        oldSeason();
+        Existing old = inspect();
+        directories.put(ROOT, List.of());
+        doThrow(new IllegalStateException("lost mkdir")).when(organizer).prepareParent(old.backupDirectory());
+        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessage("lost mkdir");
+        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessageContaining("创建结果待核实");
+        verify(organizer).prepareParent(old.backupDirectory());
+        verify(cd2, never()).move(anyString(), anyString());
+        assertThat(folder.resolve("one.strm")).exists();
+    }
+
+    @Test
+    void reconcilesLostReceiptsWithoutRewritingAndProtectsNewPointersDuringCleanup() throws Exception {
+        oldSeason();
+        Existing old = inspect();
+        doAnswer(call -> {
+            assertThat(actions).containsValue(ActionState.SENT);
+            directories.put("/NewCloud/TV/Show", List.of());
+            directories.put(TASK, List.of(directory(BACKUP)));
+            directories.put(BACKUP, files(BACKUP));
+            throw new IllegalStateException("lost move");
+        }).when(cd2).move(SOURCE, TASK);
+        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessage("lost move");
+        assertThat(folder.resolve("one.strm")).exists();
+        directories.put(BACKUP, List.of());
+        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessageContaining("清单");
+        directories.put(BACKUP, files(BACKUP));
+        replacement.backup(old, actions, actions::put);
+        verify(cd2).move(SOURCE, TASK);
+        assertThat(folder.resolve("one.strm")).doesNotExist();
+        assertThat(folder.resolve("two.strm.bak-task")).exists();
+        Path fresh = Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/new.mkv");
+        directories.put(BACKUP, List.of());
+        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessageContaining("清单");
+        assertThat(folder.resolve("two.strm.bak-task")).exists();
+        directories.put(BACKUP, files(BACKUP));
+        doAnswer(call -> { throw new IllegalStateException("lost delete"); }).when(cd2).delete(List.of(TASK));
+        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessage("lost delete");
+        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessageContaining("未重发");
+        directories.put(ROOT, List.of());
+        replacement.cleanup(old, actions, actions::put);
+        replacement.cleanup(old, actions, actions::put);
+        verify(cd2).delete(List.of(TASK));
+        assertThat(folder.resolve("two.strm.bak-task")).doesNotExist();
+        assertThat(Files.readString(fresh)).endsWith("new.mkv");
+    }
+}

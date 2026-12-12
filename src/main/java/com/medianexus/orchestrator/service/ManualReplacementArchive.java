@@ -1,0 +1,223 @@
+package com.medianexus.orchestrator.service;
+
+import static com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.DONE;
+import static com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT;
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Files;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
+import com.medianexus.orchestrator.service.ManualReplacement.Conflict;
+import com.medianexus.orchestrator.service.ManualReplacement.Existing;
+import com.medianexus.orchestrator.service.ManualReplacement.Pointer;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
+import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import org.springframework.stereotype.Component;
+
+/** 备份操作按原任务留存断点。只接受双端及清单证明，不依赖移动后会变化的 CD2 文件 ID。 */
+@Component
+class ManualReplacementArchive {
+    private static final String MOVE = "replacement:move";
+    private static final String DELETE = "replacement:delete";
+    private final CloudDrive2Files files;
+    private final CloudDrive2LibraryOrganizer organizer;
+    private final IngestTargetRegistry targets;
+    private final CloudDrive2Properties properties;
+    private final MovieSeriesFileRenameService names;
+    private final LocalStrmDeletion strm;
+
+    ManualReplacementArchive(CloudDrive2Files files, CloudDrive2LibraryOrganizer organizer, IngestTargetRegistry targets,
+                             CloudDrive2Properties properties, MovieSeriesFileRenameService names, LocalStrmDeletion strm) {
+        this.files = files;
+        this.organizer = organizer;
+        this.targets = targets;
+        this.properties = properties;
+        this.names = names;
+        this.strm = strm;
+    }
+
+    String cloud(Path path) {
+        return targets.toCloudDrivePath(path.toString(), properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+    }
+
+    void requireVacant(Path root, Path directory, Path output) {
+        Path pointers = output.resolve(root.relativize(directory));
+        if (present(root, directory) || !strm.strmFiles(pointers).isEmpty())
+            throw new Conflict("发布目录或 STRM 已被占用，不能作为新增或覆盖其他版本");
+    }
+
+    private boolean present(Path root, Path directory) {
+        Path parent = root;
+        for (Path part : root.relativize(directory)) {
+            Path child = parent.resolve(part);
+            var matches = files.list(cloud(parent), true).stream()
+                    .filter(f -> part.toString().equalsIgnoreCase(f.name())).toList();
+            if (matches.isEmpty()) return false;
+            if (matches.size() != 1 || !matches.get(0).directory() || !part.toString().equals(matches.get(0).name())
+                    || !cloud(child).equals(matches.get(0).fullPath()))
+                throw new Conflict("CD2 目录路径存在重名或类型冲突");
+            parent = child;
+        }
+        return true;
+    }
+
+    Map<String, Long> inventory(Path root, Path directory, Set<String> videos) {
+        if (!present(root, directory)) throw new IllegalStateException("CD2 暂未看到旧版目录");
+        Map<String, Long> manifest = manifest(directory);
+        Set<String> remaining = new HashSet<>(manifest.keySet());
+        if (!remaining.containsAll(videos)) throw new IllegalStateException("旧版指针对应的 CD2 正片清单不完整");
+        remaining.removeAll(videos);
+        if (!remaining.stream().allMatch(names::isSubtitle)) throw new Conflict("旧目录含未匹配的文件，无法隔离替换范围");
+        return manifest;
+    }
+
+    private Map<String, Long> manifest(Path directory) {
+        String folder = cloud(directory);
+        var manifest = new TreeMap<String, Long>(String.CASE_INSENSITIVE_ORDER);
+        for (var f : files.list(folder, true)) {
+            if (f.directory() || f.name() == null || f.name().isBlank() || f.name().contains("/") || f.name().contains("\\")
+                    || !(folder + "/" + f.name()).equals(f.fullPath()) || f.size() <= 0 || manifest.put(f.name(), f.size()) != null)
+                throw new Conflict("旧版目录存在子目录、重名或文件信息不明，无法确认整目录范围");
+        }
+        return Map.copyOf(manifest);
+    }
+
+    void requireOriginal(Existing old) {
+        Path folder = pointerFolder(old);
+        Set<String> expected = new HashSet<>();
+        for (Pointer pointer : old.pointers()) {
+            expected.add(pointer.path());
+            if (!originalMatches(pointer) || !Files.notExists(saved(old, pointer), NOFOLLOW_LINKS))
+                throw new Conflict("旧版 STRM 已变化或已有备份，停止替换");
+        }
+        if (!expected.equals(new HashSet<>(strm.strmFiles(folder)))) throw new Conflict("旧版目录还有其他 STRM 指针，无法隔离替换");
+    }
+
+    void backup(Existing old, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        requireMapping(old);
+        Path original = Path.of(old.directory());
+        Path backup = Path.of(old.backupDirectory());
+        Path task = backup.getParent();
+        if (!actions.containsKey(MOVE)) {
+            prepare(task, actions, checkpoint, "replacement:root");
+            prepare(backup, actions, checkpoint, "replacement:task");
+            requireOriginal(old);
+            requireManifest(old, original);
+            if (!files.list(cloud(task), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
+            organizer.requireRecoveryWritersQuiet();
+            checkpoint.save(MOVE, SENT);
+            files.move(cloud(original), cloud(task));
+        }
+        if (present(original.getParent(), original) || !present(task, backup))
+            throw new IllegalStateException("旧版目录移动结果待核实，未重发移动");
+        requireManifest(old, backup);
+        if (actions.get(MOVE) != DONE) checkpoint.save(MOVE, DONE);
+        for (int i = 0; i < old.pointers().size(); i++) {
+            Pointer pointer = old.pointers().get(i);
+            String key = "replacement:save:" + i;
+            Path from = Path.of(pointer.path());
+            Path to = saved(old, pointer);
+            if (!actions.containsKey(key)) {
+                if (!originalMatches(pointer) || !Files.notExists(to, NOFOLLOW_LINKS))
+                    throw new IllegalStateException("旧版 STRM 已变化，保留目录备份");
+                checkpoint.save(key, SENT);
+                try { Files.move(from, to); }
+                catch (IOException failure) { throw new IllegalStateException("旧版 STRM 备份结果待核实"); }
+            }
+            if (!Files.notExists(from, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版 STRM 仍在，未重发备份");
+            requireSaved(old, pointer);
+            if (actions.get(key) != DONE) checkpoint.save(key, DONE);
+        }
+    }
+
+    private void prepare(Path child, Map<String, ActionState> actions, Checkpoint checkpoint, String key) {
+        Path directory = child.getParent();
+        if (!actions.containsKey(key) && !present(directory.getParent(), directory)) {
+            checkpoint.save(key, SENT);
+            organizer.prepareParent(child.toString());
+        }
+        if (!present(directory.getParent(), directory)) throw new IllegalStateException("备份父目录创建结果待核实");
+        if (actions.get(key) != DONE) checkpoint.save(key, DONE);
+    }
+
+    /** 仅由交付验收成功的原任务调用。清理期间原路径可能已由新版占用。 */
+    void cleanup(Existing old, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        if (actions.get(DELETE) == DONE) return;
+        requireMapping(old);
+        if (actions.get(MOVE) != DONE) throw new IllegalStateException("旧版目录备份未确认，不能清理");
+        Path backup = Path.of(old.backupDirectory());
+        Path task = backup.getParent();
+        if (!actions.containsKey(DELETE)) {
+            if (files.list(cloud(task), true).size() != 1 || !present(task, backup))
+                throw new IllegalStateException("备份目录内容已变化，停止清理");
+            requireManifest(old, backup);
+            for (int i = 0; i < old.pointers().size(); i++) {
+                if (actions.get("replacement:save:" + i) != DONE) throw new IllegalStateException("指针备份未确认，不能清理");
+                if (!actions.containsKey("replacement:remove:" + i)) requireSaved(old, old.pointers().get(i));
+            }
+            for (int i = 0; i < old.pointers().size(); i++) {
+                String key = "replacement:remove:" + i;
+                Path saved = saved(old, old.pointers().get(i));
+                if (!actions.containsKey(key)) {
+                    checkpoint.save(key, SENT);
+                    try { Files.delete(saved); }
+                    catch (IOException failure) { throw new IllegalStateException("旧版 STRM 备份清理结果待核实"); }
+                }
+                if (!Files.notExists(saved, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版指针备份仍在，未重发清理");
+                if (actions.get(key) != DONE) checkpoint.save(key, DONE);
+            }
+            organizer.requireRecoveryWritersQuiet();
+            checkpoint.save(DELETE, SENT);
+            files.delete(List.of(cloud(task)));
+        }
+        if (present(task.getParent(), task)) throw new IllegalStateException("旧版目录备份清理结果待核实，未重发清理");
+        checkpoint.save(DELETE, DONE);
+    }
+
+    private void requireMapping(Existing old) {
+        if (!targets.matchesOrganizationNamespaceProof(old.namespaceProof())) throw new IllegalStateException("媒体盘映射已改变，保留现场");
+    }
+
+    private void requireManifest(Existing old, Path directory) {
+        if (!old.files().equals(manifest(directory))) throw new IllegalStateException("旧版目录清单已变化，保留现场");
+    }
+
+    private static Path pointerFolder(Existing old) {
+        return Path.of(old.pointers().get(0).path()).getParent();
+    }
+
+    private static Path saved(Existing old, Pointer pointer) {
+        return Path.of(pointer.path() + ".bak-" + Path.of(old.backupDirectory()).getParent().getFileName());
+    }
+
+    private boolean originalMatches(Pointer pointer) {
+        return pointer.source().equals(strm.resolveOwnedMediaSourcePath(pointer.path()))
+                && contentMatches(Path.of(pointer.path()), pointer.source());
+    }
+
+    private void requireSaved(Existing old, Pointer pointer) {
+        if (!contentMatches(saved(old, pointer), pointer.source())) throw new IllegalStateException("旧版 STRM 备份内容与确认时不符");
+    }
+
+    private boolean contentMatches(Path backup, String source) {
+        try {
+            if (!Files.isRegularFile(backup, NOFOLLOW_LINKS)
+                    || !backup.toRealPath().startsWith(Path.of(properties.getStrmPathPrefix()).toRealPath()))
+                return false;
+            try (var input = Files.newInputStream(backup, NOFOLLOW_LINKS)) {
+                byte[] body = input.readNBytes(16385);
+                return body.length <= 16384 && source.equals(new String(body, StandardCharsets.UTF_8).strip());
+            }
+        } catch (IOException unavailable) { throw new IllegalStateException("旧版 STRM 暂不可读"); }
+    }
+}

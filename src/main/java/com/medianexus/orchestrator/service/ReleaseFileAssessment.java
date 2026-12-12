@@ -22,6 +22,29 @@ public class ReleaseFileAssessment {
         this.tags = tags;
     }
 
+    ReleaseFileEvidence assessManual(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {
+        var inventory = new ManualReleaseFiles(rename, tags, target, target.season() == null ? "MOVIE" : "TV", target.titles().get(0));
+        sourceTitles.forEach(title -> inventory.declaration(title, "发布标题"));
+        inventory.declaration(table.rootName(), "发布根目录");
+        boolean preview = ReleaseVersion.isPreview(table.rootName()) || sourceTitles.stream().anyMatch(ReleaseVersion::isPreview);
+        for (var file : table.files()) {
+            inventory.add(file.path(), file.path(), file.sizeBytes());
+            preview |= ReleaseVersion.isPreview(file.path());
+            var quality = tags.parse(file.path()).resolutionTags();
+            if (quality.isEmpty()) quality = tags.parse(table.rootName()).resolutionTags();
+            if (quality.isEmpty()) quality = sourceTitles.stream().flatMap(title -> tags.parse(title).resolutionTags().stream()).toList();
+            if (rename.isVideo(file.path()) && !quality.isEmpty() && quality.stream().noneMatch(target.qualities()::contains))
+                inventory.conflict("目标文件声明画质不在既有允许范围内");
+        }
+        var result = inventory.finish();
+        var videos = result.entries().stream().filter(entry -> "VIDEO".equals(entry.kind())).toList();
+        String reason = result.checks().stream().filter(check -> "CONFLICT".equals(check.result()))
+                .map(ManualIngestPlanner.Check::reason).findFirst().orElse(result.checks().get(0).reason());
+        return new ReleaseFileEvidence("STOP".equals(result.verdict()) ? "UNSUITABLE" : "CONFIRM".equals(result.verdict())
+                ? "UNVERIFIED" : "RECOMMENDABLE", reason, table.totalBytes(), videos.stream().mapToLong(entry -> entry.bytes()).sum(),
+                videos.size(), preview, false);
+    }
+
     public Assessment assess(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {
         for (String title : sourceTitles) {
             String conflict = target.conflict(title);

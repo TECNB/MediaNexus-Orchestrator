@@ -4,6 +4,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.dto.resources.response.ReleaseFileEvidence;
 import com.medianexus.orchestrator.integration.guangya.GuangyaException;
 import com.medianexus.orchestrator.integration.guangya.ResolveBudget;
 import com.medianexus.orchestrator.integration.guangya.TorrentFileTable;
@@ -50,6 +51,40 @@ public class ReleaseSubmissionSafety {
         return check(magnet, tmdbId == null ? target : seriesAliases.enrich(tmdbId, target), metadata);
     }
 
+    public String checkManualMovie(Integer tmdbId, String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
+        return checkManual(magnet, tmdbId == null ? target : movieAliases.enrich(tmdbId, target), metadata);
+    }
+
+    public String checkManualSeries(Integer tmdbId, String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
+        return checkManual(magnet, tmdbId == null ? target : seriesAliases.enrich(tmdbId, target), metadata);
+    }
+
+    /** 手动任务先下载到独立目录，发布仍需按实收清单重新核验。 */
+    private String checkManual(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
+        String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
+        String unsafe = unsafeTargets.getIfPresent("manual:" + hash + ":" + target);
+        if (unsafe != null) throw rejected(unsafe);
+        var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
+        var titles = sourceDeclarations(magnet, target, release);
+        for (String title : titles) {
+            if (!target.possiblyRelated(title) && !ManualReleaseFiles.isNumberOnly(title))
+                throw rejected("发布标题与目标作品身份冲突");
+        }
+        var submission = resolveSubmission(hash, magnet, release, titles);
+        if (submission.table() == null) {
+            requireLegacyExecution(submission.hash(), target);
+            if (submission.titles().stream().noneMatch(target::matches)) return unknownRecord(submission);
+            return "MANUAL; 发布标题与目标匹配，下载后核验实际文件; sourceTitles=" + submission.titles()
+                    + "; preview=" + submission.titles().stream().anyMatch(ReleaseVersion::isPreview);
+        }
+        requireSafeTable(submission.hash(), target, submission.table());
+        var evidence = assessment.assessManual(target, submission.titles(), submission.table());
+        if ("UNSUITABLE".equals(evidence.status())) {
+            unsafeTargets.put("manual:" + submission.hash() + ":" + target, evidence.reason());
+            throw rejected(evidence.reason());
+        }
+        return tableRecord(submission.titles(), submission.table(), submission.source(), "MANUAL", evidence);
+    }
 
     /** 比较端已发现的来源声明与受理共享；去掉 dn/发布标题不能抹掉同 hash 的冲突。 */
     public void rememberSourceTitles(String magnet, List<String> titles) {
@@ -67,8 +102,23 @@ public class ReleaseSubmissionSafety {
     /** 返回写入既有任务日志的文件名及版本声明；光鸭路径不是 PikPak 文件 ID。 */
     public String check(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
-        ReleaseIngestMetadata release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
-        List<String> titles = checkedSourceTitles(magnet, target, release);
+        requireLegacyExecution(hash, target);
+        var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
+        var submission = resolveSubmission(hash, magnet, release, checkedSourceTitles(magnet, target, release));
+        if (submission.table() == null) return unknownRecord(submission);
+        return assessTable(submission.hash(), target, submission.titles(), submission.table(), submission.source(), submission.release());
+    }
+
+    private record Submission(String hash, ReleaseIngestMetadata release, List<String> titles, TorrentFileTable table,
+                              String source, String unknownReason) {}
+
+    /** 旧执行器无法映射的集号，只有取得当前文件表后才可用手动规则重判。 */
+    private void requireLegacyExecution(String hash, ReleaseTarget target) {
+        String unsafe = unsafeTargets.getIfPresent("legacy:" + hash + ":" + target);
+        if (unsafe != null) throw rejected(unsafe);
+    }
+
+    private Submission resolveSubmission(String hash, String magnet, ReleaseIngestMetadata release, List<String> titles) {
         TorrentFileTable table = null;
         String tableSource = "光鸭文件表";
         String unknownReason = "未取得可信文件表";
@@ -82,13 +132,15 @@ public class ReleaseSubmissionSafety {
             }
             unknownReason = failure.getMessage();
         }
-        if (table == null) return acceptUnknown(release, unknownReason) + "; sourceTitles=" + titles
-                + "; preview=" + titles.stream().anyMatch(ReleaseVersion::isPreview);
-        return assessTable(hash, target, titles, table, tableSource, release);
+        return new Submission(hash, release, titles, table, tableSource, unknownReason);
     }
 
-    private String assessTable(String hash, ReleaseTarget target, List<String> titles, TorrentFileTable table,
-                               String tableSource, ReleaseIngestMetadata release) {
+    private String unknownRecord(Submission submission) {
+        return acceptUnknown(submission.release(), submission.unknownReason()) + "; sourceTitles=" + submission.titles()
+                + "; preview=" + submission.titles().stream().anyMatch(ReleaseVersion::isPreview);
+    }
+
+    private void requireSafeTable(String hash, ReleaseTarget target, TorrentFileTable table) {
         String targetKey = hash + ":" + target;
         if (ReleaseVersion.isCamera(table.rootName()) || table.files().stream().anyMatch(file -> ReleaseVersion.isCamera(file.path()))) {
             invalidTables.put(hash, "文件表存在明确枪版声明");
@@ -110,12 +162,23 @@ public class ReleaseSubmissionSafety {
                 throw rejected("跨季文件表需要处理；现有整包整理不能安全执行");
             }
         }
+    }
+
+    private String assessTable(String hash, ReleaseTarget target, List<String> titles, TorrentFileTable table,
+                               String tableSource, ReleaseIngestMetadata release) {
+        requireSafeTable(hash, target, table);
         var evidence = assessment.assess(target, titles, table).evidence();
         if ("UNSUITABLE".equals(evidence.status()) || "NEEDS_PROCESSING".equals(evidence.status())) {
-            unsafeTargets.put(targetKey, evidence.reason());
+            String scope = "NEEDS_PROCESSING".equals(evidence.status()) ? "legacy:" : "";
+            unsafeTargets.put(scope + hash + ":" + target, evidence.reason());
             throw rejected(evidence.reason());
         }
         String permission = "UNVERIFIED".equals(evidence.status()) ? acceptUnknown(release, evidence.reason()) : evidence.status();
+        return tableRecord(titles, table, tableSource, permission, evidence);
+    }
+
+    private String tableRecord(List<String> titles, TorrentFileTable table, String tableSource, String permission,
+                               ReleaseFileEvidence evidence) {
         StringBuilder record = new StringBuilder(permission).append("; reason=").append(evidence.reason())
                 .append("; preview=").append(evidence.preview()).append("; camera=").append(evidence.camera())
                 .append("; root=").append(table.rootName()).append("; sourceTitles=").append(titles);
@@ -127,6 +190,14 @@ public class ReleaseSubmissionSafety {
     }
 
     private List<String> checkedSourceTitles(String magnet, ReleaseTarget target, ReleaseIngestMetadata release) {
+        var titles = sourceDeclarations(magnet, target, release);
+        for (String title : titles) {
+            if (!target.possiblyRelated(title)) throw rejected("发布标题与目标作品身份冲突");
+        }
+        return titles;
+    }
+
+    private List<String> sourceDeclarations(String magnet, ReleaseTarget target, ReleaseIngestMetadata release) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
         String unsafe = unsafeTargets.getIfPresent(hash + ":" + target);
         if (unsafe != null) throw rejected(unsafe);
@@ -139,7 +210,6 @@ public class ReleaseSubmissionSafety {
             String conflict = target.conflict(title);
             if (conflict != null) throw rejected(conflict);
             if (ReleaseVersion.isCamera(title)) throw rejected("发布存在明确枪版声明");
-            if (!target.possiblyRelated(title)) throw rejected("发布标题与目标作品身份冲突");
             var seasons = tags.explicitSeasonTags(title);
             if (target.season() == null && !seasons.isEmpty()) throw rejected("发布明确为季度内容，与目标电影身份冲突");
             if (target.season() != null && !seasons.isEmpty() && !seasons.contains("S%02d".formatted(target.season())))
@@ -166,6 +236,7 @@ public class ReleaseSubmissionSafety {
             ReleaseIngestMetadata metadata, String originalSubmissionEvidence) {
         var identity = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("RECOVERY_HASH_INVALID"));
         if (storedHash == null || !identity.btih().equalsIgnoreCase(storedHash)) throw rejected("RECOVERY_TASK_HASH_MISMATCH");
+        requireLegacyExecution(identity.btih(), target);
         if (originalSubmissionEvidence != null) {
             originalSubmissionTable(identity, originalSubmissionEvidence);
             var originalTitles = java.util.regex.Pattern.compile("; sourceTitles=\\[(.*)]; file_table_source=")

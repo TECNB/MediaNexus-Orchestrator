@@ -80,9 +80,12 @@ public class SmartStrmGeneration {
 
     /** Published manifests own verification and notification; never notify an unverified directory snapshot. */
     public void submitPublished(String uuid, JsonNode request) {
-        ObjectNode form = accounts.readConfiguration(uuid);
-        ObjectNode task = configuredRun(uuid, request, form);
-        outputs.verify(uuid, form.path("symlink_dir").asText());
+        ObjectNode task = preflight(() -> {
+            ObjectNode form = accounts.readConfiguration(uuid);
+            ObjectNode run = configuredRun(uuid, request, form);
+            outputs.verify(uuid, form.path("symlink_dir").asText());
+            return run;
+        });
         client.run(task);
     }
 

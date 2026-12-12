@@ -1,0 +1,212 @@
+package com.medianexus.orchestrator.service;
+
+import com.medianexus.orchestrator.integration.javdb.JavdbEdition;
+import com.medianexus.orchestrator.service.ManualIngestPlanner.Check;
+import com.medianexus.orchestrator.service.MovieSeriesFileRenameService.RenameResult;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/** 一次手动发布的文件判定。受理文件表与实收目录使用同一套季集、身份和取舍规则。 */
+final class ManualReleaseFiles {
+    record Result(List<Entry> entries, List<Check> checks, String verdict) {}
+    private record File(int ordinal, String path, String name, long bytes) {
+        Entry entry(String kind, String target, Integer episode, String reason) {
+            return new Entry(ordinal, path, target, bytes, episode, kind, reason);
+        }
+    }
+    private record Original(String name, String bytes) {}
+    private static final Pattern NUMBER = Pattern.compile("(?i)^(\\d{1,3})(?:v\\d+)?(?:[._ -](?:chs|cht|zh[-_]?(?:cn|tw)|eng|en|ja|jpn|简体|繁体|简中|繁中))*\\.[a-z0-9]+$");
+    private static final Pattern MULTIPLE = Pattern.compile("(?i)(?:s\\d{1,2}e|ep?|^|\\[)\\d{1,3}(?:[ ._-]*(?:e|ep)|[-~+&]\\s*(?:s\\d{1,2}e|ep?)?)\\d{1,3}(?![a-z0-9])");
+    private static final Pattern PROMOTION = Pattern.compile("(?i)^(?:广告|廣告|推广|推廣|宣传|推广说明|广告说明|更多(?:无水印)?(?:高清|高品质)?资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+|advertisement|promo|ads?)(?:[._ -]*\\d+)?\\.(?:txt|url|html?|jpg|png)$");
+    private static final Pattern SAMPLE = Pattern.compile("(?i)^(?:sample|trailer|ncop|nced|pv|预告片|花絮)\\d*\\.[a-z0-9]+$");
+    private static final Pattern NAMED_RELEASE = Pattern.compile("(?i)^(.+?)[ ._-]+(?:S(?:eason)?[ ._-]*\\d{1,2}(?:E\\d{1,3})?|(?:19|20)\\d{2})(?!\\d)");
+    private final MovieSeriesFileRenameService rename;
+    private final ReleaseTitleTagParser tags;
+    private final ReleaseTarget target;
+    private final String fileTitle;
+    private final boolean adult;
+    private final boolean series;
+    private final String adultCode;
+    private final Set<String> identity = new LinkedHashSet<>();
+    private final Set<String> conflicts = new LinkedHashSet<>();
+    private final Set<String> episodeConflicts = new LinkedHashSet<>();
+    private final Map<Original, Integer> expected = new HashMap<>();
+    private final Set<String> paths = new HashSet<>();
+    private final Set<String> names = new HashSet<>();
+    private final Map<Integer, RenameResult> videos = new HashMap<>();
+    private final List<File> subtitles = new ArrayList<>();
+    private final List<Entry> entries = new ArrayList<>();
+    private boolean seasonDeclared;
+    private boolean hasTable;
+    private boolean collision;
+
+    ManualReleaseFiles(MovieSeriesFileRenameService rename, ReleaseTitleTagParser tags, ReleaseTarget target,
+                       String category, String fileTitle) {
+        this.rename = rename;
+        this.tags = tags;
+        this.target = target;
+        this.fileTitle = fileTitle;
+        adult = "ADULT".equals(category);
+        series = "TV".equals(category) || "ANIME".equals(category);
+        if (series && target.season() == null) episodeConflicts.add("缺少目标季度");
+        adultCode = adult ? JavdbEdition.parse(fileTitle).map(JavdbEdition::code).orElse(null) : null;
+        if (adult && "OTHER".equalsIgnoreCase(fileTitle)) identity.add("无番号分类");
+        else if (adult && adultCode == null) conflict("未能确定唯一目标番号");
+    }
+
+    static boolean isNumberOnly(String title) {
+        return NUMBER.matcher(title).matches()
+                || title.matches("(?i)(?:s(?:eason)?[ ._-]?\\d{1,2})?(?:e(?:p)?[ ._-]?)?\\d{1,3}(?:\\.(?:mkv|mp4|avi|ts))?");
+    }
+
+    void conflict(String reason) {
+        conflicts.add(reason);
+    }
+
+    void declaration(String text, String source) {
+        if (text == null || text.isBlank()) return;
+        if (adult) {
+            if (adultCode != null) JavdbEdition.parse(text).ifPresent(edition -> {
+                if (adultCode.equals(edition.code())) identity.add(source);
+                else conflict(source + "番号与目标不符");
+            });
+            return;
+        }
+        if (ReleaseVersion.isCamera(text)) conflict(source + "含明确枪版声明");
+        String reason = target.conflict(text);
+        if (reason != null) conflict(source + "中" + reason);
+        for (String season : tags.explicitSeasonTags(text)) {
+            if (!series) conflict(source + "明确为季度内容，与目标电影冲突");
+            else if (!Integer.valueOf(season.substring(1)).equals(target.season()))
+                conflict(source + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
+            else seasonDeclared = true;
+        }
+        if (target.matches(text)) identity.add(source);
+        else {
+            var named = NAMED_RELEASE.matcher(text);
+            if (named.find() && !target.matches(named.group(1)) && !named.group(1).matches("(?i)(?:season|s|ep?|\\d+|video|disc|cd|part|s\\d{1,2}e\\d{1,3})"))
+                conflict(source + "标注的作品名称与目标不符");
+        }
+    }
+
+    void expect(String path, String bytes) {
+        hasTable = true;
+        expected.merge(new Original(path.substring(path.lastIndexOf('/') + 1), bytes), 1, Integer::sum);
+    }
+
+    void invalid(String path, long bytes, String reason) {
+        entries.add(new Entry(entries.size() + 1, path, null, bytes, null, "UNKNOWN", reason));
+    }
+
+    void add(String path, String relative, long bytes) {
+        String name = relative.substring(relative.lastIndexOf('/') + 1);
+        if (!paths.add(path.toLowerCase(Locale.ROOT))) {
+            invalid(path, bytes, "源路径重复");
+            return;
+        }
+        if (hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
+            conflict("实收文件名或字节数与受理文件表不符");
+        var file = new File(entries.size() + 1, path, name, bytes);
+        if (PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
+                || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
+            entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
+            return;
+        }
+        if (bytes <= 0 || !rename.isVideo(name) && !rename.isSubtitle(name)) {
+            invalid(path, bytes, "文件内容或用途未判明，保留原件");
+            return;
+        }
+        String[] segments = relative.split("/");
+        for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
+        declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");
+        if (rename.isSubtitle(name)) {
+            subtitles.add(file);
+            entries.add(null); // 字幕可能排在对应视频之前，保留清单中的原编号。
+            return;
+        }
+        if (rename.isNonFeatureVideo(name) || !series && !rename.isMovieFeatureVideo(name, bytes)) {
+            invalid(path, bytes, "无法判明为正片，保留原视频");
+            return;
+        }
+        RenameResult video;
+        if (series) {
+            video = episode(name);
+            if (video == null) {
+                episodeConflicts.add("视频集号无法唯一确定");
+                invalid(path, bytes, "无法唯一对应本季集号");
+                return;
+            }
+        } else if (adult || target.year() == null) {
+            String base = rename.seriesFolderName(adult && "OTHER".equalsIgnoreCase(fileTitle)
+                    ? name.substring(0, name.lastIndexOf('.')) : fileTitle);
+            if (adult && JavdbEdition.isLtx(name) && !JavdbEdition.isLtx(base)) base += "-LTX";
+            if (!adult && !rename.qualityFull(name).isBlank()) base += " " + rename.qualityFull(name);
+            video = new RenameResult(null, null, base, base + name.substring(name.lastIndexOf('.')));
+        } else {
+            video = rename.movieVideo(name, fileTitle, target.year());
+        }
+        if (videos.putIfAbsent(video.episodeNumber(), video) != null)
+            episodeConflicts.add(series ? "第 " + video.episodeNumber() + " 集有多个版本" : "存在多个候选正片，不能自动择优");
+        entries.add(keep(file, "VIDEO", video.fileName(), video.episodeNumber(), series ? "按目标季和集号命名" : "正片候选"));
+    }
+
+    private RenameResult episode(String name) {
+        if (target.season() == null || MULTIPLE.matcher(name).find()) return null;
+        var number = NUMBER.matcher(name);
+        if (number.matches()) name = "E" + number.group(1) + name.substring(name.lastIndexOf('.'));
+        for (String alias : target.titles()) {
+            var result = rename.seriesVideo(name, fileTitle, target.season(), alias);
+            if (result.isPresent()) return result.get();
+        }
+        return null;
+    }
+
+    private Entry keep(File file, String kind, String targetName, Integer episode, String reason) {
+        if (targetName.isBlank() || targetName.startsWith(".") && targetName.indexOf('.', 1) < 0)
+            return file.entry("UNKNOWN", null, episode, "无法形成有效的目标文件名");
+        if (!names.add(targetName.toLowerCase(Locale.ROOT))) collision = true;
+        return file.entry(kind, targetName, episode, reason);
+    }
+
+    private Entry subtitle(File file) {
+        String name = file.name();
+        RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
+        RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
+        if (video == null || !episodeConflicts.isEmpty())
+            return file.entry("UNKNOWN", null, null, "字幕无法唯一对应正片");
+        var normalized = SubtitleFilenamePlanner.automaticName(video.baseName(), name);
+        return keep(file, "SUBTITLE", normalized.orElse(name), video.episodeNumber(),
+                normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记");
+    }
+
+    Result finish() {
+        for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
+        if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
+        long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
+        long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();
+        long keptSubtitles = entries.stream().filter(entry -> "SUBTITLE".equals(entry.kind())).count();
+        boolean ambiguous = identity.isEmpty() || series && !seasonDeclared && !Integer.valueOf(1).equals(target.season());
+        String identityReason = identity.isEmpty() ? "未找到明确对应目标的作品声明" : String.join("、", identity) + "与目标匹配";
+        if (series && !seasonDeclared) identityReason += "，未明确标注季度";
+        var checks = List.of(
+                new Check("identity", series ? "作品与季度" : "作品身份", !conflicts.isEmpty() ? "CONFLICT" : ambiguous ? "WARN" : "PASS",
+                        conflicts.isEmpty() ? identityReason : String.join("；", conflicts)),
+                new Check("episodes", series ? "集号覆盖" : "正片数量", episodeConflicts.isEmpty() ? "PASS" : "CONFLICT",
+                        episodeConflicts.isEmpty() ? (series ? "识别到 " + videos.size() + " 个不同集号" : "识别到 " + videos.size() + " 部正片")
+                                : String.join("；", episodeConflicts)),
+                new Check("keep", "保留正片与字幕", videos.isEmpty() || collision ? "CONFLICT" : "PASS",
+                        videos.isEmpty() ? "未找到可发布正片" : collision ? "整理后的文件名重复，不能覆盖" : videos.size() + " 个视频、" + keptSubtitles + " 份字幕"),
+                new Check("extra", "无关文件", unknown > 0 ? "CONFLICT" : "PASS",
+                        "明确无关 " + discarded + " 项" + (unknown > 0 ? "，另有 " + unknown + " 项未判明，保留原目录" : "")));
+        boolean stop = checks.stream().anyMatch(check -> "CONFLICT".equals(check.result()));
+        return new Result(List.copyOf(entries), checks, stop ? "STOP" : ambiguous ? "CONFIRM" : "PASS");
+    }
+}
