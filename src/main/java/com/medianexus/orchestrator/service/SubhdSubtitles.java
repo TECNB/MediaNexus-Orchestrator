@@ -97,7 +97,11 @@ public class SubhdSubtitles {
         var file = new Download(URLDecoder.decode(encoded, StandardCharsets.UTF_8), reply.body());
         String language = card.summary().contains("简体") && !card.summary().matches(".*(繁体|英语|日语|韩语).*")
                 ? "zh-CN" : card.summary().contains("繁体") && !card.summary().matches(".*(简体|英语|日语|韩语).*") ? "zh-TW" : "und";
-        return subtitles.preview(type, work, video, "", language, List.of(file));
+        try {
+            return subtitles.preview(type, work, video, "", language, List.of(file));
+        } catch (SubtitleArchiveExtractor.DisabledFormat unsupported) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, unsupported.getMessage(), HttpStatus.UNSUPPORTED_MEDIA_TYPE);
+        }
     }
 
     private HttpResponse<byte[]> request(String path, Object payload, long limit) {

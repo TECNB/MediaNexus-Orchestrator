@@ -232,9 +232,16 @@ public class SubtitleArchiveExtractor {
         }
     }
 
+    static final class DisabledFormat extends BusinessException {
+        DisabledFormat(String ext) {
+            super(ErrorCode.BAD_REQUEST, "当前字幕设置不支持文件的实际格式 " + ext.toUpperCase(Locale.ROOT), HttpStatus.BAD_REQUEST);
+        }
+    }
+
     private void accept(Path source, String name, Path workDir, Budget budget) throws IOException {
         String ext = subtitleKind(source);
-        if (!allowedExtensions().contains(ext)) throw badRequest("不支持或无效的字幕内容: " + name);
+        if (ext.isEmpty()) throw badRequest("不支持或无效的字幕内容: " + name);
+        if (!allowedExtensions().contains(ext)) throw new DisabledFormat(ext);
         long size = Files.size(source);
         if (size > perSubtitleLimit(ext)) throw badRequest("字幕文件超过大小限制: " + name);
         Path local = Files.createTempFile(workDir, "subtitle-", "." + ext);

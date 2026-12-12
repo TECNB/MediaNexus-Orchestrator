@@ -82,6 +82,32 @@ class LocalSubtitleImportTest {
         assertTrue(checked.events().size() >= 5);
     }
 
+    @Test void hashEpisodes() throws Exception {
+        String ass = "[Script Info]\n[V4+ Styles]\n[Events]\n" +
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Dial_CH,,0,0,0,,这么说，还会再见吗？\n" +
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Dial_JP,,0,0,0,,また会える？\n";
+        String name = "[AI-Raws] 葬送のフリーレン #01 (BD HEVC 1920×1080 FLAC 日本語字幕)[A80D1710].ass";
+        var plan = imports.preview("tv", "2", video, "", "und", List.of(
+                new MockMultipartFile("file", name, "application/octet-stream", ass.getBytes()),
+                sub("Show #02.chs.srt"), sub("Show #01-02.srt"), sub("Show #01 #02.srt"),
+                sub("Show S02E01 #01.srt"), sub("Show #01.5.srt"), sub("Show #1080.srt"),
+                sub("Show #01 SP.srt"), sub("Show S02 #01.srt")));
+        // Dial_CH 只能确认中文，不能由日本语文件名或 CH 标签推断简繁。
+        assertEquals("Show.S01E01.zh.ass", plan.files().get(0).target());
+        assertEquals("Show.S01E02.zh-CN.srt", plan.files().get(1).target());
+        assertTrue(plan.files().stream().skip(2).allMatch(row -> !row.reason().isEmpty()));
+    }
+
+    @Test void mislabelledSsa() {
+        var limits = new SubtitleUploadProperties();
+        limits.setAllowedExtensions(List.of(".ass", ".srt", ".sup"));
+        var extractor = new SubtitleArchiveExtractor(limits);
+        var file = new MockMultipartFile("file", "CDRS.ass", "application/octet-stream",
+                "\uFEFF[Script Info]\n[V4 Styles]\n[Events]\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好".getBytes());
+        var error = assertThrows(BusinessException.class, () -> extractor.extract(file));
+        assertTrue(error.getMessage().contains("SSA"), error.getMessage());
+    }
+
     @Test void targetedSubhd() throws Exception {
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/search", exchange -> {

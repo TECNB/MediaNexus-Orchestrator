@@ -154,18 +154,48 @@ public class LocalSubtitleImport {
         }
     }
 
+    private static final java.util.regex.Pattern HASH_EPISODE = java.util.regex.Pattern.compile(
+            "(?<![\\p{L}\\d])#(\\d{1,3})(?=$|[\\s.\\[\\]()_])(?!(?:\\.|\\s*[-~至]\\s*)\\d)");
+    private static final java.util.regex.Pattern SEASON = java.util.regex.Pattern.compile("(?i)\\bS(\\d{1,2})(?:E|\\b)");
+
     private int episode(String name, int season) {
         String base = name.replaceFirst("\\.[^.]+$", "").replaceFirst("(?i)([._ -](chs|cht|zh-cn|zh-tw|en|简体|繁体|简中|繁中))+$", "");
         if (base.matches("\\d{1,3}")) return Integer.parseInt(base);
+        var hash = HASH_EPISODE.matcher(base);
+        if (hash.find()) {
+            int number = Integer.parseInt(hash.group(1));
+            if (number == 0 || hash.find()) return -1;
+            var markedSeason = SEASON.matcher(base);
+            while (markedSeason.find()) if (Integer.parseInt(markedSeason.group(1)) != season) return -1;
+            // 只在字幕入口把 #NN 交给原有 E 集号规则，保留花絮和跨季排除。
+            return episodes.episodeNumber(HASH_EPISODE.matcher(name).replaceFirst("E$1"), season)
+                    .filter(n -> n == number).orElse(-1);
+        }
         return episodes.episodeNumber(name, season).orElse(-1);
     }
 
-    private String detected(ExtractedSubtitleEntry entry, String fallback) {
+    private static final java.util.regex.Pattern CHINESE_DIALOGUE = java.util.regex.Pattern.compile(
+            "(?im)^Dialogue:[^,\\r\\n]*,[^,\\r\\n]*,[^,\\r\\n]*,([^,\\r\\n]*?)(?:_|\\b)(CH|CHS|CHT|zh-CN|zh-TW),[^\\r\\n]*\\p{IsHan}");
+
+    private String detected(ExtractedSubtitleEntry entry, String fallback) throws IOException {
         String code = names.language(entry, "unknown").language();
         if (code.equals("chs")) return "zh-CN";
         if (code.equals("cht")) return "zh-TW";
         String detected = language(entry.originalName());
-        return detected.equals("und") ? fallback : detected;
+        if (!detected.equals("und")) return detected;
+        if (fallback.equals("und") && entry.extension().equals("ass")) {
+            try (var input = Files.newInputStream(entry.localPath())) {
+                var text = new String(input.readNBytes(65536), java.nio.charset.StandardCharsets.UTF_8);
+                var dialogue = CHINESE_DIALOGUE.matcher(text);
+                if (dialogue.find()) {
+                    String style = dialogue.group(2).toLowerCase(Locale.ROOT);
+                    if (style.equals("chs") || style.equals("zh-cn")) return "zh-CN";
+                    if (style.equals("cht") || style.equals("zh-tw")) return "zh-TW";
+                    return "zh";
+                }
+            }
+        }
+        return fallback;
     }
 
     private static String blocked(Target target, String lang, Path dest, FileRef old) {
