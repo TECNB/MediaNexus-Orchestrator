@@ -91,6 +91,8 @@ public record OpenListIngestTaskCenterDetailResponse(
         LocalDateTime updatedAt,
         @Schema(description = "任务完成时间；未完成时为 null", nullable = true)
         @JsonProperty("finished_at")
-        LocalDateTime finishedAt
+        LocalDateTime finishedAt,
+        @Schema(description = "当前尝试的执行证据，历史任务无记录时为 null", nullable = true)
+        OpenListIngestExecutionResponse execution
 ) {
 }

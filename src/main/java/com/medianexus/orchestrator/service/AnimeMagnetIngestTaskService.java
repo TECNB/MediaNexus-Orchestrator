@@ -189,6 +189,7 @@ public class AnimeMagnetIngestTaskService {
         }
         LambdaUpdateWrapper<AnimeMagnetIngestTask> updateWrapper = new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
+                .apply(ManualIngestPaths.EXCLUDE_RESUMABLE)
                 .in(AnimeMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)
@@ -198,6 +199,17 @@ public class AnimeMagnetIngestTaskService {
         int interruptedCount = taskMapper.update(updateWrapper);
         if (interruptedCount > 0) {
             log.info("Marked unfinished anime magnet ingest tasks interrupted count={}", interruptedCount);
+        }
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
+    public void resumeManualTasks() {
+        if (manualPaths == null) return;
+        for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+                .apply(WITHOUT_ORGANIZATION_JOURNAL)
+                .in(AnimeMagnetIngestTask::getStatus, List.of("PENDING", "DOWNLOADING", "ORGANIZING")))) {
+            if (manualPaths.staged(task.getId(), task.getTempPath())) executorService.submit(() -> runTask(task.getId()));
         }
     }
 
@@ -221,7 +233,10 @@ public class AnimeMagnetIngestTaskService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "TMDB id 不能为空");
         }
         Integer season = request.seasonNumber() == null ? 1 : request.seasonNumber();
-        mediaLibraryPresenceService.requireAnimeSeasonAbsent(tmdbId, request.bgmId(), season);
+        if (manualEnabled() && (tmdbId == null || tmdbId <= 0))
+            tmdbId = mediaLibraryPresenceService.check("series", null, request.bgmId(), season).tmdbId();
+        if (!manualEnabled() || tmdbId == null)
+            mediaLibraryPresenceService.requireAnimeSeasonAbsent(tmdbId, request.bgmId(), season);
         String magnet = request.magnet().trim();
         String magnetHash = extractMagnetHash(magnet);
 
@@ -266,7 +281,7 @@ public class AnimeMagnetIngestTaskService {
                         season,
                         savePath
                 ),
-                ReleaseIngestMetadata.manual(),
+                ReleaseIngestMetadata.manual().withUnverifiedRisk(request.acceptUnverifiedRisk()),
                 null
         );
         return response;
@@ -289,7 +304,7 @@ public class AnimeMagnetIngestTaskService {
         if ("delivery_failed".equals(originalTask.getStage()) || "strm_delivery".equals(originalTask.getStage()))
             throw new BusinessException(ErrorCode.BAD_REQUEST, "正式文件已保留，请恢复 STRM 交付，无需重新下载；禁止下载重试");
         User user = authService.requireCurrentUser();
-        mediaLibraryPresenceService.requireAnimeSeasonAbsent(
+        if (!manualEnabled() || originalTask.getTmdbId() == null) mediaLibraryPresenceService.requireAnimeSeasonAbsent(
                 originalTask.getTmdbId(),
                 originalTask.getBgmId(),
                 originalTask.getSeasonNumber()
@@ -360,6 +375,12 @@ public class AnimeMagnetIngestTaskService {
     private com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper bridgeReceipts;
     @Autowired
     private OrganizationRecoveryJournal organizationJournal;
+    @Autowired
+    private ManualIngestPaths manualPaths;
+    @Autowired
+    private ReleaseSubmissionSafety submissionSafety;
+
+    private boolean manualEnabled() { return manualPaths != null && manualPaths.enabled(); }
 
     /** Requeues only a proven never-submitted episode after restart or preparation failure, keeping its original identity. */
     public String resumeQueuedEpisode(String taskId) {
@@ -541,8 +562,12 @@ public class AnimeMagnetIngestTaskService {
             ReleaseIngestMetadata releaseMetadata,
             TaskRetryReference retryReference
     ) {
-        userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         String taskId = UUID.randomUUID().toString();
+        boolean staged = manualEnabled();
+        String tempPath = staged ? manualPaths.media(taskId, "ANIME", seed.savePath()) : seed.savePath();
+        String evidence = staged ? submissionSafety.checkManualSeries(seed.tmdbId(), seed.magnet(),
+                ReleaseTarget.of(seed.title(), seed.name(), seed.nameCn(), null, seed.seasonNumber(), null), releaseMetadata) : null;
+        userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
 
         AnimeMagnetIngestTask task = new AnimeMagnetIngestTask();
         task.setId(taskId);
@@ -559,7 +584,7 @@ public class AnimeMagnetIngestTaskService {
         task.setSeasonNumber(seed.seasonNumber());
         applyReleaseMetadata(task, releaseMetadata);
         task.setSavePath(seed.savePath());
-        task.setTempPath(seed.savePath());
+        task.setTempPath(tempPath);
         task.setAttemptGroupId(retryReference == null ? taskId : retryReference.attemptGroupId());
         if (retryReference != null) {
             task.setRetryOfTaskType(retryReference.taskType());
@@ -574,6 +599,7 @@ public class AnimeMagnetIngestTaskService {
         AnimeMagnetIngestTaskResponse response = toResponse(task);
         try {
             writeLog(taskId, "INFO", "created", "已创建动漫整季磁力任务", "savePath=" + seed.savePath());
+            if (staged) writeLog(taskId, "INFO", "submission_safety", "提交前安全检查通过", evidence);
             log.info(
                     "Created anime magnet ingest task taskId={} userId={} tmdbId={} bgmId={} magnetHash={} savePath={}",
                     taskId,
@@ -672,21 +698,35 @@ public class AnimeMagnetIngestTaskService {
     private void runTask(String taskId) {
         try (var timing = IngestStageTiming.task("anime", taskId)) {
             AnimeMagnetIngestTask task = getExistingTask(taskId);
-            offlineScheduler.enqueue("AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
+            boolean staged = manualPaths != null && manualPaths.staged(taskId, task.getTempPath());
+            offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(),
+                    "AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
                         public void prepare() {
-                            prepareDownloadRoot(task);
+                            if (staged) organizationJournal.prepareManual("anime", taskId, task.getTempPath(), task.getSavePath(), "ANIME");
+                            else prepareDownloadRoot(task);
                             markSubmitted(task);
                         }
                         public String submit() {
                             return openListClient.addOfflineDownload(task.getTempPath(), task.getMagnet());
                         }
                         public void submitted(String id) { markDownloading(taskId, id); }
-                        public void progress(OpenListOfflineTaskInfo snapshot) { writeOfflineProgressLog(taskId, snapshot.id(), snapshot); }
+                        public void progress(OpenListOfflineTaskInfo snapshot) { refreshTaskUpdatedAt(taskId); }
                         public void organize(String id) {
-                            safeDeleteOpenListTask(taskId, id);
+                            if (!staged) safeDeleteOpenListTask(taskId, id);
                             markOrganizing(taskId, id, task.getTempPath());
+                            if (staged) {
+                                var evidence = taskLogMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTaskLog>()
+                                        .eq(AnimeMagnetIngestTaskLog::getTaskId, taskId)
+                                        .eq(AnimeMagnetIngestTaskLog::getStage, "submission_safety"))
+                                        .stream().map(AnimeMagnetIngestTaskLog::getDetail).filter(java.util.Objects::nonNull)
+                                        .findFirst().orElse("");
+                                organizationJournal.startManual("anime", taskId, task.getMagnetHash(), task.getCreatedByUserId(),
+                                        task.getTempPath(), task.getSavePath(), new ManualIngestPlanner.Input("ANIME", task.getTmdbId(),
+                                                task.getTitle(), task.getName(), null, task.getSeasonNumber(), task.getReleaseTitle(), evidence));
+                                return;
+                            }
                             OrganizeResult result = "AUTOBANGUMI".equals(task.getSourceType())
                                     ? organizeEpisodeFiles(getExistingTask(taskId)) : organizeFiles(getExistingTask(taskId));
                             if (result.organizedCount() < 1) {
@@ -699,7 +739,7 @@ public class AnimeMagnetIngestTaskService {
                             } else if (!"AUTOBANGUMI".equals(task.getSourceType())) enqueueDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markFailed(taskId, safeMessage(failure)); }
-                        public void stage(String message) { writeLog(taskId, "INFO", "scheduling", message, null); }
+                        public void stage(String message) { writeLog(taskId, "INFO", OfflineIngestScheduler.logStage(message), message, null); }
                     });
         } catch (Exception exception) {
             log.warn("Anime magnet ingest scheduling failed id={}", taskId, exception);

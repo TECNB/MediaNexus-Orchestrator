@@ -37,6 +37,44 @@ public class OrganizationRecoveryJournal {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private IngestTaskEvents events;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private ManualOrganization manual;
+
+    public record ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
+                               List<String> actions, long revision, List<Integer> missingEpisodes,
+                               Map<String, Long> milestones) {}
+
+    public ManualStatus manualStatus(String type, String id) {
+        Row row = mapper.get(type, id);
+        if (row == null || !"MANUAL".equals(row.phase())) return null;
+        var result = manual.status(row);
+        if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()) return result;
+        return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
+                result.revision(), result.missingEpisodes(), result.milestones());
+    }
+
+    public void prepareManual(String type, String id, String temp, String target, String category) {
+        manual.prepare(type, id, temp, target, category);
+    }
+
+    public void startManual(String type, String id, String hash, Long user, String temp, String target,
+                            ManualIngestPlanner.Input input) {
+        String owner = type + ":" + id;
+        synchronized (active) {
+            if (stopping || !active.add(owner)) throw new IllegalStateException("已有整理执行者或调度已停止");
+        }
+        try { manual.start(type, id, hash, user, temp, target, input, process); }
+        finally { synchronized (active) { active.remove(owner); } }
+    }
+
+    public void decide(String type, String id, String action, long revision) {
+        Row row = mapper.get(type, id);
+        if (stopping || row == null || !"MANUAL".equals(row.phase()) || row.version() != revision
+                || !process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken()))
+            throw new IllegalStateException("任务状态已变化或归属于其他执行者，请刷新后重试");
+        manual.decide(row, action, revision);
+    }
+
     private DurableLibraryOrganizer filesFor(Snapshot snapshot) {
         if ("PIKPAK_PAT".equals(snapshot.provider())) {
             if (patOrganizer == null) throw new IllegalStateException("PAT 整理器不可用");
@@ -135,6 +173,10 @@ public class OrganizationRecoveryJournal {
     public RecoveryStatus status(String type, String id) {
         Row row = mapper.get(type.toLowerCase(Locale.ROOT), id);
         if (row == null) return null;
+        if ("MANUAL".equals(row.phase())) {
+            var state = this.manual.read(row);
+            return new RecoveryStatus(row.taskType(), id, state.phase, row.status(), row.attempt(), row.nextCheck(), row.lastError());
+        }
         Payload payload = decode(row.payload());
         boolean manual = !process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken()) && !row.status().equals("COMPLETE");
         return new RecoveryStatus(row.taskType(), id, row.phase(), manual ? "MANUAL_CHECK" : row.status(), row.attempt(), row.nextCheck(),
@@ -145,7 +187,7 @@ public class OrganizationRecoveryJournal {
     /** Explicit operator reconciliation only after every captured PAT file is proven at its final identity. */
     public RecoveryStatus confirmEpisodeFiles(String id) {
         Row row=mapper.get("anime",id);
-        if(row==null) throw new IllegalStateException("单集恢复记录不存在");
+        if(row==null || "MANUAL".equals(row.phase())) throw new IllegalStateException("单集恢复记录不存在");
         Payload payload=decode(row.payload());
         if(!"PIKPAK_PAT".equals(payload.snapshot().provider())
                 || !Set.of("FILES","REFRESH","VERIFY").contains(row.phase())
@@ -217,6 +259,11 @@ public class OrganizationRecoveryJournal {
     public void startupGuardInstalled() {
         // Install every exclusion, including permanently isolated rows, before enabling the dispatcher.
         for (Row row : mapper.unfinished()) {
+            if ("MANUAL".equals(row.phase())) {
+                var state = manual.read(row);
+                scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), state.directory, state.hash);
+                continue;
+            }
             Payload payload = decode(row.payload());
             if (finalFileRecovery(row, payload)) narrowRecovery(row, payload);
             else scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
@@ -241,8 +288,14 @@ public class OrganizationRecoveryJournal {
                 synchronized (active) { if (active.contains(owner)) continue; }
                 // Unknown owners need explicit file confirmation; repeated observations cannot fence their writes.
                 if (!process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken())) continue;
-                Payload payload = decode(row.payload());
                 try {
+                    if ("MANUAL".equals(row.phase())) {
+                        var state = manual.read(row);
+                        scheduler.enqueueOrganizationRecovery(owner, row.taskId(), state.target, state.hash,
+                                () -> recover(row.taskType(), row.taskId()));
+                        continue;
+                    }
+                    Payload payload = decode(row.payload());
                     if (finalFileRecovery(row, payload)) {
                         narrowRecovery(row, payload);
                         scheduler.enqueueOrganizationVerification(owner, row.taskId(), recoveryFiles(payload),
@@ -308,7 +361,10 @@ public class OrganizationRecoveryJournal {
             // Avoid querying a disabled CD2 integration when this process owns no durable work.
             List<Row> owned = mapper.unfinished().stream().filter(row -> process.equals(row.ownerToken())).toList();
             if (owned.isEmpty()) return;
-            for (Row row : owned) quiet(decode(row.payload()).snapshot());
+            for (Row row : owned) {
+                if ("MANUAL".equals(row.phase())) organizer.requireRecoveryWritersQuiet();
+                else quiet(decode(row.payload()).snapshot());
+            }
             mapper.retireOwner(process);
         } catch (RuntimeException uncertain) {
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("整理执行者未取得安全退役证明；下次启动仅允许只读核对");
@@ -342,9 +398,14 @@ public class OrganizationRecoveryJournal {
             Row row = mapper.get(type, id);
             if (row == null || Set.of("COMPLETE", "ISOLATED").contains(row.status())) return;
             if (!process.equals(row.ownerToken()) && priorProcessGone(row.ownerToken())) {
-                quiet(decode(row.payload()).snapshot());
+                if ("MANUAL".equals(row.phase())) organizer.requireRecoveryWritersQuiet();
+                else quiet(decode(row.payload()).snapshot());
                 if (mapper.claim(row, process) != 1) return;
                 row = mapper.get(type, id);
+            }
+            if ("MANUAL".equals(row.phase())) {
+                if (process.equals(row.ownerToken())) manual.run(row);
+                return;
             }
             Session session = new Session(row, decode(row.payload()));
             try {

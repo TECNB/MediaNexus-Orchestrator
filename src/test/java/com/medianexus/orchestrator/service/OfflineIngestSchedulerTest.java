@@ -39,6 +39,44 @@ class OfflineIngestSchedulerTest {
         }
     }
 
+    @Test void queuedDownloadWaitsForOriginalRecoveryWithoutBlockingIt() throws Exception {
+        var client = mappedClient();
+        when(client.offlineTaskInfo("next")).thenReturn(snapshot("next", 2));
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            scheduler.retainOrganizationRecovery("movie:original", "/same", "original");
+            var submitted = new CountDownLatch(1);
+            var queued = scheduler.enqueue("/same", "next", Duration.ofSeconds(5), Duration.ofMillis(5), submission("next", submitted));
+            var recovered = new CountDownLatch(1);
+            scheduler.enqueueOrganizationRecovery("movie:original", "original", "/same", "original", recovered::countDown);
+            assertThat(recovered.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(submitted.getCount()).isOne();
+            scheduler.completeOrganizationRecovery("movie:original", "/same", "original");
+            queued.get(2, TimeUnit.SECONDS);
+            assertThat(submitted.getCount()).isZero();
+        }
+    }
+
+    @Test void resumedTerminalDownloadReleasesOnlyItsOwnRestartClaimWithoutResubmitting() throws Exception {
+        var client = mappedClient();
+        when(client.offlineTaskInfo("saved")).thenReturn(snapshot("saved", 7));
+        when(client.offlineTaskInfo("next")).thenReturn(snapshot("next", 2));
+        var submitted = new CountDownLatch(1);
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            scheduler.retainRestartClaim("movie:original", "/same", "original");
+            try (var ignored = IngestStageTiming.task("MOVIE", "original")) {
+                scheduler.scheduleTask("DOWNLOADING", "saved", "/same", "original", Duration.ofSeconds(5),
+                        Duration.ofMillis(5), submission("forbidden", submitted));
+                assertThatThrownBy(() -> scheduler.scheduleTask("DOWNLOADING", "", "/same", "original",
+                        Duration.ofSeconds(5), Duration.ofMillis(5), submission("forbidden", submitted)))
+                        .isInstanceOf(IllegalStateException.class);
+            }
+            scheduler.enqueue("/same", "next", Duration.ofSeconds(5), Duration.ofMillis(5),
+                    submission("next", new CountDownLatch(1))).get(2, TimeUnit.SECONDS);
+            assertThat(submitted.getCount()).isOne();
+            verify(client).offlineTaskInfo("saved");
+        }
+    }
+
     @Test void quiescenceNeverProvesRetirementOrInterruptsAnActiveWriter() throws Exception {
         var scheduler = new OfflineIngestScheduler(mappedClient());
         var entered = new CountDownLatch(1);
@@ -220,7 +258,15 @@ class OfflineIngestSchedulerTest {
         try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
             long start = System.nanoTime();
             scheduler.enqueue("/one", "a", Duration.ofMinutes(2), Duration.ofSeconds(10),
-                    submission(id, new CountDownLatch(1))).get(6, TimeUnit.SECONDS);
+                    new DownloadStub() {
+                        public String submit() { return id; }
+                        final java.util.List<String> logs = new java.util.ArrayList<>();
+                        public void stage(String message) { logs.add(message); }
+                        public void organize(String upstream) {
+                            assertThat(logs).contains("第一次查询 · 下载进度 100%");
+                            assertThat(logs).anyMatch(line -> line.startsWith("确认下载成功"));
+                        }
+                    }).get(6, TimeUnit.SECONDS);
             assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(2));
             verify(client, times(1)).offlineTaskInfo(id);
         }
@@ -242,7 +288,14 @@ class OfflineIngestSchedulerTest {
         CountDownLatch organized = new CountDownLatch(1);
         try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
             scheduler.enqueue("/one", "a", Duration.ofSeconds(5), Duration.ofMillis(2), new DownloadStub() {
-                public void organize(String id) { assertThat(queries.get()).isEqualTo(4); organized.countDown(); }
+                final java.util.List<String> logs = new java.util.ArrayList<>();
+                public void stage(String message) { logs.add(message); }
+                public void organize(String id) {
+                    assertThat(queries.get()).isEqualTo(4);
+                    assertThat(logs).containsSequence("第一次查询 · 下载进度 10%", "第二次查询 · 下载进度 10%",
+                            "第三次查询 · 下载进度 10%", "第四次查询 · 下载进度 100%");
+                    organized.countDown();
+                }
             }).get(2, TimeUnit.SECONDS);
             assertThat(organized.getCount()).isZero();
             assertThat(maximum.get()).isEqualTo(1);
@@ -704,7 +757,7 @@ class OfflineIngestSchedulerTest {
         try (var scheduler = new OfflineIngestScheduler(client)) {
             scheduler.enqueue("/old", "a", Duration.ofMillis(1), Duration.ofMillis(15), new DownloadStub() {
                 public void stage(String message) {
-                    if (message.startsWith("下载已确认完成")) throw jdbcUnavailable();
+                    if (message.startsWith("确认下载成功")) throw jdbcUnavailable();
                 }
                 public void organize(String id) { organizes.incrementAndGet(); }
             }).get(2, TimeUnit.SECONDS);

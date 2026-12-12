@@ -10,6 +10,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.config.TmdbProperties;
+import com.medianexus.orchestrator.dto.taskcenter.request.OpenListIngestDecisionRequest;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.dto.magnet.response.AdultMagnetIngestTaskResponse;
 import com.medianexus.orchestrator.dto.magnet.response.AnimeMagnetIngestTaskResponse;
 import com.medianexus.orchestrator.dto.magnet.response.MovieMagnetIngestTaskResponse;
@@ -45,7 +49,9 @@ import com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog;
 import com.medianexus.orchestrator.model.User;
 import com.medianexus.orchestrator.support.IngestTargetFixtures;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -78,6 +84,12 @@ class OpenListIngestTaskCenterServiceTest {
             new RecordingProwlarrReleaseIngestService(releaseRetryRecorder, animeReleaseRetryRecorder);
     private final RecordingMovieSeriesResourceSearchService resourceSearchService =
             new RecordingMovieSeriesResourceSearchService();
+    private final OrganizationRecoveryJournal journal = mock(OrganizationRecoveryJournal.class);
+    private final StrmDeliveryService delivery = mock(StrmDeliveryService.class);
+    private final StrmDeliveryRecovery recovery = mock(StrmDeliveryRecovery.class);
+    private final AdultPublication publication = mock(AdultPublication.class);
+    private final TmdbClient tmdb = mock(TmdbClient.class);
+    private final TmdbProperties tmdbProperties = new TmdbProperties();
     private final OpenListIngestTaskCenterService service = new OpenListIngestTaskCenterService(
             authService,
             movieTaskMapper,
@@ -94,7 +106,10 @@ class OpenListIngestTaskCenterServiceTest {
             animeMagnetIngestTaskService,
             adultMagnetIngestService,
             prowlarrReleaseIngestService,
-            resourceSearchService
+            resourceSearchService,
+            new OpenListIngestExecution(journal, delivery, publication, tmdb, tmdbProperties),
+            journal,
+            recovery
     );
 
     @BeforeEach
@@ -661,6 +676,153 @@ class OpenListIngestTaskCenterServiceTest {
         assertThat(allSourceResponse.items())
                 .extracting("id")
                 .containsExactly("adult-1");
+    }
+
+    @Test
+    void countsWaitingDecisionsOnlyInAttentionAfterCollapsingAttempts() {
+        authService.currentUser = user(1L, "USER");
+        var tasks = List.of("identity_confirm", "replace_confirm", "missing_confirm", "review", "delivery_failed", "strm_delivery")
+                .stream().map(stage -> {
+                    var task = movieTask(stage, "电影", "ORGANIZING", "hash", LocalDateTime.now());
+                    task.setStage(stage);
+                    task.setAttemptGroupId(stage);
+                    return task;
+                }).collect(java.util.stream.Collectors.toCollection(java.util.ArrayList::new));
+        var prior = movieTask("old", "电影", "FAILED", "hash", LocalDateTime.now().minusDays(1));
+        prior.setAttemptGroupId("strm_delivery");
+        tasks.add(prior);
+        when(movieTaskMapper.selectList(any())).thenReturn(tasks);
+        var list = service.listOpenListIngestTasks("NEEDS_ATTENTION", "MOVIE", null, null, 1, 10);
+        assertThat(list.items()).extracting("stage").containsExactlyInAnyOrder(
+                "identity_confirm", "replace_confirm", "missing_confirm", "review", "delivery_failed");
+        assertThat(list.inProgressCount()).isOne();
+        assertThat(list.needsAttentionCount()).isEqualTo(5);
+    }
+
+    @Test
+    void onlyInitiatorCanDecideAndOnlyAtCurrentRevision() {
+        var task = movieTask("m", "电影", "ORGANIZING", "hash", LocalDateTime.now());
+        task.setStage("missing_confirm");
+        when(movieTaskMapper.selectById("m")).thenReturn(task);
+        when(journal.manualStatus("movie", "m")).thenReturn(new OrganizationRecoveryJournal.ManualStatus(
+                null, "MISSING_CONFIRM", "确认缺集", List.of("CONFIRM_MISSING", "REJECT"), 7L, List.of(12), Map.of()));
+        var confirm = new OpenListIngestDecisionRequest("CONFIRM_MISSING", 7L);
+        authService.currentUser = user(2L, "USER");
+        assertThatThrownBy(() -> service.decide("movie", "m", confirm)).hasMessageContaining("不存在");
+        verify(journal, never()).manualStatus("movie", "m");
+        authService.currentUser = user(2L, "ADMIN");
+        assertThat(service.getOpenListIngestTaskDetail("movie", "m").execution().actions()).isEmpty();
+        assertThatThrownBy(() -> service.decide("movie", "m", confirm)).hasMessageContaining("原发起人");
+        assertThatThrownBy(() -> service.decide("movie", "m", new OpenListIngestDecisionRequest("REJECT", 7L)))
+                .hasMessageContaining("原发起人");
+        authService.currentUser = user(1L, "USER");
+        assertThatThrownBy(() -> service.decide("movie", "m", new OpenListIngestDecisionRequest("CONFIRM_MISSING", 6L)))
+                .hasMessageContaining("状态已变化");
+        assertThatThrownBy(() -> service.decide("movie", "m", new OpenListIngestDecisionRequest("RESUME", 7L)))
+                .hasMessageContaining("状态已变化");
+        assertThat(service.decide("MOVIE", "m", confirm).execution().missingEpisodes()).containsExactly(12);
+        verify(journal).decide("movie", "m", "CONFIRM_MISSING", 7L);
+    }
+
+    @Test
+    void joinsDeliveryByTargetPathAndRetainsMilestonesOutsideLogWindow() throws Exception {
+        authService.currentUser = user(9L, "ADMIN");
+        var task = seriesTask("s", "剧名", "ANIME", LocalDateTime.now());
+        task.setStatus("ORGANIZING");
+        task.setStage("delivery_failed");
+        task.setTmdbId(17);
+        String hash = "0123456789abcdef0123456789abcdef01234567";
+        task.setMagnetHash(hash);
+        task.setErrorMessage("magnet:?xt=urn:btih:" + hash + "&dn=private");
+        when(seriesTaskMapper.selectById("s")).thenReturn(task);
+        tmdbProperties.setDefaultLanguage("zh-CN");
+        tmdbProperties.setImageBaseUrl("https://image.example/w500");
+        when(tmdb.getTvDetails(17, "zh-CN", tmdbProperties)).thenReturn(new ObjectMapper().createObjectNode()
+                .put("poster_path", "/work.jpg").put("backdrop_path", "/wide.jpg"));
+        var created = seriesLog(1L, "s", "INFO", "created", "已创建磁力任务");
+        var confirmed = seriesLog(4L, "s", "INFO", "scheduling", "确认下载成功，等待整理，下载耗时 2500 ms");
+        confirmed.setDetail("token=private");
+        when(seriesTaskLogMapper.selectList(any())).thenReturn(List.of(created,
+                seriesLog(2L, "s", "INFO", "submitted", "正在提交云端下载"),
+                seriesLog(3L, "s", "INFO", "scheduling", "第一次查询 · 下载进度 100%"), confirmed));
+        var plan = LibraryOrganizationPlan.publish("/temp", task.getSavePath(), List.of(
+                new LibraryOrganizationPlan.Entry(1, "/temp/01.mkv", "S01E01.mkv", 91L, 1, "VIDEO", "匹配"),
+                new LibraryOrganizationPlan.Entry(2, "/temp/02.mkv", "S01E02.mkv", 92L, 2, "VIDEO", "匹配"),
+                new LibraryOrganizationPlan.Entry(3, "/temp/promo.txt", null, 4L, null, "DISCARD", "推广")));
+        var decision = new ManualIngestPlanner.Decision(plan, List.of(
+                new ManualIngestPlanner.Check("identity", "核验", "PASS", task.getErrorMessage())), "PASS");
+        when(journal.manualStatus("series", "s")).thenReturn(new OrganizationRecoveryJournal.ManualStatus(
+                decision, "REVIEW", "交付失败", List.of("RESUME"), 12L, List.of(), Map.of("T3", 31L, "T4", 41L)));
+        when(delivery.evidence("manual_series", "s")).thenReturn(new StrmDeliveryService.Evidence("EMBY", "timeout", List.of(
+                new StrmDeliveryService.FileStatus(task.getSavePath() + "/S01E02.mkv", "VERIFIED", "VERIFIED", "FAILED"),
+                new StrmDeliveryService.FileStatus(task.getSavePath() + "/S01E01.mkv", "VERIFIED", "VERIFIED", "VERIFIED")),
+                Map.of("T5", 51L, "T6", 61L, "T7", 71L)));
+        var detail = service.getOpenListIngestTaskDetail("series", "s", 0);
+        assertThat(detail.logs()).isEmpty();
+        var e = detail.execution();
+        assertThat(e.phase()).isEqualTo("EMBY");
+        assertThat(e.message()).contains("Emby", "失败");
+        assertThat(e.posterUrl()).isEqualTo("https://image.example/w500/work.jpg");
+        assertThat(e.magnetHint()).isEqualTo("magnet:?xt=urn:btih:012345…4567");
+        assertThat(e.files()).extracting("emby").containsExactly("VERIFIED", "FAILED", "UNKNOWN");
+        assertThat(e.milestones()).containsOnlyKeys("T0", "T1", "T2", "T3", "T4", "T5", "T6", "T7")
+                .containsEntry("T2", confirmed.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        assertThat(new ObjectMapper().writeValueAsString(e)).contains("target_name", "source_path", "poster_url")
+                .doesNotContain(hash, "private");
+        assertThat(detail.errorMessage()).doesNotContain(hash, "private");
+        assertThat(service.getOpenListIngestTaskLogs("series", "s", null, 1L, 20).logs().get(3).detail()).doesNotContain("private");
+        service.decide("series", "s", new OpenListIngestDecisionRequest("RESUME", 12L));
+        verify(journal).decide("series", "s", "RESUME", 12L);
+    }
+
+    @Test
+    void preservesUnknownHistoryAndBlocksDownloadWhenOrganizationCanResume() {
+        authService.currentUser = user(1L, "USER");
+        var task = movieTask("history", "电影", "FAILED", "hash", LocalDateTime.now());
+        when(movieTaskMapper.selectById("history")).thenReturn(task);
+        when(movieTaskLogMapper.selectList(any())).thenReturn(List.of(
+                movieLog(1L, "history", "INFO", "scheduling", "第一次查询 · 下载进度 100%")));
+        var history = service.getOpenListIngestTaskDetail("movie", "history").execution();
+        assertThat(history.milestones()).isEmpty();
+        assertThat(history.phase()).isNull();
+        assertThat(history.actions()).isEmpty();
+        when(movieTaskLogMapper.selectList(any())).thenReturn(List.of(
+                movieLog(2L, "history", "INFO", "organizing", "离线下载完成，开始整理文件")));
+        assertThat(service.getOpenListIngestTaskDetail("movie", "history").execution().actions()).containsExactly("RESUME");
+        assertThatThrownBy(() -> service.reuseOriginalManualMagnet("movie", "history")).hasMessageContaining("不能重新下载");
+        assertThatThrownBy(() -> service.replaceManualMagnet("movie", "history", new OpenListManualMagnetRetryRequest("new")))
+                .hasMessageContaining("不能重新下载");
+        assertThatThrownBy(() -> service.getReleaseRetryContext("movie", "history")).hasMessageContaining("不能重新下载");
+        assertThatThrownBy(() -> service.retryWithSelectedRelease("movie", "history", null)).hasMessageContaining("不能重新下载");
+        assertThat(movieSeriesRetryRecorder.movieCallCount).isZero();
+    }
+
+    @Test
+    void onlyAdminsRecheckAdultPublicationAndResumeFailedDelivery() {
+        var task = adultTask("batch", 1L, LocalDateTime.now());
+        task.setStatus("ORGANIZING");
+        task.setStage("review");
+        when(adultTaskMapper.selectById("batch")).thenReturn(task);
+        authService.currentUser = user(1L, "USER");
+        assertThatThrownBy(() -> service.decide("adult", "batch", new OpenListIngestDecisionRequest("RECHECK", 1L)))
+                .hasMessageContaining("不存在");
+        verify(adultTaskMapper, never()).selectById("batch");
+        authService.currentUser = user(9L, "ADMIN");
+        var review = service.getOpenListIngestTaskDetail("adult", "batch").execution();
+        assertThat(review.actions()).containsExactly("RECHECK");
+        service.decide("adult", "batch", new OpenListIngestDecisionRequest("RECHECK", review.revision()));
+        assertThat(adultMagnetIngestService.rechecked).isEqualTo("batch");
+        task.setStatus("FAILED");
+        task.setStage("delivery_failed");
+        when(delivery.evidence("adult", "batch")).thenReturn(new StrmDeliveryService.Evidence("STRM", "timeout", List.of(
+                new StrmDeliveryService.FileStatus("/batch/video.mp4", "VERIFIED", "FAILED", "UNKNOWN")), Map.of()));
+        var failed = service.getOpenListIngestTaskDetail("adult", "batch").execution();
+        assertThat(failed.files().get(0).sourcePath()).isNull();
+        assertThat(failed.files().get(0).targetName()).isEqualTo("video.mp4");
+        assertThatThrownBy(() -> service.retryAdultBatch("batch", new OpenListAdultBatchRetryRequest(List.of("new"))))
+                .hasMessageContaining("不能重新下载");
+        service.decide("adult", "batch", new OpenListIngestDecisionRequest("RESUME", failed.revision()));
+        verify(recovery).recoverAdult("batch");
     }
 
     @Test
@@ -1929,6 +2091,12 @@ class OpenListIngestTaskCenterServiceTest {
     private class RecordingAdultMagnetIngestService extends AdultMagnetIngestService {
 
         private final AdultRetryRecorder recorder;
+        private String rechecked;
+
+        @Override
+        public void recheckPublication(String taskId) {
+            rechecked = taskId;
+        }
 
         RecordingAdultMagnetIngestService(AdultRetryRecorder recorder) {
             super(null, null, null, null, null, null, null, new ObjectMapper(), IngestTargetFixtures.legacy());

@@ -1,0 +1,199 @@
+package com.medianexus.orchestrator.service;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.config.OpenListProperties;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
+import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.mapper.AdultMagnetIngestTaskLogMapper;
+import com.medianexus.orchestrator.mapper.AdultMagnetIngestTaskMapper;
+import com.medianexus.orchestrator.mapper.AdultPublicationMapper;
+import com.medianexus.orchestrator.model.AdultMagnetIngestTask;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+class AdultPublicationTest {
+    private final String id = "9d7d71a9-de44-4b1b-a456-2715987c565f";
+    private final String target = "/adult/JAV/12.1";
+    private final String staging = "/adult/MediaNexus-Ingest/" + id + "-1";
+    private final List<String> keys = List.of("a".repeat(40), "b".repeat(40));
+    private final List<String> links = keys.stream().map(key -> "magnet:?xt=urn:btih:" + key).toList();
+    private final AdultMagnetIngestTask task = new AdultMagnetIngestTask();
+    private final ObjectMapper json = new ObjectMapper();
+    private final AdultPublicationMapper mapper = mock(AdultPublicationMapper.class);
+    private final OpenListClient client = mock(OpenListClient.class);
+    private final CloudDrive2LibraryOrganizer cd2 = mock(CloudDrive2LibraryOrganizer.class);
+    private final ManualIngestPaths paths = mock(ManualIngestPaths.class);
+    private final ManualIngestPlanner planner = mock(ManualIngestPlanner.class);
+    private final AdultPublication publication = new AdultPublication(mapper, json, paths, planner, cd2, client);
+    private final List<AdultPublicationMapper.Item> rows = new ArrayList<>();
+    private final OfflineIngestScheduler scheduler = mock(OfflineIngestScheduler.class);
+    private final StrmDeliveryService delivery = mock(StrmDeliveryService.class);
+    private final AdultMagnetIngestTaskMapper tasks = mock(AdultMagnetIngestTaskMapper.class);
+    private final ExecutorService executor = mock(ExecutorService.class);
+    private final AdultMagnetIngestService service = new AdultMagnetIngestService(tasks,
+            mock(AdultMagnetIngestTaskLogMapper.class), client, new OpenListProperties(), null,
+            mock(AuthService.class), null, json, executor, executor, null);
+    private final List<OfflineIngestScheduler.DownloadRequest> requests = new ArrayList<>();
+
+    @BeforeEach void setup() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "adult"), AdultMagnetIngestTask.class);
+        task.setId(id);
+        task.setCategory("JAV");
+        task.setSourceType("MANUAL_MAGNET");
+        task.setStatus("ORGANIZING");
+        task.setStage("review");
+        task.setTargetPath(target);
+        task.setMagnetHashes(String.join("\n", keys));
+        task.setDownloadLinksJson(json.writeValueAsString(links));
+        task.setMagnetCount(2);
+        when(tasks.selectById(id)).thenReturn(task);
+        when(tasks.selectList(any())).thenReturn(List.of(task));
+        when(tasks.update(any(Wrapper.class))).thenReturn(1);
+        when(paths.adult(eq(id), anyInt(), eq(target))).thenAnswer(call -> "/adult/MediaNexus-Ingest/" + id + "-" + call.getArgument(1));
+        when(client.offlineDirectoryForPath(anyString())).thenAnswer(call -> new OpenListClient.OfflineDirectory("original", "/", call.getArgument(0)));
+        when(mapper.items(id)).thenAnswer(call -> List.copyOf(rows));
+        when(mapper.insert(eq(id), anyInt(), anyString())).thenAnswer(call -> {
+            rows.add(new AdultPublicationMapper.Item(call.getArgument(1), "QUEUED", 0, call.getArgument(2)));
+            return 1;
+        });
+        when(mapper.checkpoint(eq(id), anyInt(), anyLong(), anyString(), anyString())).thenAnswer(call -> {
+            int index = call.getArgument(1);
+            long revision = call.getArgument(2);
+            if (rows.get(index - 1).revision() != revision) return 0;
+            rows.set(index - 1, new AdultPublicationMapper.Item(index, call.getArgument(3), revision + 1, call.getArgument(4)));
+            return 1;
+        });
+        publication.create(task, 1, keys.get(0));
+        publication.create(task, 2, keys.get(1));
+        ReflectionTestUtils.setField(service, "publication", publication);
+        ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
+        ReflectionTestUtils.setField(service, "strmDeliveryService", delivery);
+        when(executor.submit(any(Runnable.class))).thenAnswer(call -> { call.<Runnable>getArgument(0).run(); return null; });
+        when(scheduler.enqueueBatch(anyList())).thenAnswer(call -> {
+            requests.clear();
+            requests.addAll(call.getArgument(0));
+            for (var request : requests) if (request.finishedOrganization() != null) request.finishedOrganization().run();
+            return List.of();
+        });
+        doAnswer(call -> { call.<Runnable>getArgument(1).run(); return null; })
+                .when(scheduler).finishBatchAfter(anyList(), any());
+    }
+
+    @Test void restartObservesAcceptedIdAndNeverResubmitsUnknownItem() {
+        var items = publication.items(task, keys);
+        items.get(0).transition("SUBMIT_SENT");
+        items.get(0).accepted("pat:adult:first");
+        items.get(1).transition("SUBMIT_SENT");
+        service.resumePublications();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).acceptedUpstreamId()).isEqualTo("pat:adult:first");
+        assertThat(requests.get(0).path()).isEqualTo(target);
+        verify(scheduler).retainRestartClaim("adult:" + id, target, keys.get(1));
+        verify(scheduler, never()).completeRestartClaim(any(), any());
+        verify(client, never()).addOfflineDownload(any(), any(), any());
+        verifyNoInteractions(cd2, delivery);
+    }
+
+    @Test void newBatchSubmitsToSeparateOriginalAccountDirectoriesAndDeliversTogether() {
+        String second = staging.substring(0, staging.length() - 1) + "2";
+        when(client.addOfflineDownload(eq(staging), eq(links.get(0)), any())).thenReturn("pat:adult:first");
+        when(client.addOfflineDownload(eq(second), eq(links.get(1)), any())).thenReturn("pat:adult:second");
+        when(cd2.readStaging(anyString())).thenAnswer(call -> {
+            String path = call.getArgument(0);
+            return List.of(new OpenListFileInfo(path.equals(staging) ? "ABC-123.mp4" : "ABC-124.mp4", 900000000L, false, path));
+        });
+        when(planner.plan(anyString(), anyString(), anyList(), any())).thenAnswer(call -> {
+            String path = call.getArgument(0);
+            String name = call.<List<OpenListFileInfo>>getArgument(2).get(0).name();
+            var plan = LibraryOrganizationPlan.publish(path, call.getArgument(1), List.of(
+                    new LibraryOrganizationPlan.Entry(1, path + "/" + name, name, 900000000L, null, "VIDEO", "正片")));
+            return new ManualIngestPlanner.Decision(plan, List.of(), "PASS");
+        });
+        when(cd2.capture(any())).thenAnswer(call -> new Snapshot(call.getArgument(0), "proof", Map.of(), List.of(),
+                "CD2_STAGED", Map.of(), "account"));
+        doAnswer(call -> {
+            for (var request : requests) {
+                var download = request.download();
+                download.prepare();
+                String receipt = download.submit();
+                download.submitted(receipt);
+                download.organize(receipt);
+                verifyNoInteractions(delivery);
+            }
+            call.<Runnable>getArgument(1).run();
+            return null;
+        }).when(scheduler).finishBatchAfter(anyList(), any());
+        service.resumePublications();
+        verify(cd2).prepareStaging(staging);
+        verify(cd2).prepareStaging(second);
+        verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(target), eq(List.of(
+                new StrmDeliveryService.Video(target + "/ABC-123/ABC-123.mp4", 900000000L),
+                new StrmDeliveryService.Video(target + "/ABC-124/ABC-124.mp4", 900000000L))),
+                eq(new StrmDeliveryService.Completion("adult", id, "SUCCEEDED", 0, 0)), any());
+        verifyNoMoreInteractions(delivery);
+    }
+
+    @Test void changedAccountStopsBeforeScheduling() {
+        when(client.offlineDirectoryForPath(staging)).thenReturn(new OpenListClient.OfflineDirectory("different", "/", staging));
+        service.recheckPublication(id);
+        verify(scheduler, never()).enqueueBatch(any());
+        verifyNoInteractions(delivery, cd2);
+    }
+
+    @Test void lostMoveReceiptKeepsFrozenPlanAndDeliversPublishedSubsetOnce() {
+        var items = publication.items(task, keys);
+        var item = items.get(0);
+        item.transition("SUBMIT_SENT");
+        item.accepted("pat:adult:first");
+        item.transition("DOWNLOADED");
+        items.get(1).transition("FAILED");
+        var files = List.of(new OpenListFileInfo("ABC-123.mp4", 900000000L, false, staging));
+        var plan = LibraryOrganizationPlan.publish(staging, target + "/ABC-123", List.of(
+                new LibraryOrganizationPlan.Entry(1, staging + "/ABC-123.mp4", "ABC-123.mp4", 900000000L, null, "VIDEO", "正片")));
+        var decision = new ManualIngestPlanner.Decision(plan, List.of(), "PASS");
+        var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
+        when(cd2.readStaging(staging)).thenReturn(files);
+        when(planner.plan(eq(staging), eq(plan.targetDirectory()), eq(files), any())).thenReturn(decision);
+        when(cd2.capture(plan)).thenReturn(snapshot);
+        doAnswer(call -> {
+            call.<Checkpoint>getArgument(2).save("move", ActionState.SENT);
+            throw new IllegalStateException("lost receipt");
+        }).when(cd2).resume(eq(snapshot), eq(Map.of()), any());
+        doAnswer(call -> {
+            call.<Checkpoint>getArgument(2).save("move", ActionState.DONE);
+            return null;
+        }).when(cd2).resume(eq(snapshot), eq(Map.of("move", ActionState.SENT)), any());
+        service.resumePublications();
+        assertThat(rows.get(0).phase()).isEqualTo("FILES");
+        assertThat(publication.decisions(id)).containsExactly(decision);
+        verifyNoInteractions(delivery);
+        service.recheckPublication(id);
+        verify(cd2).readStaging(staging);
+        verify(cd2).capture(plan);
+        verify(cd2).resume(eq(snapshot), eq(Map.of("move", ActionState.SENT)), any());
+        verify(cd2).verifyFiles(snapshot);
+        assertThat(rows.get(0).phase()).isEqualTo("PUBLISHED");
+        verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(target), eq(List.of(
+                new StrmDeliveryService.Video(target + "/ABC-123/ABC-123.mp4", 900000000L))),
+                eq(new StrmDeliveryService.Completion("adult", id, "PARTIAL_SUCCESS", 0, 0)), any());
+        verify(scheduler).completeRestartClaim("adult:" + id, keys.get(0));
+        verify(client, never()).addOfflineDownload(any(), any(), any());
+    }
+}

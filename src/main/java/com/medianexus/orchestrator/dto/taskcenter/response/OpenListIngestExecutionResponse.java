@@ -1,0 +1,46 @@
+package com.medianexus.orchestrator.dto.taskcenter.response;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import io.swagger.v3.oas.annotations.media.Schema;
+import java.util.List;
+import java.util.Map;
+
+@Schema(description = "本次入库的整理计划、操作权限和逐文件交付证据")
+public record OpenListIngestExecutionResponse(
+        @Schema(description = "对应作品的竖版封面，未取得时为 null", nullable = true)
+        @JsonProperty("poster_url") String posterUrl,
+        @Schema(description = "目标季，无季度记录时为 null", nullable = true) Integer season,
+        @Schema(description = "脱敏下载标识，缺少有效标识时为 null", nullable = true)
+        @JsonProperty("magnet_hint") String magnetHint,
+        @Schema(description = "计划目标目录，历史任务未记录时为 null", nullable = true)
+        @JsonProperty("target_directory") String targetDirectory,
+        @Schema(description = "IDENTITY_CONFIRM、REPLACE_CONFIRM、MISSING_CONFIRM、REVIEW、STOPPED、ORGANIZING、MOUNT、STRM、EMBY、COMPLETE 或 REJECTED，暂无阶段证据时为 null", nullable = true)
+        String phase,
+        @Schema(description = "当前阶段说明，无说明时为 null", nullable = true) String message,
+        @Schema(description = "当前用户可执行的 CONFIRM_IDENTITY、CONFIRM_REPLACE、CONFIRM_MISSING、REJECT、RECHECK 或 RESUME")
+        List<String> actions,
+        @Schema(description = "执行版本，未记录版本也无可用操作时为 null", nullable = true) Long revision,
+        @Schema(description = "替换后将失去的旧集号") @JsonProperty("missing_episodes") List<Integer> missingEpisodes,
+        List<Check> checks,
+        List<File> files,
+        @Schema(description = "已记录的 T0 至 T8 时间点，Unix 毫秒，未观测的时间点省略") Map<String, Long> milestones
+) {
+    @Schema(description = "作品、季集及文件取舍的核验依据")
+    public record Check(String key, String label, @Schema(description = "PASS、WARN 或 CONFLICT") String result, String reason) {}
+
+    @Schema(description = "文件计划及逐项核验结果，缺少证据的交付项为 UNKNOWN")
+    public record File(
+            @Schema(description = "原计划编号，历史交付无计划时为 null", nullable = true) Integer ordinal,
+            @Schema(description = "原始文件路径，历史交付无原路径时为 null", nullable = true)
+            @JsonProperty("source_path") String sourcePath,
+            @Schema(description = "目标文件名，没有目标时为 null", nullable = true)
+            @JsonProperty("target_name") String targetName,
+            @Schema(description = "精确字节数，历史交付未记录时为 null", nullable = true) Long bytes,
+            @Schema(description = "集号，非分集或未识别时为 null", nullable = true) Integer episode,
+            @Schema(description = "VIDEO、SUBTITLE、DISCARD 或 UNKNOWN") String kind,
+            @Schema(description = "文件取舍原因，历史无计划时为 null", nullable = true) String reason,
+            @Schema(description = "CD2 挂载核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String mount,
+            @Schema(description = "STRM 指针核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String strm,
+            @Schema(description = "Emby 精确收录，PENDING、UNKNOWN、FAILED 或 VERIFIED") String emby
+    ) {}
+}

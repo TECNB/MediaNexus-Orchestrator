@@ -1,5 +1,7 @@
 package com.medianexus.orchestrator.service;
 
+import static com.medianexus.orchestrator.service.OpenListIngestExecution.safe;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -11,6 +13,7 @@ import com.medianexus.orchestrator.dto.magnet.response.AnimeMagnetIngestTaskResp
 import com.medianexus.orchestrator.dto.magnet.response.AdultMagnetFailureResponse;
 import com.medianexus.orchestrator.dto.magnet.response.MovieMagnetIngestTaskResponse;
 import com.medianexus.orchestrator.dto.magnet.response.SeriesMagnetIngestTaskResponse;
+import com.medianexus.orchestrator.dto.taskcenter.request.OpenListIngestDecisionRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListManualMagnetRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListAdultBatchRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListReleaseRetryRequest;
@@ -42,6 +45,7 @@ import com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog;
 import com.medianexus.orchestrator.model.SeriesMagnetIngestTask;
 import com.medianexus.orchestrator.model.SeriesMagnetIngestTaskLog;
 import com.medianexus.orchestrator.model.User;
+import com.medianexus.orchestrator.service.OpenListIngestExecution.Task;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -99,6 +103,12 @@ public class OpenListIngestTaskCenterService {
             "PARTIAL_SUCCESS"
     );
 
+    private static final Set<String> ATTENTION_STAGES = Set.of(
+            "identity_confirm", "replace_confirm", "missing_confirm", "review", "delivery_failed");
+
+    private final OpenListIngestExecution execution;
+    private final OrganizationRecoveryJournal journal;
+    private final StrmDeliveryRecovery deliveryRecovery;
     private final AuthService authService;
     private final MovieMagnetIngestTaskMapper movieTaskMapper;
     private final SeriesMagnetIngestTaskMapper seriesTaskMapper;
@@ -132,8 +142,14 @@ public class OpenListIngestTaskCenterService {
             AnimeMagnetIngestTaskService animeMagnetIngestTaskService,
             AdultMagnetIngestService adultMagnetIngestService,
             ProwlarrReleaseIngestService prowlarrReleaseIngestService,
-            MovieSeriesResourceSearchService resourceSearchService
+            MovieSeriesResourceSearchService resourceSearchService,
+            OpenListIngestExecution execution,
+            OrganizationRecoveryJournal journal,
+            StrmDeliveryRecovery deliveryRecovery
     ) {
+        this.execution = execution;
+        this.journal = journal;
+        this.deliveryRecovery = deliveryRecovery;
         this.authService = authService;
         this.movieTaskMapper = movieTaskMapper;
         this.seriesTaskMapper = seriesTaskMapper;
@@ -173,9 +189,9 @@ public class OpenListIngestTaskCenterService {
 
         boolean canUseFilteredListing = !StringUtils.hasText(normalizedKeyword)
                 && ALL_FILTER.equals(normalizedSourceType);
+        // 必须先折叠尝试链再筛状态，否则旧失败会掩盖最新尝试，并让各视图计数失真。
         TaskListingFetches taskListingFetches = taskListingFetches(
                 user,
-                canUseFilteredListing ? normalizedView : ALL_FILTER,
                 canUseFilteredListing ? normalizedProductType : ALL_FILTER
         );
         List<MovieMagnetIngestTask> movieTasks = taskListingFetches.movieTasks();
@@ -253,6 +269,37 @@ public class OpenListIngestTaskCenterService {
         };
     }
 
+    public OpenListIngestTaskCenterDetailResponse decide(String taskType, String taskId, OpenListIngestDecisionRequest request) {
+        User user = authService.requireCurrentUser();
+        Task task = switch (normalizeTaskType(taskType)) {
+            case MOVIE_TASK_TYPE -> new Task(getAccessibleMovieTask(taskId, user));
+            case SERIES_TASK_TYPE -> new Task(getAccessibleSeriesTask(taskId, user));
+            case ANIME_TASK_TYPE -> new Task(getAccessibleAnimeTask(taskId, user));
+            case ADULT_TASK_TYPE -> new Task(getAccessibleAdultTask(taskId, user));
+            default -> throw taskNotFoundException();
+        };
+        var ops = execution.operations(task, user.getId(), downloadTimes(task));
+        if (!task.owner(user.getId()) && !Set.of("RECHECK", "RESUME").contains(request.action())) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "仅原发起人可以确认或拒绝", HttpStatus.FORBIDDEN);
+        }
+        if (!ops.actions().contains(request.action()) || !Objects.equals(ops.revision(), request.revision())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "任务状态已变化，请刷新后操作", HttpStatus.CONFLICT);
+        }
+        try {
+            if (ops.manual() != null) {
+                journal.decide(task.type(), task.id(), request.action(), request.revision());
+            } else if (task.adult()) {
+                if ("RECHECK".equals(request.action())) adultMagnetIngestService.recheckPublication(task.id());
+                else deliveryRecovery.recoverAdult(task.id());
+            } else {
+                magnetIngestService.recoverOrganization(task.type(), task.id());
+            }
+        } catch (IllegalStateException refused) {
+            throw new BusinessException(ErrorCode.CONFLICT, "原任务暂不可续接，请刷新并核对最新日志", HttpStatus.CONFLICT);
+        }
+        return getOpenListIngestTaskDetail(task.type(), task.id());
+    }
+
     public OrganizationRecoveryJournal.RecoveryStatus recoverOrganization(String taskType, String taskId) {
         User user = authService.requireCurrentUser();
         String type = normalizeTaskType(taskType);
@@ -260,7 +307,9 @@ public class OpenListIngestTaskCenterService {
         else if (SERIES_TASK_TYPE.equals(type)) {
             getAccessibleSeriesTask(taskId, user);
         } else throw badRequest("整理恢复仅支持电影和剧集");
-        return magnetIngestService.recoverOrganization(type.toLowerCase(Locale.ROOT), taskId);
+        String key = type.toLowerCase(Locale.ROOT);
+        if (journal.manualStatus(key, taskId) != null) throw badRequest("请在当前任务详情核对并续接整理");
+        return magnetIngestService.recoverOrganization(key, taskId);
     }
 
     public OrganizationRecoveryJournal.RecoveryStatus organizationRecoveryStatus(String taskType, String taskId) {
@@ -330,7 +379,7 @@ public class OpenListIngestTaskCenterService {
         return switch (normalizedTaskType) {
             case MOVIE_TASK_TYPE -> retryMovieWithSelectedMagnet(getAccessibleMovieTask(taskId, user), request);
             case SERIES_TASK_TYPE -> retrySeriesWithSelectedMagnet(getAccessibleSeriesTask(taskId, user), request);
-            case ANIME_TASK_TYPE -> retryAnimeWithSelectedMagnet(getAccessibleAnimeTask(taskId, user), request.magnet());
+            case ANIME_TASK_TYPE -> retryAnimeWithSelectedMagnet(getAccessibleAnimeTask(taskId, user), request);
             default -> throw manualMagnetRetryNotSupportedException();
         };
     }
@@ -385,7 +434,7 @@ public class OpenListIngestTaskCenterService {
         if ("LTX".equals(originalTask.getSourceType())) {
             throw badRequest("LTX 任务仅支持从原位替换页核实续接，不支持普通 Adult 重试");
         }
-        ensureRecoverableStatus(originalTask.getStatus());
+        ensureRecoverableStatus(new Task(originalTask));
         if (JAVDB_AUTOMATION_SOURCE.equals(sourceType(originalTask.getSourceType()))) {
             throw badRequest("JAVDB 自动化任务不支持手动更换磁力");
         }
@@ -401,7 +450,7 @@ public class OpenListIngestTaskCenterService {
             MovieMagnetIngestTask originalTask,
             OpenListManualMagnetRetryRequest request
     ) {
-        ensureMagnetReplacementAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureMagnetReplacementAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         MovieMagnetIngestTaskResponse response = magnetIngestService.createMovieRetryTask(
                 originalTask,
                 request.magnet(),
@@ -412,7 +461,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListManualMagnetRetryResponse retryMovieWithOriginalMagnet(MovieMagnetIngestTask originalTask) {
-        ensureMagnetReplacementAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureMagnetReplacementAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         var response = magnetIngestService.createMovieRetryTask(originalTask, originalTask.getMagnet(),
                 new ReleaseIngestMetadata(sourceType(originalTask.getSourceType()), originalTask.getReleaseTitle(),
                         originalTask.getReleaseIndexer(), originalTask.getReleaseSize(), originalTask.getReleaseIndexerId(),
@@ -425,7 +474,7 @@ public class OpenListIngestTaskCenterService {
             SeriesMagnetIngestTask originalTask,
             OpenListManualMagnetRetryRequest request
     ) {
-        ensureMagnetReplacementAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureMagnetReplacementAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         SeriesMagnetIngestTaskResponse response = magnetIngestService.createSeriesRetryTask(
                 originalTask,
                 request.magnet(),
@@ -436,7 +485,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListManualMagnetRetryResponse retrySeriesWithOriginalMagnet(SeriesMagnetIngestTask originalTask) {
-        ensureMagnetReplacementAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureMagnetReplacementAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         var response = magnetIngestService.createSeriesRetryTask(originalTask, originalTask.getMagnet(),
                 new ReleaseIngestMetadata(sourceType(originalTask.getSourceType()), originalTask.getReleaseTitle(),
                         originalTask.getReleaseIndexer(), originalTask.getReleaseSize(), originalTask.getReleaseIndexerId(),
@@ -446,7 +495,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListManualMagnetRetryResponse retryAnimeWithOriginalMagnet(AnimeMagnetIngestTask originalTask) {
-        ensureRecoverableStatus(originalTask.getStatus());
+        ensureRecoverableStatus(new Task(originalTask));
         var response = animeMagnetIngestTaskService.createRetryTask(originalTask, originalTask.getMagnet(),
                 new ReleaseIngestMetadata(sourceType(originalTask.getSourceType()), originalTask.getReleaseTitle(),
                         originalTask.getReleaseIndexer(), originalTask.getReleaseSize(), originalTask.getReleaseIndexerId(),
@@ -457,19 +506,20 @@ public class OpenListIngestTaskCenterService {
 
     private OpenListManualMagnetRetryResponse retryAnimeWithSelectedMagnet(
             AnimeMagnetIngestTask originalTask,
-            String replacementMagnet
+            OpenListManualMagnetRetryRequest request
     ) {
-        ensureRecoverableStatus(originalTask.getStatus());
+        ensureRecoverableStatus(new Task(originalTask));
         AnimeMagnetIngestTaskResponse response = animeMagnetIngestTaskService.createRetryTask(
                 originalTask,
-                StringUtils.hasText(replacementMagnet) ? replacementMagnet : originalTask.getMagnet(),
+                request.magnet(),
+                ReleaseIngestMetadata.manual().withUnverifiedRisk(request.acceptUnverifiedRisk()),
                 retryReference(ANIME_TASK_TYPE, originalTask.getId(), originalTask.getAttemptGroupId())
         );
         return retryResponse(ANIME_TASK_TYPE, response.id());
     }
 
-    private void ensureMagnetReplacementAllowed(String status, String sourceType) {
-        ensureRecoverableStatus(status);
+    private void ensureMagnetReplacementAllowed(Task task, String sourceType) {
+        ensureRecoverableStatus(task);
         if (!MANUAL_MAGNET_SOURCE.equals(sourceType) && !PROWLARR_RELEASE_SOURCE.equals(sourceType)
                 && !PANSOU_SOURCE.equals(sourceType)) {
             throw badRequest("当前任务来源不支持手动提供 magnet");
@@ -477,7 +527,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListReleaseRetryContextResponse movieReleaseRetryContext(MovieMagnetIngestTask task) {
-        ensureReleaseSelectionAllowed(task.getStatus(), sourceType(task.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(task), sourceType(task.getSourceType()));
         ReleaseRetryTitles titles = movieReleaseRetryTitles(task);
         return new OpenListReleaseRetryContextResponse(
                 MOVIE_TASK_TYPE,
@@ -488,8 +538,8 @@ public class OpenListIngestTaskCenterService {
                 task.getYear(),
                 null,
                 task.getQualityTag(),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 splitTags(task.getDynamicRangeTags())
@@ -497,7 +547,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListReleaseRetryContextResponse seriesReleaseRetryContext(SeriesMagnetIngestTask task) {
-        ensureReleaseSelectionAllowed(task.getStatus(), sourceType(task.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(task), sourceType(task.getSourceType()));
         ReleaseRetryTitles titles = seriesReleaseRetryTitles(task);
         return new OpenListReleaseRetryContextResponse(
                 SERIES_TASK_TYPE,
@@ -508,8 +558,8 @@ public class OpenListIngestTaskCenterService {
                 null,
                 task.getSeasonNumber(),
                 task.getQualityTag(),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 splitTags(task.getDynamicRangeTags())
@@ -611,7 +661,7 @@ public class OpenListIngestTaskCenterService {
     }
 
     private OpenListReleaseRetryContextResponse animeReleaseRetryContext(AnimeMagnetIngestTask task) {
-        ensureReleaseSelectionAllowed(task.getStatus(), sourceType(task.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(task), sourceType(task.getSourceType()));
         return new OpenListReleaseRetryContextResponse(
                 ANIME_TASK_TYPE,
                 task.getId(),
@@ -621,8 +671,8 @@ public class OpenListIngestTaskCenterService {
                 null,
                 task.getSeasonNumber(),
                 task.getQualityTag(),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 splitTags(task.getDynamicRangeTags())
@@ -633,7 +683,7 @@ public class OpenListIngestTaskCenterService {
             MovieMagnetIngestTask originalTask,
             OpenListReleaseRetryRequest request
     ) {
-        ensureReleaseSelectionAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         MovieMagnetIngestTaskResponse response = prowlarrReleaseIngestService.ingestSelectedMovieRetry(
                 originalTask,
                 request,
@@ -646,7 +696,7 @@ public class OpenListIngestTaskCenterService {
             SeriesMagnetIngestTask originalTask,
             OpenListReleaseRetryRequest request
     ) {
-        ensureReleaseSelectionAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         SeriesMagnetIngestTaskResponse response = prowlarrReleaseIngestService.ingestSelectedSeriesRetry(
                 originalTask,
                 request,
@@ -659,7 +709,7 @@ public class OpenListIngestTaskCenterService {
             AnimeMagnetIngestTask originalTask,
             OpenListReleaseRetryRequest request
     ) {
-        ensureReleaseSelectionAllowed(originalTask.getStatus(), sourceType(originalTask.getSourceType()));
+        ensureReleaseSelectionAllowed(new Task(originalTask), sourceType(originalTask.getSourceType()));
         AnimeMagnetIngestTaskResponse response = prowlarrReleaseIngestService.ingestSelectedAnimeRetry(
                 originalTask,
                 request,
@@ -668,17 +718,23 @@ public class OpenListIngestTaskCenterService {
         return retryResponse(ANIME_TASK_TYPE, response.id());
     }
 
-    private void ensureReleaseSelectionAllowed(String status, String sourceType) {
-        ensureRecoverableStatus(status);
+    private void ensureReleaseSelectionAllowed(Task task, String sourceType) {
+        ensureRecoverableStatus(task);
         if (!MANUAL_MAGNET_SOURCE.equals(sourceType) && !PROWLARR_RELEASE_SOURCE.equals(sourceType)
                 && !PANSOU_SOURCE.equals(sourceType)) {
             throw badRequest("当前任务来源不支持重新选择发布资源");
         }
     }
 
-    private void ensureRecoverableStatus(String status) {
-        if (!NEEDS_ATTENTION_STATUSES.contains(status)) {
+    private void ensureRecoverableStatus(Task task) {
+        if (!NEEDS_ATTENTION_STATUSES.contains(task.status())) {
             throw badRequest("当前任务状态不支持重试");
+        }
+        if (needsDecision(task.stage()) || "strm_delivery".equals(task.stage())
+                || "stopped".equals(task.stage()) || "rejected".equals(task.stage())
+                || !task.adult() && (journal.manualStatus(task.type(), task.id()) != null
+                    || journal.status(task.type(), task.id()) != null || downloadTimes(task).containsKey("T2"))) {
+            throw badRequest("请核对原任务的整理或交付结果，不能重新下载");
         }
     }
 
@@ -705,25 +761,26 @@ public class OpenListIngestTaskCenterService {
     private OpenListIngestTaskCenterDetailResponse movieDetail(MovieMagnetIngestTask task, User user, int logLimit) {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = movieLogWindow(task.getId(), null, null, logLimit);
+        var current = new Task(task);
         return new OpenListIngestTaskCenterDetailResponse(
                 MOVIE_TASK_TYPE,
                 task.getId(),
                 MOVIE_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                movieDisplayTitle(task),
+                safe(movieDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 task.getQualityTag(),
                 splitTags(task.getDynamicRangeTags()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 organizedProgress(task.getOrganizedCount(), task.getSkippedCount()),
-                task.getErrorMessage(),
+                safe(task.getErrorMessage()),
                 logLimit <= 0 ? null : lastWarningOrErrorLog(logs.logs(), () -> movieLastWarningOrErrorLog(task.getId())),
                 logs.logs(),
                 logs.hasOlder(),
@@ -735,32 +792,34 @@ public class OpenListIngestTaskCenterService {
                 attemptChain(movieSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
-                task.getFinishedAt()
+                task.getFinishedAt(),
+                execution.read(current, user.getId(), downloadTimes(current))
         );
     }
 
     private OpenListIngestTaskCenterDetailResponse seriesDetail(SeriesMagnetIngestTask task, User user, int logLimit) {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = seriesLogWindow(task.getId(), null, null, logLimit);
+        var current = new Task(task);
         return new OpenListIngestTaskCenterDetailResponse(
                 SERIES_TASK_TYPE,
                 task.getId(),
                 seriesProductType(task.getTaskProductType()),
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                seriesDisplayTitle(task),
+                safe(seriesDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 task.getQualityTag(),
                 splitTags(task.getDynamicRangeTags()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 organizedProgress(task.getOrganizedCount(), task.getSkippedCount()),
-                task.getErrorMessage(),
+                safe(task.getErrorMessage()),
                 logLimit <= 0 ? null : lastWarningOrErrorLog(logs.logs(), () -> seriesLastWarningOrErrorLog(task.getId())),
                 logs.logs(),
                 logs.hasOlder(),
@@ -772,32 +831,34 @@ public class OpenListIngestTaskCenterService {
                 attemptChain(seriesSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
-                task.getFinishedAt()
+                task.getFinishedAt(),
+                execution.read(current, user.getId(), downloadTimes(current))
         );
     }
 
     private OpenListIngestTaskCenterDetailResponse animeDetail(AnimeMagnetIngestTask task, User user, int logLimit) {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = animeLogWindow(task.getId(), null, null, logLimit);
+        var current = new Task(task);
         return new OpenListIngestTaskCenterDetailResponse(
                 ANIME_TASK_TYPE,
                 task.getId(),
                 ANIME_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                animeDisplayTitle(task),
+                safe(animeDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
-                task.getReleaseIndexer(),
+                safe(task.getReleaseTitle()),
+                safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 task.getQualityTag(),
                 splitTags(task.getDynamicRangeTags()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 organizedProgress(task.getOrganizedCount(), task.getSkippedCount()),
-                task.getErrorMessage(),
+                safe(task.getErrorMessage()),
                 logLimit <= 0 ? null : lastWarningOrErrorLog(logs.logs(), () -> animeLastWarningOrErrorLog(task.getId())),
                 logs.logs(),
                 logs.hasOlder(),
@@ -809,20 +870,22 @@ public class OpenListIngestTaskCenterService {
                 attemptChain(animeSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
-                task.getFinishedAt()
+                task.getFinishedAt(),
+                execution.read(current, user.getId(), downloadTimes(current))
         );
     }
 
     private OpenListIngestTaskCenterDetailResponse adultDetail(AdultMagnetIngestTask task, User user, int logLimit) {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = adultLogWindow(task.getId(), null, null, logLimit);
+        var current = new Task(task);
         return new OpenListIngestTaskCenterDetailResponse(
                 ADULT_TASK_TYPE,
                 task.getId(),
                 ADULT_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                adultTitle(task),
+                safe(adultTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -834,7 +897,7 @@ public class OpenListIngestTaskCenterService {
                 List.of(),
                 adultProgressSummary(task),
                 adultProgress(task),
-                task.getErrorMessage(),
+                safe(task.getErrorMessage()),
                 logLimit <= 0 ? null : lastWarningOrErrorLog(logs.logs(), () -> adultLastWarningOrErrorLog(task.getId())),
                 logs.logs(),
                 logs.hasOlder(),
@@ -846,7 +909,8 @@ public class OpenListIngestTaskCenterService {
                 attemptChain(adultSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
-                task.getFinishedAt()
+                task.getFinishedAt(),
+                execution.read(current, user.getId(), downloadTimes(current))
         );
     }
 
@@ -1265,6 +1329,35 @@ public class OpenListIngestTaskCenterService {
         return isAdmin(user) || (createdByUserId != null && createdByUserId.equals(user.getId()));
     }
 
+    /** 独立于日志窗口，轮询摘要与翻页都能看到同一批接单、提交和下载确认时间。 */
+    private Map<String, Long> downloadTimes(Task task) {
+        return switch (task.type()) {
+            case "movie" -> downloadTimes(movieTaskLogMapper, task.id(), MovieMagnetIngestTaskLog::getTaskId,
+                    MovieMagnetIngestTaskLog::getStage, MovieMagnetIngestTaskLog::getMessage,
+                    MovieMagnetIngestTaskLog::getId, this::movieLogResponse);
+            case "series" -> downloadTimes(seriesTaskLogMapper, task.id(), SeriesMagnetIngestTaskLog::getTaskId,
+                    SeriesMagnetIngestTaskLog::getStage, SeriesMagnetIngestTaskLog::getMessage,
+                    SeriesMagnetIngestTaskLog::getId, this::seriesLogResponse);
+            case "anime" -> downloadTimes(animeTaskLogMapper, task.id(), AnimeMagnetIngestTaskLog::getTaskId,
+                    AnimeMagnetIngestTaskLog::getStage, AnimeMagnetIngestTaskLog::getMessage,
+                    AnimeMagnetIngestTaskLog::getId, this::animeLogResponse);
+            case "adult" -> downloadTimes(adultTaskLogMapper, task.id(), AdultMagnetIngestTaskLog::getTaskId,
+                    AdultMagnetIngestTaskLog::getStage, AdultMagnetIngestTaskLog::getMessage,
+                    AdultMagnetIngestTaskLog::getId, this::adultLogResponse);
+            default -> throw taskNotFoundException();
+        };
+    }
+
+    private <T> Map<String, Long> downloadTimes(BaseMapper<T> logs, String taskId, SFunction<T, String> task,
+            SFunction<T, String> stage, SFunction<T, String> message, SFunction<T, Long> id,
+            Function<T, OpenListIngestTaskCenterLogResponse> response) {
+        var query = new LambdaQueryWrapper<T>().eq(task, taskId)
+                .and(q -> q.in(stage, "created", "submitted").or().likeRight(message, "确认下载成功")
+                        .or().eq(message, "离线下载完成，开始整理文件"))
+                .orderByAsc(id);
+        return OpenListIngestExecution.downloadTimes(logs.selectList(query).stream().map(response).toList());
+    }
+
     private TaskLogWindow movieLogWindow(String taskId, Long beforeId, Long afterId, int limit) {
         return logWindow(
                 movieTaskLogMapper,
@@ -1459,8 +1552,8 @@ public class OpenListIngestTaskCenterService {
                 log.getTaskId(),
                 log.getLevel(),
                 log.getStage(),
-                log.getMessage(),
-                log.getDetail(),
+                safe(log.getMessage()),
+                safe(log.getDetail()),
                 log.getCreatedAt()
         );
     }
@@ -1471,8 +1564,8 @@ public class OpenListIngestTaskCenterService {
                 log.getTaskId(),
                 log.getLevel(),
                 log.getStage(),
-                log.getMessage(),
-                log.getDetail(),
+                safe(log.getMessage()),
+                safe(log.getDetail()),
                 log.getCreatedAt()
         );
     }
@@ -1483,8 +1576,8 @@ public class OpenListIngestTaskCenterService {
                 log.getTaskId(),
                 log.getLevel(),
                 log.getStage(),
-                log.getMessage(),
-                log.getDetail(),
+                safe(log.getMessage()),
+                safe(log.getDetail()),
                 log.getCreatedAt()
         );
     }
@@ -1495,8 +1588,8 @@ public class OpenListIngestTaskCenterService {
                 log.getTaskId(),
                 log.getLevel(),
                 log.getStage(),
-                log.getMessage(),
-                log.getDetail(),
+                safe(log.getMessage()),
+                safe(log.getDetail()),
                 log.getCreatedAt()
         );
     }
@@ -1598,15 +1691,15 @@ public class OpenListIngestTaskCenterService {
         return queryWrapper;
     }
 
-    private TaskListingFetches taskListingFetches(User user, String view, String productType) {
+    private TaskListingFetches taskListingFetches(User user, String productType) {
         CompletableFuture<List<MovieMagnetIngestTask>> movieTasksFuture =
-                CompletableFuture.supplyAsync(() -> movieTasksForListing(user, view, productType));
+                CompletableFuture.supplyAsync(() -> movieTasksForListing(user, productType));
         CompletableFuture<List<SeriesMagnetIngestTask>> seriesTasksFuture =
-                CompletableFuture.supplyAsync(() -> seriesTasksForListing(user, view, productType));
+                CompletableFuture.supplyAsync(() -> seriesTasksForListing(user, productType));
         CompletableFuture<List<AnimeMagnetIngestTask>> animeTasksFuture =
-                CompletableFuture.supplyAsync(() -> animeTasksForListing(user, view, productType));
+                CompletableFuture.supplyAsync(() -> animeTasksForListing(user, productType));
         CompletableFuture<List<AdultMagnetIngestTask>> adultTasksFuture =
-                CompletableFuture.supplyAsync(() -> adultTasksForListing(user, view, productType));
+                CompletableFuture.supplyAsync(() -> adultTasksForListing(user, productType));
 
         return new TaskListingFetches(
                 joinTaskList(movieTasksFuture),
@@ -1630,7 +1723,6 @@ public class OpenListIngestTaskCenterService {
 
     private List<MovieMagnetIngestTask> movieTasksForListing(
             User user,
-            String view,
             String productType
     ) {
         if (!ALL_FILTER.equals(productType) && !MOVIE_PRODUCT_TYPE.equals(productType)) {
@@ -1656,7 +1748,6 @@ public class OpenListIngestTaskCenterService {
                         MovieMagnetIngestTask::getCreatedAt,
                         MovieMagnetIngestTask::getUpdatedAt
                 );
-        applyViewFilter(queryWrapper, view, MovieMagnetIngestTask::getStatus);
         return nullToEmpty(movieTaskMapper.selectList(queryWrapper));
     }
 
@@ -1670,7 +1761,6 @@ public class OpenListIngestTaskCenterService {
 
     private List<SeriesMagnetIngestTask> seriesTasksForListing(
             User user,
-            String view,
             String productType
     ) {
         if (MOVIE_PRODUCT_TYPE.equals(productType) || ADULT_PRODUCT_TYPE.equals(productType)) {
@@ -1699,7 +1789,6 @@ public class OpenListIngestTaskCenterService {
                         SeriesMagnetIngestTask::getCreatedAt,
                         SeriesMagnetIngestTask::getUpdatedAt
                 );
-        applyViewFilter(queryWrapper, view, SeriesMagnetIngestTask::getStatus);
         if (SERIES_PRODUCT_TYPE.equals(productType)) {
             queryWrapper.and(wrapper -> wrapper
                     .ne(SeriesMagnetIngestTask::getTaskProductType, ANIME_PRODUCT_TYPE)
@@ -1722,7 +1811,6 @@ public class OpenListIngestTaskCenterService {
 
     private List<AnimeMagnetIngestTask> animeTasksForListing(
             User user,
-            String view,
             String productType
     ) {
         if (!ALL_FILTER.equals(productType) && !ANIME_PRODUCT_TYPE.equals(productType)) {
@@ -1749,7 +1837,6 @@ public class OpenListIngestTaskCenterService {
                         AnimeMagnetIngestTask::getCreatedAt,
                         AnimeMagnetIngestTask::getUpdatedAt
                 );
-        applyViewFilter(queryWrapper, view, AnimeMagnetIngestTask::getStatus);
         return nullToEmpty(animeTaskMapper.selectList(queryWrapper));
     }
 
@@ -1762,7 +1849,6 @@ public class OpenListIngestTaskCenterService {
 
     private List<AdultMagnetIngestTask> adultTasksForListing(
             User user,
-            String view,
             String productType
     ) {
         if (!isAdmin(user) || (!ALL_FILTER.equals(productType) && !ADULT_PRODUCT_TYPE.equals(productType))) {
@@ -1791,7 +1877,6 @@ public class OpenListIngestTaskCenterService {
                         AdultMagnetIngestTask::getCreatedAt,
                         AdultMagnetIngestTask::getUpdatedAt
                 );
-        applyViewFilter(queryWrapper, view, AdultMagnetIngestTask::getStatus);
         return nullToEmpty(adultTaskMapper.selectList(queryWrapper));
     }
 
@@ -1801,20 +1886,6 @@ public class OpenListIngestTaskCenterService {
             List<AnimeMagnetIngestTask> animeTasks,
             List<AdultMagnetIngestTask> adultTasks
     ) {
-    }
-
-    private <T> void applyViewFilter(
-            LambdaQueryWrapper<T> queryWrapper,
-            String view,
-            SFunction<T, String> statusColumn
-    ) {
-        switch (view) {
-            case IN_PROGRESS_VIEW -> queryWrapper.in(statusColumn, IN_PROGRESS_STATUSES);
-            case NEEDS_ATTENTION_VIEW -> queryWrapper.in(statusColumn, NEEDS_ATTENTION_STATUSES);
-            case SUCCEEDED_VIEW -> queryWrapper.eq(statusColumn, "SUCCEEDED");
-            default -> {
-            }
-        }
     }
 
     private <T> List<T> nullToEmpty(List<T> items) {
@@ -1831,11 +1902,11 @@ public class OpenListIngestTaskCenterService {
                 MOVIE_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                movieDisplayTitle(task),
+                safe(movieDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
+                safe(task.getReleaseTitle()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 1,
                 taskCenterDetailPath(MOVIE_TASK_TYPE, task.getId()),
@@ -1863,11 +1934,11 @@ public class OpenListIngestTaskCenterService {
                 seriesProductType(task.getTaskProductType()),
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                seriesDisplayTitle(task),
+                safe(seriesDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
+                safe(task.getReleaseTitle()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 1,
                 taskCenterDetailPath(SERIES_TASK_TYPE, task.getId()),
@@ -1896,11 +1967,11 @@ public class OpenListIngestTaskCenterService {
                 ANIME_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                animeDisplayTitle(task),
+                safe(animeDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
-                task.getReleaseTitle(),
+                safe(task.getReleaseTitle()),
                 progressSummary(task.getOrganizedCount(), task.getSkippedCount()),
                 1,
                 taskCenterDetailPath(ANIME_TASK_TYPE, task.getId()),
@@ -1929,7 +2000,7 @@ public class OpenListIngestTaskCenterService {
                 ADULT_PRODUCT_TYPE,
                 task.getCreatedByUserId(),
                 creatorUsername(creatorsById, task.getCreatedByUserId()),
-                adultTitle(task),
+                safe(adultTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -1959,7 +2030,7 @@ public class OpenListIngestTaskCenterService {
                 task.getId(),
                 effectiveAttemptGroupId(MOVIE_TASK_TYPE, task.getId(), task.getAttemptGroupId()),
                 MOVIE_PRODUCT_TYPE,
-                movieDisplayTitle(task),
+                safe(movieDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -1984,7 +2055,7 @@ public class OpenListIngestTaskCenterService {
                 task.getId(),
                 effectiveAttemptGroupId(SERIES_TASK_TYPE, task.getId(), task.getAttemptGroupId()),
                 seriesProductType(task.getTaskProductType()),
-                seriesDisplayTitle(task),
+                safe(seriesDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -2009,7 +2080,7 @@ public class OpenListIngestTaskCenterService {
                 task.getId(),
                 effectiveAttemptGroupId(ANIME_TASK_TYPE, task.getId(), task.getAttemptGroupId()),
                 ANIME_PRODUCT_TYPE,
-                animeDisplayTitle(task),
+                safe(animeDisplayTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -2034,7 +2105,7 @@ public class OpenListIngestTaskCenterService {
                 task.getId(),
                 effectiveAttemptGroupId(ADULT_TASK_TYPE, task.getId(), task.getAttemptGroupId()),
                 ADULT_PRODUCT_TYPE,
-                adultTitle(task),
+                safe(adultTitle(task)),
                 task.getStatus(),
                 task.getStage(),
                 sourceType(task.getSourceType()),
@@ -2341,11 +2412,16 @@ public class OpenListIngestTaskCenterService {
         return ALL_FILTER.equals(sourceType) || sourceType.equals(item.originSourceType());
     }
 
+    private boolean needsDecision(String stage) {
+        return stage != null && ATTENTION_STAGES.contains(stage);
+    }
+
     private boolean matchesView(TaskCenterListingCandidate item, String view) {
         String status = item.response().status();
+        boolean waiting = "ORGANIZING".equals(status) && needsDecision(item.response().stage());
         return switch (view) {
-            case IN_PROGRESS_VIEW -> IN_PROGRESS_STATUSES.contains(status);
-            case NEEDS_ATTENTION_VIEW -> NEEDS_ATTENTION_STATUSES.contains(status);
+            case IN_PROGRESS_VIEW -> IN_PROGRESS_STATUSES.contains(status) && !waiting;
+            case NEEDS_ATTENTION_VIEW -> NEEDS_ATTENTION_STATUSES.contains(status) || waiting;
             case SUCCEEDED_VIEW -> "SUCCEEDED".equals(status);
             default -> true;
         };

@@ -25,6 +25,28 @@ public interface OrganizationJournalMapper {
         """)
     int insert(@Param("type") String type, @Param("id") String id, @Param("payload") String payload, @Param("owner") String owner);
 
+    @Insert("""
+        INSERT INTO library_organization_journal(task_type,task_id,payload,phase,status,owner_token)
+        VALUES(#{type},#{id},#{payload},'MANUAL','RUNNING',#{owner})
+        """)
+    int insertManual(@Param("type") String type, @Param("id") String id, @Param("payload") String payload,
+                     @Param("owner") String owner);
+
+    @Update("""
+        <script>
+        UPDATE <choose>
+          <when test="type == 'movie'">movie_magnet_ingest_tasks</when>
+          <when test="type == 'series'">series_magnet_ingest_tasks</when>
+          <otherwise>anime_magnet_ingest_tasks</otherwise>
+        </choose>
+        SET stage=#{stage}, status=#{status}, error_message=#{error}, updated_at=NOW(),
+            finished_at=IF(#{status}='FAILED', NOW(), NULL)
+        WHERE id=#{id} AND status='ORGANIZING'
+        </script>
+        """)
+    int manualStage(@Param("type") String type, @Param("id") String id, @Param("stage") String stage,
+                    @Param("status") String status, @Param("error") String error);
+
     @Select("""
         SELECT task_type AS taskType,task_id AS taskId,payload,phase,status,version,owner_token AS ownerToken,
                next_check AS nextCheck,attempt,last_error AS lastError

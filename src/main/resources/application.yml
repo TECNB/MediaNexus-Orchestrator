@@ -155,6 +155,8 @@ medianexus:
     offline-timeout: ${MEDIANEXUS_OPENLIST_OFFLINE_TIMEOUT:10m}
     adult-offline-timeout: ${MEDIANEXUS_ADULT_OPENLIST_OFFLINE_TIMEOUT:2m}
     retry-limit: ${MEDIANEXUS_OPENLIST_RETRY_LIMIT:5}
+  manual-ingest:
+    enabled: ${MEDIANEXUS_MANUAL_INGEST_ENABLED:false}
   pikpak-pat:
     api-base: ${MEDIANEXUS_PIKPAK_PAT_API_BASE:https://api-drive.mypikpak.com}
     media-b-prefix: ${MEDIANEXUS_PIKPAK_PAT_MEDIA_B_PREFIX:}

@@ -1,0 +1,323 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
+import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
+import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
+import com.medianexus.orchestrator.service.OrganizationRecoveryJournal.ManualStatus;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import java.util.*;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** The scheduler owns execution. HTTP decisions only advance a versioned journal checkpoint. */
+@Component
+class ManualOrganization {
+    private final OrganizationJournalMapper mapper;
+    private final ObjectMapper json;
+    private final TransactionTemplate tx;
+    private final ManualIngestPaths paths;
+    private final OpenListClient openList;
+    private final OfflineIngestScheduler scheduler;
+    private final ManualIngestPlanner planner;
+    private final CloudDrive2LibraryOrganizer cd2;
+    private final ManualReplacement replacement;
+    private final IngestExceptionNotifier notices;
+    private final IngestTaskEvents events;
+    private final StrmDeliveryService delivery;
+    private final OrganizationRecoveryAcceptance acceptance;
+
+    ManualOrganization(OrganizationJournalMapper mapper, ObjectMapper json, TransactionTemplate tx,
+            ManualIngestPaths paths, OpenListClient openList, OfflineIngestScheduler scheduler,
+            ManualIngestPlanner planner, CloudDrive2LibraryOrganizer cd2, ManualReplacement replacement,
+            IngestExceptionNotifier notices, IngestTaskEvents events, StrmDeliveryService delivery,
+            OrganizationRecoveryAcceptance acceptance) {
+        this.mapper = mapper;
+        this.json = json;
+        this.tx = tx;
+        this.paths = paths;
+        this.openList = openList;
+        this.scheduler = scheduler;
+        this.planner = planner;
+        this.cd2 = cd2;
+        this.replacement = replacement;
+        this.notices = notices;
+        this.events = events;
+        this.delivery = delivery;
+        this.acceptance = acceptance;
+    }
+
+    // Each step describes the next work, so REVIEW can resume without repeating completed steps.
+    enum Step { PLAN, INSPECT, BACKUP, PUBLISH, ENQUEUE, DELIVERY, VERIFY, CLEANUP, FINISH }
+    static final class State {
+        public String hash;
+        public Long userId;
+        public String temp;
+        public String target;
+        public OpenListClient.OfflineDirectory directory;
+        public ManualIngestPlanner.Input input;
+        public ManualIngestPlanner.Decision decision;
+        public ManualReplacement.Existing existing;
+        public Snapshot snapshot;
+        public Step step = Step.PLAN;
+        public String phase = "ORGANIZING";
+        public String message = "正在核对暂存文件";
+        public Map<String,ActionState> actions = new LinkedHashMap<>();
+        public Map<String,Long> milestones = new LinkedHashMap<>();
+
+        List<Integer> missing() { return existing == null ? List.of() : existing.missingEpisodes(); }
+        List<String> choices() {
+            return switch (phase) {
+                case "IDENTITY_CONFIRM" -> List.of("CONFIRM_IDENTITY", "REJECT");
+                case "REPLACE_CONFIRM" -> List.of("CONFIRM_REPLACE", "REJECT");
+                case "MISSING_CONFIRM" -> List.of("CONFIRM_MISSING", "REJECT");
+                case "REVIEW" -> List.of("RECHECK");
+                case "DELIVERY_FAILED" -> List.of("RESUME");
+                default -> List.of();
+            };
+        }
+    }
+
+    State read(Row row) {
+        try { return json.readValue(row.payload(), State.class); }
+        catch (JsonProcessingException invalid) { throw new IllegalStateException("手动整理日志无效，禁止写入"); }
+    }
+    private String encode(State state) {
+        try { return json.writeValueAsString(state); }
+        catch (JsonProcessingException invalid) { throw new IllegalStateException("无法保存手动整理日志"); }
+    }
+
+    void prepare(String type, String id, String temp, String target, String category) {
+        validate(type, id, temp, target, category);
+        cd2.prepareStaging(temp);
+    }
+
+    private void validate(String type, String id, String temp, String target, String category) {
+        boolean matches = switch (type) {
+            case "movie" -> "MOVIE".equals(category);
+            case "series" -> Set.of("TV", "ANIME").contains(category);
+            case "anime" -> "ANIME".equals(category);
+            default -> false;
+        };
+        if (!matches || !paths.media(id, category, target).equals(temp))
+            throw new IllegalStateException("任务暂存目录或类别发生变化，已暂停");
+    }
+
+    void start(String type, String id, String hash, Long userId, String temp, String target,
+               ManualIngestPlanner.Input input, String owner) {
+        validate(type, id, temp, target, input.category());
+        State state = new State();
+        state.hash = hash;
+        state.userId = userId;
+        state.temp = temp;
+        state.target = target;
+        state.input = input;
+        state.directory = openList.offlineDirectoryForPath(target);
+        if (mapper.insertManual(type, id, encode(state), owner) != 1) throw new IllegalStateException("未取得整理权");
+        scheduler.retainOrganizationRecovery(type + ":" + id, state.directory, hash);
+        run(mapper.get(type, id));
+    }
+
+    ManualStatus status(Row row) {
+        State s = read(row);
+        String phase = "DELIVERY_FAILED".equals(s.phase) ? "REVIEW" : s.phase;
+        return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones);
+    }
+
+    void decide(Row row, String action, long revision) {
+        Session session = new Session(row);
+        State s = session.s;
+        if (row.version() != revision || !s.choices().contains(action))
+            throw new IllegalStateException("任务状态已变化，请刷新后重试");
+        if ("REJECT".equals(action)) {
+            session.transition("REJECTED", "已拒绝，原版与暂存文件均已保留");
+        } else if ("CONFIRM_REPLACE".equals(action) && !s.missing().isEmpty()) {
+            session.transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请再次确认是否替换");
+            String result = notices.sendToWeComUser(s.userId, "missing:" + row.taskId(), "替换后将缺集",
+                    s.input.title() + " 第 " + s.input.season() + " 季将缺少 " + s.missing() + "，请到任务详情确认。",
+                    "/tasks/" + row.taskType() + "/" + row.taskId());
+            session.log("missing_confirm", "缺集提醒发送结果 · " + result);
+        } else {
+            if ("RESUME".equals(action)) s.step = Step.ENQUEUE;
+            session.transition("ORGANIZING", "已受理，等待继续原任务 · " + action);
+        }
+    }
+
+    void run(Row row) {
+        Session session = new Session(row);
+        State s = session.s;
+        if (!s.choices().isEmpty() || "COMPLETE".equals(row.status())) return;
+        try {
+            session.mapping();
+            session.advance();
+        } catch (RuntimeException failure) {
+            if (failure instanceof ManualReplacement.Conflict && s.actions.isEmpty()) {
+                session.transition("STOPPED", failure.getMessage());
+                return;
+            }
+            String reason = switch (s.step) {
+                case PLAN -> "暂存目录清单尚未核实";
+                case INSPECT -> "新资源挂载或旧版范围尚未核实";
+                case BACKUP -> "旧版备份待核查";
+                case PUBLISH -> "文件发布待核查";
+                case ENQUEUE, DELIVERY -> "交付任务待核查";
+                case VERIFY -> "目标文件、指针或 Emby 身份待核查";
+                case CLEANUP -> "备份清理待核查";
+                case FINISH -> "原任务完成状态待核查";
+            };
+            session.transition("REVIEW", reason + "，已保留现场");
+        }
+    }
+
+    private final class Session {
+        Row row;
+        final State s;
+        Session(Row row) { this.row = row; this.s = read(row); }
+        void mapping() {
+            validate(row.taskType(), row.taskId(), s.temp, s.target, s.input.category());
+            if (!s.directory.equals(openList.offlineDirectoryForPath(s.target)))
+                throw new IllegalStateException("原账号映射已变化");
+        }
+        void log(String stage, String message) {
+            events.milestone(row.taskType(), row.taskId(), stage, message, null);
+        }
+        void advance() {
+            var input = s.input;
+            if (s.step == Step.PLAN) {
+                var tree = cd2.readStaging(s.temp);
+                if (tree.isEmpty()) throw new IllegalStateException("暂存区尚未可读");
+                s.decision = planner.plan(s.temp, s.target, tree, input);
+                s.milestones.put("T3", System.currentTimeMillis());
+                s.step = Step.INSPECT;
+                if (!Set.of("PASS", "CONFIRM").contains(s.decision.verdict()) || s.decision.plan() == null
+                        || s.decision.plan().publication().entries().stream().anyMatch(e -> "UNKNOWN".equals(e.kind()))) {
+                    transition("STOPPED", "身份或文件存在冲突，已保留暂存文件，请查看核验依据");
+                    return;
+                }
+                if ("CONFIRM".equals(s.decision.verdict())) {
+                    transition("IDENTITY_CONFIRM", "请核对作品身份和文件清单后确认");
+                    return;
+                }
+                save(0);
+                log("identity_check", "身份核验通过，已保存完整整理计划");
+            }
+            var plan = s.decision.plan();
+            if (s.step == Step.INSPECT) {
+                s.existing = replacement.inspect(input.category(), input.tmdbId(), input.season(), plan);
+                s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
+                if (s.existing != null) {
+                    transition("REPLACE_CONFIRM", "已找到同盘旧版，请确认是否替换" +
+                            ("MOVIE".equals(input.category()) ? "整部电影" : "第 " + input.season() + " 季"));
+                    return;
+                }
+                save(0);
+            }
+            if (s.step == Step.BACKUP) {
+                if (s.actions.isEmpty() && !s.existing.equals(replacement.inspect(input.category(), input.tmdbId(), input.season(), plan)))
+                    throw new ManualReplacement.Conflict("原版清单已变化，已停止替换");
+                replacement.backup(s.existing, s.actions, this::checkpoint);
+                s.step = Step.PUBLISH;
+                save(0);
+                log("backup", "同盘旧版已备份");
+            }
+            if (s.step == Step.PUBLISH) {
+                if (s.snapshot == null) {
+                    cd2.prepareParent(s.target);
+                    s.snapshot = cd2.capture(plan);
+                    save(0);
+                }
+                cd2.resume(s.snapshot, s.actions, this::checkpoint);
+                cd2.verifyFiles(s.snapshot);
+                s.milestones.put("T4", System.currentTimeMillis());
+                s.step = Step.ENQUEUE;
+                transition("MOUNT", "整理完成，正在核对挂载与交付清单");
+            }
+            var entries = plan.publication().entries();
+            var videos = entries.stream().filter(e -> "VIDEO".equals(e.kind())).map(e -> new StrmDeliveryService.Video(
+                    LibraryOrganizationPlan.join(s.target, e.targetName()), e.bytes())).toList();
+            int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind())).count();
+            String type = "manual_" + row.taskType();
+            if (s.step == Step.ENQUEUE) {
+                String status = delivery.status(type, row.taskId());
+                if (status == null) delivery.enqueue(input.category(), s.target, videos,
+                        new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
+                else if ("FAILED".equals(status)) delivery.resumeSaved(type, row.taskId());
+                s.step = Step.DELIVERY;
+                transition("MOUNT", "已排入交付队列，等待挂载、指针和 Emby 验收");
+            }
+            if (s.step == Step.DELIVERY) {
+                String status = delivery.status(type, row.taskId());
+                if ("FAILED".equals(status)) {
+                    transition("DELIVERY_FAILED", "交付失败，已保留已发布文件和恢复记录");
+                    return;
+                }
+                if (!"COMPLETE".equals(status)) return;
+                s.step = Step.VERIFY;
+            }
+            int tmdb = input.tmdbId() == null ? 0 : input.tmdbId();
+            var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(input.title(), input.originalTitle(),
+                    input.year(), tmdb, input.season(), input.releaseTitle(), input.submissionEvidence(), "ORGANIZING");
+            var payload = new OrganizationRecoveryJournal.Payload(s.snapshot, s.actions, s.hash, s.directory,
+                    videos.size(), skipped, videos.size(), tmdb, input.season(), true, evidence);
+            if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
+                cd2.verifyFiles(s.snapshot);
+                if (tmdb > 0) acceptance.verify(row.taskType(), payload);
+                s.step = Step.CLEANUP;
+                if (s.existing != null) replacement.cleanup(s.existing, s.actions, this::checkpoint);
+                s.step = Step.FINISH;
+                transition("EMBY", "收录验收通过，正在完成原任务");
+            }
+            tx.executeWithoutResult(ignored -> {
+                acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
+                s.phase = "COMPLETE";
+                s.message = "整理与交付验收完成";
+                save(Long.MAX_VALUE);
+            });
+            release();
+        }
+
+        void checkpoint(String key, ActionState state) {
+            if (state == ActionState.SENT) mapping();
+            ActionState previous = s.actions.put(key, state);
+            try { save(0); }
+            catch (RuntimeException failure) {
+                if (previous == null) s.actions.remove(key); else s.actions.put(key, previous);
+                throw failure;
+            }
+        }
+        void release() {
+            scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), s.directory, s.hash);
+        }
+        void transition(String phase, String message) {
+            s.phase = phase;
+            s.message = message;
+            boolean failed = Set.of("REJECTED", "STOPPED").contains(phase);
+            boolean paused = !s.choices().isEmpty() || failed;
+            String stage = switch (phase) {
+                case "MOUNT", "STRM", "EMBY" -> "strm_delivery";
+                default -> phase.toLowerCase(Locale.ROOT);
+            };
+            tx.executeWithoutResult(ignored -> {
+                save(paused ? Long.MAX_VALUE : 0L);
+                if (mapper.manualStage(row.taskType(), row.taskId(), stage, failed ? "FAILED" : "ORGANIZING",
+                        failed || "DELIVERY_FAILED".equals(phase) ? message : null) != 1)
+                    throw new IllegalStateException("原任务状态已变化");
+            });
+            log(stage, message);
+            if (failed) release();
+        }
+        void save(long next) {
+            String status = Set.of("REJECTED", "STOPPED", "COMPLETE").contains(s.phase) ? "COMPLETE"
+                    : s.choices().isEmpty() ? "RUNNING" : "WAITING";
+            String encoded = encode(s);
+            if (mapper.checkpoint(row, encoded, "MANUAL", status, next, 0, null) != 1)
+                throw new IllegalStateException("整理记录已变化，禁止重复操作");
+            row = new Row(row.taskType(), row.taskId(), encoded, "MANUAL", status, row.version() + 1,
+                    row.ownerToken(), next, 0, null);
+        }
+    }
+}

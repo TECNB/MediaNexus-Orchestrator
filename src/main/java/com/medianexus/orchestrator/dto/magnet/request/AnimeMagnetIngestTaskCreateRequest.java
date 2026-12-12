@@ -34,8 +34,16 @@ public record AnimeMagnetIngestTaskCreateRequest(
         @Schema(description = "TMDB 剧集 id；来自统一目录搜索结果", requiredMode = Schema.RequiredMode.NOT_REQUIRED, nullable = true)
         @JsonProperty("tmdb_id")
         @Positive(message = "TMDB id 必须大于 0")
-        Integer tmdbId
+        Integer tmdbId,
+        @Schema(description = "显式接受未取得文件表的风险；默认 false，不能绕过已知冲突或整理不安全")
+        @JsonProperty("accept_unverified_risk")
+        boolean acceptUnverifiedRisk
 ) {
+
+    public AnimeMagnetIngestTaskCreateRequest(String magnet, String bgmId, String bgmUrl, String title,
+            String nameCn, String name, Integer seasonNumber, String themoviedbName, Integer tmdbId) {
+        this(magnet, bgmId, bgmUrl, title, nameCn, name, seasonNumber, themoviedbName, tmdbId, false);
+    }
 
     public AnimeMagnetIngestTaskCreateRequest(
             String magnet,

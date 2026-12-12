@@ -1,6 +1,7 @@
 package com.medianexus.orchestrator.controller;
 
 import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.dto.taskcenter.request.OpenListIngestDecisionRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListManualMagnetRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListAdultBatchRetryRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListAdultPreSubmitRetryRequest;
@@ -95,6 +96,16 @@ public class OpenListIngestTaskCenterController {
             @RequestParam(name = "log_limit", required = false) Integer logLimit
     ) {
         return ApiResponse.success(taskCenterService.getOpenListIngestTaskDetail(taskType, taskId, logLimit));
+    }
+
+    @PostMapping("/tasks/{taskType}/{taskId}/decisions")
+    @Operation(summary = "确认、核查或续接本次入库", description = "仅发起人可确认或拒绝。管理员可核查与恢复，Adult 仅管理员可操作。任务版本或可用动作变化后需刷新详情。")
+    public ApiResponse<OpenListIngestTaskCenterDetailResponse> decide(
+            @Pattern(regexp = "(?i)movie|series|anime|adult", message = "任务类型无效") @PathVariable String taskType,
+            @PathVariable String taskId,
+            @Valid @RequestBody OpenListIngestDecisionRequest request
+    ) {
+        return ApiResponse.success(taskCenterService.decide(taskType, taskId, request));
     }
 
     @GetMapping("/tasks/{taskType}/{taskId}/logs")

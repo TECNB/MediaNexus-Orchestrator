@@ -92,6 +92,22 @@ public class OfflineIngestScheduler implements AutoCloseable {
         return enqueueBatch(List.of(new DownloadRequest(path, hash, timeout, interval, download))).get(0);
     }
 
+    void scheduleTask(String status, String upstream, String path, String hash, Duration timeout, Duration interval, Download download) {
+        if ("ORGANIZING".equals(status)) {
+            enqueueBatch(List.of(DownloadRequest.finished(path, hash, () -> download.organize(upstream))));
+        } else if ("DOWNLOADING".equals(status)) {
+            if (upstream == null || upstream.isBlank()) throw new IllegalStateException("缺少原任务回执，禁止重新提交");
+            enqueueBatch(List.of(new DownloadRequest(path, hash, timeout, interval, download, upstream)));
+        } else if ("PENDING".equals(status)) {
+            enqueue(path, hash, timeout, interval, download);
+        }
+    }
+
+    static String logStage(String message) {
+        return message.startsWith("第") && message.contains("次查询") || message.startsWith("确认下载成功")
+                ? "downloading" : "scheduling";
+    }
+
     public record DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download,
                                   String acceptedUpstreamId, Runnable finishedOrganization) {
         public DownloadRequest(String path, String hash, Duration timeout, Duration interval, Download download) {
@@ -141,7 +157,8 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
         } catch (RuntimeException exception) {
             synchronized (this) { waiting.remove(job); }
-            if (job.finishedOrganization != null) job.completion.completeExceptionally(exception);
+            // A mapping outage cannot prove that an already accepted download has stopped.
+            if (job.finishedOrganization != null || job.upstreamId != null) job.completion.completeExceptionally(exception);
             else fail(job, exception);
             release(job);
         }
@@ -291,8 +308,12 @@ public class OfflineIngestScheduler implements AutoCloseable {
             if (recoveryWorkers.size() >= 8) throw new RejectedExecutionException("整理恢复队列已满，等待中的原任务数=" + recoveryWorkers.size());
             if (directories.isEmpty() || directories.stream().anyMatch(directory -> !knownDirectory(directory)))
                 throw new RejectedExecutionException("整理恢复目标账号或根身份未知");
+            // A queued download cannot start until the original durable owner releases its claim.
+            boolean retainedByOwner = !owner.isBlank() && retained.stream().allMatch(directory ->
+                    organizationRecoveryClaims.contains(new RecoveryClaim(owner, normalizedHash, directory)));
+            var competitors = retainedByOwner ? claimed.stream() : java.util.stream.Stream.concat(waiting.stream(), claimed.stream());
             if (directories.stream().anyMatch(directory -> restartConflict(owner, normalizedHash, directory.ingestPath(), directory))
-                    || java.util.stream.Stream.concat(waiting.stream(), claimed.stream()).anyMatch(job ->
+                    || competitors.anyMatch(job ->
                     !(owner.equals(jobOwner(job)) && job.organizationStarted && job.completion.isDone() && !job.failureCheckpointPending)
                             && (job.directory == null || !normalizedHash.isBlank() && normalizedHash.equals(job.hash)
                             || directories.stream().anyMatch(directory -> jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))))
@@ -524,6 +545,8 @@ public class OfflineIngestScheduler implements AutoCloseable {
             cancelTimedOut(job);
             return;
         }
+        int attempt = ++job.pollCount;
+        String poll = "第" + (attempt <= 10 ? "一二三四五六七八九十".substring(attempt - 1, attempt) : attempt) + "次查询 · ";
         OpenListOfflineTaskInfo snapshot;
         String offset = job.patAcceptedAt == null ? "" : ";pollStartAfterAckMs=" + elapsed(job.patAcceptedAt);
         try (var binding = IngestStageTiming.bind(job.timingContext);
@@ -537,6 +560,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                     + ";progress=" + snapshot.progress() + ";totalBytes=" + snapshot.totalBytes()
                     + ";pollIntervalMs=" + job.interval.toMillis() + offset + ";actual transition time UNKNOWN");
         } catch (RuntimeException exception) {
+            recordPoll(job, poll + "未取得有效下载状态");
             if (System.nanoTime() - job.startedAt >= job.timeout.toNanos()) cancelTimedOut(job);
             else {
                 log.warn("Offline query failed; retrying query only id={}", job.upstreamId);
@@ -544,6 +568,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
             return;
         }
+        recordPoll(job, poll + (snapshot.progress() == null ? "下载进度未知" : "下载进度 " + snapshot.progress() + "%"));
         if (job.download instanceof DiscardableDownload && System.nanoTime() - job.startedAt >= job.timeout.toNanos()) {
             cancelTimedOut(job);
             return;
@@ -558,16 +583,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 job.downloadSlot = false;
                 drain();
             }
-            // Completion is authoritative even after the deadline; telemetry cannot route it into cancellation.
-            organizations.execute(() -> {
-                try {
-                    recordStage(job, "下载已确认完成，等待单路整理；下载耗时 ms=" + elapsed(job.startedAt));
-                } catch (RuntimeException failure) {
-                    holdOrganization(job, failure);
-                    return;
-                }
-                organize(job);
-            });
+            // Record observation time before queueing, even when another job holds the organization lane.
+            recordPoll(job, "确认下载成功，等待整理，下载耗时 " + elapsed(job.startedAt) + " ms");
+            organizations.execute(() -> organize(job));
             return;
         }
         // tache: 3=canceling, 4=canceled, 5/6/8/9 can still retry; only 7 is terminal failure.
@@ -701,6 +719,13 @@ public class OfflineIngestScheduler implements AutoCloseable {
         fail(job, new OpenListClientException("[ORGANIZATION_UNRESOLVED] 整理结果未结清；保留目录/hash，禁止自动重放整理或下载", cause));
     }
 
+    private void recordPoll(Job job, String message) {
+        try { recordStage(job, message); }
+        catch (RuntimeException unavailable) {
+            log.warn("下载查询日志未写入，继续按上游真实状态处理");
+        }
+    }
+
     private void recordStage(Job job, String message) {
         if (job.download == null) return;
         try {
@@ -760,7 +785,12 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
             return;
         }
-        synchronized (this) { job.failureCheckpointPending = false; }
+        synchronized (this) {
+            job.failureCheckpointPending = false;
+            if (!job.unresolved && !job.organizationStarted && job.upstreamId != null && !jobOwner(job).isBlank()) {
+                completeRestartClaim(jobOwner(job), job.hash);
+            }
+        }
         job.completion.completeExceptionally(failure);
         release(job);
     }
@@ -860,6 +890,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         boolean recheckScheduled;
         volatile boolean failureCheckpointPending;
         boolean organizationStarted;
+        int pollCount;
         int submittedAttempts;
         int failedAttempts;
         boolean directoryResolved;

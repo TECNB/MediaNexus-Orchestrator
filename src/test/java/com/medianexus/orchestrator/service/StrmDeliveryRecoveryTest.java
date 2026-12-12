@@ -51,6 +51,19 @@ class StrmDeliveryRecoveryTest {
         verifyNoMoreInteractions(openList);
     }
 
+    @Test void stagedAdultResumesSavedManifestWithoutScanningLegacyFiles() {
+        var task = fixture();
+        task.setSourceType("MANUAL_MAGNET");
+        task.setStatus("FAILED");
+        task.setStage("delivery_failed");
+        when(tasks.selectCount(any())).thenReturn(1L);
+        when(delivery.status("adult", "batch")).thenReturn("FAILED");
+        recovery.recoverAdult("batch");
+        verify(delivery).resumeSaved("adult", "batch");
+        verify(metadata, never()).targetsForTask(any());
+        verifyNoInteractions(openList, targets);
+    }
+
     @Test void resumesLtxSuffixedFormalVideoWithoutRenaming() {
         fixture();
         when(openList.listFiles("/pikpak/Adult/JAV/12.1", true)).thenReturn(List.of(

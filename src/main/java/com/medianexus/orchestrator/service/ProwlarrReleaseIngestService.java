@@ -404,7 +404,7 @@ public class ProwlarrReleaseIngestService {
                         request.downloadRef(),
                         request.resolutionTags(),
                         request.dynamicRangeTags()
-                ),
+                ).withUnverifiedRisk(request.acceptUnverifiedRisk()),
                 retryReference
         );
     }

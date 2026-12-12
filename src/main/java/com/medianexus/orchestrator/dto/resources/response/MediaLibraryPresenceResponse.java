@@ -13,6 +13,10 @@ public record MediaLibraryPresenceResponse(
         @JsonProperty("matched_title")
         String matchedTitle,
         @JsonProperty("season_number")
-        Integer seasonNumber
+        Integer seasonNumber,
+        @JsonProperty("manual_replacement_enabled") boolean manualReplacementEnabled
 ) {
+    public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title, Integer season) {
+        this(available, exists, tmdbId, title, season, false);
+    }
 }

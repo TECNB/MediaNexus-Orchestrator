@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.controller;
 import com.medianexus.orchestrator.common.response.ApiResponse;
 import com.medianexus.orchestrator.dto.resources.response.MediaLibraryPresenceResponse;
 import com.medianexus.orchestrator.service.MediaLibraryPresenceService;
+import com.medianexus.orchestrator.service.ManualIngestPaths;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -18,12 +19,15 @@ public class MediaLibraryController {
 
     private final MediaLibraryPresenceService presenceService;
 
-    public MediaLibraryController(MediaLibraryPresenceService presenceService) {
+    private final ManualIngestPaths paths;
+
+    public MediaLibraryController(MediaLibraryPresenceService presenceService, ManualIngestPaths paths) {
         this.presenceService = presenceService;
+        this.paths = paths;
     }
 
     @GetMapping("/presence")
-    @Operation(summary = "检查媒体是否已存在", description = "电影按 TMDB，剧集与动漫按 TMDB 和季度检查；命中后任务创建接口会拒绝重复入库。")
+    @Operation(summary = "检查媒体是否已存在", description = "电影按 TMDB，剧集与动漫按 TMDB 和季度检查；手动替换启用时可下载新资源，整理前还需核验并确认。")
     public ApiResponse<MediaLibraryPresenceResponse> checkPresence(
             @Parameter(description = "movie 或 series")
             @RequestParam(name = "media_type") String mediaType,
@@ -34,6 +38,8 @@ public class MediaLibraryController {
             @Parameter(description = "剧集或动漫目标季度")
             @RequestParam(name = "season_number", required = false) Integer seasonNumber
     ) {
-        return ApiResponse.success(presenceService.check(mediaType, tmdbId, bgmId, seasonNumber));
+        var check = presenceService.check(mediaType, tmdbId, bgmId, seasonNumber);
+        return ApiResponse.success(new MediaLibraryPresenceResponse(check.checkAvailable(), check.exists(),
+                check.tmdbId(), check.matchedTitle(), check.seasonNumber(), paths.enabled() && check.tmdbId() != null));
     }
 }

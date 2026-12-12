@@ -47,6 +47,17 @@ public class StrmDeliveryRecovery {
             delivery.resumeSaved("adult", taskId);
             return;
         }
+        if ("MANUAL_MAGNET".equals(task.getSourceType()) && tasks.selectCount(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<AdultMagnetIngestTask>()
+                        .eq(AdultMagnetIngestTask::getId, taskId)
+                        .inSql(AdultMagnetIngestTask::getId, com.medianexus.orchestrator.mapper.AdultPublicationMapper.TASK_IDS)) > 0) {
+            String saved = delivery.status("adult", taskId);
+            if (!"FAILED".equals(saved) && !"COMPLETE".equals(saved))
+                throw new IllegalStateException("原批次没有可恢复的正式交付清单");
+            markRecovering(task, "原批次交付清单");
+            delivery.resumeSaved("adult", taskId);
+            return;
+        }
         var binding = targets.bindingForPath("ADULT", task.getTargetPath()).orElseThrow();
         var registered = metadata.targetsForTask(taskId);
         if (registered.isEmpty()) throw new IllegalStateException("原任务没有正式发布清单，不允许猜测交付文件");
