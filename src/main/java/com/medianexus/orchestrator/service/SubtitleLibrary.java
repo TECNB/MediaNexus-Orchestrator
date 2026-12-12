@@ -35,7 +35,19 @@ public class SubtitleLibrary {
         this.paths = paths;
     }
 
-    private record Entry(Work work, String added, EmbyLibrary library) {}
+    private record Entry(Work work, String added, EmbyLibrary library, String path) {
+        List<String> titleKey() {
+            return List.of(work.library(), work.title(), work.year());
+        }
+
+        Work distinguish() {
+            String root = library.locations().stream().filter(dir -> path.startsWith(dir + "/"))
+                    .map(dir -> Path.of(dir).getFileName().toString()).findFirst().orElse("媒体库");
+            return new Work(work.id(), work.library(), work.title(), work.original(), work.year(), work.poster(),
+                    root + " · #" + work.id());
+        }
+    }
+
     record VideoSource(String id, Path path, Path embyPath, int season, int episode, JsonNode source) {
         String indexedPath(Path file) {
             return embyPath.resolveSibling(file.getFileName()).toString();
@@ -61,8 +73,8 @@ public class SubtitleLibrary {
                     if (!scope.itemType().equals(item.path("Type").asText())) continue;
                     Work work = new Work(item.path("Id").asText(), scope.requestValue(), item.path("Name").asText(),
                             item.path("OriginalTitle").asText(""), item.path("ProductionYear").asText(""),
-                            item.path("ImageTags").path("Primary").asText(""));
-                    rows.add(new Entry(work, item.path("DateCreated").asText(""), library));
+                            item.path("ImageTags").path("Primary").asText(""), "");
+                    rows.add(new Entry(work, item.path("DateCreated").asText(""), library, item.path("Path").asText("")));
                 }
             }
         }
@@ -72,11 +84,15 @@ public class SubtitleLibrary {
     public Page list(String type, String query, int page) {
         String viewer = viewer(auth.requireCurrentUser());
         String term = query.strip().toLowerCase(Locale.ROOT);
-        var matches = catalog(type, viewer).stream().filter(row -> {
+        var entries = catalog(type, viewer);
+        var counts = entries.stream().collect(java.util.stream.Collectors.groupingBy(Entry::titleKey,
+                java.util.stream.Collectors.counting()));
+        var matches = entries.stream().filter(row -> {
             Work w = row.work();
             return (w.title() + " " + w.original() + " " + w.year()).toLowerCase(Locale.ROOT).contains(term);
         }).sorted(Comparator.comparing(Entry::added).reversed().thenComparing(e -> e.work().id())).toList();
-        var works = matches.stream().skip((page - 1L) * 24).limit(24).map(Entry::work).toList();
+        var works = matches.stream().skip((page - 1L) * 24).limit(24)
+                .map(entry -> counts.get(entry.titleKey()) > 1 ? entry.distinguish() : entry.work()).toList();
         // 只允许领取当前可见列表下发的海报，避免逐张重复拉取整库。
         for (Work w : works) posters.put(viewer + ":" + w.id(), System.currentTimeMillis() + 300_000);
         return new Page(works, matches.size(), viewer == null);
@@ -100,6 +116,8 @@ public class SubtitleLibrary {
                 : emby.subtitleItems(viewer, id, "Episode", "Path,MediaSources,MediaStreams");
         List<VideoSource> result = new ArrayList<>();
         for (JsonNode video : videos) {
+            // Emby 可能在一个 ParentId 下返回同名剧的所有版本，按实际 SeriesId 和路径收窄。
+            if (!movie && !id.equals(video.path("SeriesId").asText())) continue;
             int season = movie ? 0 : video.path("ParentIndexNumber").asInt(-1);
             int episode = movie ? 0 : video.path("IndexNumber").asInt(-1);
             if (season < 0 || episode < 0) continue;
@@ -116,6 +134,7 @@ public class SubtitleLibrary {
                         path = emby.subtitleMovie(viewer, owner).path("Path").asText("");
                 }
                 if (!path.startsWith("/") || !path.endsWith(".strm")) continue;
+                if (!movie && (works.get(0).path().isBlank() || !Path.of(path).startsWith(Path.of(works.get(0).path())))) continue;
                 Path local = localVideo(Path.of(path), library);
                 if (local == null) continue;
                 if (result.stream().anyMatch(v -> v.path().equals(local))) continue;

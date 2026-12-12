@@ -38,10 +38,10 @@ class LocalSubtitleImportTest {
         var json = new ObjectMapper();
         when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("1","TV",List.of(dir.toString()))));
         when(emby.subtitleItems(isNull(),eq("1"),eq("Series"),anyString())).thenReturn(List.of(
-                json.readTree("{\"Id\":\"2\",\"Name\":\"剧\",\"Type\":\"Series\"}")));
+                json.createObjectNode().put("Id","2").put("Name","剧").put("Type","Series").put("Path",dir.toString())));
         var episodes = json.createArrayNode();
         for (int ep : List.of(1,2)) {
-            var item = episodes.addObject().put("Id","ep"+ep).put("ParentIndexNumber",1)
+            var item = episodes.addObject().put("SeriesId","2").put("Id","ep"+ep).put("ParentIndexNumber",1)
                     .put("IndexNumber",ep).put("Path",dir.resolve("Show.S01E0"+ep+".strm").toString());
             item.putArray("MediaSources").addObject().put("Id","s"+ep).put("Path","/cloud/video.mp4")
                     .putArray("MediaStreams").addObject().put("Type","Subtitle").put("IsExternal",true)
@@ -169,5 +169,24 @@ class LocalSubtitleImportTest {
         Files.createSymbolicLink(alias,dir.getParent());
         film.put("Path",alias.resolve(dir.getFileName()).resolve("Show.S01E01.strm").toString());
         assertThrows(BusinessException.class, () -> imports.list("movies","3"));
+    }
+
+    @Test void isolateDuplicateSeries() throws Exception {
+        var json = new ObjectMapper();
+        var a = json.createObjectNode().put("Id","11").put("Name","同名剧").put("Type","Series").put("Path",dir.toString());
+        var b = a.deepCopy().put("Id","12");
+        when(emby.subtitleItems(isNull(),eq("1"),eq("Series"),anyString())).thenReturn(List.of(a,b));
+        var works = library.list("all","同名剧",1).items();
+        assertNotEquals(works.get(0).source(),works.get(1).source());
+        var one = json.createObjectNode().put("SeriesId","11").put("Id","a").put("ParentIndexNumber",1)
+                .put("IndexNumber",1).put("Path",first.toString());
+        one.putArray("MediaSources").addObject().put("Id","mediasource_a");
+        var two = one.deepCopy().put("SeriesId","12").put("Id","b").put("Path",dir.resolve("Show.S01E02.strm").toString());
+        when(emby.subtitleItems(isNull(),eq("11"),eq("Episode"),anyString())).thenReturn(List.of(one,two));
+        var selected = imports.list("tv","11");
+        assertEquals(1, selected.size());
+        assertEquals(first.getFileName().toString(), selected.get(0).name());
+        var p = imports.preview("tv","11",selected.get(0).id(),"","zh-CN",List.of(sub("01.srt")));
+        assertTrue(p.files().get(0).reason().isEmpty());
     }
 }
