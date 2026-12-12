@@ -207,6 +207,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     from playwright.sync_api import sync_playwright, Error as BrowserError
+    import signal
+    # 由安装脚本发 TERM 时正常离开 Playwright 上下文，释放持久配置目录。
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     os.umask(0o077)
     with sync_playwright() as pw:
         context = pw.chromium.launch_persistent_context('/lab/profile', headless=False, accept_downloads=True,

@@ -28,7 +28,8 @@ if [[ -n "$pid" ]]; then
   else
     health
   fi
-  kill -INT "$pid"
+  # 后台启动的 Python 会继承 shell 对 SIGINT 的忽略。
+  kill -TERM "$pid"
   for i in {1..40}; do kill -0 "$pid" 2>/dev/null || break; sleep .25; done
   if kill -0 "$pid" 2>/dev/null; then exit 1; fi
 fi
@@ -42,7 +43,7 @@ for i in {1..40}; do
   kill -0 "$newpid" 2>/dev/null || break
   sleep .3
 done
-kill -INT "$newpid" 2>/dev/null || true
+kill -TERM "$newpid" 2>/dev/null || true
 wait "$newpid" || true
 if [[ -f subhd-prev.py ]]; then mv subhd-prev.py subhd.py; else rm -f subhd.py; fi
 launch "$previous"
