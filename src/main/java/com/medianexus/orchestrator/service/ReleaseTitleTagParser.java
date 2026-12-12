@@ -177,7 +177,7 @@ public class ReleaseTitleTagParser {
         });
     }
 
-    private int parseCjkNumber(String value) {
+    static int parseCjkNumber(String value) {
         int tenIndex = value.indexOf('十');
         if (tenIndex < 0) {
             return cjkDigit(value.charAt(0));
@@ -187,7 +187,7 @@ public class ReleaseTitleTagParser {
         return tens * 10 + ones;
     }
 
-    private int cjkDigit(char value) {
+    private static int cjkDigit(char value) {
         return switch (value) {
             case '一' -> 1;
             case '二', '两' -> 2;

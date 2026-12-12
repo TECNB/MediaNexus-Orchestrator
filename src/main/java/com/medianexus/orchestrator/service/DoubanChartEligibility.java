@@ -19,6 +19,11 @@ public class DoubanChartEligibility {
     private static final Pattern COMPLETE = Pattern.compile("^\\s*([1-9][0-9]{0,3})\\s*集全\\s*$");
     private static final Pattern AIRING = Pattern.compile("^\\s*更新至\\s*[1-9][0-9]{0,3}\\s*集\\s*$");
     private static final Pattern SEASON = Pattern.compile("(?i)(?:^|[^a-z0-9])(?:s([0-9]{1,3})(?=e[0-9]|[^a-z0-9]|$)|season[ ._-]*([0-9]{1,3})(?=[^0-9]|$)|([0-9]{1,3})x[0-9]{1,3}(?=[^a-z0-9]|$))|第\\s*([0-9]{1,3})\\s*季");
+    // 榜单只拆明确的结尾季标，不能把片名中的续作数字、“第几部”或集号当目录季号。
+    private static final Pattern SEASON_SUFFIX = Pattern.compile(
+            "(?i)\\s*[:·.-]?\\s*(?:第\\s*([0-9]{1,2}|[一二三四五六七八九]|[二三四五六七八九]?十[一二三四五六七八九]?)\\s*季"
+                    + "|(?<![a-z0-9])s(?:eason)?\\s*([0-9]{1,2}))$");
+    private static final int MAX_SEASON_LOOKUPS = 5;
     private final TmdbClient tmdb;
     private final ReleaseFileAssessment fileAssessment;
     private final ReleaseFileTables tables;
@@ -141,12 +146,66 @@ public class DoubanChartEligibility {
                 new IdentityInput(corrected.mediaType(), corrected.tmdbId(), corrected.seasonNumber()));
     }
 
+    private record SeriesQuery(Set<String> names, Integer season) {}
+
+    private static SeriesQuery seriesQuery(Subject subject) {
+        Set<String> names = new LinkedHashSet<>();
+        Integer requested = null;
+        for (String raw : Arrays.asList(subject.title(), subject.originalTitle())) {
+            if (raw == null || raw.isBlank()) continue;
+            String name = Normalizer.normalize(raw, Normalizer.Form.NFKC).strip();
+            var suffix = SEASON_SUFFIX.matcher(name);
+            if (suffix.find()) {
+                String number = suffix.group(1) != null ? suffix.group(1) : suffix.group(2);
+                int season = Character.isDigit(number.charAt(0)) ? Integer.parseInt(number)
+                        : ReleaseTitleTagParser.parseCjkNumber(number);
+                name = name.substring(0, suffix.start()).strip();
+                if (season == 0 || requested != null && requested != season
+                        || normalize(name).isEmpty() || SEASON_SUFFIX.matcher(name).find()) return null;
+                requested = season;
+            }
+            names.add(name);
+        }
+        return new SeriesQuery(names, requested);
+    }
+
+    /** 同名目录须逐一排除；缺少季表或目标季年份时不能把剩余结果当作唯一。 */
+    private Identity matchExplicitSeason(Subject subject, SeriesQuery query, Collection<CatalogCandidate> candidates) {
+        if (candidates.size() > MAX_SEASON_LOOKUPS) return null;
+        String primary = query.names().iterator().next();
+        Integer matched = null;
+        for (var candidate : candidates) {
+            if (candidates.size() > 1 && !sameTitle(primary, candidate.title())
+                    && !sameTitle(primary, candidate.originalTitle())) return null;
+            var seasons = seasons(candidate.tmdbId());
+            if (seasons.isEmpty()) return null;
+            var target = seasons.stream().filter(s -> s.seasonNumber() == query.season()).toList();
+            if (target.isEmpty()) continue;
+            if (target.size() != 1) return null;
+            Integer airYear = year(target.get(0).airDate());
+            if (airYear == null) return null;
+            if (!airYear.equals(subject.year())) continue;
+            if (matched != null) return null;
+            matched = candidate.tmdbId();
+        }
+        if (matched == null) return null;
+        Identity resolved = correct(subject, new IdentityInput("SERIES", matched, query.season()));
+        if (query.names().stream().noneMatch(name -> sameTitle(name, resolved.title()) || sameTitle(name, resolved.originalTitle())))
+            throw bad("目录详情剧名与搜索身份矛盾");
+        return resolved;
+    }
+
     private Identity match(Subject subject) {
         if (subject.year() == null || subject.title() == null || subject.title().isBlank()) return null;
-        LinkedHashSet<String> queries = new LinkedHashSet<>();
-        queries.add(subject.title());
-        if (subject.originalTitle() != null) queries.add(subject.originalTitle());
-        if ("MOVIE".equals(subject.mediaType())) {
+        Set<String> queries = new LinkedHashSet<>();
+        SeriesQuery series = null;
+        if ("SERIES".equals(subject.mediaType())) {
+            series = seriesQuery(subject);
+            if (series == null) return null;
+            queries.addAll(series.names());
+        } else {
+            queries.add(subject.title());
+            if (subject.originalTitle() != null) queries.add(subject.originalTitle());
             queries.add(subject.title().replaceFirst("(?<=\\p{L})[0-9]+(?=[：:])", ""));
         }
         Map<Integer, CatalogCandidate> found = new LinkedHashMap<>();
@@ -159,15 +218,16 @@ public class DoubanChartEligibility {
                 if ("MOVIE".equals(subject.mediaType()) && !Objects.equals(candidate.year(), subject.year())) continue;
                 found.put(candidate.tmdbId(), candidate);
             }
-            if (!found.isEmpty()) break;
+            if (!found.isEmpty() && (series == null || series.season() == null)) break;
         }
+        if (series != null && series.season() != null) return matchExplicitSeason(subject, series, found.values());
         var matches = List.copyOf(found.values());
         if (matches.size() != 1) return null;
         var candidate = matches.get(0);
         Integer season = null;
         if ("SERIES".equals(subject.mediaType())) {
             List<Season> seasons = seasons(candidate.tmdbId());
-            // 系列唯一不代表目标季唯一；多季必须人工选，不以续季年份猜第一或最新季。
+            // 未指定季度时仍不从多季目录中猜选。
             if (seasons.size() != 1 || !Objects.equals(year(seasons.get(0).airDate()),subject.year())) return null;
             season = seasons.get(0).seasonNumber();
         }
