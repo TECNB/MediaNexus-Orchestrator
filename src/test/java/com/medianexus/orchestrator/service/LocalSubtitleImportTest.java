@@ -137,4 +137,37 @@ class LocalSubtitleImportTest {
         assertEquals("existing", Files.readString(dir.resolve("Movie.4K.zh-CN.srt")));
         assertEquals(SRT, Files.readString(dir.resolve("Movie.zh-CN.srt")));
     }
+
+    @Test void registeredRootAlias() throws Exception {
+        Path actual = Files.createDirectory(dir.resolve("media-b"));
+        Path alias = Files.createSymbolicLink(dir.resolve("account-id"), actual);
+        Path file = Files.writeString(actual.resolve("Film.strm"), "video");
+        var json = new ObjectMapper();
+        var film = json.createObjectNode().put("Name","影片").put("Id","3").put("Type","Movie")
+                .put("Path",alias.resolve("Film.strm").toString());
+        var source = film.putArray("MediaSources").addObject().put("Id","mediasource_3").put("Path","/cloud/file.mkv");
+        source.putArray("MediaStreams").addObject().put("Type","Subtitle").put("IsExternal",true)
+                .put("Index",2).put("Path",alias.resolve("Film.zh-CN.srt").toString());
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("5","Movies",List.of(alias.toString()))));
+        when(emby.subtitleItems(isNull(),eq("5"),eq("Movie"),anyString())).thenReturn(List.of(film));
+        when(emby.subtitleMovie(null,"3")).thenReturn(film);
+        var v = imports.list("movies","3").get(0);
+        var p = imports.preview("movies","3",v.id(),"","zh-CN",List.of(sub("film.srt")));
+        imports.commit(new Selection(p.id(),List.of(0)));
+        assertEquals(SRT, Files.readString(actual.resolve("Film.zh-CN.srt")));
+        verify(emby).notifyMediaCreated(List.of(alias.resolve("Film.zh-CN.srt").toString()));
+        when(emby.matchesTrack(eq("3"),eq("mediasource_3"),eq(2),eq("srt"),any())).thenReturn(true);
+        var subtitle = imports.check("movies","3",v.id()).get(0).files().get(0);
+        assertTrue(subtitle.readable());
+        imports.delete("movies","3",v.id(),subtitle.id());
+        assertTrue(Files.exists(file));
+        assertFalse(Files.exists(actual.resolve("Film.zh-CN.srt")));
+        Files.createSymbolicLink(actual.resolve("child"),dir);
+        film.put("Path",alias.resolve("child/Show.S01E01.strm").toString());
+        assertThrows(BusinessException.class, () -> imports.list("movies","3"));
+        Files.delete(alias);
+        Files.createSymbolicLink(alias,dir.getParent());
+        film.put("Path",alias.resolve(dir.getFileName()).resolve("Show.S01E01.strm").toString());
+        assertThrows(BusinessException.class, () -> imports.list("movies","3"));
+    }
 }

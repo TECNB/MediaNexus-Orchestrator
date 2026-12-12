@@ -36,7 +36,11 @@ public class SubtitleLibrary {
     }
 
     private record Entry(Work work, String added, EmbyLibrary library) {}
-    record VideoSource(String id, Path path, int season, int episode, JsonNode source) {}
+    record VideoSource(String id, Path path, Path embyPath, int season, int episode, JsonNode source) {
+        String indexedPath(Path file) {
+            return embyPath.resolveSibling(file.getFileName()).toString();
+        }
+    }
 
     private String viewer(User user) {
         if ("ADMIN".equalsIgnoreCase(user.getRole())) return null;
@@ -103,18 +107,19 @@ public class SubtitleLibrary {
             for (JsonNode source : video.path("MediaSources")) {
                 String sourceId = source.path("Id").asText();
                 String path = source.path("Path").asText("");
+                String owner = sourceId.replaceFirst("^mediasource_", "");
                 // STRM 播放源常指向云盘，仅使用本地入口。多版本需逐一还原各自的 STRM。
                 if (!path.endsWith(".strm") || !path.startsWith(paths.getStrmPathPrefix() + "/")) {
-                    if (video.path("MediaSources").size() == 1 || sourceId.equals(videoId))
+                    if (video.path("MediaSources").size() == 1 || owner.equals(videoId))
                         path = video.path("Path").asText("");
-                    else if (movie && sourceId.matches("[0-9]+"))
-                        path = emby.subtitleMovie(viewer, sourceId).path("Path").asText("");
+                    else if (movie && owner.matches("[0-9]+"))
+                        path = emby.subtitleMovie(viewer, owner).path("Path").asText("");
                 }
                 if (!path.startsWith("/") || !path.endsWith(".strm")) continue;
-                Path local = Path.of(path);
-                if (!allowed(local, library)) continue;
+                Path local = localVideo(Path.of(path), library);
+                if (local == null) continue;
                 if (result.stream().anyMatch(v -> v.path().equals(local))) continue;
-                result.add(new VideoSource(videoId, local, season, episode, source));
+                result.add(new VideoSource(videoId, local, Path.of(path), season, episode, source));
             }
         }
         if (result.isEmpty()) throw new BusinessException(ErrorCode.CONFLICT, "当前作品没有可访问的本地 STRM 视频", HttpStatus.CONFLICT);
@@ -123,14 +128,22 @@ public class SubtitleLibrary {
         return result;
     }
 
-    private boolean allowed(Path path, EmbyLibrary library) {
+    // Emby 登记的账号根可能是别名。解析该根后只访问其物理目录，根以下不再跟随符号链接。
+    private Path localVideo(Path path, EmbyLibrary library) {
         try {
             Path root = Path.of(paths.getStrmPathPrefix()).normalize();
-            return path.startsWith(root) && path.normalize().equals(path) && Files.isRegularFile(path)
-                    && library.locations().stream().map(Path::of).anyMatch(base -> base.startsWith(root) && path.startsWith(base))
-                    && path.toRealPath().equals(path);
+            if (!path.startsWith(root) || !path.normalize().equals(path)) return null;
+            for (String location : library.locations()) {
+                Path base = Path.of(location);
+                if (!base.startsWith(root) || !path.startsWith(base) || !base.normalize().equals(base)) continue;
+                Path realBase = base.toRealPath();
+                if (!realBase.startsWith(root.toRealPath())) continue;
+                Path local = realBase.resolve(base.relativize(path));
+                if (Files.isRegularFile(local) && local.toRealPath().equals(local)) return local;
+            }
         } catch (IOException missing) {
-            return false;
+            return null;
         }
+        return null;
     }
 }

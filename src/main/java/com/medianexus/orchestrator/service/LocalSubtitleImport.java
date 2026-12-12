@@ -217,8 +217,8 @@ public class LocalSubtitleImport {
                 var old = p.oldId().isEmpty() ? null : target.require(p.oldId());
                 try {
                     files.write(target, plan.source(), plan.destination(), old, p.trace());
-                    added.add(plan.destination().toString());
-                    if (old != null && !old.path().equals(plan.destination())) removed.add(old.path().toString());
+                    added.add(target.video().indexedPath(plan.destination()));
+                    if (old != null && !old.path().equals(plan.destination())) removed.add(target.video().indexedPath(old.path()));
                 } catch (IOException | BusinessException failure) {
                     warnings.add(plan.row().target() + " 未能确认写入，请重新检查文件");
                 }
@@ -234,7 +234,7 @@ public class LocalSubtitleImport {
         var target = single(inspect(type, work), video);
         var file = target.require(id);
         files.remove(target, file);
-        return notifyChanges(List.of(), List.of(file.path().toString()), 1, new ArrayList<>());
+        return notifyChanges(List.of(), List.of(target.video().indexedPath(file.path())), 1, new ArrayList<>());
     }
 
     private Outcome notifyChanges(List<String> added, List<String> removed, int completed, List<String> warnings) {

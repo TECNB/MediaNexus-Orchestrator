@@ -126,7 +126,7 @@ public class LocalSubtitleFiles {
 
     private static boolean refersTo(JsonNode track, FileRef file, VideoSource video) {
         String ref = track.path("Path").asText("");
-        if (file.path().toString().equals(ref)) return true;
+        if (file.path().toString().equals(ref) || video.indexedPath(file.path()).equals(ref)) return true;
         String source = video.source().path("Path").asText("");
         return source.startsWith("/") && Path.of(source).resolveSibling(file.path().getFileName()).toString().equals(ref);
     }
