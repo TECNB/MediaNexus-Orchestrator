@@ -30,8 +30,10 @@ if [[ -n "$pid" ]]; then
   fi
   # 后台启动的 Python 会继承 shell 对 SIGINT 的忽略。
   kill -TERM "$pid"
-  for i in {1..40}; do kill -0 "$pid" 2>/dev/null || break; sleep .25; done
-  if kill -0 "$pid" 2>/dev/null; then exit 1; fi
+  # 容器的 PID 1 可能未回收已退出的进程，此时 kill -0 仍成功。
+  running() { pgrep -f "^python -u $previous$" | grep -Fxq "$pid"; }
+  for i in {1..40}; do running || break; sleep .25; done
+  if running; then echo 'SubHD worker did not stop' >&2; exit 1; fi
 fi
 if [[ -f subhd.py ]]; then cp -p subhd.py subhd-prev.py; fi
 mv subhd-next.py subhd.py
