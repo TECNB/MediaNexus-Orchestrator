@@ -154,7 +154,21 @@ final class CloudDrive2Publication {
 
     void verifyFiles(Snapshot snapshot) {
         var layout = validated(snapshot);
-        if (!matches(layout, layout.complete())) throw blocked("CD2 源仍在或目标目录清单不符");
+        try {
+            if (matches(layout, layout.complete())) return;
+        } catch (CloudDrive2ClientException unavailable) {
+            if (unavailable.getStatusCode() != Status.Code.INTERNAL) throw unavailable;
+            // DAV 父目录视图过期时，从映射根逐级强刷一次。验收阶段不能创建目录。
+            String target = snapshot.plan().targetDirectory();
+            String parent = root(target);
+            for (String name : cloud(target).substring(parent.length()).split("/")) {
+                if (name.isEmpty()) continue;
+                if (!directoryPresent(parent, name)) throw unavailable;
+                parent = join(parent, name);
+            }
+            if (matches(layout, layout.complete())) return;
+        }
+        throw blocked("CD2 源仍在或目标目录清单不符");
     }
 
     private CloudDrive2PublicationSteps validated(Snapshot snapshot) {

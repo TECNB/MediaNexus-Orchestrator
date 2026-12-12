@@ -97,6 +97,19 @@ class CloudDrive2PublicationTest {
         assertThat(organizer.published(snapshot)).isFalse();
     }
 
+    @Test void finalVerificationRefreshesStaleParentsWithoutWritingOrAcceptingExtraFiles() {
+        var snapshot = organizer.capture(plan(source(1, "raw.mkv", "S01E01.mkv", "VIDEO", 1024)));
+        organizer.resume(snapshot, states, states::put);
+        int before = drive.writes();
+        drive.stale = true;
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.stale).isFalse();
+        drive.stale = true;
+        drive.put(FINAL + "/other.txt", 2);
+        assertThatThrownBy(() -> organizer.verifyFiles(snapshot)).isInstanceOf(CloudDrive2ClientException.class);
+        assertThat(drive.writes()).isEqualTo(before);
+    }
+
     @Test void reusesNestedDirectoryAndOnlyDropsFullyDiscardedSubtrees() {
         var snapshot = organizer.capture(plan(
                 source(1, "Box/Pack/episode.mkv", "Show.mkv", "VIDEO", 800),
@@ -226,6 +239,7 @@ class CloudDrive2PublicationTest {
         final List<String> deleted = new ArrayList<>();
         final List<String> created = new ArrayList<>();
         String delayed;
+        boolean stale;
         boolean partial;
         boolean skip;
         boolean loseReceipt;
@@ -241,6 +255,9 @@ class CloudDrive2PublicationTest {
 
         @Override public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
             assertThat(forceRefresh).isTrue();
+            if (path.equals("/Cloud/TV")) stale = false;
+            if (stale && path.equals(parentPath(FINAL)))
+                throw new CloudDrive2ClientException("list", Status.Code.INTERNAL, null);
             if (path.equals(delayed) || !tree.containsKey(path)) {
                 delayed = null;
                 throw new CloudDrive2ClientException("pending", Status.Code.NOT_FOUND, null);
