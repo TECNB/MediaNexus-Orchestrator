@@ -256,7 +256,7 @@ public class StrmDeliveryService {
                     return;
                 } catch (IllegalStateException notReady) {
                     if (!Set.of("DELIVERY_OUTPUT_PENDING", "DELIVERY_OUTPUT_INCOMPLETE").contains(notReady.getMessage())) throw notReady;
-                    if ("PREPARE".equals(row.phase())) { checkpoint(row, payload, "GENERATE", null); return; }
+                    // Sources were checked in this pass. Persist the unknown write before submitting.
                 }
                 Row generating = checkpoint(row, payload, "GENERATING", "DELIVERY_GENERATION_UNKNOWN");
                 if (generating == null) return;
@@ -271,7 +271,6 @@ public class StrmDeliveryService {
             }
             case "GENERATING" -> {
                 List<String> outputs = verifyOutputs(m, progress);
-                readMount(m, progress);
                 checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
             }
             case "PILOT_NEXT" -> submitPilotFile(row, payload);
@@ -287,6 +286,9 @@ public class StrmDeliveryService {
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
                 if (!exact(payload, payload.paths())) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
+                // Waiting for indexing needs no media reads. Revalidate every source before completion.
+                readMount(m, progress);
+                progress.phase = "EMBY";
                 Row verified = checkpoint(row, payload, "VERIFY", null);
                 if (verified == null) return;
                 // Synchronous listeners own idempotent task completion. Never COMPLETE before they return.
@@ -350,6 +352,7 @@ public class StrmDeliveryService {
     private void notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
         if (exact(payload, payload.paths())) { checkpoint(row, payload, "VERIFY", null); return; }
+        readMount(payload.manifest(), payload.progress());
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = payload.range(payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
@@ -396,7 +399,6 @@ public class StrmDeliveryService {
     private void requireFrozenOutputs(Payload payload) {
         if (payload.paths().isEmpty() || !verifyOutputs(payload.manifest(), payload.progress()).equals(payload.paths()))
             throw new IllegalStateException("DELIVERY_OUTPUT_CHANGED");
-        readMount(payload.manifest(), payload.progress());
     }
 
     private Manifest manifest(String category, String directory, List<Video> videos, Completion completion,

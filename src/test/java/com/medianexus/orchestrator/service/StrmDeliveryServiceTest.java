@@ -118,7 +118,10 @@ class StrmDeliveryServiceTest {
         delivery = service();
         delivery.resumeSaved(completion.type(), completion.taskId());
         assertEquals("PREPARE", stored.get().phase());
-        tick(2); expire();
+        tick(1);
+        assertEquals("GENERATE", stored.get().phase());
+        verify(refresh).submitDeliveryRefresh("MOVIE", "/ingest/Movie");
+        expire();
         assertEquals("STRM", evidence().phase());
         assertEquals("DELIVERY_GENERATION_NOT_SUBMITTED", evidence().error());
         assertEquals(Set.of("T5"), evidence().milestones().keySet());
@@ -143,6 +146,37 @@ class StrmDeliveryServiceTest {
         assertEquals("COMPLETE", evidence().phase());
         assertEquals(Set.of("T5", "T6", "T7", "T8"), evidence().milestones().keySet());
         verify(refresh, times(2)).submitDeliveryRefresh(anyString(), anyString());
+        verify(emby).notifyMediaCreated(any());
+    }
+
+    @Test void checksMountBeforeWritesAndCompletionButNotWhileWaitingForIndex() throws Exception {
+        when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        enqueue(); tick(1);
+        assertEquals("GENERATING", stored.get().phase());
+        verify(readability).requireReadable(mounted + "/Movie/one.mkv", 32);
+        verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
+        Path one = pointer("one.strm", "one.mkv");
+        Path two = pointer("two.strm", "two.mp4");
+        doThrow(new IllegalStateException()).doNothing().when(readability).requireReadable(mounted + "/Movie/two.mp4", 64);
+        tick(2);
+        assertEquals("NOTIFY", stored.get().phase());
+        verify(emby, never()).notifyMediaCreated(any());
+        tick(1);
+        verify(emby).notifyMediaCreated(any());
+        clearInvocations(readability);
+        tick(3);
+        verifyNoInteractions(readability);
+        indexed(one); indexed(two);
+        doThrow(new IllegalStateException()).doNothing().when(readability).requireReadable(mounted + "/Movie/one.mkv", 32);
+        tick(1);
+        assertEquals("VERIFY", stored.get().phase());
+        assertEquals("FAILED", evidence().files().get(0).mount());
+        verifyNoInteractions(events);
+        tick(1);
+        assertEquals("COMPLETE", stored.get().phase());
+        verify(readability, times(2)).requireReadable(mounted + "/Movie/two.mp4", 64);
+        verify(refresh).submitDeliveryRefresh(anyString(), anyString());
         verify(emby).notifyMediaCreated(any());
     }
 
