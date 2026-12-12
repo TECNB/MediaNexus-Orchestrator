@@ -1,0 +1,190 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.service.SubhdSubtitles.Card;
+import com.medianexus.orchestrator.service.SubhdSubtitles.Download;
+import com.medianexus.orchestrator.service.SubhdSubtitles.Query;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.*;
+import java.time.*;
+import java.util.*;
+import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+
+import static com.medianexus.orchestrator.service.SubhdSubtitles.unavailable;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+@Component
+final class AssrtSubtitles {
+    private static final String API = "https://api.assrt.net/v1/";
+    private static final Pattern SEASON = Pattern.compile("(?i)(?<![a-z0-9])S(\\d{1,2})(?=E|[^a-z0-9]|$)|第([一二三四五六七八九十0-9]+)[季期]");
+    private static final Pattern EPISODE = Pattern.compile("(?i)(?<![a-z])(?:E[P]?\\d{1,3}(?!\\d)|第\\d{1,3}集)");
+    private static final Pattern YEAR = Pattern.compile("(?<!\\d)(?:19|20)\\d{2}(?!\\d)");
+    private final String encrypted;
+    private final SettingsCipher cipher;
+    private final ObjectMapper json;
+    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final Deque<Instant> calls = new ArrayDeque<>();
+    private Instant blockedUntil = Instant.MIN;
+
+    AssrtSubtitles(@Value("${MEDIANEXUS_ASSRT_TOKEN_ENCRYPTED:}") String encrypted,
+                   SettingsCipher cipher, ObjectMapper json) {
+        this.encrypted = encrypted;
+        this.cipher = cipher;
+        this.json = json;
+    }
+
+    List<Card> search(Query q) {
+        String text = q.title();
+        if (q.season() < 0) text += " " + q.year();
+        else if (q.season() > 0 && !q.anime()) text += " S%02d".formatted(q.season());
+        if (text.strip().length() < 3) text += " " + q.year();
+        var hits = lookup(q, text.strip());
+        // 有些整季包只标了年份和全 N 集，带 S01 搜索会漏掉。
+        if (hits.isEmpty() && q.title().length() >= 3 && !text.strip().equals(q.title()))
+            return lookup(q, q.title());
+        return hits;
+    }
+
+    private List<Card> lookup(Query q, String text) {
+        return rank(q, api("sub/search?filelist=1&q=" + URLEncoder.encode(text, UTF_8)));
+    }
+
+    private static String normalized(String text) {
+        return text.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
+    }
+
+    private static int seasonNumber(String s) {
+        if (s.matches("[0-9]+")) return Integer.parseInt(s);
+        if (s.length() == 1) return "〇一二三四五六七八九十".indexOf(s);
+        int split = s.indexOf('十');
+        if (split < 0 || split > 1 || s.length() > split + 2) return -1;
+        return (split == 0 ? 1 : seasonNumber(s.substring(0, split))) * 10
+                + (s.endsWith("十") ? 0 : seasonNumber(s.substring(split + 1)));
+    }
+
+    static List<Card> rank(Query q, JsonNode rows) {
+        record Match(Card card, int score) {}
+        var matches = new ArrayList<Match>();
+        for (JsonNode row : rows) {
+            String id = row.path("id").asText();
+            String lang = row.path("lang").path("desc").asText();
+            if (!id.matches("[0-9]{1,10}") || !(lang.contains("简") || lang.contains("繁"))) continue;
+            String file = row.path("filename").asText("");
+            String nativeName = row.path("native_name").asText("");
+            String title = nativeName.isBlank() ? file : nativeName;
+            if (title.isBlank()) title = row.path("videoname").asText("");
+            String names = title + " " + file + " " + row.path("videoname").asText("");
+            StringBuilder all = new StringBuilder(names);
+            var files = row.path("filelist");
+            for (var f : files) all.append(' ').append(f.path("f").asText());
+            String normalized = normalized(all.toString());
+            if (java.util.stream.Stream.of(q.title(), q.original()).filter(Objects::nonNull)
+                    .map(AssrtSubtitles::normalized).noneMatch(t -> !t.isEmpty() && normalized.contains(t))) continue;
+            if (names.matches("(?is).*(幕后花絮|制作纪录片|making[ ._-]+of).*")) continue;
+            var seasons = SEASON.matcher(all);
+            boolean marked = false, wrong = false;
+            while (seasons.find()) {
+                marked = true;
+                String value = seasons.group(1) == null ? seasons.group(2) : seasons.group(1);
+                if (value.length() > 3 || seasonNumber(value) != q.season()) wrong = true;
+            }
+            if (wrong || (!marked && q.season() >= 0 && q.season() != 1)) continue;
+            if (q.season() < 0 && EPISODE.matcher(all).find()) continue;
+            if (q.season() == 1 && !marked && !q.anime() && !EPISODE.matcher(all).find()) continue;
+            if (q.season() < 0 && !q.year().isBlank() && YEAR.matcher(names).find() && !names.contains(q.year())) continue;
+            if (names.matches("(?is).*S\\d{1,2}\\s*[-~至]\\s*S?\\d{1,2}.*")) continue;
+            int score = lang.contains("简") ? 5 : 0;
+            if (!q.year().isBlank() && names.contains(q.year())) score += 5;
+            if (q.season() >= 0) score += Math.min(30, files.size()) + (files.size() > 1 ? 35 : 0);
+            if (files.isEmpty()) score -= 10;
+            if (marked) score += 10;
+            String version = q.version().toLowerCase(Locale.ROOT);
+            for (String tag : List.of("bluray", "web-dl", "2160p", "1080p", "uhdtv", ".nf."))
+                if (version.contains(tag) && all.toString().toLowerCase(Locale.ROOT).contains(tag)) score += 12;
+            String summary = lang.replace("简", "简体").replace("繁", "繁体") + " · " + row.path("subtype").asText("")
+                    + (files.isEmpty() ? "" : " · 包内 " + files.size() + " 个文件");
+            String revision = row.path("revision").asText("0");
+            matches.add(new Match(new Card(id, "", title, summary, revision), score));
+        }
+        return matches.stream().sorted(Comparator.comparingInt(Match::score).reversed()).limit(12).map(Match::card).toList();
+    }
+
+    Download download(Card card, long limit) {
+        var row = api("sub/detail?id=" + card.id()).path(0);
+        if (!card.id().equals(row.path("id").asText()) || !card.revision().equals(row.path("revision").asText("0")))
+            throw unavailable("伪射手条目已变化，请重新搜索");
+        String filename = row.path("filename").asText("");
+        long size = row.path("size").asLong();
+        if (filename.isBlank() || size > limit) throw unavailable("伪射手文件名缺失或字幕包超过大小限制");
+        URI url;
+        try { url = URI.create(row.path("url").asText()); }
+        catch (IllegalArgumentException e) { throw unavailable("伪射手未返回有效文件地址"); }
+        if (url.getHost() == null || !url.getHost().matches("file[0-9]+\\.assrt\\.net") || url.getPort() != -1
+                || url.getUserInfo() != null || !("https".equals(url.getScheme()) || "http".equals(url.getScheme()))
+                || !url.getPath().startsWith("/download/" + card.id() + "/"))
+            throw unavailable("伪射手未返回受支持的文件地址");
+        // 文件服务返回短期签名地址，凭据只发往 HTTPS API，文件请求不携带授权头或跟随跳转。
+        byte[] bytes = get(HttpRequest.newBuilder(url), limit, false);
+        if (size > 0 && bytes.length != size) throw unavailable("伪射手字幕包大小与详情不符");
+        return new Download(filename, bytes);
+    }
+
+    synchronized void reserve(Instant now) {
+        while (!calls.isEmpty() && !calls.peekFirst().plusSeconds(60).isAfter(now)) calls.removeFirst();
+        if (calls.size() >= 5 || blockedUntil.isAfter(now)) throw limited();
+        calls.addLast(now);
+    }
+
+    private BusinessException limited() {
+        return new BusinessException(ErrorCode.BAD_GATEWAY, "伪射手每分钟 5 次请求额度已用完，请稍后重试", HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    private synchronized void throttle() {
+        blockedUntil = Instant.now().plusSeconds(60);
+        throw limited();
+    }
+
+    private JsonNode api(String path) {
+        if (encrypted.isBlank()) throw unavailable("伪射手尚未配置");
+        String token = cipher.decrypt("subtitles.assrt.token", encrypted);
+        reserve(Instant.now());
+        var request = HttpRequest.newBuilder(URI.create(API + path)).header("Authorization", "Bearer " + token);
+        try {
+            JsonNode result = json.readTree(get(request, 2 * 1024 * 1024, true));
+            if (result == null) throw unavailable("伪射手返回空响应");
+            int code = result.path("status").asInt(-1);
+            if (code == 30900) throttle();
+            if (code == 20001) throw unavailable("伪射手授权失效，请联系管理员");
+            if (code != 0) throw unavailable("伪射手接口暂时不可用");
+            return result.path("sub").path("subs");
+        } catch (IOException e) { throw unavailable("伪射手返回的内容无法读取"); }
+    }
+
+    private byte[] get(HttpRequest.Builder builder, long limit, boolean api) {
+        var request = builder.version(HttpClient.Version.HTTP_1_1).timeout(Duration.ofSeconds(18))
+                .header("User-Agent", "MediaNexus/1.0 (personal subtitle library)").build();
+        try {
+            var reply = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            try (var body = reply.body()) {
+                if (reply.statusCode() == 429) throttle();
+                if (reply.statusCode() != 200 && !(api && reply.statusCode() == 400))
+                    throw unavailable("伪射手" + (api ? "接口" : "下载") + "暂不可用（HTTP " + reply.statusCode() + "）");
+                if (reply.headers().firstValueAsLong("Content-Length").orElse(0) > limit) throw unavailable("伪射手返回内容超过大小限制");
+                byte[] bytes = body.readNBytes(Math.toIntExact(limit + 1));
+                if (bytes.length == 0 || bytes.length > limit) throw unavailable("伪射手返回内容为空或过大");
+                return bytes;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw unavailable("伪射手请求已中断");
+        } catch (IOException e) { throw unavailable("伪射手连接失败或超时"); }
+    }
+}

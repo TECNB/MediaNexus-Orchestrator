@@ -34,18 +34,19 @@ public class LocalSubtitleController {
         this.subhd = subhd;
     }
 
-    @PostMapping("/{type}/{work}/{video}/subhd/search")
-    @Operation(summary = "由服务器浏览器搜索所选电影版本或整季的 SubHD 字幕")
+    @PostMapping("/{type}/{work}/{video}/{provider:assrt|subhd}/search")
+    @Operation(summary = "按来源搜索所选电影版本或整季的中文字幕")
     public ApiResponse<List<SubhdSubtitles.Source>> search(@PathVariable String type, @PathVariable String work,
-            @PathVariable String video) throws IOException {
-        return ApiResponse.success(subhd.search(type, work, video));
+            @PathVariable String video, @PathVariable String provider) throws IOException {
+        return ApiResponse.success(subhd.search(type, work, video, provider.equals("assrt")));
     }
 
-    @PostMapping("/{type}/{work}/{video}/subhd/{id}/preview")
-    @Operation(summary = "下载当前账号的 SubHD 候选并预览，确认前不写入媒体库")
+    @PostMapping("/{type}/{work}/{video}/{provider:assrt|subhd}/{id}/preview")
+    @Operation(summary = "按当前账号复用原包并重新预览，确认前不写入媒体库")
     public ApiResponse<Preview> subhdPreview(@PathVariable String type, @PathVariable String work,
-            @PathVariable String video, @PathVariable String id) throws IOException {
-        return ApiResponse.success(subhd.preview(type, work, video, id));
+            @PathVariable String video, @PathVariable String provider, @PathVariable String id,
+            @RequestParam(defaultValue = "false") boolean automatic) throws IOException {
+        return ApiResponse.success(subhd.preview(type, work, video, id, provider.equals("assrt"), automatic));
     }
 
     @GetMapping

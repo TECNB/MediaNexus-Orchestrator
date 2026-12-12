@@ -133,7 +133,9 @@ class LocalSubtitleImportTest {
             exchange.sendResponseHeaders(200, cards.length);
             try (var body = exchange.getResponseBody()) { body.write(cards); }
         });
+        var downloads = new java.util.concurrent.atomic.AtomicInteger();
         server.createContext("/download", exchange -> {
+            downloads.incrementAndGet();
             assertEquals("abc123", new ObjectMapper().readTree(exchange.getRequestBody()).path("id").asText());
             var bytes = new java.io.ByteArrayOutputStream();
             try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
@@ -150,14 +152,19 @@ class LocalSubtitleImportTest {
         server.start();
         try {
             var subhd = new SubhdSubtitles(java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
-                    new ObjectMapper(), auth, library, imports, new SubtitleUploadProperties());
-            var ref = subhd.search("tv", "2", video).get(0).id();
-            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", "wrong", ref));
+                    new ObjectMapper(), auth, library, imports, new SubtitleUploadProperties(), mock(AssrtSubtitles.class));
+            var ref = subhd.search("tv", "2", video, false).get(0).id();
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", "wrong", ref, false, true));
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref, true, true));
             admin.setId(6L);
-            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref));
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref, false, true));
             admin.setId(5L);
+            var initial = subhd.preview("tv", "2", video, ref, false, true);
             Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
-            var preview = subhd.preview("tv", "2", video, ref);
+            var fresh = subhd.search("tv", "2", video, false).get(0).id();
+            var preview = subhd.preview("tv", "2", video, fresh, false, false);
+            assertNotEquals(initial.id(), preview.id());
+            assertEquals(1, downloads.get());
             assertEquals(1, preview.files().stream().filter(f -> f.reason().isEmpty()).count());
             var second = dir.resolve("Show.S01E02.zh-CN.srt");
             assertFalse(Files.exists(second));
@@ -165,6 +172,47 @@ class LocalSubtitleImportTest {
             assertEquals(SRT, Files.readString(second));
             assertEquals("existing", Files.readString(dir.resolve("Show.S01E01.chs.ass")));
         } finally { server.stop(0); }
+    }
+
+    @Test void assrtSeasonAndQuota() throws Exception {
+        var q = new SubhdSubtitles.Query("葬送的芙莉莲", "葬送のフリーレン", "2023", 1, "show.strm", true);
+        var rows = new ObjectMapper().readTree("""
+                [ {"id":1,"filename":"葬送的芙莉莲 第二季.zip","lang":{"desc":"简"}},
+                  {"id":2,"filename":"葬送的芙莉莲.rar","filelist":[{"f":"Frieren S2 - 01.ass"}],"lang":{"desc":"简"}},
+                  {"id":3,"native_name":"葬送のフリーレン","filelist":[{"f":"01.ass"},{"f":"02.ass"}],"lang":{"desc":"简 日 双语"}},
+                  {"id":4,"filename":"葬送的芙莉莲.zip","lang":{"desc":"日"}},
+                  {"id":5,"filename":"另一部作品 S01.zip","lang":{"desc":"简"}} ]
+                """);
+        assertEquals(List.of("3"), AssrtSubtitles.rank(q, rows).stream().map(SubhdSubtitles.Card::id).toList());
+        var tv = new SubhdSubtitles.Query("Doctor X：白色黑手党时代", "닥터X", "2026", 1, "S01E01.strm", false);
+        var season = new ObjectMapper().readTree("""
+                [{"id":669739,"filename":"DoctorX白色黑手党时代KR.2026.NF(中韩双语)全12.zip","lang":{"desc":"简 繁 韩 双语"},
+                "filelist":[{"f":"DoctorX白色黑手党时代KR.E01.2026.NF.chs&kor.ass"}]}]
+                """);
+        assertEquals("669739", AssrtSubtitles.rank(tv, season).get(0).id());
+        var service = new AssrtSubtitles("", null, new ObjectMapper());
+        var now = java.time.Instant.EPOCH;
+        for (int i = 0; i < 5; i++) service.reserve(now);
+        assertEquals(429, assertThrows(BusinessException.class, () -> service.reserve(now.plusSeconds(59))).getHttpStatus().value());
+        service.reserve(now.plusSeconds(60));
+    }
+
+    @Test void assrtReuse() throws Exception {
+        var provider = mock(AssrtSubtitles.class);
+        var card = new SubhdSubtitles.Card("665789", "", "剧 S01", "简体 · SRT", "0");
+        when(provider.search(any())).thenReturn(List.of(card));
+        when(provider.download(eq(card), anyLong())).thenReturn(new SubhdSubtitles.Download("S01E02.chs.srt", SRT.getBytes()));
+        var service = new SubhdSubtitles(java.net.URI.create("http://127.0.0.1"), new ObjectMapper(), auth, library,
+                imports, new SubtitleUploadProperties(), provider);
+        for (long owner : new long[]{5,5,6}) {
+            admin.setId(owner);
+            var ref = service.search("tv", "2", video, true).get(0).id();
+            var result = service.preview("tv", "2", video, ref, true, true);
+            assertEquals("Show.S01E02.zh-CN.srt", result.files().get(0).target());
+        }
+        verify(provider, times(2)).search(any());
+        verify(provider, times(2)).download(eq(card), anyLong());
+        assertFalse(Files.exists(dir.resolve("Show.S01E02.zh-CN.srt")));
     }
 
     @Test void replaceAndDelete() throws Exception {

@@ -27,9 +27,15 @@ public class SubhdSubtitles {
     @Schema(description = "定向补充来源，id 仅用于当前账号和所选视频的临时预览")
     public record Source(String id, String title, String summary) {}
     private record Scope(Long owner, String type, String work, String video) {}
-    private record Query(String title, String original, String year, int season, String version) {}
-    private record Card(String id, String name, String title, String summary) {}
-    private record Ticket(Scope scope, Query query, Card card, Instant expires) {}
+    record Query(String title, String original, String year, int season, String version, boolean anime) {}
+    record Card(String id, String name, String title, String summary, String revision) {}
+    private record Ticket(Scope scope, Query query, Card card, Instant expires, boolean assrt) {}
+    private record Search(Long owner, Query query) {}
+    private record PackageKey(Long owner, boolean assrt, String id, String revision) {}
+    private final SubtitleCache<Search, List<Card>> searches = new SubtitleCache<>(Duration.ofMinutes(5), 128, cards -> cards.isEmpty() ? 0 : 1);
+    private final SubtitleCache<PackageKey, Download> packages = new SubtitleCache<>(Duration.ofHours(1), 64L << 20, Download::getSize);
+    private final AssrtSubtitles assrt;
+    private final Deque<Instant> subhdDownloads = new ArrayDeque<>();
 
     private final Map<String, Ticket> tickets = new LinkedHashMap<>();
     private final ReentrantLock browser = new ReentrantLock();
@@ -42,7 +48,8 @@ public class SubhdSubtitles {
     private final SubtitleUploadProperties limits;
 
     public SubhdSubtitles(@Value("${medianexus.subhd-browser}") URI endpoint, ObjectMapper json, AuthService auth,
-            SubtitleLibrary library, LocalSubtitleImport subtitles, SubtitleUploadProperties limits) {
+            SubtitleLibrary library, LocalSubtitleImport subtitles, SubtitleUploadProperties limits, AssrtSubtitles assrt) {
+        this.assrt = assrt;
         this.endpoint = endpoint;
         this.json = json;
         this.auth = auth;
@@ -51,19 +58,23 @@ public class SubhdSubtitles {
         this.limits = limits;
     }
 
-    public List<Source> search(String type, String work, String video) throws IOException {
+    public List<Source> search(String type, String work, String video, boolean primary) throws IOException {
         Scope scope = new Scope(auth.requireCurrentUser().getId(), type, work, video);
         var selected = subtitles.list(type, work).stream().filter(v -> v.id().equals(video)).findFirst()
                 .orElseThrow(() -> conflict("视频已变化，请刷新后重试"));
         var item = library.work(type, work);
         Query query = new Query(item.title(), item.original(), item.year(),
-                "movies".equals(type) ? -1 : selected.season(), selected.name());
-        var reply = request("/search", query, 256 * 1024);
-        Card[] cards;
-        try {
-            cards = json.readValue(reply.body(), Card[].class);
-        } catch (IOException malformed) {
-            throw unavailable("SubHD 搜索结果无法读取，请稍后重试");
+                "movies".equals(type) ? -1 : selected.season(), selected.name(), "anime".equals(type));
+        List<Card> cards;
+        if (primary) {
+            cards = searches.get(new Search(scope.owner(), query), () -> assrt.search(query));
+        } else {
+            var reply = request("/search", query, 256 * 1024);
+            try {
+                cards = Arrays.asList(json.readValue(reply.body(), Card[].class));
+            } catch (IOException malformed) {
+                throw unavailable("SubHD 搜索结果无法读取，请稍后重试");
+            }
         }
         List<Source> sources = new ArrayList<>();
         synchronized (tickets) {
@@ -72,29 +83,27 @@ public class SubhdSubtitles {
             for (Card card : cards) {
                 if (tickets.size() >= 2048) tickets.remove(tickets.keySet().iterator().next());
                 String id = UUID.randomUUID().toString();
-                tickets.put(id, new Ticket(scope, query, card, now.plusSeconds(1800)));
+                tickets.put(id, new Ticket(scope, query, card, now.plusSeconds(1800), primary));
                 sources.add(new Source(id, card.title(), card.summary()));
             }
         }
         return sources;
     }
 
-    public Preview preview(String type, String work, String video, String id) throws IOException {
+    public Preview preview(String type, String work, String video, String id, boolean primary, boolean automatic) throws IOException {
         var scope = new Scope(auth.requireCurrentUser().getId(), type, work, video);
         Ticket ticket;
         synchronized (tickets) { ticket = tickets.get(id); }
-        if (ticket == null || !scope.equals(ticket.scope()) || !ticket.expires().isAfter(Instant.now()))
+        if (ticket == null || ticket.assrt() != primary || !scope.equals(ticket.scope()) || !ticket.expires().isAfter(Instant.now()))
             throw conflict("字幕来源已失效，请重新搜索");
         var query = ticket.query();
         var item = library.work(type, work);
         if (!query.title().equals(item.title()) || !query.year().equals(item.year()))
             throw conflict("作品已变化，请重新搜索");
         var card = ticket.card();
-        var reply = request("/download", Map.of("id", card.id(), "name", card.name(),
-                "year", query.year(), "season", query.season()), limits.snapshot().getMaxUploadSize().toBytes());
-        String encoded = reply.headers().firstValue("X-Subtitle-Name")
-                .orElseThrow(() -> unavailable("SubHD 未返回字幕文件名"));
-        var file = new Download(URLDecoder.decode(encoded, StandardCharsets.UTF_8), reply.body());
+        var key = new PackageKey(scope.owner(), primary, card.id(), card.revision());
+        long limit = limits.snapshot().getMaxUploadSize().toBytes();
+        var file = packages.get(key, () -> primary ? assrt.download(card, limit) : download(query, card, limit, automatic));
         String language = card.summary().contains("简体") && !card.summary().matches(".*(繁体|英语|日语|韩语).*")
                 ? "zh-CN" : card.summary().contains("繁体") && !card.summary().matches(".*(简体|英语|日语|韩语).*") ? "zh-TW" : "und";
         try {
@@ -102,6 +111,22 @@ public class SubhdSubtitles {
         } catch (SubtitleArchiveExtractor.DisabledFormat unsupported) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, unsupported.getMessage(), HttpStatus.UNSUPPORTED_MEDIA_TYPE);
         }
+    }
+
+    private Download download(Query query, Card card, long limit, boolean automatic) {
+        if (!browser.tryLock()) throw conflict("SubHD 浏览器正在处理另一项请求，请稍后重试");
+        try {
+            Instant cutoff = Instant.now().minus(Duration.ofDays(1));
+            while (!subhdDownloads.isEmpty() && !subhdDownloads.peekFirst().isAfter(cutoff)) subhdDownloads.removeFirst();
+            if (automatic && subhdDownloads.size() >= 40)
+                throw new BusinessException(ErrorCode.BAD_GATEWAY, "SubHD 近 24 小时已下载 40 次。为保留额度，已暂停自动下载，可手动选择或重试。", HttpStatus.TOO_MANY_REQUESTS);
+            var reply = request("/download", Map.of("id", card.id(), "name", card.name(),
+                    "year", query.year(), "season", query.season()), limit);
+            subhdDownloads.addLast(Instant.now());
+            String encoded = reply.headers().firstValue("X-Subtitle-Name")
+                    .orElseThrow(() -> unavailable("SubHD 未返回字幕文件名"));
+            return new Download(URLDecoder.decode(encoded, StandardCharsets.UTF_8), reply.body());
+        } finally { browser.unlock(); }
     }
 
     private HttpResponse<byte[]> request(String path, Object payload, long limit) {
@@ -118,6 +143,7 @@ public class SubhdSubtitles {
             if (response.body() == null) throw unavailable("SubHD 返回的文件为空或超过大小限制");
             if (response.statusCode() != 200) {
                 throw unavailable(switch (new String(response.body(), StandardCharsets.UTF_8)) {
+                    case "DAILY" -> "SubHD 今日下载次数已达上限，请明天再试";
                     case "VERIFY" -> "SubHD 需要微信验证，请管理员在服务器浏览器完成验证后重试";
                     case "MISMATCH" -> "SubHD 详情与当前作品或年份不符，请换一个来源";
                     case "SIZE" -> "字幕包超过大小限制，请换一个来源";
@@ -135,11 +161,11 @@ public class SubhdSubtitles {
         }
     }
 
-    private static BusinessException unavailable(String message) {
+    static BusinessException unavailable(String message) {
         return new BusinessException(ErrorCode.BAD_GATEWAY, message, HttpStatus.BAD_GATEWAY);
     }
 
-    private record Download(String filename, byte[] bytes) implements MultipartFile {
+    record Download(String filename, byte[] bytes) implements MultipartFile {
         public String getName() { return "file"; }
         public String getOriginalFilename() { return filename; }
         public String getContentType() { return "application/octet-stream"; }

@@ -1,8 +1,21 @@
 import unittest
-from browser import rank
+from unittest.mock import MagicMock, patch
+from browser import rank, download, Unavailable
 
 
 class Match(unittest.TestCase):
+    def test_daily_limit(self):
+        page = MagicMock()
+        popup = page.expect_popup.return_value.__enter__.return_value.value
+        popup.is_closed.return_value = False
+        popup.locator.return_value.inner_text.return_value = '今日下载次数已达上限，请明天再来。'
+        query = dict(id='abc123', name='剧', year='2026', season=1)
+        with patch('browser.visit', return_value='剧 (2026)\n电视'), patch('browser.BrowserError', RuntimeError, create=True):
+            with self.assertRaisesRegex(Unavailable, 'DAILY'):
+                download(page, query)
+        popup.expect_download.assert_not_called()
+        popup.close.assert_called_once()
+
     def test_season_and_movie(self):
         query = dict(title='绝命毒师', original='Breaking Bad', year='2008', season=1, version='1080p.BluRay')
         card = dict(name='绝命毒师 第一季', title='Breaking.Bad.S01.BluRay', summary='简体 ASS')

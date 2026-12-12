@@ -1,6 +1,8 @@
 # 定向补充的服务器浏览器
 
-在字幕管理选好电影版本或季，点击「定向补充」。页面自动搜索、取回首选包并显示本地预览。选择其他来源会重新下载，只有确认补充才写入本地。搜索使用 SubHD 首屏，先按季名搜索，未匹配时退回片名。排名依据版本信息，不保证时间轴与音轨同步。
+在字幕管理选好电影版本或季，点击「定向补充」。默认先用 [ASSRT](https://assrt.net/api/doc) 查中文文件清单，未命中、限流、服务不可用、首选包无匹配视频或自动预览耗尽格式候选时尝试 SubHD。也可手动切站或选包，手选包不自动切换。SubHD 用首屏，先按季名搜索，未匹配时退回片名。排名不保证时间轴同步，确认补充才写入本地。
+
+ASSRT 使用后端 `MEDIANEXUS_ASSRT_TOKEN_ENCRYPTED`，由现有 `SettingsCipher` 以 `subtitles.assrt.token` 作用域加密。只向 HTTPS API 发送授权头；文件使用站方签名链接（可能为 HTTP），限对应条目的 ASSRT 文件域，不跟随重定向。未配置时提示并回退。每个后端实例 60 秒内最多 5 次 API 调用，搜索和详情合计；非空 ASSRT 搜索缓存 5 分钟。两站原包均按账号和来源隔离，最多 64 MiB，命中不续期，1 小时后失效。预览计划独立生成，关闭预览不清除原包。SubHD 滚动 24 小时成功取包 40 次后暂停自动下载，仍可手动重试。内存计数和缓存随后端重启清零，站点限制仍有效。
 
 ## 发布与接手
 
@@ -10,4 +12,4 @@
 
 ## 检查
 
-在本目录执行 `python3 -B -m unittest test_browser.Match.test_season_and_movie` 检查目标与排序。后端用 `mvn -Dtest=LocalSubtitleImportTest#targetedSubhd test` 检查来源绑定、预览和确认。真实页面验收停在预览并取消。
+在本目录执行 `python3 -B -m unittest test_browser.Match.test_daily_limit` 检查日限额。后端用 `mvn -Dtest=LocalSubtitleImportTest#targetedSubhd+assrtReuse+assrtSeasonAndQuota test` 检查来源绑定、缓存、限流、预览和确认。真实页面验收停在预览并取消。

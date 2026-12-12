@@ -131,7 +131,10 @@ def download(page, query):
     manual = False
     try:
         popup.wait_for_url(SITE + '/down/' + code, timeout=8000, wait_until='domcontentloaded')
-        if '微信' in popup.locator('body').inner_text() and not popup.get_by_role('button', name='下载字幕文件').count():
+        text = popup.locator('body').inner_text()
+        if '今日下载次数已达上限' in text:
+            raise Unavailable('DAILY')
+        if '微信' in text and not popup.get_by_role('button', name='下载字幕文件').count():
             manual = True
             raise Unavailable('VERIFY')
         with popup.expect_download(timeout=15000) as pending:
@@ -145,7 +148,10 @@ def download(page, query):
         finally:
             item.delete()
     except BrowserError:
-        if not popup.is_closed() and re.search('微信|验证码|扫码|验证后', popup.locator('body').inner_text()):
+        text = '' if popup.is_closed() else popup.locator('body').inner_text()
+        if '今日下载次数已达上限' in text:
+            raise Unavailable('DAILY')
+        if re.search('微信|验证码|扫码|验证后', text):
             manual = True
             raise Unavailable('VERIFY')
         raise
