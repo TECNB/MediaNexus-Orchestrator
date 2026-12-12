@@ -82,6 +82,21 @@ class LocalSubtitleImportTest {
         assertTrue(checked.events().size() >= 5);
     }
 
+    @Test void episodeBeforeYear() throws Exception {
+        String ass = "[Script Info]\n[V4+ Styles]\n[Events]\n"
+                + "Dialogue: 0,0:01:46.69,0:01:48.90,Default,,0,0,0,,你好\\N안녕\n";
+        var preview = imports.preview("tv", "2", video, "", "und", List.of(
+                new MockMultipartFile("file", "DoctorX白色黑手党时代KR.E01.2026.NF.chs&kor.ass",
+                        "application/octet-stream", ass.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                sub("Show.E02.2026.NF.cht&kor.srt"), sub("Show.S01E02.1999.chs.srt"),
+                sub("Show.E01.5.2026.NF.srt"), sub("Show.E01.1250.NF.srt"),
+                sub("Show.S02E01.2026.NF.srt"), sub("Show.E01.2026.SP.srt")));
+        assertEquals("Show.S01E01.zh-CN.ass", preview.files().get(0).target());
+        assertEquals("Show.S01E02.zh-TW.srt", preview.files().get(1).target());
+        assertEquals("Show.S01E02.zh-CN.srt", preview.files().get(2).target());
+        assertTrue(preview.files().stream().skip(3).allMatch(row -> row.video().isEmpty()));
+    }
+
     @Test void hashEpisodes() throws Exception {
         String ass = "[Script Info]\n[V4+ Styles]\n[Events]\n" +
                 "Dialogue: 0,0:00:01.00,0:00:02.00,Dial_CH,,0,0,0,,这么说，还会再见吗？\n" +

@@ -158,7 +158,12 @@ public class LocalSubtitleImport {
             "(?<![\\p{L}\\d])#(\\d{1,3})(?=$|[\\s.\\[\\]()_])(?!(?:\\.|\\s*[-~至]\\s*)\\d)");
     private static final java.util.regex.Pattern SEASON = java.util.regex.Pattern.compile("(?i)\\bS(\\d{1,2})(?:E|\\b)");
 
+    // 字幕组常把发行年份放在集号之后，E01.2026 中的点是分隔符，E01.5 仍按特典排除。
+    private static final java.util.regex.Pattern EPISODE_YEAR = java.util.regex.Pattern.compile(
+            "(?i)(?<![a-z0-9])((?:s\\d{1,2}e|ep?)\\s*\\d{1,3}(?:\\.\\d+)?)\\.(?=(?:19|20)\\d{2}[._ -])");
+
     private int episode(String name, int season) {
+        name = EPISODE_YEAR.matcher(name).replaceFirst("$1 ");
         String base = name.replaceFirst("\\.[^.]+$", "").replaceFirst("(?i)([._ -](chs|cht|zh-cn|zh-tw|en|简体|繁体|简中|繁中))+$", "");
         if (base.matches("\\d{1,3}")) return Integer.parseInt(base);
         var hash = HASH_EPISODE.matcher(base);
