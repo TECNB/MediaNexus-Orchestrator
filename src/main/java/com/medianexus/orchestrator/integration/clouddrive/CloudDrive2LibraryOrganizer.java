@@ -6,7 +6,7 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.parentPath;
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
-import com.medianexus.orchestrator.service.organization.LibraryOrganizer;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.MoveOperation;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.RenameOperation;
@@ -45,8 +45,34 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         this.properties = properties;
     }
 
+    private CloudDrive2Publication publication() {
+        return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList);
+    }
+
+    public void prepareStaging(String stagingDirectory) {
+        publication().prepareStaging(stagingDirectory);
+    }
+
+    public List<OpenListFileInfo> readStaging(String stagingDirectory) {
+        return publication().readStaging(stagingDirectory);
+    }
+
+    public void prepareParent(String targetDirectory) {
+        publication().prepareParent(targetDirectory);
+    }
+
+    public boolean published(Snapshot snapshot) {
+        try {
+            verifyFiles(snapshot);
+            return true;
+        } catch (RuntimeException uncertain) {
+            return false;
+        }
+    }
+
     @Override
     public void organize(LibraryOrganizationPlan plan, LibraryOrganizationProgressObserver progressObserver) {
+        if (plan.publication() != null) throw blocked();
         validatePlanMapping(plan);
         progressObserver.record("正在等待 CD2 看见完整源文件", plan.targetDirectory());
         awaitPathsPresent(initialSourcePaths(plan), "CD2 源文件可见性超时");
@@ -135,6 +161,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     @Override
     public Snapshot capture(LibraryOrganizationPlan plan) {
+        if (plan.publication() != null) return publication().capture(plan);
         validatePlanMapping(plan);
         fileOperations.requireWritersQuiet();
         var account = openList.offlineDirectoryForPath(plan.targetDirectory());
@@ -195,6 +222,10 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     @Override
     public void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
+            publication().resume(snapshot, actions, checkpoint);
+            return;
+        }
         validateDurableMapping(snapshot);
         fileOperations.requireWritersQuiet();
         // A previous RPC may still be running remotely. Settle every SENT before issuing any untouched action.
@@ -246,6 +277,10 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     @Override
     public void verifyFiles(Snapshot snapshot) {
+        if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
+            publication().verifyFiles(snapshot);
+            return;
+        }
         validateDurableMapping(snapshot);
         for (FileEvidence file : snapshot.files()) {
             if (!durableLocation(file).equals(file.finalPath())) throw blocked();

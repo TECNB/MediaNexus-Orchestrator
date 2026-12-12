@@ -7,6 +7,7 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFileSrvGrpc;
+import com.medianexus.orchestrator.integration.clouddrive.proto.CreateFolderRequest;
 import com.medianexus.orchestrator.integration.clouddrive.proto.FileOperationResult;
 import com.medianexus.orchestrator.integration.clouddrive.proto.ListSubFileRequest;
 import com.medianexus.orchestrator.integration.clouddrive.proto.MoveFileRequest;
@@ -42,6 +43,8 @@ import org.springframework.util.StringUtils;
 class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
     private static final Logger log = LoggerFactory.getLogger(CloudDrive2GrpcClient.class);
     private static final int MAX_MUTATION_REQUESTS = 6;
+    static final int MAX_MUTATION_ITEMS = 10;
+    static final int MUTATION_WAVE_SIZE = MAX_MUTATION_ITEMS * MAX_MUTATION_REQUESTS;
 
     private static final Metadata.Key<String> AUTHORIZATION =
             Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER);
@@ -108,6 +111,16 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                     throw new CloudDrive2ClientException("CloudDrive2 list interrupted", io.grpc.Status.Code.CANCELLED, interrupted);
                 }
             }
+        }
+    }
+
+    @Override
+    public void createFolder(String parentPath, String folderName) {
+        var request = CreateFolderRequest.newBuilder().setParentPath(parentPath).setFolderName(folderName).build();
+        try {
+            requireSuccess("createFolder", stub().createFolder(request).getResult());
+        } catch (StatusRuntimeException exception) {
+            throw grpcFailure("CloudDrive2 新建目录失败", exception);
         }
     }
 
@@ -189,8 +202,9 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
     }
 
     private <T> void executeMutationBatches(List<T> operations, int requestWidth, Consumer<List<T>> submit) {
-        for (int offset = 0; offset < operations.size(); offset += 10 * requestWidth) {
-            int end = Math.min(offset + 10 * requestWidth, operations.size());
+        int waveSize = MAX_MUTATION_ITEMS * requestWidth;
+        for (int offset = 0; offset < operations.size(); offset += waveSize) {
+            int end = Math.min(offset + waveSize, operations.size());
             int groups = Math.min(requestWidth, end - offset);
             if (requestWidth == 1 || end - offset == 1) {
                 submit.accept(operations.subList(offset, end));

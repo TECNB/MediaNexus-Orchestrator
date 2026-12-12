@@ -1,0 +1,183 @@
+package com.medianexus.orchestrator.integration.clouddrive;
+
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2GrpcClient.MAX_MUTATION_ITEMS;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2GrpcClient.MUTATION_WAVE_SIZE;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.DIRECTORY;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.PROVIDER;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.blocked;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.fileName;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.join;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.parentPath;
+
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.FileEvidence;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Consumer;
+
+/** 由快照确定每一波写操作和清单变化。重启时不根据残余文件重新分组或重排步骤。 */
+final class CloudDrive2PublicationSteps {
+    record Step(int index, String operation, Consumer<Map<String, Long>> change, Runnable write) {
+        String key() { return PROVIDER + ":" + index + ":" + operation; }
+
+        boolean affectsTree() {
+            return !operation.equals("rename") && !operation.equals("gather");
+        }
+
+        void apply(Map<String, Long> manifest) {
+            change.accept(manifest);
+        }
+    }
+
+    private final CloudDrive2FileOperations files;
+    private final String stage;
+    private final String target;
+    private final String sourceCloud;
+    private final String targetCloud;
+    private final Set<String> roots = new LinkedHashSet<>();
+    private final List<Step> steps = new ArrayList<>();
+    private final Map<String, Long> initial = new LinkedHashMap<>();
+    private final Map<String, Long> current = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+    CloudDrive2PublicationSteps(Snapshot snapshot, CloudDrive2FileOperations files) {
+        this.files = files;
+        var publication = snapshot.plan().publication();
+        stage = publication.stagingDirectory();
+        target = snapshot.plan().targetDirectory();
+        sourceCloud = snapshot.cloudPaths().get(stage);
+        targetCloud = snapshot.cloudPaths().get(target);
+        roots.add(stage);
+        roots.add(target);
+        initial.put(stage, DIRECTORY);
+        for (String directory : snapshot.directoryIds().keySet()) {
+            CloudDrive2Publication.requirePath(directory);
+            if (!directory.startsWith(stage + "/")) throw blocked("目录不属于当前暂存区");
+            initial.put(directory, DIRECTORY);
+        }
+        publication.entries().forEach(entry -> initial.put(entry.sourcePath(), entry.bytes()));
+        current.putAll(initial);
+        if (current.size() != initial.size()) throw blocked("源清单有大小写冲突");
+        for (String path : initial.keySet()) {
+            if (!path.equals(stage) && !Long.valueOf(DIRECTORY).equals(initial.get(parentPath(path))))
+                throw blocked("源目录链不完整");
+        }
+        // 散落文件先在暂存区内归拢。自带目录直接复用，单文件在根时直接使用专属根。
+        Set<String> retained = new LinkedHashSet<>();
+        String common = parentPath(snapshot.files().get(0).originalPath());
+        for (FileEvidence file : snapshot.files()) {
+            String path = file.originalPath();
+            while (!path.startsWith(common + "/")) common = parentPath(common);
+            while (retained.add(path) && !path.equals(stage)) path = parentPath(path);
+        }
+        removeUnretained(retained);
+        renameFiles(snapshot.files());
+        gather(snapshot.files(), common);
+        Set<String> assembled = new LinkedHashSet<>();
+        for (String name : snapshot.plan().expectedTargetNames()) assembled.add(join(common, name));
+        String ancestor = common;
+        while (!ancestor.equals(stage)) {
+            assembled.add(ancestor);
+            ancestor = parentPath(ancestor);
+        }
+        assembled.add(stage);
+        if (current.entrySet().stream().anyMatch(item -> item.getValue() != DIRECTORY && !assembled.contains(item.getKey())))
+            throw blocked("归拢后仍有残余文件");
+        removeUnretained(assembled);
+        publish(common);
+    }
+
+    private void removeUnretained(Set<String> retained) {
+        // 仅选取无保留后代的最高一级子树。
+        var byParent = new LinkedHashMap<String, List<String>>();
+        for (var item : current.entrySet()) {
+            String path = item.getKey();
+            if (retained.contains(path)) continue;
+            if (retained.contains(parentPath(path)))
+                byParent.computeIfAbsent(parentPath(path), ignored -> new ArrayList<>()).add(path);
+        }
+        for (List<String> candidates : byParent.values()) {
+            for (int i = 0; i < candidates.size(); i += MAX_MUTATION_ITEMS) {
+                var paths = candidates.subList(i, Math.min(i + MAX_MUTATION_ITEMS, candidates.size()));
+                var cloudPaths = paths.stream().map(this::cloud).toList();
+                add("discard", manifest -> manifest.keySet().removeIf(path -> paths.stream()
+                        .anyMatch(root -> root.equals(path) || path.startsWith(root + "/"))),
+                        () -> files.delete(cloudPaths));
+            }
+        }
+    }
+
+    private void renameFiles(List<FileEvidence> evidence) {
+        var changes = evidence.stream().filter(file -> !file.originalPath().equals(file.renamedPath())).toList();
+        for (FileEvidence file : changes) {
+            if (!file.originalPath().equalsIgnoreCase(file.renamedPath()) && current.containsKey(file.renamedPath()))
+                throw blocked("暂存改名路径冲突");
+        }
+        for (int i = 0; i < changes.size(); i += MUTATION_WAVE_SIZE) {
+            var wave = changes.subList(i, Math.min(i + MUTATION_WAVE_SIZE, changes.size()));
+            var operations = wave.stream().map(file -> new CloudDrive2RenameOperation(cloud(file.originalPath()),
+                    fileName(file.renamedPath()))).toList();
+            add("rename", manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
+                    () -> files.rename(operations));
+        }
+    }
+
+    private void gather(List<FileEvidence> evidence, String directory) {
+        var byParent = new LinkedHashMap<String, List<String>>();
+        for (var file : evidence) {
+            String parent = parentPath(file.renamedPath());
+            if (!directory.equals(parent)) byParent.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(file.renamedPath());
+        }
+        for (List<String> paths : byParent.values()) {
+            for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
+                var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
+                var sources = wave.stream().map(this::cloud).toList();
+                add("gather", manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
+                        () -> files.move(sources, cloud(directory)));
+            }
+        }
+    }
+
+    private void publish(String directory) {
+        String named = join(parentPath(directory), fileName(target));
+        if (!directory.equals(named)) {
+            if (directory.equals(stage) && !directory.equalsIgnoreCase(named)) roots.add(named);
+            var rename = new CloudDrive2RenameOperation(cloud(directory), fileName(target));
+            add("directory", manifest -> relocateTree(manifest, directory, named), () -> files.rename(List.of(rename)));
+        }
+        add("publish", manifest -> relocateTree(manifest, named, target),
+                () -> files.move(List.of(cloud(named)), parentPath(targetCloud)));
+        if (!directory.equals(stage)) {
+            add("cleanup", manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
+                    () -> files.delete(List.of(sourceCloud)));
+        }
+    }
+
+    private static void relocateTree(Map<String, Long> manifest, String source, String destination) {
+        var paths = manifest.keySet().stream().filter(path -> path.equals(source) || path.startsWith(source + "/")).toList();
+        for (String path : paths) relocate(manifest, path, destination + path.substring(source.length()));
+    }
+
+    private static void relocate(Map<String, Long> manifest, String source, String destination) {
+        Long bytes = manifest.remove(source);
+        if (bytes == null || manifest.putIfAbsent(destination, bytes) != null) throw blocked("暂存区路径冲突");
+    }
+
+    private void add(String operation, Consumer<Map<String, Long>> change, Runnable write) {
+        change.accept(current);
+        steps.add(new Step(steps.size(), operation, change, write));
+    }
+
+    private String cloud(String path) {
+        return parentPath(sourceCloud) + path.substring(parentPath(stage).length());
+    }
+
+    List<Step> steps() { return steps; }
+    Set<String> roots() { return roots; }
+    Map<String, Long> initial() { return initial; }
+    Map<String, Long> complete() { return Map.copyOf(current); }
+}

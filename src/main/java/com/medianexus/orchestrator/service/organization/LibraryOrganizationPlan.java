@@ -13,8 +13,33 @@ public record LibraryOrganizationPlan(
         List<MoveOperation> moves,
         List<DeleteOperation> deletions,
         Set<String> expectedTargetNames,
-        Set<String> cleanupExcludedDirectories
+        Set<String> cleanupExcludedDirectories,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        Publication publication
 ) {
+    public LibraryOrganizationPlan(String targetDirectory, List<RenameOperation> renames, List<MoveOperation> moves,
+                                   List<DeleteOperation> deletions, Set<String> expectedTargetNames,
+                                   Set<String> cleanupExcludedDirectories) {
+        this(targetDirectory, renames, moves, deletions, expectedTargetNames, cleanupExcludedDirectories, null);
+    }
+
+    public record Publication(String stagingDirectory, List<Entry> entries) {
+        public Publication {
+            entries = List.copyOf(entries);
+        }
+    }
+
+    public record Entry(int ordinal, String sourcePath, String targetName, long bytes, Integer episode,
+                        String kind, String reason) {}
+
+    public static LibraryOrganizationPlan publish(String stagingDirectory, String targetDirectory, List<Entry> entries) {
+        Set<String> expected = new LinkedHashSet<>();
+        for (Entry entry : entries) {
+            if (entry.targetName() != null) expected.add(entry.targetName());
+        }
+        return new LibraryOrganizationPlan(targetDirectory, List.of(), List.of(), List.of(), expected, Set.of(),
+                new Publication(stagingDirectory, entries));
+    }
 
     public LibraryOrganizationPlan {
         targetDirectory = requirePath(targetDirectory, "targetDirectory");
@@ -77,7 +102,7 @@ public record LibraryOrganizationPlan(
                 .filter(operation -> !protectedPaths.contains(normalizePath(operation.path())))
                 .toList();
         return new LibraryOrganizationPlan(targetDirectory, renames, moves, safeDeletions,
-                expectedTargetNames, excludedDirectories);
+                expectedTargetNames, excludedDirectories, publication);
     }
 
     public record RenameOperation(String sourcePath, String targetName) {

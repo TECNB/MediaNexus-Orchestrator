@@ -870,6 +870,11 @@ class CloudDrive2LibraryOrganizerTest {
         public void requireWritersQuiet() { }
 
         @Override
+        public void createFolder(String parentPath, String folderName) {
+            throw new AssertionError("历史整理不能新建目录");
+        }
+
+        @Override
         public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
             listCalls++;
             listedPaths.add(path);

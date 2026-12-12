@@ -8,6 +8,8 @@ interface CloudDrive2FileOperations {
 
     List<CloudDrive2FileEntry> list(String path, boolean forceRefresh);
 
+    void createFolder(String parentPath, String folderName);
+
     void rename(List<CloudDrive2RenameOperation> operations);
 
     void move(List<String> sourcePaths, String targetDirectory);

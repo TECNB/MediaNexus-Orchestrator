@@ -1,0 +1,359 @@
+package com.medianexus.orchestrator.integration.clouddrive;
+
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.fileName;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.join;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.normalizePath;
+import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.parentPath;
+
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.FileEvidence;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
+import io.grpc.Status;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Supplier;
+
+/** 仅操作同盘专属暂存区。CD2 的 ID 随路径改变，恢复依据是已冻结的完整清单和已提交的写入意图。 */
+final class CloudDrive2Publication {
+    static final String PROVIDER = "CD2_STAGED";
+    static final long DIRECTORY = -1;
+    private final CloudDrive2FileOperations files;
+    private final CloudDrive2Properties properties;
+    private final IngestTargetRegistry registry;
+    private final OpenListClient accounts;
+
+    CloudDrive2Publication(CloudDrive2FileOperations files, CloudDrive2Properties properties,
+                           IngestTargetRegistry registry, OpenListClient accounts) {
+        this.files = files;
+        this.properties = properties;
+        this.registry = registry;
+        this.accounts = accounts;
+    }
+
+    void prepareStaging(String staging) {
+        requireStaging(staging);
+        ensureDirectory(staging);
+        if (!list(staging).isEmpty()) throw blocked("任务暂存目录非空");
+    }
+
+    void prepareParent(String target) {
+        requirePath(target);
+        if (cloud(target).equals(root(target))) throw blocked("不能发布到挂载根");
+        ensureDirectory(parentPath(target));
+    }
+
+    private void ensureDirectory(String directory) {
+        String prefix = root(directory);
+        String path = cloud(directory);
+        String current = prefix;
+        for (String name : path.substring(prefix.length()).split("/")) {
+            if (name.isEmpty()) continue;
+            String parent = current;
+            current = join(parent, name);
+            if (directoryPresent(parent, name)) continue;
+            files.requireWritersQuiet();
+            writeAndConfirm(() -> files.createFolder(parent, name), () -> directoryPresent(parent, name));
+        }
+    }
+
+    List<OpenListFileInfo> readStaging(String staging) {
+        requireStaging(staging);
+        // 下载刚完成时可能只能看到部分子目录。连续两次定向强刷一致后才交给识别器。
+        var previous = new LinkedHashMap<String, Long>();
+        return await(() -> {
+            Tree tree = readTree(staging);
+            if (!tree.manifest().equals(previous)) {
+                previous.clear();
+                previous.putAll(tree.manifest());
+                return null;
+            }
+            List<OpenListFileInfo> found = new ArrayList<>();
+            tree.manifest().forEach((path, size) -> {
+                if (size != DIRECTORY) found.add(new OpenListFileInfo(fileName(path), size, false, parentPath(path)));
+            });
+            return found.isEmpty() ? null : List.copyOf(found);
+        }, "CD2 暂存文件清单尚未稳定");
+    }
+
+    Snapshot capture(LibraryOrganizationPlan plan) {
+        files.requireWritersQuiet();
+        String proof = registry.organizationNamespaceProof();
+        String stage = plan.publication().stagingDirectory();
+        String account = accountProof(stage, plan.targetDirectory());
+        List<FileEvidence> evidence = evidence(plan);
+        var expected = new LinkedHashMap<String, Long>();
+        plan.publication().entries().forEach(entry -> expected.put(entry.sourcePath(), entry.bytes()));
+        Tree source = await(() -> {
+            Tree tree = readTree(stage);
+            for (var item : tree.manifest().entrySet()) {
+                if (item.getValue() != DIRECTORY && !expected.containsKey(item.getKey()))
+                    throw blocked("暂存区有计划外文件");
+            }
+            return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
+        }, "CD2 暂存源文件或大小与计划不符");
+        Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
+                source.directoryIds(), account);
+        var layout = new CloudDrive2PublicationSteps(snapshot, files);
+        if (!layout.initial().equals(source.manifest()) || !matches(layout, layout.initial()))
+            throw blocked("源清单变化或发布目标已存在");
+        return snapshot;
+    }
+
+    void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        var layout = validated(snapshot);
+        files.requireWritersQuiet();
+        var expected = new LinkedHashMap<>(layout.initial());
+        int next = 0;
+        for (var step : layout.steps()) {
+            if (actions.get(step.key()) != ActionState.DONE) break;
+            step.apply(expected);
+            next++;
+        }
+        // 只有一个未落定的波次可以位于已完成前缀之后，不能跳过后面的 SENT 先写前面的步骤。
+        for (int i = next + 1; i < layout.steps().size(); i++) {
+            if (actions.containsKey(layout.steps().get(i).key())) throw blocked("整理断点顺序冲突");
+        }
+        for (String key : actions.keySet()) {
+            if ((key.startsWith(PROVIDER + ":") || actions.get(key) == ActionState.SENT)
+                    && layout.steps().stream().noneMatch(step -> step.key().equals(key)))
+                throw blocked("整理断点与计划不符");
+        }
+        if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
+            var pending = layout.steps().get(next++);
+            pending.apply(expected);
+            awaitManifest(layout, expected);
+            checkpoint.save(pending.key(), ActionState.DONE);
+        } else {
+            awaitManifest(layout, expected);
+        }
+        for (int i = next; i < layout.steps().size(); i++) {
+            var step = layout.steps().get(i);
+            requireMapping(snapshot);
+            files.requireWritersQuiet();
+            checkpoint.save(step.key(), ActionState.SENT);
+            // 落库期间可能有迟到文件。整棵目录写入前必须重新确认归属，不能把它们一并删除或发布。
+            if (step.affectsTree() && !matches(layout, expected)) throw blocked("写入前目录清单已改变，保留现场");
+            step.apply(expected);
+            writeAndConfirm(step.write(), () -> matches(layout, expected));
+            checkpoint.save(step.key(), ActionState.DONE);
+        }
+    }
+
+    void verifyFiles(Snapshot snapshot) {
+        var layout = validated(snapshot);
+        if (!matches(layout, layout.complete())) throw blocked("CD2 源仍在或目标目录清单不符");
+    }
+
+    private CloudDrive2PublicationSteps validated(Snapshot snapshot) {
+        if (!PROVIDER.equals(snapshot.provider()) || snapshot.plan().publication() == null
+                || !evidence(snapshot.plan()).equals(snapshot.files())) throw blocked("发布快照不符");
+        requireMapping(snapshot);
+        return new CloudDrive2PublicationSteps(snapshot, files);
+    }
+
+    private void requireMapping(Snapshot snapshot) {
+        var plan = snapshot.plan();
+        if (!registry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())
+                || !accountProof(plan.publication().stagingDirectory(), plan.targetDirectory()).equals(snapshot.accountProof())
+                || !mappings(plan, snapshot.files()).equals(snapshot.cloudPaths())) throw blocked("发布账号或路径映射已改变");
+    }
+
+    private List<FileEvidence> evidence(LibraryOrganizationPlan plan) {
+        String stage = plan.publication().stagingDirectory();
+        var ordinals = new HashSet<Integer>();
+        var sources = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        var targets = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        List<FileEvidence> result = new ArrayList<>();
+        boolean video = false;
+        for (var entry : plan.publication().entries()) {
+            String path = entry.sourcePath();
+            requirePath(path);
+            if (!path.startsWith(stage + "/") || !ordinals.add(entry.ordinal()) || !sources.add(path)
+                    || entry.bytes() < 0) throw blocked("源文件越界、重复或大小未知");
+            if ("DISCARD".equals(entry.kind()) && entry.targetName() == null) continue;
+            if (!("VIDEO".equals(entry.kind()) || "SUBTITLE".equals(entry.kind())) || entry.bytes() == 0)
+                throw blocked("有未判明或不完整的文件");
+            String name = entry.targetName();
+            requireName(name);
+            if (!targets.add(name)) throw blocked("目标文件重名");
+            video |= "VIDEO".equals(entry.kind());
+            result.add(new FileEvidence(path, join(parentPath(path), name), join(plan.targetDirectory(), name),
+                    null, null, entry.bytes()));
+        }
+        if (!video || !Set.copyOf(targets).equals(plan.expectedTargetNames()) || !plan.renames().isEmpty()
+                || !plan.moves().isEmpty() || !plan.deletions().isEmpty()) throw blocked("发布计划缺少正片或清单不一致");
+        return result;
+    }
+
+    private String accountProof(String stage, String target) {
+        requireStaging(stage);
+        requirePath(target);
+        String stagingRoot = parentPath(stage) + "/";
+        if (!root(stage).equals(root(target)) || cloud(target).equals(root(target))
+                || (target + "/").regionMatches(true, 0, stagingRoot, 0, stagingRoot.length()))
+            throw blocked("发布目标跨盘或与暂存区重叠");
+        var source = accounts.offlineDirectoryForPath(stage);
+        var destination = accounts.offlineDirectoryForPath(target);
+        if (source.account().isBlank() || source.account().equals("unknown") || source.rootId().isBlank()
+                || !source.account().equals(destination.account()) || !source.rootId().equals(destination.rootId()))
+            throw blocked("无法确认同盘账号");
+        return source.account() + ":" + source.rootId();
+    }
+
+    private Map<String, String> mappings(LibraryOrganizationPlan plan, List<FileEvidence> evidence) {
+        String stage = plan.publication().stagingDirectory();
+        String target = plan.targetDirectory();
+        String sourceRoot = cloud(stage);
+        String targetRoot = cloud(target);
+        var paths = new LinkedHashMap<String, String>();
+        paths.put(stage, sourceRoot);
+        paths.put(target, targetRoot);
+        plan.publication().entries().forEach(entry -> paths.put(entry.sourcePath(), sourceRoot + entry.sourcePath().substring(stage.length())));
+        for (var file : evidence) {
+            paths.put(file.renamedPath(), sourceRoot + file.renamedPath().substring(stage.length()));
+            paths.put(file.finalPath(), targetRoot + file.finalPath().substring(target.length()));
+        }
+        return paths;
+    }
+
+    private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
+        await(() -> matches(layout, expected) ? Boolean.TRUE : null, "CD2 写入结果未结清或清单不符，禁止重发");
+    }
+
+    private boolean matches(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
+        for (String path : layout.roots()) {
+            String mapped = cloud(path);
+            if (directoryPresent(parentPath(mapped), fileName(mapped)) != expected.containsKey(path)) return false;
+            if (!expected.containsKey(path)) continue;
+            var actual = readTree(path).manifest();
+            if (!expected.entrySet().containsAll(actual.entrySet())) return false;
+            for (String name : expected.keySet()) {
+                if (name.startsWith(path + "/") && !actual.containsKey(name)) return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean directoryPresent(String parent, String name) {
+        boolean found = false;
+        for (var entry : files.list(parent, true)) {
+            if (!name.equalsIgnoreCase(entry.name())) continue;
+            if (found || !entry.directory() || !entry.name().equals(name) || !join(parent, name).equals(entry.fullPath()))
+                throw blocked("目录名冲突或路径不符");
+            found = true;
+        }
+        return found;
+    }
+
+    private record Tree(Map<String, Long> manifest, Map<String, String> directoryIds) {}
+
+    private Tree readTree(String path) {
+        var manifest = new LinkedHashMap<String, Long>();
+        var directories = new LinkedHashMap<String, String>();
+        var queue = new ArrayDeque<String>();
+        queue.add(path);
+        manifest.put(path, DIRECTORY);
+        while (!queue.isEmpty()) {
+            String parent = queue.removeFirst();
+            for (var entry : list(parent)) {
+                String child = join(parent, entry.name());
+                if (entry.directory()) {
+                    queue.addLast(child);
+                    directories.put(child, entry.id() == null ? "" : entry.id());
+                    manifest.put(child, DIRECTORY);
+                } else {
+                    if (entry.size() < 0) throw blocked("CD2 文件大小未知");
+                    manifest.put(child, entry.size());
+                }
+            }
+        }
+        return new Tree(manifest, directories);
+    }
+
+    private List<CloudDrive2FileEntry> list(String parent) {
+        String mapped = cloud(parent);
+        var entries = files.list(mapped, true);
+        var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for (var entry : entries) {
+            requireName(entry.name());
+            if (!names.add(entry.name()) || !join(mapped, entry.name()).equals(entry.fullPath()))
+                throw blocked("CD2 子项重名或路径不符");
+        }
+        return entries;
+    }
+
+    private void writeAndConfirm(Runnable write, Supplier<Boolean> confirmed) {
+        CloudDrive2ClientException uncertain = null;
+        try {
+            write.run();
+        } catch (CloudDrive2ClientException failure) {
+            uncertain = failure;
+        }
+        try {
+            await(() -> confirmed.get() ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+        } catch (CloudDrive2ClientException failure) {
+            if (uncertain != null) failure.addSuppressed(uncertain);
+            throw failure;
+        }
+    }
+
+    private <T> T await(Supplier<T> read, String message) {
+        Instant deadline = Instant.now().plus(properties.getVisibilityTimeout());
+        do {
+            try {
+                T result = read.get();
+                if (result != null) return result;
+            } catch (CloudDrive2ClientException failure) {
+                if (!Set.of(Status.Code.NOT_FOUND, Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED,
+                        Status.Code.INTERNAL, Status.Code.UNKNOWN).contains(failure.getStatusCode())) throw failure;
+            }
+            try {
+                Thread.sleep(properties.getVisibilityPollInterval().toMillis());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw blocked("等待读取 CD2 清单时被中断");
+            }
+        } while (Instant.now().isBefore(deadline));
+        throw blocked(message);
+    }
+
+    private String root(String path) {
+        return registry.cloudDriveRootForIngestPath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+    }
+
+    private String cloud(String path) {
+        return registry.toCloudDrivePath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+    }
+
+    private void requireStaging(String path) {
+        requirePath(path);
+        if (!parentPath(cloud(path)).equals(join(root(path), "MediaNexus-Ingest"))) throw blocked("非任务暂存目录");
+    }
+
+    static void requirePath(String path) {
+        if (path == null || !path.startsWith("/") || !path.equals(normalizePath(path))) throw blocked("非绝对规范路径");
+        for (String name : path.substring(1).split("/")) requireName(name);
+    }
+
+    private static void requireName(String name) {
+        if (name == null || name.isBlank() || !name.equals(name.trim()) || name.equals(".") || name.equals("..")
+                || name.contains("/") || name.contains("\\") || name.indexOf('\0') >= 0) throw blocked("非法路径段");
+    }
+
+    static CloudDrive2ClientException blocked(String reason) {
+        return new CloudDrive2ClientException(reason, Status.Code.FAILED_PRECONDITION, null);
+    }
+}

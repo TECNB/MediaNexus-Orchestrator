@@ -20,6 +20,7 @@ service CloudDriveFileSrv {
   rpc AddMountPoint(MountOption) returns (MountPointResult) {}
   rpc Mount(MountPointRequest) returns (MountPointResult) {}
   rpc GetSubFiles(ListSubFileRequest) returns (stream SubFilesReply) {}
+  rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResult) {}
   rpc RenameFile(RenameFileRequest) returns (FileOperationResult) {}
   rpc RenameFiles(RenameFilesRequest) returns (FileOperationResult) {}
   rpc MoveFile(MoveFileRequest) returns (FileOperationResult) {}
@@ -94,6 +95,15 @@ message CloudDriveFile {
 
   FileType fileType = 5;
   bool isDirectory = 30;
+}
+
+message CreateFolderRequest {
+  string parentPath = 1;
+  string folderName = 2;
+}
+
+message CreateFolderResult {
+  FileOperationResult result = 2;
 }
 
 message RenameFileRequest {
