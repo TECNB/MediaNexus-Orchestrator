@@ -82,6 +82,50 @@ class LocalSubtitleImportTest {
         assertTrue(checked.events().size() >= 5);
     }
 
+    @Test void targetedSubhd() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/search", exchange -> {
+            var query = new ObjectMapper().readTree(exchange.getRequestBody());
+            assertEquals("剧", query.path("title").asText());
+            assertEquals(1, query.path("season").asInt());
+            byte[] cards = "[{\"id\":\"abc123\",\"name\":\"剧 第一季\",\"title\":\"剧 S01\",\"summary\":\"简体 SRT\"}]".getBytes();
+            exchange.sendResponseHeaders(200, cards.length);
+            try (var body = exchange.getResponseBody()) { body.write(cards); }
+        });
+        server.createContext("/download", exchange -> {
+            assertEquals("abc123", new ObjectMapper().readTree(exchange.getRequestBody()).path("id").asText());
+            var bytes = new java.io.ByteArrayOutputStream();
+            try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+                for (String name : List.of("S01E01.chs.srt", "S01E02.chs.srt", "S02E01.chs.srt")) {
+                    zip.putNextEntry(new java.util.zip.ZipEntry(name));
+                    zip.write(SRT.getBytes());
+                    zip.closeEntry();
+                }
+            }
+            exchange.getResponseHeaders().add("X-Subtitle-Name", "Season.zip");
+            exchange.sendResponseHeaders(200, bytes.size());
+            try (var body = exchange.getResponseBody()) { bytes.writeTo(body); }
+        });
+        server.start();
+        try {
+            var subhd = new SubhdSubtitles(java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                    new ObjectMapper(), auth, library, imports, new SubtitleUploadProperties());
+            var ref = subhd.search("tv", "2", video).get(0).id();
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", "wrong", ref));
+            admin.setId(6L);
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref));
+            admin.setId(5L);
+            Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
+            var preview = subhd.preview("tv", "2", video, ref);
+            assertEquals(1, preview.files().stream().filter(f -> f.reason().isEmpty()).count());
+            var second = dir.resolve("Show.S01E02.zh-CN.srt");
+            assertFalse(Files.exists(second));
+            assertEquals(1, imports.commit(new Selection(preview.id(), List.of(1))).completed());
+            assertEquals(SRT, Files.readString(second));
+            assertEquals("existing", Files.readString(dir.resolve("Show.S01E01.chs.ass")));
+        } finally { server.stop(0); }
+    }
+
     @Test void replaceAndDelete() throws Exception {
         Path existing = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "before");
         Path other = Files.writeString(dir.resolve("Show.S01E01.en.srt"), "other");

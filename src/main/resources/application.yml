@@ -185,6 +185,7 @@ medianexus:
     operation-timeout: ${MEDIANEXUS_CLOUDDRIVE2_OPERATION_TIMEOUT:120s}
     visibility-timeout: ${MEDIANEXUS_CLOUDDRIVE2_VISIBILITY_TIMEOUT:120s}
     visibility-poll-interval: ${MEDIANEXUS_CLOUDDRIVE2_VISIBILITY_POLL_INTERVAL:1s}
+  subhd-browser: ${MEDIANEXUS_SUBHD_BROWSER:http://subhd-browser:8786}
   subtitle-upload:
     allowed-extensions: ${MEDIANEXUS_SUBTITLE_UPLOAD_ALLOWED_EXTENSIONS:.ass,.ssa,.srt,.sup,.vtt}
     max-upload-size: ${MEDIANEXUS_SUBTITLE_UPLOAD_MAX_UPLOAD_SIZE:50MB}

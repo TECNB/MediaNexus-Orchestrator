@@ -105,12 +105,21 @@ public class SubtitleLibrary {
         return emby.subtitlePoster(id);
     }
 
-    List<VideoSource> videos(String type, String id) {
-        String viewer = viewer(auth.requireCurrentUser());
+    Work work(String type, String id) {
+        return entry(type, id, viewer(auth.requireCurrentUser())).work();
+    }
+
+    private Entry entry(String type, String id, String viewer) {
         var works = catalog(type, viewer).stream().filter(x -> x.work().id().equals(id)
                 && x.work().library().equals(type)).toList();
         if (works.size() != 1) throw new BusinessException(ErrorCode.NOT_FOUND, "当前片库中找不到该作品", HttpStatus.NOT_FOUND);
-        var library = works.get(0).library();
+        return works.get(0);
+    }
+
+    List<VideoSource> videos(String type, String id) {
+        String viewer = viewer(auth.requireCurrentUser());
+        var selected = entry(type, id, viewer);
+        var library = selected.library();
         boolean movie = "movies".equals(type);
         var videos = movie ? List.of(emby.subtitleMovie(viewer, id))
                 : emby.subtitleItems(viewer, id, "Episode", "Path,MediaSources,MediaStreams");
@@ -134,7 +143,7 @@ public class SubtitleLibrary {
                         path = emby.subtitleMovie(viewer, owner).path("Path").asText("");
                 }
                 if (!path.startsWith("/") || !path.endsWith(".strm")) continue;
-                if (!movie && (works.get(0).path().isBlank() || !Path.of(path).startsWith(Path.of(works.get(0).path())))) continue;
+                if (!movie && (selected.path().isBlank() || !Path.of(path).startsWith(Path.of(selected.path())))) continue;
                 Path local = localVideo(Path.of(path), library);
                 if (local == null) continue;
                 if (result.stream().anyMatch(v -> v.path().equals(local))) continue;

@@ -7,6 +7,7 @@ import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.*;
 import com.medianexus.orchestrator.integration.emby.EmbyClientException;
 import com.medianexus.orchestrator.service.LocalSubtitleImport;
 import com.medianexus.orchestrator.service.SubtitleLibrary;
+import com.medianexus.orchestrator.service.SubhdSubtitles;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.constraints.Min;
@@ -25,9 +26,26 @@ public class LocalSubtitleController {
     private final SubtitleLibrary library;
     private final LocalSubtitleImport subtitles;
 
-    public LocalSubtitleController(SubtitleLibrary library, LocalSubtitleImport subtitles) {
+    private final SubhdSubtitles subhd;
+
+    public LocalSubtitleController(SubtitleLibrary library, LocalSubtitleImport subtitles, SubhdSubtitles subhd) {
         this.library = library;
         this.subtitles = subtitles;
+        this.subhd = subhd;
+    }
+
+    @PostMapping("/{type}/{work}/{video}/subhd/search")
+    @Operation(summary = "由服务器浏览器搜索所选电影版本或整季的 SubHD 字幕")
+    public ApiResponse<List<SubhdSubtitles.Source>> search(@PathVariable String type, @PathVariable String work,
+            @PathVariable String video) throws IOException {
+        return ApiResponse.success(subhd.search(type, work, video));
+    }
+
+    @PostMapping("/{type}/{work}/{video}/subhd/{id}/preview")
+    @Operation(summary = "下载当前账号的 SubHD 候选并预览，确认前不写入媒体库")
+    public ApiResponse<Preview> subhdPreview(@PathVariable String type, @PathVariable String work,
+            @PathVariable String video, @PathVariable String id) throws IOException {
+        return ApiResponse.success(subhd.preview(type, work, video, id));
     }
 
     @GetMapping
