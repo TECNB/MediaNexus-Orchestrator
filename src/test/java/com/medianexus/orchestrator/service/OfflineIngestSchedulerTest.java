@@ -201,6 +201,32 @@ class OfflineIngestSchedulerTest {
     }
 
     @Test
+    void earlyPatPollsUseReceiptOffsetsThenResumeRegularDelay() {
+        long second = TimeUnit.SECONDS.toNanos(1);
+        long interval = 10 * second;
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(0, interval)).isEqualTo(2 * second);
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(2 * second + 1, interval)).isEqualTo(3 * second - 1);
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(6 * second, interval)).isEqualTo(4 * second);
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(10 * second, interval)).isEqualTo(interval);
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(24 * second, interval)).isEqualTo(interval);
+        assertThat(OfflineIngestScheduler.nextPatPollDelay(0, second)).isEqualTo(second);
+    }
+
+    @Test
+    void newlyAcceptedPatDownloadStopsAtFirstCompletePoll() throws Exception {
+        OpenListClient client = mappedClient();
+        String id = "pat:adult:upstream";
+        when(client.offlineTaskInfo(id)).thenReturn(snapshot(id, 2));
+        try (OfflineIngestScheduler scheduler = new OfflineIngestScheduler(client)) {
+            long start = System.nanoTime();
+            scheduler.enqueue("/one", "a", Duration.ofMinutes(2), Duration.ofSeconds(10),
+                    submission(id, new CountDownLatch(1))).get(6, TimeUnit.SECONDS);
+            assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(2));
+            verify(client, times(1)).offlineTaskInfo(id);
+        }
+    }
+
+    @Test
     void periodicQueriesNeverOverlapAndOnlyConfirmedCompletionOrganizes() throws Exception {
         OpenListClient client = mappedClient();
         java.util.concurrent.atomic.AtomicInteger active = new java.util.concurrent.atomic.AtomicInteger();

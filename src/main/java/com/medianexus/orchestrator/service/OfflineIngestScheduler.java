@@ -26,6 +26,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private static final int CAPACITY = 2;
     private static final int QUEUE_LIMIT = 128;
     private static final int CHECKPOINT_ATTEMPTS = 3;
+    private static final long[] EARLY_POLL_OFFSETS = {
+            TimeUnit.SECONDS.toNanos(2), TimeUnit.SECONDS.toNanos(5), TimeUnit.SECONDS.toNanos(10)
+    };
     // Apply before the status assignment: MySQL single-table UPDATE evaluates assignments left to right.
     static final String RESTART_INTERRUPTION_ERROR = "error_message = CASE WHEN error_message LIKE '%OFFLINE_UNRESOLVED%' THEN error_message "
             + "WHEN status IN ('SUBMITTED','DOWNLOADING','ORGANIZING') THEN '[OFFLINE_UNRESOLVED] 服务重启，云端状态待核实' "
@@ -447,6 +450,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             if (job.upstreamId == null || job.upstreamId.isBlank()) {
                 throw new OpenListClientException("上游任务 ID 缺失");
             }
+            if (job.upstreamId.startsWith("pat:")) job.patAcceptedAt = System.nanoTime();
             timing.finish("ACCEPTED", "upstreamId=" + job.upstreamId + ";not actual transfer start");
             job.queueTiming.finish("ACCEPTED", "upstreamId=" + job.upstreamId + ";scheduler enqueue-to-upstream acceptance; task insertion event provides earlier boundary");
         } catch (RuntimeException exception) {
@@ -491,11 +495,22 @@ public class OfflineIngestScheduler implements AutoCloseable {
         }, Math.max(10, job.interval.toMillis()) * attempt, TimeUnit.MILLISECONDS);
     }
 
+    // 早期检查按回执后的绝对时点排程；检查点或前次查询耗时过长时跳过错过的时点，不补发。
+    static long nextPatPollDelay(long elapsedNanos, long intervalNanos) {
+        if (intervalNanos < TimeUnit.SECONDS.toNanos(10)) return intervalNanos;
+        for (long offset : EARLY_POLL_OFFSETS) {
+            if (elapsedNanos < offset) return offset - elapsedNanos;
+        }
+        return intervalNanos;
+    }
+
     private synchronized void scheduleQuery(Job job) {
         if (!closed) {
+            long now = System.nanoTime();
             long delay = job.interval.toNanos();
+            if (job.patAcceptedAt != null) delay = nextPatPollDelay(now - job.patAcceptedAt, delay);
             if (job.download instanceof DiscardableDownload)
-                delay = Math.max(0, Math.min(delay, job.timeout.toNanos() - (System.nanoTime() - job.startedAt)));
+                delay = Math.max(0, Math.min(delay, job.timeout.toNanos() - (now - job.startedAt)));
             timer.schedule(() -> dispatchQuery(job), delay, TimeUnit.NANOSECONDS);
         }
     }
@@ -510,6 +525,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             return;
         }
         OpenListOfflineTaskInfo snapshot;
+        String offset = job.patAcceptedAt == null ? "" : ";pollStartAfterAckMs=" + elapsed(job.patAcceptedAt);
         try (var binding = IngestStageTiming.bind(job.timingContext);
              var timing = IngestStageTiming.start("download_poll", "OpenList", null)) {
             snapshot = job.download instanceof DiscardableDownload
@@ -519,7 +535,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             if (!job.upstreamId.equals(snapshot.id())) throw new OpenListClientException("上游任务 ID 不匹配");
             timing.finish("OBSERVED", "upstreamId=" + job.upstreamId + ";state=" + snapshot.state()
                     + ";progress=" + snapshot.progress() + ";totalBytes=" + snapshot.totalBytes()
-                    + ";pollIntervalMs=" + job.interval.toMillis() + ";actual transition time UNKNOWN");
+                    + ";pollIntervalMs=" + job.interval.toMillis() + offset + ";actual transition time UNKNOWN");
         } catch (RuntimeException exception) {
             if (System.nanoTime() - job.startedAt >= job.timeout.toNanos()) cancelTimedOut(job);
             else {
@@ -835,6 +851,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         final CompletableFuture<Void> completion = new CompletableFuture<>();
         final long enqueuedAt = System.nanoTime();
         long startedAt;
+        Long patAcceptedAt;
         long downloadCompletedAt;
         String upstreamId;
         boolean downloadSlot;
