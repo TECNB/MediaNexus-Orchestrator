@@ -26,6 +26,7 @@ final class ManualReleaseFiles {
     private static final Pattern NUMBER = Pattern.compile("(?i)^(\\d{1,3})(?:v\\d+)?(?:[._ -](?:chs|cht|zh[-_]?(?:cn|tw)|eng|en|ja|jpn|简体|繁体|简中|繁中))*\\.[a-z0-9]+$");
     private static final Pattern MULTIPLE = Pattern.compile("(?i)(?:s\\d{1,2}e|ep?|^|\\[)\\d{1,3}(?:[ ._-]*(?:e|ep)|[-~+&]\\s*(?:s\\d{1,2}e|ep?)?)\\d{1,3}(?![a-z0-9])");
     private static final Pattern PROMOTION = Pattern.compile("(?i)^(?:广告|廣告|推广|推廣|宣传|推广说明|广告说明|更多(?:无水印)?(?:高清|高品质)?资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+|advertisement|promo|ads?)(?:[._ -]*\\d+)?\\.(?:txt|url|html?|jpg|png)$");
+    private static final Pattern GROUP_SITE = Pattern.compile("(?i)^([a-z0-9]{3,63})\\.(?:com|net|org|top|tv|cc)\\.txt$");
     private static final Pattern SAMPLE = Pattern.compile("(?i)^(?:sample|trailer|ncop|nced|pv|预告片|花絮)\\d*\\.[a-z0-9]+$");
     private static final Pattern NAMED_RELEASE = Pattern.compile("(?i)^(.+?)[ ._-]+(?:S(?:eason)?[ ._-]*\\d{1,2}(?:E\\d{1,3})?|(?:19|20)\\d{2})(?!\\d)");
     private final MovieSeriesFileRenameService rename;
@@ -43,6 +44,7 @@ final class ManualReleaseFiles {
     private final Set<String> names = new HashSet<>();
     private final Map<Integer, RenameResult> videos = new HashMap<>();
     private final List<File> subtitles = new ArrayList<>();
+    private final List<File> sites = new ArrayList<>();
     private final List<Entry> entries = new ArrayList<>();
     private boolean seasonDeclared;
     private boolean hasTable;
@@ -120,6 +122,9 @@ final class ManualReleaseFiles {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;
         }
+        if (bytes > 0 && bytes <= 64 * 1024 && relative.contains("/") && GROUP_SITE.matcher(name).matches()) {
+            sites.add(file);
+        }
         if (bytes <= 0 || !rename.isVideo(name) && !rename.isSubtitle(name)) {
             invalid(path, bytes, "文件内容或用途未判明，保留原件");
             return;
@@ -187,8 +192,28 @@ final class ManualReleaseFiles {
                 normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记");
     }
 
+    // 仅认定同目录正片和发布目录都标注了该发布组的小型站点附件。
+    private boolean groupSite(File file) {
+        String parent = file.path().substring(0, file.path().lastIndexOf('/'));
+        String suffix = "-" + file.name().substring(0, file.name().indexOf('.')).toLowerCase(Locale.ROOT);
+        if (!parent.toLowerCase(Locale.ROOT).endsWith(suffix)) return false;
+        boolean matched = false;
+        for (var entry : entries) {
+            if (!"VIDEO".equals(entry.kind())) continue;
+            String video = entry.sourcePath();
+            if (!video.startsWith(parent + "/") || video.lastIndexOf('/') != parent.length()) continue;
+            if (!video.substring(0, video.lastIndexOf('.')).toLowerCase(Locale.ROOT).endsWith(suffix)) return false;
+            matched = true;
+        }
+        return matched;
+    }
+
     Result finish() {
         for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
+        for (var file : sites) {
+            if (groupSite(file)) entries.set(file.ordinal() - 1,
+                    file.entry("DISCARD", null, null, "与目录及正片发布组一致的站点推广文本"));
+        }
         if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
         long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
         long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();

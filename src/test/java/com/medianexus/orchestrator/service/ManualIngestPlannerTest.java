@@ -58,6 +58,21 @@ class ManualIngestPlannerTest {
         }
     }
 
+    @Test void releaseSiteRequiresMatchingDirectoryAndEverySiblingVideo() {
+        String folder = STAGE + "/Show.S01-Group";
+        var video = new OpenListFileInfo("Show.S01E01-GROUP.mkv", BYTES, false, folder);
+        var site = new OpenListFileInfo("group.TOP.txt", 4203L, false, folder);
+        var pass = planner.plan(STAGE, "/B/target", List.of(site, video), series);
+        assertThat(pass.verdict()).isEqualTo("PASS");
+        assertThat(pass.plan().publication().entries()).extracting(Entry::kind).containsExactlyInAnyOrder("VIDEO", "DISCARD");
+        for (var files : List.of(List.of(site, video, new OpenListFileInfo("Show.S01E02-Other.mkv", BYTES, false, folder)),
+                List.of(video, new OpenListFileInfo("other.top.txt", 4203L, false, folder)),
+                List.of(video, new OpenListFileInfo(site.name(), BYTES, false, folder)),
+                List.of(video, new OpenListFileInfo(site.name(), 4203L, false, STAGE)))) {
+            assertThat(planner.plan(STAGE, "/B/target", files, series).verdict()).isEqualTo("STOP");
+        }
+    }
+
     @Test void unknownExtrasAndCollidingSubtitleTargetsAreNeverDiscarded() {
         var decision = plan(series, "01.mkv", "Extras/广告.url", "Extras/unknown.mp4", "01.chs.srt", "01.简体.srt");
         assertThat(decision.verdict()).isEqualTo("STOP");

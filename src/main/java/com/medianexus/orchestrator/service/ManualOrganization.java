@@ -143,7 +143,14 @@ class ManualOrganization {
             session.log("missing_confirm", "缺集提醒发送结果 · " + result);
         } else {
             if ("RESUME".equals(action)) s.step = Step.ENQUEUE;
-            session.transition("ORGANIZING", "已受理，等待继续原任务 · " + action);
+            session.transition("ORGANIZING", switch (action) {
+                case "CONFIRM_IDENTITY" -> "已确认作品身份，等待继续整理";
+                case "CONFIRM_REPLACE" -> "已确认替换，等待复核并备份原版";
+                case "CONFIRM_MISSING" -> "已确认缺集替换，等待复核并备份原版";
+                case "RESUME" -> "已受理，等待继续交付";
+                case "RECHECK" -> "已受理，等待核查原任务";
+                default -> throw new IllegalStateException("不支持的整理操作");
+            });
         }
     }
 
