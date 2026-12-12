@@ -234,6 +234,43 @@ public class EmbyClient {
         delete("/Users/" + encodePath(userId), Map.of());
     }
 
+    /** 使用绑定用户的视图，管理员由调用方明确选择全局视图。 */
+    public List<JsonNode> subtitleItems(String userId, String parentId, String kind, String fields) {
+        String route = userId == null ? "/Items" : "/Users/" + encodePath(userId) + "/Items";
+        List<JsonNode> rows = new ArrayList<>();
+        while (true) {
+            JsonNode page = get(route, Map.of("ParentId", parentId, "Recursive", "true",
+                    "IncludeItemTypes", kind, "GroupItemsIntoCollections", "false",
+                    "Fields", fields, "SortBy", "DateCreated", "SortOrder", "Descending",
+                    "StartIndex", String.valueOf(rows.size()), "Limit", "300"));
+            JsonNode items = page.path("Items");
+            int total = page.path("TotalRecordCount").asInt(-1);
+            if (!items.isArray() || total < 0 || items.isEmpty() && rows.size() < total)
+                throw new EmbyClientException("Emby 媒体列表不完整");
+            items.forEach(rows::add);
+            if (rows.size() >= total) return rows;
+        }
+    }
+
+    public JsonNode subtitleMovie(String userId, String itemId) {
+        String route = userId == null ? "/Items" : "/Users/" + encodePath(userId) + "/Items";
+        JsonNode items = get(route, Map.of("Ids", itemId, "Fields", "Path,MediaSources,MediaStreams",
+                "Recursive", "true")).path("Items");
+        if (items.size() != 1 || !itemId.equals(items.get(0).path("Id").asText()))
+            throw new EmbyClientException("Emby 电影已发生变化");
+        return items.get(0);
+    }
+
+    public boolean matchesTrack(String item, String source, int index, String extension, SubtitleContent content) {
+        return content.matches(readSubtitle(new ExternalSubtitleTrack(item, source, index, extension, "")));
+    }
+
+    public EmbyPrimaryImage subtitlePoster(String itemId) {
+        return sendPrimaryImage(HttpRequest.newBuilder(uri("/Items/" + encodePath(itemId) + "/Images/Primary",
+                Map.of("MaxWidth", "300", "Quality", "85"))).timeout(timeout())
+                .header("X-Emby-Token", cleanConfigValue(properties.getApiKey())).GET().build());
+    }
+
     public JsonNode subtitleMetadataItem(String videoPath) {
         JsonNode items = get("/Items", Map.of("Path", videoPath, "Recursive", "true",
                 "Fields", "Path,MediaSources,MediaStreams,Chapters,ProviderIds", "Limit", "4")).path("Items");

@@ -1,0 +1,136 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Page;
+import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Work;
+import com.medianexus.orchestrator.integration.emby.EmbyClient;
+import com.medianexus.orchestrator.integration.emby.EmbyLibrary;
+import com.medianexus.orchestrator.integration.emby.EmbyPrimaryImage;
+import com.medianexus.orchestrator.model.User;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+@Service
+public class SubtitleLibrary {
+    private static final List<AdminMediaLibraryScope> TYPES = List.of(AdminMediaLibraryScope.MOVIES,
+            AdminMediaLibraryScope.TV, AdminMediaLibraryScope.ANIME);
+    private static final String FIELDS = "OriginalTitle,ProductionYear,DateCreated,ImageTags,Path";
+    private final AuthService auth;
+    private final EmbyClient emby;
+    private final CloudDrive2Properties paths;
+    private final Map<String, Long> posters = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) { return size() > 2048; }
+    });
+
+    public SubtitleLibrary(AuthService auth, EmbyClient emby, CloudDrive2Properties paths) {
+        this.auth = auth;
+        this.emby = emby;
+        this.paths = paths;
+    }
+
+    private record Entry(Work work, String added, EmbyLibrary library) {}
+    record VideoSource(String id, Path path, int season, int episode, JsonNode source) {}
+
+    private String viewer(User user) {
+        if ("ADMIN".equalsIgnoreCase(user.getRole())) return null;
+        if (user.getEmbyUserId() == null || user.getEmbyUserId().isBlank())
+            throw new BusinessException(ErrorCode.FORBIDDEN, "请先绑定 Emby 账号再浏览字幕", HttpStatus.FORBIDDEN);
+        return user.getEmbyUserId();
+    }
+
+    private List<Entry> catalog(String type, String viewer) {
+        var scopes = TYPES.stream().filter(s -> "all".equals(type) || s.requestValue().equals(type)).toList();
+        if (scopes.isEmpty()) throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的字幕媒体库");
+        List<Entry> rows = new ArrayList<>();
+        var libraries = emby.listLibraries();
+        for (var scope : scopes) {
+            for (var library : libraries) {
+                if (!scope.embyName().equalsIgnoreCase(library.name())) continue;
+                for (var item : emby.subtitleItems(viewer, library.id(), scope.itemType(), FIELDS)) {
+                    if (!scope.itemType().equals(item.path("Type").asText())) continue;
+                    Work work = new Work(item.path("Id").asText(), scope.requestValue(), item.path("Name").asText(),
+                            item.path("OriginalTitle").asText(""), item.path("ProductionYear").asText(""),
+                            item.path("ImageTags").path("Primary").asText(""));
+                    rows.add(new Entry(work, item.path("DateCreated").asText(""), library));
+                }
+            }
+        }
+        return rows;
+    }
+
+    public Page list(String type, String query, int page) {
+        String viewer = viewer(auth.requireCurrentUser());
+        String term = query.strip().toLowerCase(Locale.ROOT);
+        var matches = catalog(type, viewer).stream().filter(row -> {
+            Work w = row.work();
+            return (w.title() + " " + w.original() + " " + w.year()).toLowerCase(Locale.ROOT).contains(term);
+        }).sorted(Comparator.comparing(Entry::added).reversed().thenComparing(e -> e.work().id())).toList();
+        var works = matches.stream().skip((page - 1L) * 24).limit(24).map(Entry::work).toList();
+        // 只允许领取当前可见列表下发的海报，避免逐张重复拉取整库。
+        for (Work w : works) posters.put(viewer + ":" + w.id(), System.currentTimeMillis() + 300_000);
+        return new Page(works, matches.size(), viewer == null);
+    }
+
+    public EmbyPrimaryImage poster(String id) {
+        String viewer = viewer(auth.requireCurrentUser());
+        if (posters.getOrDefault(viewer + ":" + id, 0L) < System.currentTimeMillis())
+            throw new BusinessException(ErrorCode.NOT_FOUND, "请重新加载媒体列表", HttpStatus.NOT_FOUND);
+        return emby.subtitlePoster(id);
+    }
+
+    List<VideoSource> videos(String type, String id) {
+        String viewer = viewer(auth.requireCurrentUser());
+        var works = catalog(type, viewer).stream().filter(x -> x.work().id().equals(id)
+                && x.work().library().equals(type)).toList();
+        if (works.size() != 1) throw new BusinessException(ErrorCode.NOT_FOUND, "当前片库中找不到该作品", HttpStatus.NOT_FOUND);
+        var library = works.get(0).library();
+        boolean movie = "movies".equals(type);
+        var videos = movie ? List.of(emby.subtitleMovie(viewer, id))
+                : emby.subtitleItems(viewer, id, "Episode", "Path,MediaSources,MediaStreams");
+        List<VideoSource> result = new ArrayList<>();
+        for (JsonNode video : videos) {
+            int season = movie ? 0 : video.path("ParentIndexNumber").asInt(-1);
+            int episode = movie ? 0 : video.path("IndexNumber").asInt(-1);
+            if (season < 0 || episode < 0) continue;
+            String videoId = video.path("Id").asText();
+            for (JsonNode source : video.path("MediaSources")) {
+                String sourceId = source.path("Id").asText();
+                String path = source.path("Path").asText("");
+                // STRM 播放源常指向云盘，仅使用本地入口。多版本需逐一还原各自的 STRM。
+                if (!path.endsWith(".strm") || !path.startsWith(paths.getStrmPathPrefix() + "/")) {
+                    if (video.path("MediaSources").size() == 1 || sourceId.equals(videoId))
+                        path = video.path("Path").asText("");
+                    else if (movie && sourceId.matches("[0-9]+"))
+                        path = emby.subtitleMovie(viewer, sourceId).path("Path").asText("");
+                }
+                if (!path.startsWith("/") || !path.endsWith(".strm")) continue;
+                Path local = Path.of(path);
+                if (!allowed(local, library)) continue;
+                if (result.stream().anyMatch(v -> v.path().equals(local))) continue;
+                result.add(new VideoSource(videoId, local, season, episode, source));
+            }
+        }
+        if (result.isEmpty()) throw new BusinessException(ErrorCode.CONFLICT, "当前作品没有可访问的本地 STRM 视频", HttpStatus.CONFLICT);
+        result.sort(Comparator.comparingInt(VideoSource::season).thenComparingInt(VideoSource::episode)
+                .thenComparing(v -> v.path().toString()));
+        return result;
+    }
+
+    private boolean allowed(Path path, EmbyLibrary library) {
+        try {
+            Path root = Path.of(paths.getStrmPathPrefix()).normalize();
+            return path.startsWith(root) && path.normalize().equals(path) && Files.isRegularFile(path)
+                    && library.locations().stream().map(Path::of).anyMatch(base -> base.startsWith(root) && path.startsWith(base))
+                    && path.toRealPath().equals(path);
+        } catch (IOException missing) {
+            return false;
+        }
+    }
+}

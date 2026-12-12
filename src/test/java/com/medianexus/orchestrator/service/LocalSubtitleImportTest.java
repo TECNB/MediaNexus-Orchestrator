@@ -1,0 +1,140 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.config.SubtitleUploadProperties;
+import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Selection;
+import com.medianexus.orchestrator.integration.emby.*;
+import com.medianexus.orchestrator.model.User;
+import java.nio.file.*;
+import java.util.List;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.web.MockMultipartFile;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class LocalSubtitleImportTest {
+    @TempDir Path dir;
+    AuthService auth = mock(AuthService.class);
+    EmbyClient emby = mock(EmbyClient.class);
+    User admin = new User();
+    SubtitleLibrary library;
+    LocalSubtitleImport imports;
+    Path first;
+    String video;
+    static final String SRT = "1\n00:00:01,000 --> 00:00:02,000\n你好\n";
+
+    @BeforeEach void setup() throws Exception {
+        dir = dir.toRealPath();
+        first = Files.writeString(dir.resolve("Show.S01E01.strm"), "video");
+        Files.writeString(dir.resolve("Show.S01E02.strm"), "video");
+        admin.setId(5L);
+        admin.setRole("ADMIN");
+        when(auth.requireCurrentUser()).thenReturn(admin);
+        when(auth.requireAdminUser()).thenReturn(admin);
+        var json = new ObjectMapper();
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("1","TV",List.of(dir.toString()))));
+        when(emby.subtitleItems(isNull(),eq("1"),eq("Series"),anyString())).thenReturn(List.of(
+                json.readTree("{\"Id\":\"2\",\"Name\":\"剧\",\"Type\":\"Series\"}")));
+        var episodes = json.createArrayNode();
+        for (int ep : List.of(1,2)) {
+            var item = episodes.addObject().put("Id","ep"+ep).put("ParentIndexNumber",1)
+                    .put("IndexNumber",ep).put("Path",dir.resolve("Show.S01E0"+ep+".strm").toString());
+            item.putArray("MediaSources").addObject().put("Id","s"+ep).put("Path","/cloud/video.mp4")
+                    .putArray("MediaStreams").addObject().put("Type","Subtitle").put("IsExternal",true)
+                    .put("Index",2).put("Path",dir.resolve("Show.S01E0"+ep+".zh-CN.srt").toString());
+        }
+        when(emby.subtitleItems(isNull(),eq("2"),eq("Episode"),anyString()))
+                .thenReturn(List.of(episodes.get(0),episodes.get(1)));
+        var props = new CloudDrive2Properties();
+        props.setStrmPathPrefix(dir.toString());
+        library = new SubtitleLibrary(auth, emby, props);
+        var limits = new SubtitleUploadProperties();
+        imports = new LocalSubtitleImport(auth, library, new LocalSubtitleFiles(emby),
+                new SubtitleArchiveExtractor(limits), limits, new MovieSeriesFileRenameService(),
+                new SubtitleFilenamePlanner(), emby);
+        video = imports.list("tv","2").get(0).id();
+    }
+    @AfterEach void cleanup() { if (imports != null) imports.close(); }
+    private MockMultipartFile sub(String name) {
+        return new MockMultipartFile("file",name,"application/octet-stream",SRT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test void season() throws Exception {
+        Path original = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
+        var p = imports.preview("tv","2",video,"","zh-CN",
+                List.of(sub("S01E01.srt"),sub("02.srt"),sub("S02E02.srt")));
+        assertFalse(p.files().get(0).reason().isEmpty());
+        assertTrue(p.files().get(1).reason().isEmpty());
+        assertFalse(p.files().get(2).reason().isEmpty());
+        var request = new Selection(p.id(), List.of(1));
+        assertEquals(1, imports.commit(request).completed());
+        assertEquals(SRT,Files.readString(dir.resolve("Show.S01E02.zh-CN.srt")));
+        assertEquals("existing",Files.readString(original));
+        assertThrows(BusinessException.class, () -> imports.commit(request));
+        assertFalse(imports.check("tv","2",video).get(1).files().get(0).readable());
+        when(emby.matchesTrack(eq("ep2"),eq("s2"),eq(2),eq("srt"),any())).thenReturn(true);
+        var checked = imports.check("tv","2",video).get(1).files().get(0);
+        assertTrue(checked.readable());
+        assertTrue(checked.events().size() >= 5);
+    }
+
+    @Test void replaceAndDelete() throws Exception {
+        Path existing = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "before");
+        Path other = Files.writeString(dir.resolve("Show.S01E01.en.srt"), "other");
+        var file = imports.list("tv","2").get(0).files().get(0);
+        var p = imports.preview("tv","2",video,file.id(),"und",List.of(sub("a.srt")));
+        assertEquals(1, imports.commit(new Selection(p.id(),List.of(0))).completed());
+        assertFalse(Files.exists(existing));
+        var updated = imports.list("tv","2").get(0).files().get(0);
+        assertEquals(SRT, Files.readString(Path.of(updated.path())));
+        assertThrows(BusinessException.class, () -> imports.delete("tv","2",video,file.id()));
+        imports.delete("tv","2",video,updated.id());
+        assertFalse(Files.exists(Path.of(updated.path())));
+        assertEquals("other", Files.readString(other));
+        assertTrue(Files.exists(first));
+    }
+
+    @Test void staleOrUnauthorized() throws Exception {
+        var p = imports.preview("tv","2",video,"","zh-CN",List.of(sub("01.srt")));
+        Files.writeString(dir.resolve("Show.S01E01.chs.ass"),"late");
+        assertThrows(BusinessException.class, () -> imports.commit(new Selection(p.id(),List.of(0))));
+        assertFalse(Files.exists(dir.resolve("Show.S01E01.zh-CN.srt")));
+        Files.createSymbolicLink(dir.resolve("Show.S01E01.en.srt"),first);
+        assertEquals(1,imports.list("tv","2").get(0).files().size());
+        admin.setRole("USER");
+        when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN));
+        assertThrows(BusinessException.class, () -> imports.delete("tv","2",video,"id"));
+        assertThrows(BusinessException.class, () -> library.list("all","",1));
+        admin.setEmbyUserId("u");
+        assertEquals(0, library.list("all","",1).total());
+        verify(emby).subtitleItems(eq("u"),eq("1"),eq("Series"),anyString());
+    }
+
+    @Test void movieVersions() throws Exception {
+        Files.writeString(dir.resolve("Movie.strm"), "a");
+        Files.writeString(dir.resolve("Movie.4K.strm"), "b");
+        Files.writeString(dir.resolve("Movie.4K.zh-CN.srt"), "existing");
+        var json = new ObjectMapper();
+        var film = json.createObjectNode().put("Name","影片").put("Id","3").put("Type","Movie")
+                .put("ProductionYear",2001).put("OriginalTitle","Movie").put("Path",dir.resolve("Movie.strm").toString());
+        var sources = film.putArray("MediaSources");
+        sources.addObject().put("Id","3").put("Path","/cloud/Movie.mkv");
+        sources.addObject().put("Id","4").put("Path",dir.resolve("Movie.4K.strm").toString());
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("5","Movies",List.of(dir.toString()))));
+        when(emby.subtitleItems(isNull(),eq("5"),eq("Movie"),anyString())).thenReturn(List.of(film));
+        when(emby.subtitleMovie(null,"3")).thenReturn(film);
+        assertEquals(1,library.list("all","movie",1).total());
+        var versions = imports.list("movies","3");
+        assertEquals(2,versions.size());
+        var standard = versions.stream().filter(v -> v.name().equals("Movie.strm")).findFirst().orElseThrow();
+        assertTrue(standard.files().isEmpty());
+        var p = imports.preview("movies","3",standard.id(),"","zh-CN",List.of(sub("film.srt")));
+        assertEquals(1,imports.commit(new Selection(p.id(),List.of(0))).completed());
+        assertEquals("existing", Files.readString(dir.resolve("Movie.4K.zh-CN.srt")));
+        assertEquals(SRT, Files.readString(dir.resolve("Movie.zh-CN.srt")));
+    }
+}
