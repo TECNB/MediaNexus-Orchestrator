@@ -126,6 +126,16 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
 
     @Override
     public void rename(List<CloudDrive2RenameOperation> operations) {
+        rename(operations, MAX_MUTATION_ITEMS);
+    }
+
+    @Override
+    public void renameStaged(List<CloudDrive2RenameOperation> operations) {
+        // 同一请求的后续改名可能未生效。保留原日志波次，波内每个文件独立发一次。
+        rename(operations, 1);
+    }
+
+    private void rename(List<CloudDrive2RenameOperation> operations, int batchSize) {
         if (operations.isEmpty()) {
             return;
         }
@@ -133,7 +143,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         List<String> targets = operations.stream()
                 .map(operation -> join(parentPath(operation.sourcePath()), operation.targetName())).toList();
         int requestWidth = independentRenames(sources, targets) ? MAX_MUTATION_REQUESTS : 1;
-        executeMutationBatches(operations, requestWidth, batch -> {
+        executeMutationBatches(operations, requestWidth, batchSize, batch -> {
             RenameFilesRequest.Builder request = RenameFilesRequest.newBuilder();
             batch.forEach(operation -> request.addRenameFiles(RenameFileRequest.newBuilder()
                     .setTheFilePath(operation.sourcePath()).setNewName(operation.targetName()).build()));
@@ -158,7 +168,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         boolean independent = independentPaths(sourcePaths) && sourcePaths.stream()
                 .map(CloudDrive2GrpcClient::canonicalPath).map(path -> parentPath(path)).distinct().count() == 1
                 && sourcePaths.stream().allMatch(path -> targetNames.add(fileName(path).toLowerCase(Locale.ROOT)));
-        executeMutationBatches(sourcePaths, independent ? MAX_MUTATION_REQUESTS : 1, batch -> {
+        executeMutationBatches(sourcePaths, independent ? MAX_MUTATION_REQUESTS : 1, MAX_MUTATION_ITEMS, batch -> {
             MoveFileRequest request = MoveFileRequest.newBuilder().addAllTheFilePaths(batch)
                     .setDestPath(targetDirectory).setConflictPolicy(MoveFileRequest.ConflictPolicy.Skip).build();
             long started = System.nanoTime();
@@ -201,8 +211,8 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         }
     }
 
-    private <T> void executeMutationBatches(List<T> operations, int requestWidth, Consumer<List<T>> submit) {
-        int waveSize = MAX_MUTATION_ITEMS * requestWidth;
+    private <T> void executeMutationBatches(List<T> operations, int requestWidth, int batchSize, Consumer<List<T>> submit) {
+        int waveSize = batchSize * requestWidth;
         for (int offset = 0; offset < operations.size(); offset += waveSize) {
             int end = Math.min(offset + waveSize, operations.size());
             int groups = Math.min(requestWidth, end - offset);

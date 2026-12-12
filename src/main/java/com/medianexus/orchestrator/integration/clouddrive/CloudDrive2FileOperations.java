@@ -12,6 +12,10 @@ interface CloudDrive2FileOperations {
 
     void rename(List<CloudDrive2RenameOperation> operations);
 
+    default void renameStaged(List<CloudDrive2RenameOperation> operations) {
+        rename(operations);
+    }
+
     void move(List<String> sourcePaths, String targetDirectory);
 
     List<String> moveKeepingBoth(String sourcePath, String targetDirectory);

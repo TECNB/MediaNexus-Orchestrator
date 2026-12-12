@@ -31,6 +31,10 @@ class CloudDrive2GrpcClientBatchTest {
             client.rename(paths.stream().map(path -> new CloudDrive2RenameOperation(path, "new-" + path.substring(8))).toList());
             assertThat(renames).allMatch(count -> count <= 10);
             assertThat(renames.stream().mapToInt(Integer::intValue).sum()).isEqualTo(65);
+            renames.clear();
+            client.renameStaged(paths.stream().limit(8).map(path ->
+                    new CloudDrive2RenameOperation(path, "new-" + path.substring(8))).toList());
+            assertThat(renames).hasSize(8).containsOnly(1);
             assertThatThrownBy(() -> client.move(paths, "/target")).isInstanceOf(CloudDrive2ClientException.class);
             assertThat(moves).containsExactlyInAnyOrder(10, 10, 10, 10, 10, 10);
         } finally { client.close(); server.shutdownNow(); }

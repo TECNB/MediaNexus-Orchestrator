@@ -122,7 +122,7 @@ final class CloudDrive2PublicationSteps {
             var operations = wave.stream().map(file -> new CloudDrive2RenameOperation(cloud(file.originalPath()),
                     fileName(file.renamedPath()))).toList();
             add("rename", manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
-                    () -> files.rename(operations));
+                    () -> files.renameStaged(operations));
         }
     }
 
