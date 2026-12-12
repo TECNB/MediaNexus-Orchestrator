@@ -15,6 +15,25 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class BgmWishlistTaskGatewayTest {
+    @Test void onlyUniquePresenceSkipsSearchAndCreationStillRechecks() {
+        Fixture f = new Fixture();
+        var target = f.target("SERIES");
+        when(f.presence.checkForAutomation(target)).thenReturn(
+                new MediaLibraryPresenceService.AutomationPresence(false, false, false),
+                new MediaLibraryPresenceService.AutomationPresence(true, true, false),
+                new MediaLibraryPresenceService.AutomationPresence(true, true, true),
+                new MediaLibraryPresenceService.AutomationPresence(true, false, false),
+                new MediaLibraryPresenceService.AutomationPresence(true, true, true));
+        assertFalse(f.gateway.uniquelyPresent(target));
+        assertFalse(f.gateway.uniquelyPresent(target));
+        assertTrue(f.gateway.uniquelyPresent(target));
+        assertFalse(f.gateway.uniquelyPresent(target));
+        var refusal = assertThrows(BgmWishlistTaskGateway.EligibilityRefusal.class,
+                () -> f.gateway.createChartSeries(target, f.release, f.owner));
+        assertEquals("ALREADY_PRESENT", refusal.reason().code());
+        verifyNoInteractions(f.releases);
+    }
+
     @Test void onlyNoReleaseMayBecomeNullRecommendation() {
         Fixture f = new Fixture();
         for (String mediaType : List.of("MOVIE", "SERIES")) {
@@ -155,10 +174,10 @@ class BgmWishlistTaskGatewayTest {
         final ProwlarrReleaseItemResponse release = new ProwlarrReleaseItemResponse("中文发布", 1L, 1, 0, 0,
                 "indexer", null, 1, "ref", List.of("1080p"), List.of(), List.of("S01"), null, null);
         final BgmWishlistTaskGateway gateway;
+        final MediaLibraryPresenceService presence = mock(MediaLibraryPresenceService.class);
         Fixture() {
             var locks = mock(BgmWishlistSessionLocks.class);
             when(locks.withLock(anyString(), any(), any())).thenAnswer(call -> call.<Supplier<?>>getArgument(2).get());
-            var presence = mock(MediaLibraryPresenceService.class);
             when(presence.checkForAutomation(any())).thenReturn(new MediaLibraryPresenceService.AutomationPresence(true, false, true));
             gateway = new BgmWishlistTaskGateway(mock(MovieMagnetIngestTaskMapper.class), mock(SeriesMagnetIngestTaskMapper.class),
                     mock(AnimeMagnetIngestTaskMapper.class), releases, presence, locks,

@@ -326,9 +326,13 @@ public class DoubanChartService {
                 outcome(id, subjectId, "SKIPPED", reason("RETRY_BLOCKED", "原尝试不再允许自动替代")); return;
             }
             if (!store.reserveCheck()) { outcome(id, subjectId, "SKIPPED", reason("DAILY_CHECK_LIMIT", "榜单共享每日检查数已达上限")); return; }
+            boolean present = tasks.uniquelyPresent(target);
+            if (retry == null && present) {
+                outcome(id, subjectId, "SKIPPED", reason("ALREADY_PRESENT", "已入库"));
+                return;
+            }
             updateEntry(id, subjectId, entry -> entry(entry, "SEARCHING", entry.reason()));
             List<ProwlarrReleaseItemResponse> releases;
-            tasks.observeLibraryPresence(target);
             try {
                 releases = tasks.candidates(target, "1080p", progress -> updateEntry(id, subjectId, entry -> {
                     List<Search> searches = new ArrayList<>(entry.searches());

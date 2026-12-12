@@ -162,6 +162,24 @@ class DoubanChartServiceTest {
         assertEquals("HISTORICAL_CANDIDATE", f.service.get(done.id()).entries().get(0).item().reasons().get(0).code());
     }
 
+    @Test void presentMovieAndExactSeasonSkipSearchWithoutReservingCreation() throws Exception {
+        when(f.client.fetch(ChartId.movie_hot_gaia)).thenReturn(List.of(f.subject(1, "MOVIE")));
+        when(f.client.fetch(ChartId.tv_hot)).thenReturn(List.of(f.subject(2, "SERIES")));
+        when(f.tasks.uniquelyPresent(any())).thenReturn(true);
+        for (ChartId chart : List.of(ChartId.movie_hot_gaia, ChartId.tv_hot)) {
+            var entry = f.await(f.service.execute(chart).id()).entries().get(0);
+            assertEquals("SKIPPED", entry.status());
+            assertEquals("ALREADY_PRESENT", entry.reason().code());
+            assertTrue(entry.searches().isEmpty());
+            assertNull(entry.task());
+        }
+        verify(f.tasks).uniquelyPresent(argThat(target -> target.tmdbId() == 2 && target.seasonNumber() == 1));
+        verify(f.tasks, never()).candidates(any(), anyString(), any());
+        verify(f.tasks, never()).createChartSeries(any(), any(), any());
+        verify(f.tasks, never()).createChartMovie(any(), any(), any());
+        assertEquals(new DoubanChartStore.Counts(2, 0), f.store.counts());
+    }
+
     @Test void sharedLimitsAreDurableAndNoResourceIsSearchedOnlyOncePerTargetPerRun() throws Exception {
         f.service.settings(new LimitsInput(1, 1));
         when(f.client.fetch(ChartId.movie_hot_gaia)).thenReturn(List.of(f.subject(1, "MOVIE"), f.subject(2, "MOVIE")));
