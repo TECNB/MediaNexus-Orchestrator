@@ -876,14 +876,18 @@ public class EmbyClient {
     /** 每页复核返回总数和条目身份，防止上游忽略分页参数或扫描期间目录变化。 */
     public List<Integer> seasonInventory(int tmdbId, int season) {
         Set<Integer> numbers = new java.util.TreeSet<>();
+        // Emby 的 ParentId 可能展开同作品在多个库中的条目，先核实完整的作品 ID 集合。
+        Set<String> seriesIds = new HashSet<>();
         for (JsonNode series : inventoryItems("Series", Map.of("AnyProviderIdEquals", "tmdb." + tmdbId))) {
             if (!Integer.toString(tmdbId).equals(organizationTmdbId(series.path("ProviderIds"))))
                 throw new AmbiguousInventory();
-            String seriesId = series.path("Id").asText();
+            seriesIds.add(series.path("Id").asText());
+        }
+        for (String seriesId : seriesIds) {
             for (JsonNode episode : inventoryItems("Episode", Map.of("ParentId", seriesId))) {
                 if (episode.path("IsMissing").asBoolean() || episode.path("IsVirtualItem").asBoolean()
                         || "Virtual".equalsIgnoreCase(episode.path("LocationType").asText())) continue;
-                if (!episode.path("SeriesId").asText(seriesId).equals(seriesId)
+                if (!seriesIds.contains(episode.path("SeriesId").asText(seriesId))
                         || !episode.path("ParentIndexNumber").isIntegralNumber()) throw new AmbiguousInventory();
                 if (episode.path("ParentIndexNumber").asInt() != season) continue;
                 if (episode.path("Path").asText("").isBlank()) throw new AmbiguousInventory();

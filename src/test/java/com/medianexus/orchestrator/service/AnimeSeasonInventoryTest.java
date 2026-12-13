@@ -58,6 +58,17 @@ class AnimeSeasonInventoryTest {
         assertThat(OffsetDateTime.parse(snapshot.checkedAt())).isNotNull();
     }
 
+    @Test void embyMayReturnBothMatchedLibrariesUnderEitherSeriesParent() {
+        episodes = """
+                {"TotalRecordCount":2,"Items":[
+                {"Type":"Episode","Id":"1","SeriesId":"a","ParentIndexNumber":2,"IndexNumber":1,"IndexNumberEnd":9,"Path":"A"},
+                {"Type":"Episode","Id":"2","SeriesId":"b","ParentIndexNumber":2,"IndexNumber":10,"Path":"B"}]}
+                """;
+        assertThat(inventory.check(126437,2).episodes()).containsExactly(1,2,3,4,5,6,7,8,9,10);
+        episodes = episodes.replace("\"SeriesId\":\"b\"", "\"SeriesId\":\"unverified\"");
+        assertThat(inventory.check(126437,2).status()).isEqualTo("AMBIGUOUS");
+    }
+
     @Test void incompleteAndAmbiguousResponsesDoNotBecomeEmptyStock() {
         episodes = "{\"TotalRecordCount\":0,\"Items\":[]}";
         assertThat(inventory.check(126437,2).episodes()).isEmpty();
