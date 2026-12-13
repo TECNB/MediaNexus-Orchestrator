@@ -96,6 +96,7 @@ final class ManualReleaseFiles {
     }
 
     private static final Pattern SAMPLE_SUFFIX = Pattern.compile("(?i)[ ._-]+(?:sample|\\(sample\\)|\\[sample\\])(?=\\.[a-z0-9]+$)");
+    private final Map<String, Integer> verifiedStems = new HashMap<>();
     private Set<String> movieNames = Set.of();
     private Map<String, String> seasonNames = Map.of();
     private final Set<Integer> joinedEpisodes = new HashSet<>();
@@ -383,6 +384,10 @@ final class ManualReleaseFiles {
             invalid(path, bytes, "文件内容或用途未判明，保留原件");
             return;
         }
+        if (series && rename.isVideo(name) && SeriesEpisodeEvidence.standaloneCommentary(name, target)) {
+            entries.add(file.entry("RETAIN", null, null, "独立评论视频，原件留在暂存区"));
+            return;
+        }
         String[] segments = relative.split("/");
         for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
         declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");
@@ -415,6 +420,8 @@ final class ManualReleaseFiles {
             }
         }
         String episodeName = series ? SeriesEpisodeEvidence.separateYear(seasonNames.getOrDefault(name, name), target) : name;
+        if (series && target.season() == 1 && target.expectedEpisodes() != null)
+            episodeName = SeriesEpisodeEvidence.separateAirDate(episodeName, target);
         if (!episodeName.equals(name)) catalogEpisode = true;
         String featureName = extendedEdition && MovieReleaseTitle.matchesExtendedEdition(target, name)
                 ? MovieReleaseTitle.withoutEdition(name) : name;
@@ -493,6 +500,8 @@ final class ManualReleaseFiles {
     }
 
     private void addVideo(File file, RenameResult video) {
+        if (seasonNames.containsKey(file.name()))
+            verifiedStems.put(file.path().substring(0, file.path().lastIndexOf('.')), video.episodeNumber());
         if (videos.putIfAbsent(video.episodeNumber(), video) != null) {
             duplicateVideos.add(video.episodeNumber());
             episodeConflicts.add(series ? "第 " + video.episodeNumber() + " 集有多个版本" : "存在多个候选正片，不能自动择优");
@@ -528,6 +537,8 @@ final class ManualReleaseFiles {
         String name = file.name();
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
+        if (series && detected == null && !verifiedStems.isEmpty())
+            video = videos.get(verifiedStems.get(file.path().substring(0, file.path().lastIndexOf('.'))));
         if (receiving && video == null) {
             warnings.add("字幕未匹配到本次正片：" + name);
             return file.entry("RETAIN", null, null, "没有对应正片，保留原字幕");

@@ -92,4 +92,34 @@ class SeriesEpisodeEvidenceTest {
         for (String label : List.of("原声+评论音轨", "Original Audio + Commentary", "中英双音轨"))
             assertThat(preview("Spring Days S01E01 " + label + ".mkv").reason()).isEqualTo("缺 1 集");
     }
+
+    @Test void pairedSubtitleUsesVerifiedNumberedTitle() {
+        String stem = "Spring.Days.S01E02.15.Million.Merits.1080p.Web-DL.ReEnc-DeeJayAhmed";
+        var paired = preview("Spring.Days.S01E01.mkv", stem + ".srt", stem + ".mkv");
+        assertThat(paired.status()).isEqualTo("RECOMMENDABLE");
+        assertThat(paired.inventory().files().get(1).episode()).isEqualTo(2);
+        assertThat(preview("Spring.Days.S01E01.mkv", "Subs/" + stem + ".srt", stem + ".mkv").status())
+                .isNotEqualTo("RECOMMENDABLE");
+    }
+
+    @Test void datesAndClockTitlesPreserveExplicitEpisodeChecks() {
+        String dated = "[tvN] Spring Days.E01.140321.HDTV.x264.AAC.1080p-Once.mkv";
+        String last = "Spring Days.S01E02.mkv";
+        assertThat(preview(dated, last).status()).isEqualTo("RECOMMENDABLE");
+        for (String invalid : List.of("140231", "150321", "14", "140321.E02"))
+            assertThat(preview(dated.replace("140321", invalid), last).status()).as(invalid).isNotEqualTo("RECOMMENDABLE");
+        for (String tag : List.of("(2160p DV HDR x265) [Accid]", "(1080p AMZN WEB-DL x265 RZeroX)"))
+            assertThat(preview("Spring Days - S01E01 - 1.23.45 " + tag + ".mkv", last).status()).isEqualTo("RECOMMENDABLE");
+    }
+
+    @Test void standaloneCommentaryCannotFillAMissingEpisode() {
+        var korean = new ReleaseTarget(List.of("나의 아저씨"), null, 1, null, 2, false, 0, 2018);
+        String first = "[tvN] 나의 아저씨.E01.180321.HDTV.x264.AAC.1080p-Once.mkv";
+        String commentary = "[tvN] 나의 아저씨 코멘터리.180502.HDTV.x264.AAC.1080p-Once.mkv";
+        var files = table(first, commentary);
+        String root = "나의 아저씨 S01";
+        var preview = check.seriesPreview(korean, List.of(root), new TorrentFileTable(null, root, files.files(), files.totalBytes()));
+        assertThat(preview.status()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(preview.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO", "RETAIN");
+    }
 }
