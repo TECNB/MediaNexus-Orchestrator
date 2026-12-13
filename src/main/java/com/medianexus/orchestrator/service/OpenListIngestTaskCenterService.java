@@ -932,11 +932,14 @@ public class OpenListIngestTaskCenterService {
         );
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.service.ltx.LtxRunLedger ltxLedger;
+
     private OpenListIngestTaskCenterDetailResponse adultDetail(AdultMagnetIngestTask task, User user, int logLimit) {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = adultLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
-        var times = downloadTimes(current);
+        var times = "LTX".equals(task.getSourceType()) ? ltxLedger.taskTimes(task.getId()) : downloadTimes(current);
         return new OpenListIngestTaskCenterDetailResponse(
                 ADULT_TASK_TYPE,
                 task.getId(),

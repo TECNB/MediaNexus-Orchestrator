@@ -70,6 +70,13 @@ public class AdminLtxReplacementController {
         return ApiResponse.success(service.save(request.enabled(), request.dailyDays(), request.weeklyDays()));
     }
 
+    @PostMapping("/runs/{runId}/pause")
+    @Operation(summary = "完成在途项后暂停领取，须手动继续原轮")
+    public ApiResponse<View> pause(@PathVariable String runId) {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.pause(runId));
+    }
+
     @PostMapping("/runs")
     @Operation(summary = "启动 LTX 轮次", description = "按已保存策略执行；有未完成轮次时沿原身份核实续接。")
     public ApiResponse<View> run(@RequestBody RunRequest request) {

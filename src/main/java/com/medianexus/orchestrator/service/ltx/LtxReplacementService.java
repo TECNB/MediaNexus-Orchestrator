@@ -82,6 +82,12 @@ public class LtxReplacementService {
     private com.medianexus.orchestrator.service.StrmDeliveryService delivery;
     @org.springframework.beans.factory.annotation.Autowired
     private LtxRunLedger ledger;
+    @org.springframework.beans.factory.annotation.Autowired
+    private LtxReadback readback;
+    private final AtomicBoolean pauseRequested = new AtomicBoolean();
+    private volatile String activeRun;
+    private volatile String resumedAt;
+    private int consecutiveUnreadable;
     private final AtomicBoolean running = new AtomicBoolean();
     private ExecutorService runner = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "ltx-replacement");
@@ -111,7 +117,7 @@ public class LtxReplacementService {
         LtxReplacement.Settings config = readSettings();
         Run last = ledger.summary(ledger.last());
         return new View(config.enabled(), config.dailyDays(), config.weeklyDays(), running.get(),
-                last == null ? readRun() : last, ledger.summary(ledger.current()));
+                last == null ? readRun() : last, ledger.summary(ledger.current()), pauseRequested.get(), resumedAt);
     }
 
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
@@ -167,6 +173,16 @@ public class LtxReplacementService {
         return launch(scope, "MANUAL");
     }
 
+    public synchronized View pause(String id) {
+        if (!running.get() || !id.equals(activeRun))
+            throw new BusinessException(ErrorCode.CONFLICT, "当前轮次已变化，请刷新后操作", HttpStatus.CONFLICT);
+        pauseRequested.set(true);
+        RunRow row = ledger.find(id);
+        row.status = "PAUSED_MANUAL";
+        ledger.save(row);
+        return view();
+    }
+
     private View launch(String scope, String trigger) {
         String normalized = normalizeScope(scope);
         if (!running.compareAndSet(false, true)) {
@@ -178,11 +194,17 @@ public class LtxReplacementService {
                 throw new BusinessException(ErrorCode.CONFLICT, "已有未完成轮次，请按原范围继续核实", HttpStatus.CONFLICT);
             }
             RunRow run = current == null ? ledger.begin(normalized, readSettings(), trigger) : current;
+            pauseRequested.set(false);
+            consecutiveUnreadable = 0;
+            activeRun = run.id;
+            resumedAt = Instant.now().toString();
             run.status = "PENDING"; ledger.save(run);
             View accepted = view();
             runner.execute(() -> execute(run));
             return accepted;
         } catch (RuntimeException failure) {
+            activeRun = null;
+            resumedAt = null;
             running.set(false);
             throw failure;
         }
@@ -227,12 +249,33 @@ public class LtxReplacementService {
         // Startup never submits work. Persisted progress is resumed by a later explicit run or enabled schedule.
         if (!ledger.isReady() || running.get()) return;
         RunRow current = ledger.current();
-        if (current == null || current.scope.equals(scope)) launch(scope, "SCHEDULED");
+        if (current == null || current.scope.equals(scope) && !current.status.startsWith("PAUSED")) launch(scope, "SCHEDULED");
+    }
+
+    private synchronized boolean paused(RunRow run) {
+        if (!pauseRequested.get() && consecutiveUnreadable < 2) return false;
+        run.status = pauseRequested.get() ? "PAUSED_MANUAL" : "PAUSED_READ";
+        ledger.save(run);
+        return true;
+    }
+
+    private synchronized void finishExecution(RunRow run) {
+        try {
+            if (!paused(run)) ledger.complete(run);
+        } finally {
+            activeRun = null;
+            resumedAt = null;
+            pauseRequested.set(false);
+            running.set(false);
+        }
     }
 
     private void execute(RunRow run) {
-        run.status = "ORGANIZING"; ledger.save(run);
         try {
+            synchronized (this) {
+                if (paused(run)) return;
+                run.status = "ORGANIZING"; ledger.save(run);
+            }
             String adultPrefix = strip(patProperties.getAdultPrefix());
             String strmRoot = strip(cloudDrive.getStrmPathPrefix());
             if (strmRoot == null || !Files.isDirectory(Path.of(strmRoot, "Adult", "JAV")))
@@ -245,12 +288,14 @@ public class LtxReplacementService {
             boolean askedJavdb = false;
             // Continue persisted per-title work first, using its original task and remote operation evidence.
             for (ItemRow item : ledger.unresolved()) {
+                if (paused(run)) return;
                 RunRow owner = ledger.find(item.runId);
-                if (owner == null || !owner.scope.equals(run.scope)) continue;
+                if (owner == null || owner.finishedAt != null || !owner.scope.equals(run.scope)) continue;
                 resumeSwap(item);
                 if (!owner.id.equals(run.id)) ledger.complete(owner);
             }
             for (ItemRow item : ledger.items(run.id)) {
+                if (paused(run)) return;
                 if (!"PROCESSING".equals(item.outcome)) continue;
                 if (item.taskId != null) resumeSwap(item);
                 else askedJavdb = inspectTitle(root.resolve(item.dateDir).resolve(item.folder), adultPrefix, cookie, askedJavdb, item);
@@ -277,10 +322,12 @@ public class LtxReplacementService {
                 ledger.scanned(run, known.size() + pending.size());
                 for (Path title : pending) {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                    if (paused(run)) return;
                     ItemRow item = ledger.inspect(run, title.getParent().getFileName().toString(),
                             title.getFileName().toString(), false);
                     askedJavdb = inspectTitle(title, adultPrefix, cookie, askedJavdb, item);
                 }
+                if (paused(run)) return;
                 run.scanComplete = true; ledger.save(run);
             }
         } catch (InterruptedException interrupted) {
@@ -292,7 +339,7 @@ public class LtxReplacementService {
                 ledger.finish(item, "FAILED", "PREFLIGHT_FAILED", "前置检查失败", "运行条件不满足，未进入任务中心；请检查 STRM 目录与 Adult PAT 配置");
             }
         } finally {
-            try { ledger.complete(run); } finally { running.set(false); }
+            finishExecution(run);
         }
     }
 
@@ -410,7 +457,6 @@ public class LtxReplacementService {
             if (p == null) throw new IOException("恢复证据缺失");
             ledger.checkpoint(item, p, item.stage, "DOWNLOADING".equals(item.stage) ? "DOWNLOADING" : "ORGANIZING", "沿原任务核实并续接持久进度");
             String dir = LtxReplacement.parent(p.cloudFile), name = LtxReplacement.fileName(p.cloudFile);
-            String backup = p.cloudFile + ".bak-ltx";
             Path mount = Path.of(p.mountFile);
             if ("RESTORE_ORIGINAL_INTENT".equals(item.stage)) {
                 confirmOriginalRestored(item, p);
@@ -439,7 +485,7 @@ public class LtxReplacementService {
                 String downloadedMount = LtxReplacement.mapPrefix(p.downloadedPath, cloudDrive.getCloudDrivePathPrefix(), cloudDrive.getMediaSourcePathPrefix());
                 if (downloadedMount == null) throw new IOException("文件路径无法映射");
                 refreshMount(Path.of(downloadedMount).getParent());
-                if (!readable(Path.of(downloadedMount), p.expectedBytes)) throw new IOException("新文件暂不可读");
+                p.downloadDigest = readback.sample(Path.of(downloadedMount), p.expectedBytes);
                 ledger.checkpoint(item, p, "VERIFIED", "ORGANIZING", "新文件已验证，保留原文件备份直到交付完成");
             }
             if ("BACKUP_INTENT".equals(item.stage)) {
@@ -450,7 +496,8 @@ public class LtxReplacementService {
                 var original = listed(dir, name).filter(f -> !f.directory() && p.cloudFile.equals(f.fullPath()));
                 if (listed(dir, name + ".bak-ltx").isPresent() || original.isEmpty()) throw new IOException("原文件状态冲突");
                 p.originalBytes = original.get().size();
-                ledger.checkpoint(item, p, "BACKUP_INTENT", "ORGANIZING", "正在备份原文件");
+                p.originalDigest = readback.sample(mount, p.originalBytes);
+                ledger.checkpoint(item, p, "BACKUP_INTENT", "ORGANIZING", "原版短读通过，正在备份原文件");
                 files.rename(p.cloudFile, name + ".bak-ltx");
                 ledger.checkpoint(item, p, "BACKED_UP", "ORGANIZING", "原文件备份完成");
             }
@@ -461,6 +508,9 @@ public class LtxReplacementService {
                 ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "已核实原移动完成");
             }
             if ("BACKED_UP".equals(item.stage)) {
+                // 原名空缺期间不做长轮询，先按既有写入意图换入，再同时核实两版。
+                if (p.originalBytes == null || !matchesFile(dir, name + ".bak-ltx", p.originalBytes))
+                    throw new IOException("原版备份清单未确认");
                 if (listed(dir, p.downloadedName).isPresent()) throw new IOException("目标存在同名文件");
                 ledger.checkpoint(item, p, "MOVE_INTENT", "ORGANIZING", "正在移动已验证的新文件");
                 files.move(p.downloadedPath, dir);
@@ -490,8 +540,7 @@ public class LtxReplacementService {
                 ledger.checkpoint(item, p, "DELIVERING", "ORGANIZING", "续接原交付任务");
             }
             if ("PUBLISHED".equals(item.stage)) {
-                refreshMount(mount.getParent());
-                if (!readable(mount, p.expectedBytes)) throw new IOException("换入文件暂不可读，备份保留");
+                awaitReadback(item, p);
                 ledger.checkpoint(item, p, "DELIVERY_INTENT", "ORGANIZING", "提交交付确认，备份保留");
                 delivery.enqueue("ADULT", LtxReplacement.parent(p.ingestFile),
                         List.of(new com.medianexus.orchestrator.service.StrmDeliveryService.Video(p.ingestFile, p.expectedBytes)),
@@ -505,16 +554,18 @@ public class LtxReplacementService {
                             new com.medianexus.orchestrator.service.StrmDeliveryService.Completion("ltx", p.deliveryId, "SUCCEEDED", 1, 0));
                 }
                 if (!awaitDelivery(p.deliveryId)) throw new IOException("交付未确认，备份保留");
-                ledger.checkpoint(item, p, "DELIVERED", "ORGANIZING", "交付已确认，准备清理备份");
+                ledger.checkpoint(item, p, "DELIVERED", "ORGANIZING", "索引已确认，复读原版备份、目标和播放入口");
             }
             if ("DELETE_BACKUP_INTENT".equals(item.stage)) {
                 if (listed(dir, name + ".bak-ltx").isPresent()) throw new IOException("备份清理未确认，未再次删除");
                 ledger.checkpoint(item, p, "BACKUP_DELETED", "ORGANIZING", "已核实备份清理完成");
             }
             if ("DELIVERED".equals(item.stage)) {
-                ledger.checkpoint(item, p, "DELETE_BACKUP_INTENT", "ORGANIZING", "交付完成，正在清理备份");
-                files.delete(List.of(backup));
-                ledger.checkpoint(item, p, "BACKUP_DELETED", "ORGANIZING", "备份清理完成");
+                awaitReadback(item, p);
+                consecutiveUnreadable = 0;
+                ledger.finish(item, "REPLACED", "REPLACED", "已替换",
+                        "备份、目标及 Emby 静态流短读通过，大小及首段一致，原版备份和下载目录保留");
+                return;
             }
             if ("DELETE_TEMP_INTENT".equals(item.stage)) {
                 if (listed(LtxReplacement.parent(p.tempCloud), LtxReplacement.fileName(p.tempCloud)).isPresent()) throw new IOException("下载目录清理未确认");
@@ -536,10 +587,31 @@ public class LtxReplacementService {
                     // Preserve RESTORE_ORIGINAL_INTENT if compensation itself has an unknown result.
                 }
             }
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (Set.of("PUBLISHED", "DELIVERED", "DELIVERING", "BACKED_UP").contains(item.stage))
+                consecutiveUnreadable++;
             String cause = safeFailure(failure);
             log.warn("LTX task paused taskId={} stage={} cause={}", item.taskId, item.stage, cause);
             ledger.pause(item, "原任务暂停（" + item.stage + "）：" + cause
                     + "；备份按原阶段保留，可核实续接，不重放未知写入");
+        }
+    }
+
+    private void awaitReadback(ItemRow item, Progress p) throws IOException, InterruptedException {
+        for (int delay : new int[]{0, 5, 15, 45}) {
+            if (delay > 0) Thread.sleep(delay * 1000L);
+            try {
+                refreshMount(Path.of(p.mountFile).getParent());
+                readback.verifyBackup(p);
+                readback.verifyPublished(p);
+                return;
+            } catch (RuntimeException | IOException unavailable) {
+                String reason = safeFailure(unavailable);
+                if (delay == 45) throw new IOException("延迟复核仍未通过 · " + reason);
+                int next = delay == 0 ? 5 : delay == 5 ? 15 : 45;
+                ledger.checkpoint(item, p, item.stage, "ORGANIZING",
+                        reason + "，保留备份，" + next + " 秒后仅复读");
+            }
         }
     }
 
@@ -842,7 +914,9 @@ public class LtxReplacementService {
     @io.swagger.v3.oas.annotations.media.Schema(description = "LTX 策略与独立的当前轮、最近完成轮")
     public record View(boolean enabled, @JsonProperty("daily_days") int dailyDays,
             @JsonProperty("weekly_days") int weeklyDays, boolean running, @JsonProperty("last_run") Run lastRun,
-            @JsonProperty("current_run") Run currentRun) { }
+            @JsonProperty("current_run") Run currentRun,
+            @JsonProperty("pause_requested") boolean pauseRequested,
+            @JsonProperty("resumed_at") String resumedAt) { }
 
     @io.swagger.v3.oas.annotations.media.Schema(description = "LTX 轮次；历史摘要 details_available 为 false，不补造已丢失明细")
     public record Run(String id, String scope, String status, @JsonProperty("started_at") String startedAt,

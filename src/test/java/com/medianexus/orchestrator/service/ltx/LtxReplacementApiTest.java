@@ -72,6 +72,7 @@ class LtxReplacementApiTest {
                 mock(JavdbMetadataSource.class), mock(JavdbClient.class), mock(AutoSymlinkRefreshService.class));
         ReflectionTestUtils.setField(service, "ledger", ledger);
         ReflectionTestUtils.setField(service, "delivery", delivery);
+        ReflectionTestUtils.setField(service, "readback", mock(LtxReadback.class));
         var runner = mock(ExecutorService.class);
         doAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return null; }).when(runner).execute(any());
         ReflectionTestUtils.setField(service, "runner", runner);
@@ -160,6 +161,24 @@ class LtxReplacementApiTest {
         verifyNoInteractions(tasks, logs, pat);
     }
 
+    @Test void consecutiveUnconfirmedPublicationsStopBeforeThirdClaim() throws Exception {
+        Files.createDirectories(root.resolve("Adult/JAV"));
+        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30));
+        var probe = (LtxReadback) ReflectionTestUtils.getField(service, "readback");
+        doThrow(new InterruptedException("读取中断")).when(probe).verifyPublished(any());
+        for (int i = 0; i < 3; i++) {
+            var item = ledger.inspect(run, "12.6", "ABC-" + i, false);
+            var p = progress();
+            ledger.attachTask(item, p);
+            ledger.checkpoint(item, p, "PUBLISHED", "ORGANIZING", "fixture");
+        }
+        try { service.start("DAILY"); } finally { Thread.interrupted(); }
+        assertThat(run.status).isEqualTo("PAUSED_READ");
+        assertThat(ledger.items(run.id)).filteredOn(i -> "FAILED".equals(i.outcome)).hasSize(2);
+        verify(files, never()).delete(any());
+        verify(pat, never()).submit(anyString(), anyString());
+    }
+
     @Test void resumesOriginalDownloadAndDeliveryAfterRestartWithoutResubmission() throws Exception {
         Files.createDirectories(root.resolve("Adult/JAV"));
         var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
@@ -173,7 +192,8 @@ class LtxReplacementApiTest {
         Files.write(Path.of(p.mountFile), new byte[32]);
         when(files.list("/cloud/download", true)).thenReturn(List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/download/new.mp4", 32, false)));
         var original = List.of(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 32, false));
-        when(files.list("/cloud/target", true)).thenReturn(original, original, List.of(),
+        when(files.list("/cloud/target", true)).thenReturn(original, original,
+                List.of(new CloudDrive2Files.Listed("old.mp4.bak-ltx", p.cloudFile + ".bak-ltx", 32, false)), List.of(),
                 List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/target/new.mp4", 32, false)));
         when(delivery.status("ltx", "original-delivery")).thenReturn("COMPLETE");
         var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
@@ -421,6 +441,7 @@ class LtxReplacementApiTest {
         var auth = mock(AuthService.class);
         doThrow(new IllegalStateException("admin required")).when(auth).requireAdminUser();
         var controller = new AdminLtxReplacementController(auth, service);
+        assertThatThrownBy(() -> controller.pause("id")).hasMessage("admin required");
         assertThatThrownBy(controller::get).hasMessage("admin required");
         assertThatThrownBy(() -> controller.run(new AdminLtxReplacementController.RunRequest("DAILY")))
                 .hasMessage("admin required");

@@ -196,6 +196,23 @@ public class LtxRunLedger implements ApplicationRunner {
         return capture(row);
     }
 
+    /** 详情沿用同一轮次快照，避免用提交日志重新划分创建与下载。 */
+    public Map<String, Long> taskTimes(String taskId) {
+        ItemRow item = mapper.taskItem(taskId);
+        if (item == null) return Map.of();
+        RunRow row = find(item.runId);
+        if (row == null) return Map.of();
+        var times = new LinkedHashMap<String, Long>();
+        report(row).items().stream().filter(i -> item.id.equals(i.id())).findFirst().ifPresent(entry -> {
+            var keys = Map.of("CREATE", "T0", "DOWNLOAD", "T1", "ORGANIZE", "T2", "DELIVER", "T4");
+            entry.milestones().forEach((step, at) -> {
+                if (keys.containsKey(step)) times.put(keys.get(step), at);
+            });
+            if (entry.endedAt() != null) times.put("T8", entry.endedAt());
+        });
+        return times;
+    }
+
     private LtxRunReport capture(RunRow row) {
         var all = items(row.id);
         return LtxRunReport.capture(row, summarize(row, all), all,
@@ -209,7 +226,7 @@ public class LtxRunLedger implements ApplicationRunner {
 
     @Transactional
     public void complete(RunRow row) {
-        if (row.finishedAt != null) return;
+        if (row.finishedAt != null || row.status.startsWith("PAUSED")) return;
         var summary = summary(row);
         if (!row.scanComplete || items(row.id).stream().anyMatch(i -> "PROCESSING".equals(i.outcome))) {
             row.status = "INTERRUPTED"; row.finishedAt = null;
@@ -239,6 +256,7 @@ public class LtxRunLedger implements ApplicationRunner {
     public static class Progress {
         public String candidateKey, mountFile, ingestFile, cloudFile, tempIngest, tempCloud;
         public String downloadedPath, downloadedName, remoteTaskId, deliveryId;
+        public String originalDigest, downloadDigest;
         public String sourceUrl;
         public Long originalBytes;
         public long expectedBytes;

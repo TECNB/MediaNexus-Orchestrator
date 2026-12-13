@@ -371,6 +371,37 @@ public class EmbyClient {
         return found;
     }
 
+    /** 只接收请求范围内的静态流。拒绝重定向、整片响应、错误版本或截断。 */
+    public byte[] playbackPrefix(String itemId, long bytes) {
+        validateConfiguration();
+        int length = (int) Math.min(bytes, 1024);
+        if (length < 1) throw new EmbyClientException("视频大小无效");
+        String range = "0-" + (length - 1);
+        var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(itemId) + "/stream", Map.of("Static", "true")))
+                .timeout(timeout()).header("X-Emby-Token", cleanConfigValue(properties.getApiKey()))
+                .header("Range", "bytes=" + range).GET().build();
+        var pending = httpClient.sendAsync(request, response -> {
+            if (response.statusCode() != 206
+                    || !("bytes " + range + "/" + bytes).equals(response.headers().firstValue("Content-Range").orElse(""))
+                    || response.headers().firstValueAsLong("Content-Length").orElse(-1) != length)
+                throw new EmbyClientException("播放入口范围或版本未核实，HTTP " + response.statusCode());
+            return HttpResponse.BodySubscribers.ofByteArray();
+        });
+        try {
+            byte[] sample = pending.get(timeout().toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS).body();
+            if (sample.length != length) throw new EmbyClientException("播放入口短读不完整");
+            return sample;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new EmbyClientException("播放验证被中断");
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+            if (failure.getCause() instanceof EmbyClientException rejected) throw rejected;
+            throw new EmbyClientException("播放入口暂不可读");
+        } finally {
+            pending.cancel(true);
+        }
+    }
+
     private byte[] readSubtitle(ExternalSubtitleTrack track) {
         validateConfiguration();
         var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(track.itemId()) + "/" + encodePath(track.sourceId())
