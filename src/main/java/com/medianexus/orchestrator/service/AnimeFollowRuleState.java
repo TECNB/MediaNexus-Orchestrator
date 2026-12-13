@@ -39,46 +39,50 @@ public class AnimeFollowRuleState {
     public State change(int ruleId, UUID operation, boolean enabled) {
         long owner = auth.requireAdminUser().getId();
         synchronized (follow) {
-            Change existing = changes.get(operation.toString());
-            if (existing != null) {
-                if (existing.ruleId() != ruleId || existing.payload().path("enabled").asBoolean() != enabled)
-                    throw bad("操作编号与请求不匹配");
-                return reconcile(existing,owner);
-            }
-            var pending = changes.pending(ruleId);
-            if (pending != null) {
-                State result = reconcile(pending,owner);
-                if ("UNKNOWN".equals(result.status())) throw bad("上次操作尚未核实，请稍后刷新并检查原操作");
-                return result;
-            }
-            JsonNode rule = bindings.inspectRule(ruleId);
-            var intent = bindings.intentForRule(rule,owner);
-            JsonNode rss = feed(rule);
-            if (enabled) {
-                if (rule.path("needs_review").asBoolean() || intent.downloaderId().isBlank()
-                        || "migration-disabled".equals(intent.downloaderId())
-                        || !intent.downloaderId().equals(config.getDownloaderId()))
-                    throw bad("规则或下载器绑定待核实，未恢复订阅");
-                Integer conflict = follow.enabledConflict(ab.rules(), intent, ruleId);
-                if (conflict != null) return new State("CONFLICT",conflict,"本季已有启用的订阅，可查看原订阅或替换 RSS");
-                bindings.recordRuleIntent(ruleId,intent);
-            }
-            var payload = json.createObjectNode().put("operation_id",operation.toString()).put("enabled",enabled);
-            var expected = payload.putObject("expected");
-            expected.set("rule",rule);
-            expected.set("rss",rss);
-            Change change = new Change(operation.toString(),ruleId,owner,payload,intent,intent,"SENDING");
             try {
-                changes.beginState(change,follow.seasonKey(intent));
-                return verify(change,ab.applyRuleState(ruleId,payload));
-            } catch (DuplicateKeyException occupied) {
-                throw bad("本季已有操作待核实，请刷新后检查原操作");
-            } catch (AutoBangumiClient.ApiFailure failure) {
-                if ("AutoBangumi HTTP_409".equals(failure.getMessage())) {
-                    changes.finishState(change,follow.seasonKey(intent),"CANCELLED");
-                    return cancelled(ruleId);
+                Change existing = changes.get(operation.toString());
+                if (existing != null) {
+                    if (existing.ruleId() != ruleId || existing.payload().path("enabled").asBoolean() != enabled)
+                        throw bad("操作编号与请求不匹配");
+                    return reconcile(existing,owner);
                 }
-                return unknown(ruleId);
+                var pending = changes.pending(ruleId);
+                if (pending != null) {
+                    State result = reconcile(pending,owner);
+                    if ("UNKNOWN".equals(result.status())) throw bad("上次操作尚未核实，请稍后刷新并检查原操作");
+                    return result;
+                }
+                JsonNode rule = bindings.inspectRule(ruleId);
+                var intent = bindings.intentForRule(rule,owner);
+                JsonNode rss = feed(rule);
+                if (enabled) {
+                    if (rule.path("needs_review").asBoolean() || intent.downloaderId().isBlank()
+                            || "migration-disabled".equals(intent.downloaderId())
+                            || !intent.downloaderId().equals(config.getDownloaderId()))
+                        throw bad("规则或下载器绑定待核实，未恢复订阅");
+                    Integer conflict = follow.enabledConflict(ab.rules(), intent, ruleId);
+                    if (conflict != null) return new State("CONFLICT",conflict,"本季已有启用的订阅，可查看原订阅或替换 RSS");
+                    bindings.recordRuleIntent(ruleId,intent);
+                }
+                var payload = json.createObjectNode().put("operation_id",operation.toString()).put("enabled",enabled);
+                var expected = payload.putObject("expected");
+                expected.set("rule",rule);
+                expected.set("rss",rss);
+                Change change = new Change(operation.toString(),ruleId,owner,payload,intent,intent,"SENDING");
+                try {
+                    changes.beginState(change,follow.seasonKey(intent));
+                    return verify(change,ab.applyRuleState(ruleId,payload));
+                } catch (DuplicateKeyException occupied) {
+                    throw bad("本季已有操作待核实，请刷新后检查原操作");
+                } catch (AutoBangumiClient.ApiFailure failure) {
+                    if ("AutoBangumi HTTP_409".equals(failure.getMessage())) {
+                        changes.finishState(change,follow.seasonKey(intent),"CANCELLED");
+                        return cancelled(ruleId);
+                    }
+                    return unknown(ruleId);
+                }
+            } catch (org.springframework.web.server.ResponseStatusException rejected) {
+                throw bindingFailure(rejected);
             }
         }
     }
@@ -86,10 +90,20 @@ public class AnimeFollowRuleState {
     public State inspect(UUID operation) {
         long owner = auth.requireAdminUser().getId();
         synchronized (follow) {
-            Change change = changes.get(operation.toString());
-            if (change == null) return new State("NOT_FOUND",null,"未找到操作记录，请刷新核对当前订阅");
-            return reconcile(change,owner);
+            try {
+                Change change = changes.get(operation.toString());
+                if (change == null) return new State("NOT_FOUND",null,"未找到操作记录，请刷新核对当前订阅");
+                return reconcile(change,owner);
+            } catch (org.springframework.web.server.ResponseStatusException rejected) {
+                throw bindingFailure(rejected);
+            }
         }
+    }
+
+    static BusinessException bindingFailure(org.springframework.web.server.ResponseStatusException failure) {
+        if (failure.getStatusCode().is5xxServerError()) return new BusinessException(ErrorCode.SERVICE_UNAVAILABLE,
+                "订阅绑定暂不可用，请稍后核实", org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
+        return new BusinessException(ErrorCode.BAD_REQUEST, failure.getReason());
     }
 
     private State reconcile(Change change, long owner) {
@@ -113,7 +127,8 @@ public class AnimeFollowRuleState {
         JsonNode rss = feed(rule);
         if (!bindings.matches(change.oldIntent(),rule) || rss.path("id").asInt() != applied.path("rss_id").asInt()
                 || !rule.path("archived").isBoolean() || rule.path("archived").asBoolean() == enabled
-                || enabled && (rule.path("deleted").asBoolean() || !rss.path("enabled").asBoolean())) return unknown(id);
+                || !rule.path("deleted").isBoolean() || rule.path("deleted").asBoolean() == enabled
+                || enabled && !rss.path("enabled").asBoolean()) return unknown(id);
         changes.finishState(change,follow.seasonKey(change.oldIntent()),"CONFIRMED");
         return confirmed(change);
     }

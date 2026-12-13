@@ -1,5 +1,8 @@
 package com.medianexus.orchestrator.mapper;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Set;
+import java.util.HashSet;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
@@ -42,7 +45,17 @@ public interface AnimeFollowReadMapper {
             """)
     List<Publication> publications();
 
-    record Publication(int tmdbId, int season, String taskId, String episodes) {}
+    record Publication(int tmdbId, int season, String taskId, String episodes) {
+        public Set<Integer> videoNumbers(ObjectMapper json) {
+            Set<Integer> videos = new HashSet<>();
+            try {
+                for (var entry : json.readTree(episodes)) videos.add(entry.asInt());
+            } catch (com.fasterxml.jackson.core.JsonProcessingException unreadable) {
+                throw new IllegalStateException("交付集号清单无法解析", unreadable);
+            }
+            return videos;
+        }
+    }
     record BindingRow(Integer ruleId, String intentJson, LocalDateTime createdAt) {}
     record EpisodeRow(String ruleId, String receiptTaskId, int episode, LocalDateTime firstReceivedAt,
                       String taskId, String status, String stage, String releaseTitle, String errorMessage,

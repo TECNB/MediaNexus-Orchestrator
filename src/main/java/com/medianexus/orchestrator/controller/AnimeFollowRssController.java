@@ -7,6 +7,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotNull;
 import java.util.UUID;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
@@ -27,6 +28,7 @@ public class AnimeFollowRssController {
         this.states = states;
     }
 
+    @Schema(description="修改单条订阅启停状态，同一操作编号只能用于同一目标")
     public record StateRequest(@JsonProperty("operation_id") @NotNull UUID operationId, @NotNull Boolean enabled) {}
 
     @PostMapping("/rules/{ruleId}/state")
@@ -40,12 +42,6 @@ public class AnimeFollowRssController {
     @Operation(summary="查询原启停操作",description="只回读原操作，不重放启停请求")
     public ApiResponse<AnimeFollowRuleState.State> inspect(@PathVariable UUID operationId) {
         return ApiResponse.success(states.inspect(operationId));
-    }
-
-    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
-    public org.springframework.http.ResponseEntity<ApiResponse<Void>> failure(org.springframework.web.server.ResponseStatusException failure) {
-        return org.springframework.http.ResponseEntity.status(failure.getStatusCode())
-                .body(ApiResponse.failed(failure.getStatusCode().value(), failure.getReason()));
     }
 
     @PostMapping("/rules/{ruleId}/rss/preview")

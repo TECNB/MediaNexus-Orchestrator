@@ -53,7 +53,7 @@ class AnimeFollowRuleStateTest {
             int id = i.getArgument(0);
             ObjectNode payload = i.getArgument(1);
             writes.incrementAndGet();
-            rules.get(id).put("archived",!payload.path("enabled").asBoolean());
+            rules.get(id).put("archived",!payload.path("enabled").asBoolean()).put("deleted",!payload.path("enabled").asBoolean());
             String op = payload.path("operation_id").asText();
             var result = json.createObjectNode().put("status","APPLIED").put("rule_id",id).put("operation_id",op)
                     .put("rss_id",id+10).put("enabled",payload.path("enabled").asBoolean());
@@ -95,5 +95,11 @@ class AnimeFollowRuleStateTest {
         assertThatThrownBy(() -> states.change(12,UUID.randomUUID(),false)).hasMessage("admin required");
         assertThatThrownBy(() -> states.inspect(id)).hasMessage("admin required");
         verifyNoInteractions(ab,changes);
+    }
+
+    @Test void archivedButPollableRuleIsNotReportedAsPaused() {
+        var before = rules.get(12).deepCopy().put("archived", false);
+        doReturn(before, before.deepCopy().put("archived",true)).when(bindings).inspectRule(12);
+        assertThat(states.change(12,UUID.randomUUID(),false).status()).isEqualTo("UNKNOWN");
     }
 }

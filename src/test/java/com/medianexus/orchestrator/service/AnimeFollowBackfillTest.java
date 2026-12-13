@@ -125,4 +125,17 @@ class AnimeFollowBackfillTest {
         assertThat(batch.results()).extracting(AnimeFollowBackfill.Item::taskId).containsExactly("task-1", "task-2", null);
         verify(releases, never()).acceptBackfill(any(), any(), any(), any());
     }
+
+    @Test void deliveredSeasonVideosRequireVerificationEvenWithoutTitleNumbers() {
+        var reads = mock(com.medianexus.orchestrator.mapper.AnimeFollowReadMapper.class);
+        when(reads.publications()).thenReturn(List.of(
+                new com.medianexus.orchestrator.mapper.AnimeFollowReadMapper.Publication(42, 3, "whole", "[8,9]"),
+                new com.medianexus.orchestrator.mapper.AnimeFollowReadMapper.Publication(42, 1, "other", "[10]")));
+        var store = new AnimeBackfillBatches(mock(org.springframework.jdbc.core.JdbcTemplate.class), json,
+                mock(AnimeEpisodeRenameService.class), reads);
+        var blocked = store.otherTasks(42, 3, List.of(9, 10));
+        assertThat(blocked).containsOnlyKeys(9);
+        assertThat(blocked.get(9).status()).isEqualTo("VERIFY");
+        assertThat(blocked.get(9).taskId()).isEqualTo("whole");
+    }
 }

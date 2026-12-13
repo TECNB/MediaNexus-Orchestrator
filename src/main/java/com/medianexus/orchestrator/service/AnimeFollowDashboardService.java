@@ -109,7 +109,7 @@ public class AnimeFollowDashboardService {
             boolean enabled = !rule.path("deleted").asBoolean() && !rule.path("archived").asBoolean() && feedEnabled;
             groups.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(new Rule(rule, binding,
                     migrations.getOrDefault(id, json.missingNode()), season, tmdbId, ambiguous, boundAt.get(id),
-                    new Source(id, text(rule, "group_name", null), text(rule, "dpi", null), text(rule, "subtitle", null), enabled)));
+                    new Source(id, text(rule, "group_name", null), text(rule, "dpi", null), text(rule, "subtitle", null), enabled, sourceSite(urls))));
         }
 
         Map<Integer, CompletableFuture<JsonNode>> seriesById = new HashMap<>();
@@ -193,7 +193,7 @@ public class AnimeFollowDashboardService {
                         isFinal(row.status()) ? safeText(row.errorMessage()) : null,
                         row.taskId() == null ? null : "/tasks/anime/" + row.taskId(),
                         row.ruleId(), timestamp(row.taskCreatedAt()), row.equals(currentAttempts.get(row.receiptTaskId())),
-                        row.source(), safeText(row.sourceGroup()))).toList();
+                        row.source(), sourceGroup(row))).toList();
         Integer weekday = rule.path("air_weekday").isIntegralNumber() && rule.path("air_weekday").asInt() >= 0
                 && rule.path("air_weekday").asInt() <= 6 ? rule.path("air_weekday").asInt() + 1 : null;
         String weekdayBasis = weekday != null ? "RULE" : schedule.nextAirDate() == null ? "UNKNOWN" : "SCHEDULE";
@@ -227,6 +227,22 @@ public class AnimeFollowDashboardService {
                 librarySources(publications, stock, schedule));
     }
 
+    private String sourceSite(Set<String> urls) {
+        if (urls.size() != 1) return null;
+        String url = urls.iterator().next().strip();
+        return isHttpUrl(url) ? URI.create(url).getHost() : null;
+    }
+
+    private static final java.util.regex.Pattern EXPLICIT_GROUP = java.util.regex.Pattern.compile(
+            "^\\s*[\\[【]([\\p{L}\\d _+&.-]{1,80}(?:字幕组|字幕組|汉化组|漢化組|字幕社|字幕团|字幕團))[\\]】]");
+
+    private String sourceGroup(EpisodeRow row) {
+        if (row.sourceGroup() != null) return safeText(row.sourceGroup());
+        if (!"AUTO".equals(row.source()) || row.releaseTitle() == null) return null;
+        var group = EXPLICIT_GROUP.matcher(row.releaseTitle());
+        return group.find() ? group.group(1) : null;
+    }
+
     private String safeText(String value) {
         if (value == null) return null;
         return value.replaceAll("(?i)(?:https?://|magnet:)[^\\s]+", "[链接已隐藏]")
@@ -238,12 +254,7 @@ public class AnimeFollowDashboardService {
         if (stock.episodes() == null || publications.isEmpty()) return List.of();
         Map<Integer, AnimeLibrarySource> sources = new TreeMap<>();
         for (var row : publications) {
-            Set<Integer> videos = new HashSet<>();
-            try {
-                for (var entry : json.readTree(row.episodes())) videos.add(entry.asInt());
-            } catch (com.fasterxml.jackson.core.JsonProcessingException unreadable) {
-                continue;
-            }
+            Set<Integer> videos = row.videoNumbers(json);
             boolean fullSeason = schedule.ended() && schedule.fullCatalog() && videos.size() > 1
                     && videos.size() == schedule.expectedEpisodes().size() && videos.containsAll(schedule.expectedEpisodes());
             for (int episode : videos) if (stock.episodes().contains(episode))
@@ -338,7 +349,13 @@ public class AnimeFollowDashboardService {
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     @Schema(description = "合并展示的原订阅，不含私有 RSS")
-    public record Source(int ruleId, String group, String resolution, String subtitle, boolean currentEnabled) {}
+    public record Source(int ruleId,
+                         @Schema(description = "订阅未指定字幕组时为 null", nullable = true) String group,
+                         @Schema(description = "订阅未指定分辨率时为 null", nullable = true) String resolution,
+                         @Schema(description = "订阅未指定字幕时为 null", nullable = true) String subtitle,
+                         boolean currentEnabled,
+                         @Schema(description = "单一 RSS 站点域名，地址缺失、多源或无法核实时为 null", nullable = true)
+                         String site) {}
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record Episode(String taskId, int episode, String firstReceivedAt, String airDate, String airedAt,

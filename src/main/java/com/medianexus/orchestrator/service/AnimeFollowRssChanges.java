@@ -53,6 +53,9 @@ public class AnimeFollowRssChanges implements ApplicationRunner {
                 .stream().findFirst().orElse(null);
     }
     public Change get(String id) { return rows("SELECT * FROM anime_follow_rss_changes WHERE operation_id=?",id).stream().findFirst().orElse(null); }
+    public void discardPreview(String id) {
+        jdbc.update("UPDATE anime_follow_rss_changes SET status='CANCELLED' WHERE operation_id=? AND status='PREVIEW'",id);
+    }
     public void cancelled(String id) { jdbc.update("UPDATE anime_follow_rss_changes SET status='CANCELLED' WHERE operation_id=? AND status='SENDING'",id); }
     public void reserve(Change c) {
         jdbc.update("INSERT INTO anime_follow_rss_changes(operation_id,rule_id,owner_id,payload,old_intent,new_intent,status) VALUES (?,?,?,?,?,?,'PREVIEW')",
@@ -60,7 +63,8 @@ public class AnimeFollowRssChanges implements ApplicationRunner {
     }
     public void confirmed(String id) { jdbc.update("UPDATE anime_follow_rss_changes SET status='CONFIRMED' WHERE operation_id=?",id); }
     public void sending(String id) {
-        jdbc.update("UPDATE anime_follow_rss_changes SET status='SENDING' WHERE operation_id=? AND status='PREVIEW'",id);
+        if (jdbc.update("UPDATE anime_follow_rss_changes SET status='SENDING' WHERE operation_id=? AND status='PREVIEW'",id)!=1)
+            throw new org.springframework.dao.DuplicateKeyException("原操作已被认领，禁止重复发送");
     }
     private List<Change> rows(String sql,Object value) {
         return jdbc.query(sql,(rs,n)-> {

@@ -137,6 +137,10 @@ async def check_backfill(routes):
     with patch.object(routes, 'fetch_feed_bytes', side_effect=OSError):
         results = await routes.backfill_choices(rule, history, [10, 12])
         assert results[0]['source'] == 'HISTORY' and results[1]['status'] == 'FAILED'
+    rule.rss_link = 'https://mikanani.me/RSS/Bangumi?bangumiId=4059'
+    with patch.object(routes, 'fetch_feed_bytes', return_value=best):
+        results = await routes.backfill_choices(rule, history, [10])
+        assert results[0]['source'] == 'HISTORY'
     rule.rss_link = 'https://synthetic.invalid/feed'
     assert not routes.parse_releases(rule, wrong, 'CURRENT')
 
@@ -350,9 +354,10 @@ async def check():
                 assert (await client.post(state_path, json=pause)).json() == paused.json()
                 assert (await client.get(PREFIX + '/operations/' + pause['operation_id'])).json() == paused.json()
                 resume = await state_payload(True)
-                assert resume['expected']['rule']['archived']
+                assert resume['expected']['rule']['archived'] and resume['expected']['rule']['deleted']
                 assert (await client.post(state_path, json=resume)).json()['enabled'] is True
-                assert not (await state_payload(False))['expected']['rule']['archived']
+                restored = (await state_payload(False))['expected']['rule']
+                assert not restored['archived'] and not restored['deleted']
                 assert await rows(RSSItem) == feeds_before
                 assert next(r for r in await rows(Bangumi) if r['id'] == 832) == other_before
         await check_migration_guard()

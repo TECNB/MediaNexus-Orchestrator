@@ -72,9 +72,9 @@ class AnimeFollowRssServiceTest {
         when(ab.applyRssChange(32, change.payload())).thenReturn(result);
         assertThat(service.confirm(change.operationId()).status()).isEqualTo("CONFIRMED");
         var order = inOrder(changes, bindings, ab);
-        order.verify(changes).sending(change.operationId());
         order.verify(ab).rssOperation(change.operationId());
         order.verify(bindings).recordRuleIntent(32, oldIntent);
+        order.verify(changes).sending(change.operationId());
         order.verify(ab).applyRssChange(32, change.payload());
         order.verify(bindings).finishRssChange(change);
         order.verify(changes).confirmed(change.operationId());
@@ -134,6 +134,17 @@ class AnimeFollowRssServiceTest {
         assertThatThrownBy(() -> service.preview(32,new AnimeFollowRssService.Selection(null,"https://unverified.invalid/private","mikan")))
                 .hasMessageContaining("核实");
         verify(changes,never()).reserve(any());
+    }
+
+    @Test void lookupFailureBeforeSendLeavesPreviewRetryable() throws Exception {
+        var change = preview();
+        when(ab.rssOperation(change.operationId())).thenThrow(new AutoBangumiClient.ApiFailure("TRANSPORT")).thenReturn(null);
+        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("待核实");
+        verify(changes, never()).sending(any());
+        var result = applied(change);
+        when(ab.applyRssChange(32, change.payload())).thenReturn(result);
+        assertThat(service.confirm(change.operationId()).status()).isEqualTo("CONFIRMED");
+        verify(ab).applyRssChange(32, change.payload());
     }
 
     @Test void pendingWriteWithoutAnUpstreamReceiptIsNotReplayed() {

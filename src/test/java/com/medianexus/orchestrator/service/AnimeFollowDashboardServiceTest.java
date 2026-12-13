@@ -258,4 +258,15 @@ class AnimeFollowDashboardServiceTest {
         assertThat(service.overview().subscriptions().get(1).librarySources()).containsExactly(
                 new AnimeLibrarySource(1,"SEASON","whole"), new AnimeLibrarySource(2,"SEASON","whole"));
     }
+
+    @Test void subscriptionSiteAndExplicitHistoricalGroupDoNotExposeFeedParameters() throws Exception {
+        var rule = (com.fasterxml.jackson.databind.node.ObjectNode) ab.rules().get(1);
+        rule.put("rss_link", "https://rss.example/feed?token=hidden");
+        when(reads.episodes()).thenReturn(List.of(new EpisodeRow("110","receipt",2,LocalDateTime.now(),
+                "task","SUCCEEDED","done","[青空字幕组] Show - 02",null,LocalDateTime.now(),null,"AUTO",null)));
+        var card = service.overview().subscriptions().get(1);
+        assertThat(card.sources().get(0).site()).isEqualTo("rss.example");
+        assertThat(card.history().get(0).sourceGroup()).isEqualTo("青空字幕组");
+        assertThat(json.writeValueAsString(card)).doesNotContain("hidden");
+    }
 }

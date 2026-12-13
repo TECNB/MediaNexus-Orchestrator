@@ -122,7 +122,8 @@ async def apply_state(rule_id, body):
                     raise HTTPException(409, 'cannot enable a shared RSS')
                 rss.enabled = True
                 session.add(rss)
-            rule.deleted = False
+        # The host RSS matcher excludes soft-disabled rules via deleted, independent of archival.
+        rule.deleted = not body.enabled
         rule.archived = not body.enabled
         session.add(rule)
         result = {'operation_id': str(body.operation_id), 'rule_id': rule_id,
@@ -430,7 +431,9 @@ def parse_releases(rule, rows, source):
             continue
         if not identity or identity[1:] != (rule.season, raw):
             continue
-        group = parsed.group or (rule.group_name if source == 'CURRENT' else None)
+        subgroup = query.get('subgroupid', [])
+        single_group = scoped and len(subgroup) == 1 and subgroup[0].isdigit()
+        group = parsed.group or (rule.group_name if source == 'CURRENT' and single_group else None)
         if not group or len(group) > 128 or re.search(r'(?i)https?://|magnet:', group):
             continue
         # RSS changes retain the same local feed ID, so historical items require fresh title and group evidence.
@@ -438,7 +441,7 @@ def parse_releases(rule, rows, source):
             continue
         if source == 'HISTORY' and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
             continue
-        if source == 'CURRENT' and not scoped and rule.group_name and group.casefold() != rule.group_name.casefold():
+        if source == 'CURRENT' and not single_group and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
             continue
         height, languages = resolution(parsed.resolution), subtitle_languages(parsed.subtitle)
         if not height or height < 720 or not languages:

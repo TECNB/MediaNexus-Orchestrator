@@ -6,6 +6,7 @@ import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.service.AnimeFollowBackfill.Batch;
 import com.medianexus.orchestrator.service.AnimeFollowBackfill.Item;
 import java.util.*;
+import com.medianexus.orchestrator.mapper.AnimeFollowReadMapper;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.dao.DuplicateKeyException;
@@ -18,9 +19,11 @@ public class AnimeBackfillBatches implements ApplicationRunner {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final AnimeEpisodeRenameService episodes;
+    private final AnimeFollowReadMapper reads;
     private final String runId = UUID.randomUUID().toString();
 
-    public AnimeBackfillBatches(JdbcTemplate jdbc, ObjectMapper json, AnimeEpisodeRenameService episodes) {
+    public AnimeBackfillBatches(JdbcTemplate jdbc, ObjectMapper json, AnimeEpisodeRenameService episodes, AnimeFollowReadMapper reads) {
+        this.reads = reads;
         this.jdbc = jdbc;
         this.json = json;
         this.episodes = episodes;
@@ -101,6 +104,13 @@ public class AnimeBackfillBatches implements ApplicationRunner {
                         active ? "本季另有处理中的任务" : "请先核查原任务及媒体库同步", null, null, rs.getString(1)));
             }
         }, tmdb, season);
+        for (var publication : reads.publications()) {
+            if (publication.tmdbId() != tmdb || publication.season() != season) continue;
+            for (int episode : publication.videoNumbers(json)) {
+                if (wanted.contains(episode)) blockers.putIfAbsent(episode, new Item(episode, "VERIFY",
+                        "原任务有正片交付记录，请核查媒体库同步", null, null, publication.taskId()));
+            }
+        }
         return blockers;
     }
 }

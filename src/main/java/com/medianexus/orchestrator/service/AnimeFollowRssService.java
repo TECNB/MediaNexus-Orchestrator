@@ -27,6 +27,14 @@ public class AnimeFollowRssService {
     }
 
     public synchronized Preview preview(int ruleId,Selection request) {
+        try {
+            return previewReplacement(ruleId, request);
+        } catch (org.springframework.web.server.ResponseStatusException rejected) {
+            throw AnimeFollowRuleState.bindingFailure(rejected);
+        }
+    }
+
+    private Preview previewReplacement(int ruleId, Selection request) {
         var owner=auth.requireAdminUser();
         if (changes.pending(ruleId)!=null) throw conflict("该规则上次换源结果待核实，请先续接原操作");
         JsonNode rule=bindings.inspectRule(ruleId);
@@ -81,7 +89,11 @@ public class AnimeFollowRssService {
 
     public Preview confirm(String operationId) {
         synchronized (follow) {
-            return confirmSelectedRule(operationId);
+            try {
+                return confirmSelectedRule(operationId);
+            } catch (org.springframework.web.server.ResponseStatusException rejected) {
+                throw AnimeFollowRuleState.bindingFailure(rejected);
+            }
         }
     }
 
@@ -96,18 +108,21 @@ public class AnimeFollowRssService {
             if ("PREVIEW".equals(change.status()) && !expected.path("rule").path("archived").asBoolean()
                     && !expected.path("rule").path("deleted").asBoolean() && expected.path("rss").path("enabled").asBoolean()) {
                 Integer occupied=follow.enabledConflict(ab.rules(),change.oldIntent(),change.ruleId());
-                if (occupied!=null) return response(change,"CANCELLED","本季存在其他启用源，请先核对订阅 #"+occupied);
+                if (occupied!=null) {
+                    changes.discardPreview(operationId);
+                    return response(change,"CANCELLED","本季存在其他启用源，请先核对订阅 #"+occupied);
+                }
             }
-            changes.sending(operationId);
             JsonNode applied=ab.rssOperation(operationId);
             if(applied==null) {
                 if ("SENDING".equals(change.status())) throw conflict("原操作尚未查到结果，请稍后再核实，未重放换源");
                 try { bindings.requireRssAvailable(change.oldIntent(),change.newIntent(),change.ruleId()); }
                 catch(org.springframework.web.server.ResponseStatusException occupied) {
-                    changes.cancelled(operationId);
+                    changes.discardPreview(operationId);
                     return response(change,"CANCELLED","新 RSS 已被其他规则绑定，请重新选择来源");
                 }
                 bindings.recordRuleIntent(change.ruleId(),change.oldIntent());
+                changes.sending(operationId);
                 try { applied=ab.applyRssChange(change.ruleId(),change.payload()); }
                 catch(AutoBangumiClient.ApiFailure failure) {
                     if(!"AutoBangumi HTTP_409".equals(failure.getMessage())) throw failure;
