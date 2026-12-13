@@ -20,8 +20,8 @@ class MetadataCompletionServiceTest {
         var service = new MetadataCompletionService(settings, store, json, jav, telegram);
         var one = new MetadataResult("1","JAVDB","ABC-123","CONFIRM","核对","ABC-123");
         var two = MetadataResult.telegram("2","视频","SYSTEM","文件冲突");
-        when(jav.inspect(null,null)).thenReturn(List.of(one));
-        when(telegram.inspect(null)).thenReturn(List.of(two));
+        when(jav.inspect(isNull(),isNull(),any())).thenReturn(List.of(one));
+        when(telegram.inspect(isNull(),any())).thenReturn(List.of(two));
         try {
             service.start(null);
             await(service);
@@ -35,7 +35,7 @@ class MetadataCompletionServiceTest {
             assertThat(service.overview().report().items().get(0).status()).isEqualTo("LATER_CONFIRM");
             assertThatThrownBy(() -> service.start(new MetadataCompletionService.Action("1","JAVDB","ABC-124")))
                     .isInstanceOf(BusinessException.class);
-            when(jav.inspect(Set.of("1"),"ABC-123")).thenReturn(List.of(
+            when(jav.inspect(eq(Set.of("1")),eq("ABC-123"),any())).thenReturn(List.of(
                     new MetadataResult("1","JAVDB","ABC-123","FIXED","已补齐",null)));
             service.start(action);
             await(service);
@@ -43,6 +43,22 @@ class MetadataCompletionServiceTest {
                     .containsExactlyInAnyOrder("FIXED","SYSTEM");
         } finally { service.stop(); }
     }
+    @Test void readsLegacyRowsAndConstrainsManualScores() throws Exception {
+        var json = new ObjectMapper();
+        var old = json.readValue("""
+            {"id":"1","name":"one","source":"Telegram","status":"MISSING","detail":"old","code":null}
+            """, MetadataResult.class);
+        assertThat(old.before()).isNull();
+        assertThat(old.identity()).isNull();
+        try (var factory = jakarta.validation.Validation.buildDefaultValidatorFactory()) {
+            var validator = factory.getValidator();
+            for (String valid : List.of("0","9.5","10"))
+                assertThat(validator.validate(new MetadataCompletionService.Rating("1",new java.math.BigDecimal(valid)))).isEmpty();
+            for (String invalid : List.of("-1","10.1","9.99"))
+                assertThat(validator.validate(new MetadataCompletionService.Rating("1",new java.math.BigDecimal(invalid)))).isNotEmpty();
+        }
+    }
+
     private void await(MetadataCompletionService service) throws InterruptedException {
         for(int i=0;i<200 && service.overview().running();i++) Thread.sleep(10);
         assertThat(service.overview().running()).isFalse();

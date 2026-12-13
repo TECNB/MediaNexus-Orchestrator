@@ -10,6 +10,21 @@ import org.apache.ibatis.annotations.Insert;
 @Mapper
 public interface TelegramForwardScoreMapper extends BaseMapper<TelegramForwardScore> {
     @Update("""
+        CREATE TABLE IF NOT EXISTS telegram_manual_ratings (
+            identity_hash CHAR(64) PRIMARY KEY, rating DECIMAL(3,1) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+    void createManualRatings();
+
+    record ManualRating(String identityHash, double rating) {}
+
+    @Select("SELECT identity_hash AS identityHash, rating FROM telegram_manual_ratings")
+    java.util.List<ManualRating> manualRatings();
+
+    @Insert("INSERT INTO telegram_manual_ratings(identity_hash,rating) VALUES(#{hash},#{rating})")
+    void saveManualRating(String hash, double rating);
+
+    @Update("""
             CREATE TABLE IF NOT EXISTS telegram_forward_scores (
                 id VARCHAR(160) NOT NULL,
                 run_day DATE NOT NULL,

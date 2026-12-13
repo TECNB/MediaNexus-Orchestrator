@@ -323,4 +323,82 @@ class TelegramForwardScoreTest {
         ImageIO.write(image, "png", output);
         return output.toByteArray();
     }
+
+    @Test void missingScoreRequiresSamePointerAndManualZeroNeverCompetes() throws Exception {
+        var scores = mock(TelegramForwardScoreMapper.class);
+        var emby = mock(EmbyClient.class);
+        var sync = sync(scores, emby);
+        String path = "/srv/media/STRM/Adult/Other/电报/loose.strm";
+        stubLibrary(emby, "movie", path, null);
+        var item = emby.metadataInventory("lib", null).get(0);
+        when(emby.metadataInventory("lib", java.util.Set.of("movie"))).thenReturn(List.of(item));
+        var missing = sync.inspect(null).get(0);
+        assertThat(missing.status()).isEqualTo("MISSING");
+        when(emby.fillRating("movie", "admin", path, 0)).thenReturn(true);
+        var changed = sync.rate(missing, 0);
+        assertThat(changed.before().rating()).isEqualTo("暂无");
+        assertThat(changed.after().rating()).isEqualTo("0.0");
+        verify(scores).saveManualRating(missing.identity(), 0);
+        when(scores.manualRatings()).thenReturn(List.of(new TelegramForwardScoreMapper.ManualRating(missing.identity(), 0)));
+        when(scores.selectList(any())).thenReturn(List.of(openRow(1, null)));
+        sync.inspect(null);
+        verify(emby, never()).uploadPrimaryImage(any(), any());
+        verify(emby, never()).fillRating("movie","admin",path,9.2);
+        when(scores.manualRatings()).thenReturn(List.of());
+        when(scores.selectList(any())).thenReturn(List.of());
+        when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn(null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> sync.rate(missing, 5))
+                .isInstanceOf(com.medianexus.orchestrator.common.exception.BusinessException.class);
+    }
+
+    @Test void imageFailureDoesNotBlockAutomaticScore() throws Exception {
+        var scores = mock(TelegramForwardScoreMapper.class);
+        var emby = mock(EmbyClient.class);
+        var sync = sync(scores, emby);
+        String path = "/srv/media/STRM/Adult/Other/电报/loose.strm";
+        stubLibrary(emby, "movie", path, null);
+        var item = json.createObjectNode().put("Id","movie").put("Path",path);
+        when(emby.metadataInventory("lib", null)).thenReturn(List.of(item));
+        when(scores.selectList(any())).thenReturn(List.of(openRow(1, null)));
+        org.mockito.Mockito.doThrow(new IllegalStateException()).when(emby).refreshMissingImage("movie");
+        when(emby.fillRating("movie","admin",path,9.2)).thenReturn(true);
+        var result = sync.inspect(null).get(0);
+        assertThat(result.status()).isEqualTo("SYSTEM");
+        assertThat(result.after().rating()).isEqualTo("9.2");
+        verify(emby, never()).uploadPrimaryImage(any(), any());
+    }
+
+    @Test void splitKeepsMovAndRatesOnlyIndependentMp4(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+        var config = new com.medianexus.orchestrator.config.CloudDrive2Properties();
+        var root = temp.toRealPath();
+        config.setStrmPathPrefix(root.resolve("strm").toString());
+        config.setMediaSourcePathPrefix(root.resolve("media").toString());
+        var files = java.nio.file.Files.createDirectories(root.resolve("media/Adult/Other/电报"));
+        var entries = java.nio.file.Files.createDirectories(root.resolve("strm/Adult/Other/电报"));
+        var mov = java.nio.file.Files.writeString(files.resolve("loose.mov"), "mov");
+        var mp4 = java.nio.file.Files.writeString(files.resolve("loose.mp4"), "mp4");
+        var old = java.nio.file.Files.writeString(entries.resolve("loose.strm"), mov.toString());
+        var alias = entries.resolve("loose.mp4.strm");
+        var scores = mock(TelegramForwardScoreMapper.class);
+        var emby = mock(EmbyClient.class);
+        var sync = new TelegramForwardScoreSync(scores, emby, new EmbyProperties(), new TelegramForwardBadge(),
+                new LocalStrmDeletion(config), config);
+        stubLibrary(emby, "movie", old.toString(), null);
+        var row = openRow(1, null);
+        row.setBadge(false);
+        when(scores.selectList(any())).thenReturn(List.of(row));
+        assertThat(sync.inspect(null).get(0).status()).isEqualTo("WAIT");
+        assertThat(java.nio.file.Files.readString(old)).isEqualTo(mov.toString());
+        assertThat(java.nio.file.Files.readString(alias)).isEqualTo(mp4.toString());
+        var second = json.createObjectNode().put("Id","new").put("Path",alias.toString());
+        second.putObject("ImageTags").put("Primary","poster");
+        var first = emby.metadataInventory("lib",null).get(0);
+        when(emby.metadataInventory("lib",null)).thenReturn(List.of(first,second));
+        when(emby.findLibraryVideoItemsByPath("lib",alias.toString())).thenReturn(List.of(
+                new EmbyItem("new","mp4","Movie",alias.toString(),null,null)));
+        sync.inspect(null);
+        verify(emby).fillRating("new","admin",alias.toString(),9.2);
+        verify(emby,never()).fillRating("movie","admin",old.toString(),9.2);
+        verify(emby).notifyMediaCreated(List.of(alias.toString()));
+    }
 }

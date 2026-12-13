@@ -52,6 +52,10 @@ public class JavLibraryInspection {
     }
 
     List<MetadataResult> inspect(Set<String> ids, String confirmed) {
+        return inspect(ids, confirmed, (index, total) -> {});
+    }
+
+    List<MetadataResult> inspect(Set<String> ids, String confirmed, java.util.function.BiConsumer<Integer,Integer> progress) {
         if (!properties.isEnabled()) throw new IllegalStateException("JAVDB 资料服务未启用");
         var libraries = emby.listLibraries().stream()
                 .filter(l -> "Adult-JAV".equalsIgnoreCase(l.name().replace(" ", ""))).toList();
@@ -66,15 +70,17 @@ public class JavLibraryInspection {
             String id = item.path("Id").asText();
             if (ids != null && !ids.contains(id)) continue;
             String path = item.path("Path").asText("");
+            progress.accept(results.size(), items.size());
             var claims = targets.getOrDefault(path, List.of());
             try {
                 if (path.isBlank() || counts.get(path) != 1 || claims.size() > 1) {
-                    results.add(result(item, "SYSTEM", "路径或发布记录不唯一，等待系统复核", null));
+                    results.add(result(item, "SYSTEM", "同一位置对应多条记录，需核对文件归属", null));
                     continue;
                 }
-                results.add(repair(item, path, library, claims.isEmpty() ? null : claims.get(0), confirmed));
+                var outcome = repair(item, path, library, claims.isEmpty() ? null : claims.get(0), confirmed);
+                results.add(outcome);
             } catch (Exception e) {
-                results.add(result(item, "WAIT", "资料获取或写后复核失败 · " + e.getClass().getSimpleName(), null));
+                results.add(result(item, "SYSTEM", "未能完成资料读取或写入验证，请重新核验", null).observed(item, readBack(library, item), badge(item), "待核实", null));
             }
         }
         return results;
@@ -86,27 +92,40 @@ public class JavLibraryInspection {
                 && !item.path("BackdropImageTags").isEmpty();
         String provider = item.path("ProviderIds").path("JavDB").asText("");
         boolean complete = images && !provider.isBlank() && item.hasNonNull("CommunityRating");
-        if (complete && (target == null || "COMPLETE".equals(target.state())))
-            return result(item, "OK", "三图、来源及评分已存在", null);
+        if (complete && (target == null || "COMPLETE".equals(target.state()))) {
+            var outcome = result(item, "OK", "三图、来源及评分已存在", null);
+            if (target == null) return outcome;
+            String mark = verifiedBadge(item, queue.source(target.sourceId()));
+            return outcome.observed(item, item, mark, mark, null);
+        }
         String pointer = pointers.resolveOwnedMediaSourcePath(path);
         if (pointer == null || !Path.of(pointer).isAbsolute() || !Path.of(pointer).normalize().toString().equals(pointer)
                 || !registry.ownsMediaSourcePath(pointer, cloud.getMediaSourcePathPrefix()))
-            return result(item, "SYSTEM", "无法确认 STRM 指向的正式源文件", null);
+            return result(item, "SYSTEM", "播放入口无法对应到已登记的源文件，需修复文件关联", null);
         var version = JavdbEdition.parse(Path.of(pointer).getFileName().toString()).orElse(null);
         var output = JavdbEdition.parse(Path.of(path).getFileName().toString()).orElse(null);
-        if (version == null || output == null || !JavMetadataCompletion.sameCode(version.code(), output.code()))
+        if (version == null || output == null)
+            return result(item, "SYSTEM", "文件名中没有可唯一识别的番号，需核对文件名", null);
+        if (!JavMetadataCompletion.sameCode(version.code(), output.code()))
             return result(item, "SYSTEM", "源文件与播放入口番号不一致，暂停写入", null);
         String code = version.code();
-        if (confirmed != null && !confirmed.equals(code)) return result(item, "WAIT", "番号已变化，请重新核对", null);
+        if (confirmed != null && !confirmed.equals(code)) return result(item, "SYSTEM", "番号已变化，请重新核对", null);
         String sourceId = target == null ? queue.cachedSource(code, version.chineseSubtitles(), version.cracked()) : target.sourceId();
         var row = sourceId == null ? null : queue.source(sourceId);
         if (target == null && provider.isBlank() && !code.equals(confirmed)
-                && (row == null || queue.hasConflict(code)))
+                && (row == null || row.snapshotJson() == null || queue.hasConflict(code)))
             return result(item, "CONFIRM", "缺少一致的来源记录。源文件为 " + Path.of(pointer).getFileName()
                     + "，请核对番号 " + code, code);
-        if (target != null && (row == null || !JavMetadataCompletion.sameCode(code, row.code())
-                || !delivery.acceptsMetadata(row.taskId(), path, library)))
-            return result(item, "SYSTEM", "发布清单、挂载文件或媒体库不符，等待系统复核", null);
+        if (target != null) {
+            if (row == null || !JavMetadataCompletion.sameCode(code, row.code())
+                    || target.embyItemId() != null && !id.equals(target.embyItemId()))
+                return result(item, "SYSTEM", "历史登记与当前影片不符，需核对影片来源", null);
+            if (!delivery.acceptsMetadata(row.taskId(), path, library)) {
+                String evidence = delivery.legacyJavEvidence(row.taskId(), path, library, id, pointer);
+                if (!"VERIFIED".equals(evidence))
+                    return result(item, "SYSTEM", evidence == null ? "交付记录未能核实" : evidence, null);
+            }
+        }
         boolean subs = row == null ? version.chineseSubtitles() : row.chineseSubtitles();
         boolean cracked = row == null ? version.cracked() : row.cracked();
         if (version.cracked() && !cracked || version.chineseSubtitles() && !subs)
@@ -117,6 +136,8 @@ public class JavLibraryInspection {
                     settings.selectSettingValue(code.startsWith("FC2-") ? "javdb_top_cookie" : "javdb_automation_cookie"));
         if (!JavMetadataCompletion.sameCode(code, snapshot.code()) || !provider.isBlank() && !provider.equals(snapshot.sourceId()))
             return result(item, "SYSTEM", "已有来源与详情不一致，保留原资料", null);
+        if (!pointer.equals(pointers.resolveOwnedMediaSourcePath(path)))
+            return result(item, "SYSTEM", "播放文件已变化，请重新核验", null);
         boolean changed = writer.fillMissing(id, path, snapshot, subs, cracked, null);
         if (!images) {
             var artwork = new EmbyJavMetadataWriter.Artwork(
@@ -132,12 +153,49 @@ public class JavLibraryInspection {
             LocalDateTime now = LocalDateTime.now();
             queue.targetState(target.id(), "COMPLETE", target.attempts(), id, null, now, now);
         }
-        if (!item.hasNonNull("CommunityRating") && snapshot.communityRating() == null)
-            return result(item, "MISSING", "详情暂无评分，保留空分", null);
-        return result(item, changed ? "FIXED" : "OK", changed ? "已补缺并读回，保留已有资料" : "已有资料未重复写入", null);
+        boolean missing = !item.hasNonNull("CommunityRating") && snapshot.communityRating() == null;
+        var outcome = result(item, missing ? "WAIT" : changed ? "FIXED" : "OK",
+                missing ? "来源暂无评分，下次检查会再次核对" : changed ? "已补齐缺少的资料" : "已有资料已保留", null);
+        JsonNode current = changed ? readBack(library, item) : item;
+        String previous = verifiedBadge(item, row);
+        String mark = previous;
+        if (!item.path("ImageTags").hasNonNull("Primary") && current != null && current.path("ImageTags").hasNonNull("Primary"))
+            mark = subs && cracked ? "破解中字" : subs ? "中字" : cracked ? "破解" : "不适用";
+        return outcome.observed(item, current, previous, mark, null);
     }
 
     private MetadataResult result(JsonNode item, String status, String detail, String code) {
-        return new MetadataResult(item.path("Id").asText(), "JAVDB", item.path("Name").asText(), status, detail, code);
+        String title = item.path("Name").asText("");
+        if (MetadataResult.dateTitle(title)) {
+            String filename = Path.of(item.path("Path").asText()).getFileName().toString();
+            title = JavdbEdition.parse(filename).map(JavdbEdition::code).orElse(filename);
+        }
+        return new MetadataResult(item.path("Id").asText(), "JAVDB", title, status, detail, code)
+                .observed(item, item, badge(item), badge(item), null);
+    }
+
+    private JsonNode readBack(String library, JsonNode item) {
+        try {
+            return emby.metadataInventory(library, Set.of(item.path("Id").asText())).stream()
+                    .filter(i -> i.path("Path").equals(item.path("Path"))).findFirst().orElse(null);
+        } catch (RuntimeException unavailable) { return null; }
+    }
+
+    private String verifiedBadge(JsonNode item, JavMetadataQueueMapper.SourceRow row) {
+        if (row == null || !item.path("ImageTags").hasNonNull("Primary")) return badge(item);
+        if (!row.chineseSubtitles() && !row.cracked()) return "不适用";
+        if (row.primaryImage() == null) return "原图未核实";
+        try {
+            if (!java.util.Arrays.equals(row.primaryImage(), emby.getPrimaryImage(item.path("Id").asText())))
+                return "保留自选封面";
+            return row.chineseSubtitles() ? row.cracked() ? "破解中字" : "中字" : "破解";
+        } catch (RuntimeException unavailable) { return "原图未核实"; }
+    }
+
+    private String badge(JsonNode item) {
+        if (!item.path("ImageTags").hasNonNull("Primary")) return "暂无";
+        var version = JavdbEdition.parse(Path.of(item.path("Path").asText()).getFileName().toString());
+        if (version.isEmpty()) return "未核实";
+        return version.get().chineseSubtitles() || version.get().cracked() ? "保留原图，未核实" : "不适用";
     }
 }

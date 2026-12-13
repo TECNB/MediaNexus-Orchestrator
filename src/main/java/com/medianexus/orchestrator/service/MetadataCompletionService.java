@@ -8,8 +8,7 @@ import com.medianexus.orchestrator.mapper.MetadataReportMapper;
 import com.medianexus.orchestrator.mapper.SystemSettingMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
@@ -26,7 +25,11 @@ public class MetadataCompletionService {
     public record Settings(boolean ingest, boolean daily,
             @NotBlank @Pattern(regexp="(?:[01][0-9]|2[0-3]):[0-5][0-9]") String time) {}
     public record Report(String checked, List<MetadataResult> items, String error) {}
-    public record Overview(Settings settings, Report report, boolean running) {}
+    public record Progress(String source, String itemId, int completed, int total) {}
+    public record Overview(Settings settings, Report report, boolean running, Progress progress) {}
+    public record Rating(@NotBlank String id, @NotNull @DecimalMin("0") @DecimalMax("10")
+                         @Digits(integer=2, fraction=1) java.math.BigDecimal score) {}
+    private volatile Progress progress;
     public record Action(@NotBlank String id, @NotBlank String source, String code) {}
 
     private static final Logger log = LoggerFactory.getLogger(MetadataCompletionService.class);
@@ -67,7 +70,11 @@ public class MetadataCompletionService {
                 !"false".equals(settings.selectSettingValue("metadata_daily")), time == null ? "04:00" : time);
     }
 
-    public Overview overview() { return new Overview(config(), report, running.get()); }
+    public record Execution(boolean running, Progress progress) {}
+
+    public Execution execution() { return new Execution(running.get(), progress); }
+
+    public Overview overview() { return new Overview(config(), report, running.get(), progress); }
 
     @Transactional
     public Overview configure(Settings next) {
@@ -84,7 +91,7 @@ public class MetadataCompletionService {
                 && !running.get()) start(null);
     }
 
-    public Overview start(Action action) {
+    public synchronized Overview start(Action action) {
         if (!running.compareAndSet(false, true)) throw new BusinessException(ErrorCode.CONFLICT, "检查进行中");
         try {
             if (action != null) {
@@ -92,6 +99,7 @@ public class MetadataCompletionService {
                 if (!Objects.equals(selected.code(), action.code()))
                     throw new BusinessException(ErrorCode.BAD_REQUEST, "来源已变化，请刷新确认");
             }
+            progress = new Progress(action == null ? "全库" : action.source(), action == null ? null : action.id(), 0, 0);
             worker.execute(() -> {
                 try { inspect(action); }
                 catch (Exception ex) {
@@ -111,12 +119,23 @@ public class MetadataCompletionService {
                 .findFirst().orElseThrow(() -> new BusinessException(ErrorCode.BAD_REQUEST, "请重新检查影片"));
     }
 
+    @Transactional
+    public synchronized Overview rate(Rating rating) {
+        if (running.get()) throw new BusinessException(ErrorCode.CONFLICT, "检查进行中");
+        var row = find(new Action(rating.id(), "Telegram", null));
+        if (!Set.of("MISSING", "LATER_MISSING").contains(row.status()) || row.identity() == null)
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "仅可为核验后缺少评分依据的影片补分");
+        var changed = telegram.rate(row, rating.score().doubleValue());
+        save(new Report(report.checked(), report.items().stream().map(i -> i.equals(row) ? changed : i).toList(), report.error()));
+        return overview();
+    }
+
     public synchronized Overview defer(Action action) {
         if (running.get()) throw new BusinessException(ErrorCode.CONFLICT, "检查进行中");
         var row = find(action);
         if (Set.of("OK", "FIXED").contains(row.status())) throw new BusinessException(ErrorCode.BAD_REQUEST, "此项已完成");
         String status = row.status().startsWith("LATER_") ? row.status().substring(6) : "LATER_" + row.status();
-        var changed = new MetadataResult(row.id(), row.source(), row.name(), status, row.detail(), row.code());
+        var changed = row.withStatus(status);
         save(new Report(report.checked(), report.items().stream().map(i -> i.equals(row) ? changed : i).toList(), report.error()));
         return overview();
     }
@@ -139,8 +158,12 @@ public class MetadataCompletionService {
         for (String source : List.of("JAVDB", "Telegram")) {
             if (action != null && !source.equals(action.source())) continue;
             try {
+                java.util.function.BiConsumer<Integer,Integer> update = (done, total) ->
+                        progress = new Progress(source, action == null ? null : action.id(), done, total);
+                update.accept(0, 0);
                 List<MetadataResult> checked = source.equals("JAVDB")
-                        ? jav.inspect(ids, action == null ? null : action.code()) : telegram.inspect(ids);
+                        ? jav.inspect(ids, action == null ? null : action.code(), update) : telegram.inspect(ids, update);
+                update.accept(checked.size(), checked.size());
                 if (action != null && checked.isEmpty()) {
                     errors.add("影片已变化，请重新检查全库");
                     continue;
@@ -152,7 +175,7 @@ public class MetadataCompletionService {
                 for (var r : checked) {
                     var old = deferred.get(r.id());
                     next.add(old != null && old.status().equals("LATER_" + r.status())
-                            && old.detail().equals(r.detail()) && old.name().equals(r.name()) ? old : r);
+                            && old.detail().equals(r.detail()) && old.name().equals(r.name()) ? r.withStatus(old.status()) : r);
                 }
             } catch (RuntimeException ex) {
                 log.warn("{} 补全失败 type={}", source, ex.getClass().getSimpleName());

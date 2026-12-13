@@ -201,6 +201,25 @@ class JavMetadataCompletionTest {
         verifyNoInteractions(source);
     }
 
+    @Test void unconfirmedSpecialNumberUsesFilenameForDateTitleWithoutFetching() {
+        var pointers = mock(LocalStrmDeletion.class);
+        var cloud = new com.medianexus.orchestrator.config.CloudDrive2Properties();
+        var inspect = new JavLibraryInspection(emby,queue,source,writer,settings,json,
+                mock(StrmDeliveryService.class),pointers,targets,cloud,props);
+        var item = json.createObjectNode().put("Id","123").put("Name","8.22")
+                .put("Path","/strm/200GANA-3396.strm").put("DateCreated","2026-08-21T18:00:00Z");
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("library","Adult - JAV",List.of())));
+        when(emby.metadataInventory("library",null)).thenReturn(List.of(item));
+        when(pointers.resolveOwnedMediaSourcePath(anyString())).thenReturn("/mounted/200GANA-3396.mp4");
+        when(targets.ownsMediaSourcePath(anyString(),anyString())).thenReturn(true);
+        var result = inspect.inspect(null,null).get(0);
+        assertThat(result.status()).isEqualTo("CONFIRM");
+        assertThat(result.name()).isEqualTo("200GANA-3396");
+        assertThat(result.created()).isEqualTo("2026-08-21T18:00:00Z");
+        assertThat(result.before()).isEqualTo(result.after());
+        verifyNoInteractions(source,writer);
+    }
+
     private SourceRow sourceRow(String state) {
         try { return new SourceRow("source", "task", "hash", "JUQ-986", null, true, false,
                 json.writeValueAsString(snapshot()), new byte[]{1}, new byte[]{2}, new byte[]{3}, state, 0, LocalDateTime.now()); }

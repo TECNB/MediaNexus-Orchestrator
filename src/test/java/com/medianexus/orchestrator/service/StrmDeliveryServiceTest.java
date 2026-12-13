@@ -428,4 +428,30 @@ class StrmDeliveryServiceTest {
         assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/adult-task-1", videos));
         assertThrows(IllegalArgumentException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/../Movie", videos));
     }
+
+    @Test void legacyClaimRequiresCurrentLibraryAndExactFile() throws Exception {
+        var done = new StrmDeliveryService.Completion("adult","task","PARTIAL_SUCCESS",2,1);
+        var manifest = new StrmDeliveryService.Manifest("ADULT", "/ingest/Movie", videos, done,
+                "target", "/ingest", mounted.toString(), root.toString(), "old", null);
+        var payload = new StrmDeliveryService.Payload(manifest, List.of(), 0, 0, null);
+        stored.set(new StrmDeliveryMapper.Row("adult","task",new ObjectMapper().writeValueAsString(payload),
+                "FAILED",0,0,0,"FAILED"));
+        String one = pointer("one.strm","one.mkv").toString();
+        String source = mounted + "/Movie/one.mkv";
+        when(emby.findLibraryVideoItemsByPath("jav",one)).thenReturn(List.of(new EmbyItem("id","","Movie",one,null,null)));
+        when(emby.listLibraries()).thenReturn(List.of(new com.medianexus.orchestrator.integration.emby.EmbyLibrary(
+                "old","Adult - Other",List.of())));
+        assertEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",source));
+        assertNotEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","other",source));
+        assertNotEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",mounted+"/Movie/two.mp4"));
+        stored.set(null);
+        assertNotEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",source));
+        when(mapper.javDirectory("task")).thenReturn("/ingest/Movie");
+        var binding = targets.bindingForPath("MOVIE","/ingest/Movie");
+        when(targets.bindingForPath("ADULT","/ingest/Movie")).thenReturn(binding);
+        Files.createDirectories(Path.of(source).getParent());
+        Files.writeString(Path.of(source),"test");
+        assertEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",source));
+        verifyNoInteractions(refresh,events);
+    }
 }

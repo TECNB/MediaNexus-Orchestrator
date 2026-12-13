@@ -16,6 +16,9 @@ public interface StrmDeliveryMapper {
         """)
     void createTable();
 
+    @Select("SELECT target_path FROM adult_magnet_ingest_tasks WHERE id=#{taskId} AND category='JAV'")
+    String javDirectory(String taskId);
+
     record Row(String taskType, String taskId, String payload, String phase, long deadline,
                long version, long nextCheck, String lastError) {}
 

@@ -26,6 +26,13 @@ public class AdminMetadataCompletionController {
         return ApiResponse.success(service.overview());
     }
 
+    @GetMapping("/progress")
+    @Operation(summary="读取当前检查进度，不重复传输全库报告")
+    public ApiResponse<Execution> progress() {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.execution());
+    }
+
     @PutMapping("/settings")
     @Operation(summary="更新入库与每日检查设置")
     public ApiResponse<Overview> configure(@Valid @RequestBody Settings settings) {
@@ -38,6 +45,13 @@ public class AdminMetadataCompletionController {
     public ApiResponse<Overview> check(@Valid @RequestBody(required=false) Action action) {
         auth.requireAdminUser();
         return ApiResponse.success(service.start(action));
+    }
+
+    @PostMapping("/rating")
+    @Operation(summary="为缺少评分依据的 Telegram 影片填写人工评分")
+    public ApiResponse<Overview> rate(@Valid @RequestBody Rating rating) {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.rate(rating));
     }
 
     @PostMapping("/defer")

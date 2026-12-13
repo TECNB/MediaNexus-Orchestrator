@@ -190,6 +190,45 @@ public class StrmDeliveryService {
         return true;
     }
 
+    /** Reconcile a legacy metadata claim only. Never rewrite the delivery manifest or parent status. */
+    String legacyJavEvidence(String taskId, String output, String library, String id, String source) throws IOException {
+        Row saved = mapper.get("adult", taskId);
+        var matches = emby.findLibraryVideoItemsByPath(library, output);
+        if (matches.size() != 1 || !id.equals(matches.get(0).id()) || !output.equals(matches.get(0).path()))
+            return "当前媒体库没有唯一对应的影片，请核对收录位置";
+        if (!source.equals(strm.resolveOwnedMediaSourcePath(output)) || !VideoFileExtensions.isVideo(source))
+            return "播放入口已变化，未修改原资料";
+        Path file = Path.of(source);
+        String stem = file.getFileName().toString();
+        if (!Path.of(output).getFileName().toString().equals(stem.substring(0, stem.lastIndexOf('.')) + ".strm"))
+            return "播放入口与源文件名称不同，需核对文件归属";
+        if (saved != null) {
+            Manifest m = decode(saved).manifest();
+            if (!"ADULT".equals(m.category()) || library.equals(m.libraryId())
+                    || emby.listLibraries().stream().noneMatch(l -> l.id().equals(m.libraryId())
+                    && "Adult-Other".equalsIgnoreCase(l.name().replace(" ", ""))))
+                return "交付记录与实际播放文件不符，已停止写入";
+            var exact = expected(m).stream().filter(e -> source.equals(e.source())
+                    && Path.of(output).getParent().equals(e.parent())).toList();
+            if (exact.size() != 1) return "历史登记的源文件与当前播放入口不符，需核对文件归属";
+            readability.requireReadable(source, exact.get(0).bytes());
+        } else {
+            String directory = mapper.javDirectory(taskId);
+            if (directory == null) return "缺少历史交付记录，无法确定原入库目录";
+            var binding = targets.bindingForPath("ADULT", directory).orElse(null);
+            if (binding == null) return "原入库目录未登记，无法确认文件归属";
+            Path root = safePath(json.readTree(binding.asRequestBodyJson()).path("media_dir").asText());
+            Path relative = safePath(binding.rootPath()).relativize(safePath(directory));
+            if (relative.startsWith("..") || relative.toString().isBlank()
+                    || !root.resolve(relative).equals(file.getParent())
+                    || !safePath(binding.strmRootPath()).resolve(relative).equals(Path.of(output).getParent())
+                    || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                return "缺少历史交付记录，当前文件与原入库目录无法对应";
+            readability.requireReadable(source, Files.size(file));
+        }
+        return "VERIFIED";
+    }
+
     public Evidence evidence(String type, String taskId) {
         Row row = mapper.get(type, taskId);
         if (row == null) return null;
