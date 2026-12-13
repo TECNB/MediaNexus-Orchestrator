@@ -15,11 +15,12 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
 
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                     List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
-                    Map<String, Long> retainedFiles, boolean existingEmptySeason) {
+                    Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason) {
+        // 旧快照仅有 existingEmptySeason，恢复时必须沿用原 supplement 波次。
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                         List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
                         Map<String, Long> retainedFiles) {
-            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, retainedFiles, false);
+            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, retainedFiles, false, false);
         }
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                         List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof) {

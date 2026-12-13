@@ -124,7 +124,7 @@ final class CloudDrive2Publication {
                 .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
                 && directoryPresent(parentPath(destination), fileName(destination));
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
-                source.directoryIds(), account, retained, emptySeason);
+                source.directoryIds(), account, retained, emptySeason, emptySeason);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
         if (!layout.initial().entrySet().containsAll(source.manifest().entrySet()) || !matches(layout, layout.initial()))
             throw blocked("源清单变化或发布目标已存在");

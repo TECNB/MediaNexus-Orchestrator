@@ -88,8 +88,16 @@ final class CloudDrive2PublicationSteps {
         if (current.entrySet().stream().anyMatch(item -> item.getValue() != DIRECTORY && !assembled.contains(item.getKey())))
             throw blocked("归拢后仍有残余文件");
         removeUnretained(assembled);
-        if (!snapshot.existingEmptySeason() && snapshot.retainedFiles().isEmpty()) publish(common);
-        else supplement(snapshot, common);
+        if (snapshot.vacateEmptySeason()) {
+            if (!snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()
+                    || publication.entries().stream().noneMatch(e -> "VIDEO".equals(e.kind()) && e.episode() != null))
+                throw blocked("空季度发布快照与季清单不符");
+            publishSeason(common);
+        } else if (snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()) {
+            supplement(snapshot, common);
+        } else {
+            publish(prepareDirectory(common));
+        }
     }
 
     private void supplement(Snapshot snapshot, String common) {
@@ -167,16 +175,36 @@ final class CloudDrive2PublicationSteps {
         }
     }
 
-    private void publish(String directory) {
+    // CD2 无条件删除可能连同迟到文件一起删除。先挪开空壳，双端清单始终包含它，发布后再清理。
+    private void publishSeason(String common) {
+        initial.put(target, DIRECTORY);
+        current.put(target, DIRECTORY);
+        String name = ".medianexus-empty-" + fileName(stage);
+        String parked = join(parentPath(target), name);
+        String parkedCloud = join(parentPath(targetCloud), name);
+        if (parked.equalsIgnoreCase(target)) throw blocked("空季临时目录冲突");
+        roots.add(parked);
+        String named = prepareDirectory(common);
+        var rename = new CloudDrive2RenameOperation(targetCloud, name);
+        add("vacate", manifest -> relocate(manifest, target, parked), () -> files.rename(List.of(rename)));
+        publish(named);
+        add("cleanupEmpty", manifest -> manifest.remove(parked), () -> files.delete(List.of(parkedCloud)));
+    }
+
+    private String prepareDirectory(String directory) {
         String named = join(parentPath(directory), fileName(target));
         if (!directory.equals(named)) {
             if (directory.equals(stage) && !directory.equalsIgnoreCase(named)) roots.add(named);
             var rename = new CloudDrive2RenameOperation(cloud(directory), fileName(target));
             add("directory", manifest -> relocateTree(manifest, directory, named), () -> files.rename(List.of(rename)));
         }
+        return named;
+    }
+
+    private void publish(String named) {
         add("publish", manifest -> relocateTree(manifest, named, target),
                 () -> files.move(List.of(cloud(named)), parentPath(targetCloud)));
-        if (!directory.equals(stage)) {
+        if (named.startsWith(stage + "/")) {
             add("cleanup", manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
                     () -> files.delete(List.of(sourceCloud)));
         }
