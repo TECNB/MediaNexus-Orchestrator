@@ -15,7 +15,7 @@ import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-/** Persistent write authority has no expiring lease. Foreign-process journals can only be observed. */
+/** Persistent write authority has no expiring lease. Only an explicitly rechecked, parked pre-write inspection may change owner without retirement. */
 @Service
 public class OrganizationRecoveryJournal {
     private static final long EMBY_IDENTITY_WAIT_MILLIS = 5 * 60_000L;
@@ -54,7 +54,8 @@ public class OrganizationRecoveryJournal {
         Row row = mapper.get(type, id);
         if (row == null || !"MANUAL".equals(row.phase())) return null;
         var result = manual.status(row);
-        if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()) return result;
+        if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()
+                || parkedInspection(row)) return result;
         return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
                 result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount());
     }
@@ -73,12 +74,36 @@ public class OrganizationRecoveryJournal {
         finally { synchronized (active) { active.remove(owner); } }
     }
 
+    // A committed INSPECT wait has no mutation intent. Both the old and the new process must win
+    // the same version/owner CAS before leaving this wait. Never transfer a running or published plan.
+    private boolean parkedInspection(Row row) {
+        if (!"MANUAL".equals(row.phase()) || !"WAITING".equals(row.status()) || row.nextCheck() != Long.MAX_VALUE)
+            return false;
+        var state = manual.read(row);
+        return state.step == ManualOrganization.Step.INSPECT && "REVIEW".equals(state.phase)
+                && state.decision != null && "PASS".equals(state.decision.verdict())
+                && state.snapshot == null && state.actions.isEmpty() && state.predecessor == null
+                && state.existing == null && state.supplement == null && !state.milestones.containsKey("T4");
+    }
+
     public void decide(String type, String id, String action, long revision) {
         Row row = mapper.get(type, id);
-        if (stopping || row == null || !"MANUAL".equals(row.phase()) || row.version() != revision
-                || !process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken()))
-            throw new IllegalStateException("任务状态已变化或归属于其他执行者，请刷新后重试");
-        manual.decide(row, action, revision);
+        if (stopping || row == null || !"MANUAL".equals(row.phase()) || row.version() != revision)
+            throw new IllegalStateException("任务状态已变化，请刷新后重试");
+        if (!process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken())) {
+            if (!"RECHECK".equals(action) || !parkedInspection(row))
+                throw new IllegalStateException("原执行进程尚未确认退出");
+            try {
+                organizer.requireRecoveryWritersQuiet();
+            } catch (com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException unavailable) {
+                throw new IllegalStateException("整理队列尚未确认空闲，未接管核查", unavailable);
+            }
+            if (mapper.claim(row, process) != 1) throw new IllegalStateException("核查已由其他执行者受理");
+            row = mapper.get(type, id);
+            if (row == null || !process.equals(row.ownerToken()) || row.version() != revision + 1 || stopping)
+                throw new IllegalStateException("核查记录已变化");
+        }
+        manual.decide(row, action, row.version());
     }
 
     private DurableLibraryOrganizer filesFor(Snapshot snapshot) {

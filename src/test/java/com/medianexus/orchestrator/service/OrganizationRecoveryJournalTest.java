@@ -996,4 +996,39 @@ class OrganizationRecoveryJournalTest {
         journal.retireAfterQuiescence();
         verify(db, never()).retireOwner(anyString());
     }
+
+    @Test void onlyParkedReadOnlyInspectionCanTransferOnExplicitRecheck() {
+        var manual = mock(ManualOrganization.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "manual", manual);
+        var pending = new Row("series", "id", "snapshot", "MANUAL", "WAITING", 5,
+                "other-namespace:1:previous", Long.MAX_VALUE, 0, null);
+        row.set(pending);
+        var state = new ManualOrganization.State();
+        state.phase = "REVIEW";
+        state.step = ManualOrganization.Step.INSPECT;
+        state.decision = new ManualIngestPlanner.Decision(plan, List.of(), "PASS");
+        when(manual.read(pending)).thenReturn(state);
+        when(manual.status(pending)).thenReturn(new OrganizationRecoveryJournal.ManualStatus(state.decision,
+                "REVIEW", "暂存待核查", List.of("RECHECK"), 5, List.of(), Map.of(), null));
+        state.actions.put("publish", ActionState.SENT);
+        assertThat(journal.manualStatus("series","id").actions()).isEmpty();
+        state.actions.clear();
+        state.step = ManualOrganization.Step.PUBLISH;
+        assertThat(journal.manualStatus("series","id").actions()).isEmpty();
+        state.step = ManualOrganization.Step.INSPECT;
+        assertThat(journal.manualStatus("series","id").actions()).containsExactly("RECHECK");
+        verify(db, never()).claim(any(), anyString());
+        doThrow(new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException("busy"))
+                .doNothing().when(files).requireRecoveryWritersQuiet();
+        assertThatThrownBy(() -> journal.decide("series","id","RECHECK",5)).hasMessageContaining("未接管");
+        verify(db, never()).claim(any(), anyString());
+        when(db.claim(eq(pending),anyString())).thenAnswer(call -> {
+            row.set(new Row("series","id","snapshot","MANUAL","WAITING",6,call.getArgument(1),Long.MAX_VALUE,0,null));
+            return 1;
+        });
+        journal.decide("series","id","RECHECK",5);
+        verify(manual).decide(row.get(),"RECHECK",6);
+        assertThatThrownBy(() -> journal.decide("series","id","RECHECK",5)).isInstanceOf(IllegalStateException.class);
+        verify(db).claim(eq(pending),anyString());
+    }
 }
