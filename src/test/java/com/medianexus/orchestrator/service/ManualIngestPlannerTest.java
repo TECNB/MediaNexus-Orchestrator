@@ -229,4 +229,17 @@ class ManualIngestPlannerTest {
         assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
         assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
     }
+
+    @Test void compactSeasonRechecksTheReceivedCoverage() {
+        var target = ReleaseTarget.of("True Detective", null, null, null, 1, null);
+        when(aliases.enrich(18, target)).thenReturn(new ReleaseTarget(target.titles(), null, 1, null, 8));
+        var input = new Input("TV", 18, "True Detective", null, null, 1, "True Detective Season 1 S01 (1080p BD x264 AAC 5.1) [TK]", null);
+        String[] names = {"The Long Bright Dark", "Seeing Things", "The Locked Room", "Who Goes There",
+                "The Secret Fate of All Life", "Haunted Houses", "After You've Gone", "Form and Void"};
+        for (int i = 0; i < names.length; i++) names[i] = "True Detective - 10" + (i + 1) + " - " + names[i] + ".mkv";
+        var result = plan(input, names);
+        assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+        assertThat(result.plan().publication().entries()).extracting(Entry::episode).containsExactly(1, 2, 3, 4, 5, 6, 7, 8);
+        assertThat(plan(input, java.util.Arrays.copyOf(names, 7)).verdict()).isEqualTo("STOP");
+    }
 }

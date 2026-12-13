@@ -9,6 +9,8 @@ import java.util.regex.Pattern;
 /** 只为解析生成候选名称，原始路径和所有身份声明仍按原文核验。 */
 final class SeriesEpisodeEvidence {
     private static final Pattern MARKER = Pattern.compile("(?i)(?<![a-z0-9])(se?)(\\d{1,2})e(\\d{1,3})(?![a-z0-9])");
+    private static final Pattern COMPACT_PACK = Pattern.compile("(?i)^([a-z]+(?: [a-z]+)+) - 1(\\d{2}) - [a-z][a-z '’,!]+\\.[a-z0-9]+$");
+    private static final Pattern COMPACT_HDTV = Pattern.compile("(?i)^([a-z]+(?:\\.[a-z]+)*)\\.1(\\d{2})(\\.hdtv-[a-z]+\\.[a-z0-9]+)$");
     private static final Pattern SPACED = Pattern.compile("(?i)^(.+?) +S(\\d{1,2}) +(\\d{2,3})(\\.[a-z0-9]+)$");
     private static final Pattern CLOCK_TITLE = Pattern.compile("(?i)^ +- +\\d{1,2}\\.[0-5]\\d\\.[0-5]\\d(?=(?: \\((?:1080p|2160p|720p) [a-z0-9 -]+\\)(?: \\[[a-z0-9]+\\])?)?\\.[a-z0-9]+$)");
     private static final Pattern ANNIVERSARY = Pattern.compile("(?i)(?<![a-z0-9])\\d{1,3}(?:st|nd|rd|th)[ ._-]+anniversary[ ._-]+s\\d{1,2}e\\d");
@@ -65,7 +67,8 @@ final class SeriesEpisodeEvidence {
     static boolean requiresCatalog(String path) {
         String name = path.substring(path.lastIndexOf('/') + 1);
         var marker = MARKER.matcher(name);
-        if (!marker.find()) return SPACED.matcher(name).matches() || AIR_DATE.matcher(name).find();
+        if (!marker.find()) return SPACED.matcher(name).matches() || AIR_DATE.matcher(name).find()
+                || COMPACT_PACK.matcher(name).matches();
         String suffix = name.substring(marker.end());
         return marker.group(1).length() == 2 || YEAR.matcher(suffix).find() || TITLE.matcher(suffix).find()
                 || CLOCK_TITLE.matcher(suffix).find();
@@ -73,6 +76,44 @@ final class SeriesEpisodeEvidence {
 
     static boolean unclearCommentary(String text) {
         return COMMENTARY.matcher(ADDITIONAL.matcher(text).replaceAll(" ")).find();
+    }
+
+    // 只解释第一季，避免把长剧的绝对集号当成季内编号。单集还要有独立发布声明。
+    static Map<String, String> compactFirstSeason(List<String> videos, ReleaseTarget target, List<String> declarations) {
+        if (target.season() != 1 || target.expectedEpisodes() >= 100 || videos.isEmpty()) return Map.of();
+        var aliases = target.titles().stream().map(ReleaseTarget::comparable).toList();
+        if (videos.size() == 1) {
+            String name = videos.get(0);
+            var single = COMPACT_HDTV.matcher(name);
+            if (!single.matches() || !aliases.contains(ReleaseTarget.comparable(single.group(1)))) return Map.of();
+            int episode = Integer.parseInt(single.group(2));
+            if (episode < 1 || episode > target.expectedEpisodes()) return Map.of();
+            String marker = "S01E" + single.group(2);
+            boolean verified = false;
+            for (String title : declarations) {
+                var declared = MARKER.matcher(title);
+                if (!declared.find()) continue;
+                if (!declared.group().equalsIgnoreCase(marker) || !aliases.contains(ReleaseTarget.comparable(title.substring(0, declared.start())))
+                        || !title.substring(declared.end()).matches("(?i)[ .]HDTV[ .]x26[45]-[a-z]+(?:\\[[a-z]+\\])?(?:\\.torrent)?")) return Map.of();
+                verified = true;
+            }
+            return verified ? Map.of(name, single.group(1) + "." + marker + single.group(3)) : Map.of();
+        }
+        if (videos.size() != target.expectedEpisodes() || declarations.stream().anyMatch(title -> MARKER.matcher(title).find()))
+            return Map.of();
+        boolean declaredPack = declarations.stream().map(ReleaseTarget::comparable)
+                .anyMatch(title -> aliases.stream().anyMatch(alias -> (title + " ").startsWith(alias + " season 1 s01 ")));
+        if (!declaredPack) return Map.of();
+        var replacements = new HashMap<String, String>();
+        var seen = new HashSet<Integer>();
+        for (String name : videos) {
+            var pack = COMPACT_PACK.matcher(name);
+            if (!pack.matches() || !aliases.contains(ReleaseTarget.comparable(pack.group(1)))) return Map.of();
+            int episode = Integer.parseInt(pack.group(2));
+            if (episode < 1 || episode > videos.size() || !seen.add(episode)) return Map.of();
+            replacements.put(name, pack.group(1) + " S01E" + pack.group(2) + name.substring(name.lastIndexOf('.')));
+        }
+        return replacements;
     }
 
     // 非标准季标记和疑似范围只有在全季逐集互证时才可消歧。

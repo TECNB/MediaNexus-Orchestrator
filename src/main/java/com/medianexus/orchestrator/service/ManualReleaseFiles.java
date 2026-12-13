@@ -100,6 +100,7 @@ final class ManualReleaseFiles {
     private String makingOfPath;
     private String samplePath;
     private Set<String> movieNames = Set.of();
+    private final List<String> releaseDeclarations = new ArrayList<>();
     private Map<String, String> seasonNames = Map.of();
     private final Set<Integer> joinedEpisodes = new HashSet<>();
     private boolean conflictingYear;
@@ -120,8 +121,13 @@ final class ManualReleaseFiles {
             movieNames = paths.stream().map(path -> path.substring(path.lastIndexOf('/') + 1))
                     .collect(java.util.stream.Collectors.toSet());
         }
-        if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict())
+        if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict()) {
             seasonNames = SeriesEpisodeEvidence.completeSeason(paths, target, rename);
+            if (seasonNames.isEmpty()) {
+                var videos = paths.stream().filter(rename::isVideo).map(path -> path.substring(path.lastIndexOf('/') + 1)).toList();
+                seasonNames = SeriesEpisodeEvidence.compactFirstSeason(videos, target, releaseDeclarations);
+            }
+        }
         if (!interactive || target.expectedEpisodes() == null) return;
         if (includesSpecial) identifySpecials(paths);
         if (explicitTargetSeason && target.priorEpisodes() > 0 && recognized() && !identityConflict())
@@ -245,6 +251,8 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (series && ("发布标题".equals(source) || "发布根目录".equals(source) || "受理标题".equals(source)))
+            releaseDeclarations.add(text);
         if (series && target.conflictingStandaloneTitle(text))
             conflict(source + "含未匹配的独立副标题或早于首播的重制年份，不能确认同一作品");
         if (series && target.conflictingSeriesTitle(text))

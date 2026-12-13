@@ -442,4 +442,32 @@ class ReleaseFileAssessmentTest {
             assertThat(assessment.seriesPreview(show, List.of(root), table(root, main, other)).status())
                     .as(other).isNotEqualTo("RECOMMENDABLE");
     }
+
+    @Test void compactFirstSeasonNeedsIndependentEvidence() {
+        var show = new ReleaseTarget(List.of("Fargo"), null, 1, null, 10);
+        for (String number : List.of("05", "09", "10")) {
+            String title = "Fargo S01E" + number + " HDTV x264-LOL[ettv].torrent";
+            String name = "fargo.1" + number + ".hdtv-lol.mp4";
+            var pack = table("Fargo", name);
+            var result = assessment.seriesPreview(show, List.of(title), pack);
+            assertThat(result.inventory().files().get(0).episode()).as(result.reason()).isEqualTo(Integer.valueOf(number));
+            assertThat(result.status()).isEqualTo("NEEDS_PROCESSING");
+            for (String bad : List.of("Fargo S01", "Fargo S01E02 HDTV x264-LOL", title.replace("S01", "S02"),
+                    title.replace(" HDTV", "-E11 HDTV")))
+                assertThat(assessment.seriesPreview(show, List.of(bad), pack).inventory().files().get(0).episode()).as(bad).isNull();
+        }
+        var detective = new ReleaseTarget(List.of("True Detective"), null, 1, null, 2);
+        String root = "True Detective Season 1 S01 (1080p BD x264 AAC 5.1) [TK]";
+        String first = "True Detective - 101 - The Long Bright Dark.mkv";
+        String second = "True Detective - 102 - Seeing Things.mkv";
+        var pack = table(root, first, second);
+        var result = assessment.seriesPreview(detective, List.of(root), pack);
+        assertThat(result.status()).as(result.reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(result.inventory().files()).extracting(f -> f.episode()).containsExactly(1, 2);
+        assertThat(assessment.assess(detective, List.of(root), pack).isolationRequired()).isTrue();
+        for (String bad : List.of("Other Show - 102 - Title.mkv", second.replace("102", "101"), second.replace("102", "103"),
+                second.replace("102", "202"), second.replace("Seeing Things", "Episode 3")))
+            assertThat(assessment.seriesPreview(detective, List.of(root), table(root, first, bad)).inventory().files()
+                    .get(0).episode()).as(bad).isNull();
+    }
 }
