@@ -86,14 +86,8 @@ public class AnimeFollowDashboardService {
             migrations.put(item.path("rule_id").asInt(), item);
         }
 
-        Map<String, EpisodeRow> currentAttempts = new LinkedHashMap<>();
-        Comparator<EpisodeRow> attemptOrder = Comparator.comparing(EpisodeRow::taskCreatedAt,
-                Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(EpisodeRow::taskId,
-                Comparator.nullsFirst(Comparator.naturalOrder()));
-        for (EpisodeRow row : reads.episodes()) currentAttempts.merge(row.receiptTaskId(), row,
-                (a, b) -> attemptOrder.compare(a, b) >= 0 ? a : b);
         Map<String, List<EpisodeRow>> byRule = new HashMap<>();
-        currentAttempts.values().forEach(row -> byRule.computeIfAbsent(row.ruleId(), ignored -> new ArrayList<>()).add(row));
+        reads.episodes().forEach(row -> byRule.computeIfAbsent(row.ruleId(), ignored -> new ArrayList<>()).add(row));
 
         Map<String, List<Rule>> groups = new LinkedHashMap<>();
         for (JsonNode rule : rules) {
@@ -168,8 +162,14 @@ public class AnimeFollowDashboardService {
         Integer total = schedule.fullCatalog() ? Integer.valueOf(schedule.expectedEpisodes().size()) : migrationTotal;
         String totalBasis = schedule.fullCatalog() ? (schedule.ended() ? "CONFIRMED" : "CATALOG")
                 : migrationTotal != null ? "MIGRATION" : "UNKNOWN";
+        Comparator<EpisodeRow> attemptOrder = Comparator.comparing(EpisodeRow::taskCreatedAt,
+                Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(EpisodeRow::taskId,
+                Comparator.nullsFirst(Comparator.naturalOrder()));
+        Map<String, EpisodeRow> currentAttempts = new HashMap<>();
+        for (EpisodeRow row : rows) currentAttempts.merge(row.receiptTaskId(), row,
+                (a, b) -> attemptOrder.compare(a, b) >= 0 ? a : b);
         Set<Integer> delivered = new HashSet<>();
-        rows.stream().filter(row -> "SUCCEEDED".equals(row.status())).forEach(row -> delivered.add(row.episode()));
+        currentAttempts.values().stream().filter(row -> "SUCCEEDED".equals(row.status())).forEach(row -> delivered.add(row.episode()));
         boolean enabled = primary.source.currentEnabled;
         String category = schedule.category(enabled, stock.episodes());
         EpisodeRow latest = rows.stream().max(Comparator.comparing(EpisodeRow::firstReceivedAt)).orElse(null);
@@ -182,12 +182,14 @@ public class AnimeFollowDashboardService {
                 && (schedule.nextAirDate() == null || !schedule.nextAirDate().isAfter(today))
                 && !progress.plusDays(7).isAfter(now);
         String status = !enabled ? "PAUSED" : schedule.ended() ? "COMPLETE" : latest == null ? "WAITING_FIRST" : stale ? "STALE" : "TRACKING";
-        List<Episode> history = rows.stream().sorted(Comparator.comparing(EpisodeRow::firstReceivedAt).reversed())
+        List<Episode> history = rows.stream().sorted(attemptOrder.reversed())
                 .map(row -> new Episode(row.taskId(), row.episode(), timestamp(row.firstReceivedAt()), dates.get(row.episode()),
-                        null, null, row.status() == null ? "UNKNOWN" : row.status(), row.stage(), row.releaseTitle(),
+                        null, null, row.status() == null ? "UNKNOWN" : row.status(), row.stage(), safeText(row.releaseTitle()),
                         isFinal(row.status()) ? timestamp(row.finishedAt()) : null,
-                        isFinal(row.status()) ? row.errorMessage() : null,
-                        row.taskId() == null ? null : "/tasks/anime/" + row.taskId())).toList();
+                        isFinal(row.status()) ? safeText(row.errorMessage()) : null,
+                        row.taskId() == null ? null : "/tasks/anime/" + row.taskId(),
+                        row.ruleId(), timestamp(row.taskCreatedAt()), row.equals(currentAttempts.get(row.receiptTaskId())),
+                        row.source(), safeText(row.sourceGroup()))).toList();
         Integer weekday = rule.path("air_weekday").isIntegralNumber() && rule.path("air_weekday").asInt() >= 0
                 && rule.path("air_weekday").asInt() <= 6 ? rule.path("air_weekday").asInt() + 1 : null;
         String weekdayBasis = weekday != null ? "RULE" : schedule.nextAirDate() == null ? "UNKNOWN" : "SCHEDULE";
@@ -217,7 +219,13 @@ public class AnimeFollowDashboardService {
                 schedule.expectedEpisodes(), schedule.airedEpisodes(), schedule.missingEpisodes(stock.episodes()),
                 schedule.possibleMissingEpisodes(stock.episodes()), schedule.upcomingEpisodes(),
                 Objects.toString(schedule.nextAirDate(), null), timestamp(progress), sources,
-                "WAITING_FIRST".equals(status) && primary.tmdbId > 0 ? timestamp(primary.boundAt) : null);
+                "WAITING_FIRST".equals(status) && primary.tmdbId > 0 ? timestamp(primary.boundAt) : null, List.of());
+    }
+
+    private String safeText(String value) {
+        if (value == null) return null;
+        return value.replaceAll("(?i)(?:https?://|magnet:)[^\\s]+", "[链接已隐藏]")
+                .replaceAll("(?i)(?:authorization|cookie|token|passkey|api[_-]?key|password|secret)\\s*[:=].*", "[敏感信息已隐藏]");
     }
 
     private String diagnostic(JsonNode rule, JsonNode binding, JsonNode migration, JsonNode metadata, List<EpisodeRow> rows) {
@@ -302,7 +310,7 @@ public class AnimeFollowDashboardService {
                                @Schema(description = "最近新集推进时间，无收种记录时为 null", nullable = true) String lastProgressAt,
                                List<Source> sources,
                                @Schema(description = "等待首次收种的本站绑定时间，非等待或起点未知为 null", nullable = true)
-                               String waitingSince) {}
+                               String waitingSince, List<AnimeLibrarySource> librarySources) {}
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     @Schema(description = "合并展示的原订阅，不含私有 RSS")
@@ -311,5 +319,9 @@ public class AnimeFollowDashboardService {
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record Episode(String taskId, int episode, String firstReceivedAt, String airDate, String airedAt,
                           Long delayMinutes, String status, String stage, String releaseTitle, String finishedAt,
-                          String errorMessage, String detailPath) {}
+                          String errorMessage, String detailPath, String ruleId,
+                          @Schema(description = "任务创建时间，无关联任务时为 null", nullable = true) String taskCreatedAt,
+                          boolean currentAttempt,
+                          @Schema(description = "AUTO 自动追更或 BACKFILL 补集") String source,
+                          @Schema(description = "实际字幕组，无来源证据时为 null", nullable = true) String sourceGroup) {}
 }
