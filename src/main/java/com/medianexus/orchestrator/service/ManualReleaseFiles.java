@@ -98,6 +98,7 @@ final class ManualReleaseFiles {
     private static final Pattern SAMPLE_SUFFIX = Pattern.compile("(?i)[ ._-]+(?:sample|\\(sample\\)|\\[sample\\])(?=\\.[a-z0-9]+$)");
     private final Map<String, Integer> verifiedStems = new HashMap<>();
     private String makingOfPath;
+    private String samplePath;
     private Set<String> movieNames = Set.of();
     private Map<String, String> seasonNames = Map.of();
     private final Set<Integer> joinedEpisodes = new HashSet<>();
@@ -113,7 +114,9 @@ final class ManualReleaseFiles {
             }
         }
         if (!series && !adult) {
-            makingOfPath = MovieReleaseTitle.pairedMakingOf(target, paths.stream().filter(rename::isVideo).toList());
+            var movieVideos = paths.stream().filter(rename::isVideo).toList();
+            makingOfPath = MovieReleaseTitle.pairedMakingOf(target, movieVideos);
+            samplePath = MovieReleaseTitle.pairedSample(target, movieVideos);
             movieNames = paths.stream().map(path -> path.substring(path.lastIndexOf('/') + 1))
                     .collect(java.util.stream.Collectors.toSet());
         }
@@ -399,7 +402,7 @@ final class ManualReleaseFiles {
         }
         String[] segments = relative.split("/");
         for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
-        declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");
+        if (!path.equals(samplePath)) declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");
         if (rename.isSubtitle(name)) {
             subtitles.add(file);
             entries.add(null); // 字幕可能排在对应视频之前，保留清单中的原编号。
@@ -408,7 +411,7 @@ final class ManualReleaseFiles {
         if (!adult && !series) {
             if (MovieReleaseTitle.ambiguousPart(target, name)) conflict("视频末尾分片标记无法确认完整正片");
             var sample = SAMPLE_SUFFIX.matcher(name);
-            if (rename.isMovieSample(name) && sample.find() && movieNames.contains(sample.replaceFirst(""))) {
+            if (path.equals(samplePath) || rename.isMovieSample(name) && sample.find() && movieNames.contains(sample.replaceFirst(""))) {
                 entries.add(file.entry("RETAIN", null, null, "同名样片，原件留在暂存区"));
                 return;
             }

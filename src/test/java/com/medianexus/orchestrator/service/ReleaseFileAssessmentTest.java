@@ -404,4 +404,21 @@ class ReleaseFileAssessmentTest {
         var full = new ReleaseTarget(List.of("Show", "Show: Another Story"), null, 1, null, 6);
         assertThat(full.conflictingStandaloneTitle("Show: Another Story (2020)")).isFalse();
     }
+    @Test void movieSampleFolderPreservesCaseVariantsAndPrefixes() {
+        for (String name : List.of("The.Lord.of.the.Rings.The.Return.Of.The.King.2003.EXTENDED.2160p.UHD.BluRay.x265-BOREDOR.mkv",
+                "The.Godfather.Part.II.1974.2160p.WEB.H265-PETRiFiED.mkv")) {
+            var movie = name.contains("2003") ? new ReleaseTarget(List.of("The Lord of the Rings: The Return of the King"), 2003, null, null)
+                    : new ReleaseTarget(List.of("The Godfather Part II"), 1974, null, null);
+            for (String sample : List.of("sample-" + name, name.replace(".mkv", ".sample.mkv"))) {
+                var pack = table(name, "Sample/" + sample.toLowerCase(java.util.Locale.ROOT), name);
+                var result = assessment.selected(movie, List.of(name), pack, java.util.Map.of());
+                assertThat(result.status()).as(result.reason()).isEqualTo("RECOMMENDABLE");
+                assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("RETAIN", "VIDEO");
+                assertThat(assessment.assess(movie, List.of(name), pack).isolationRequired()).isTrue();
+            }
+            for (String bad : List.of("sample-" + name, "Sample/sample-007-" + name, "Extras/sample-" + name))
+                assertThat(assessment.selected(movie, List.of(name), table(name, name, bad), java.util.Map.of()).status())
+                        .as(bad).isNotEqualTo("RECOMMENDABLE");
+        }
+    }
 }

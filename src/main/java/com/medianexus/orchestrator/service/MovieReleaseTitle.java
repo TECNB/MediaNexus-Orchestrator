@@ -13,6 +13,23 @@ final class MovieReleaseTitle {
 
     private MovieReleaseTitle() {}
 
+    static String pairedSample(ReleaseTarget target, List<String> videos) {
+        if (videos.size() != 2 || target.year() == null) return null;
+        for (String main : videos) {
+            int start = main.lastIndexOf('/') + 1;
+            String name = main.substring(start);
+            if (!target.matches(name) || !target.declaresYear(name) || splitOrSupplement(name) || ambiguousPart(target, name)) continue;
+            String sample = videos.get(0).equals(main) ? videos.get(1) : videos.get(0);
+            String folder = main.substring(0, start) + "Sample/";
+            if (!sample.regionMatches(true, 0, folder, 0, folder.length())) continue;
+            String candidate = sample.substring(folder.length());
+            if (candidate.equalsIgnoreCase("sample-" + name)
+                    || candidate.equalsIgnoreCase(name.substring(0, name.lastIndexOf('.')) + ".sample" + name.substring(name.lastIndexOf('.'))))
+                return sample;
+        }
+        return null;
+    }
+
     static String pairedMakingOf(ReleaseTarget target, List<String> videos) {
         if (target.year() == null || videos.size() != 2) return null;
         for (String extra : videos) {
