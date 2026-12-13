@@ -239,6 +239,30 @@ class CloudDrive2PublicationTest {
         assertThat(organizer.published(snapshot)).isTrue();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {27, 13, 24, 8})
+    void nestedSeasonResumesAtPublishAfterDirectoryCheckpoint(int count) throws Exception {
+        Entry[] entries = new Entry[count];
+        for (int i = 0; i < count; i++) entries[i] = source(i, "pack/" + i + ".mkv", "E" + i + ".mkv", "VIDEO", 100 + i);
+        var snapshot = organizer.capture(plan(entries));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            states.put(key, state);
+            if (key.endsWith(":directory") && state == DONE) throw new IllegalStateException("shutdown");
+        })).hasMessage("shutdown");
+        int before = drive.writes();
+        var json = new ObjectMapper();
+        var saved = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
+        drive.put(CLOUD + "/Season 01/extra.mkv", 777);
+        assertThat(organizer().inspectPublication(saved, states)).contains("extra.mkv");
+        drive.tree.remove(CLOUD + "/Season 01/extra.mkv");
+        assertThat(organizer().inspectPublication(saved, states)).contains("publish", "吻合");
+        assertThat(drive.writes()).isEqualTo(before);
+        organizer().resume(saved, states, states::put);
+        organizer().resume(saved, states, states::put);
+        assertThat(drive.moves).hasSize(1);
+        organizer.verifyFiles(saved);
+    }
+
     @Test void interruptedCheckpointResumesOnlyUnsentWaves() {
         var snapshot = organizer.capture(plan(source(1, "pack/old.mkv", "new.mkv", "VIDEO", 77)));
         assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {

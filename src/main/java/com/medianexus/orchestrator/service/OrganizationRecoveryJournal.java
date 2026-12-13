@@ -44,6 +44,12 @@ public class OrganizationRecoveryJournal {
                                List<String> actions, long revision, List<Integer> missingEpisodes,
                                Map<String, Long> milestones, Integer previousVideoCount) {}
 
+    public String inspectPublication(String type, String id) {
+        Row row = mapper.get(type, id);
+        if (row == null || !"MANUAL".equals(row.phase())) return "没有手动发布记录";
+        return OpenListIngestExecution.safe(manual.inspectPublication(row));
+    }
+
     public ManualStatus manualStatus(String type, String id) {
         Row row = mapper.get(type, id);
         if (row == null || !"MANUAL".equals(row.phase())) return null;

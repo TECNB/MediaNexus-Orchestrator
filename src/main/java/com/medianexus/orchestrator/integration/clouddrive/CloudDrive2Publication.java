@@ -32,6 +32,7 @@ final class CloudDrive2Publication {
     private static final int MAX_TREE_ENTRIES = 20_000;
     private static final int MAX_TREE_DEPTH = 64;
     static final long DIRECTORY = -1;
+    private String lastDifference;
     private final CloudDrive2FileOperations files;
     private final CloudDrive2Properties properties;
     private final IngestTargetRegistry registry;
@@ -125,6 +126,33 @@ final class CloudDrive2Publication {
         var layout = validated(snapshot);
         files.requireWritersQuiet();
         var expected = new LinkedHashMap<>(layout.initial());
+        int next = replay(layout, actions, expected);
+        if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
+            var pending = layout.steps().get(next++);
+            pending.apply(expected);
+            awaitManifest(layout, expected);
+            checkpoint.save(pending.key(), ActionState.DONE);
+        } else {
+            awaitManifest(layout, expected);
+        }
+        for (int i = next; i < layout.steps().size(); i++) {
+            var step = layout.steps().get(i);
+            requireMapping(snapshot);
+            await(() -> {
+                files.requireWritersQuiet();
+                return Boolean.TRUE;
+            }, "传输队列尚未结清，稍后可从原断点继续");
+            if (step.affectsTree()) awaitManifest(layout, expected);
+            checkpoint.save(step.key(), ActionState.SENT);
+            // 落库期间可能有迟到文件。整棵目录写入前必须重新确认归属，不能把它们一并删除或发布。
+            if (step.affectsTree() && !matches(layout, expected)) throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
+            step.apply(expected);
+            writeAndConfirm(step.write(), () -> matches(layout, expected));
+            checkpoint.save(step.key(), ActionState.DONE);
+        }
+    }
+
+    private int replay(CloudDrive2PublicationSteps layout, Map<String, ActionState> actions, Map<String, Long> expected) {
         int next = 0;
         for (var step : layout.steps()) {
             if (actions.get(step.key()) != ActionState.DONE) break;
@@ -140,25 +168,26 @@ final class CloudDrive2Publication {
                     && layout.steps().stream().noneMatch(step -> step.key().equals(key)))
                 throw blocked("整理断点与计划不符");
         }
-        if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
-            var pending = layout.steps().get(next++);
-            pending.apply(expected);
-            awaitManifest(layout, expected);
-            checkpoint.save(pending.key(), ActionState.DONE);
-        } else {
-            awaitManifest(layout, expected);
+        return next;
+    }
+
+    String inspect(Snapshot snapshot, Map<String, ActionState> actions) {
+        var layout = validated(snapshot);
+        var expected = new LinkedHashMap<>(layout.initial());
+        int next = replay(layout, actions, expected);
+        String step = "最终验收";
+        if (next < layout.steps().size()) {
+            var pending = layout.steps().get(next);
+            step = pending.operation();
+            if (actions.get(pending.key()) == ActionState.SENT) {
+                pending.apply(expected);
+                step += "（已发送，只核实结果）";
+            }
         }
-        for (int i = next; i < layout.steps().size(); i++) {
-            var step = layout.steps().get(i);
-            requireMapping(snapshot);
-            files.requireWritersQuiet();
-            checkpoint.save(step.key(), ActionState.SENT);
-            // 落库期间可能有迟到文件。整棵目录写入前必须重新确认归属，不能把它们一并删除或发布。
-            if (step.affectsTree() && !matches(layout, expected)) throw blocked("写入前目录清单已改变，保留现场");
-            step.apply(expected);
-            writeAndConfirm(step.write(), () -> matches(layout, expected));
-            checkpoint.save(step.key(), ActionState.DONE);
-        }
+        String delta = difference(layout, expected);
+        if (delta != null) return step + " · " + delta;
+        files.requireWritersQuiet();
+        return step + " · 源与目标清单吻合，已核对 " + snapshot.files().size() + " 个文件，未执行写入";
     }
 
     void verifyFiles(Snapshot snapshot) {
@@ -258,17 +287,33 @@ final class CloudDrive2Publication {
     }
 
     private boolean matches(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
+        lastDifference = difference(layout, expected);
+        return lastDifference == null;
+    }
+
+    private String difference(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
         for (String path : layout.roots()) {
             String mapped = paths.fromIngest(path);
-            if (directoryPresent(parentPath(mapped), fileName(mapped)) != expected.containsKey(path)) return false;
+            if (directoryPresent(parentPath(mapped), fileName(mapped)) != expected.containsKey(path))
+                return (expected.containsKey(path) ? "缺少目录 " : "目录已占用 ") + leaf(path);
             if (!expected.containsKey(path)) continue;
             var actual = readTree(path).manifest();
-            if (!expected.entrySet().containsAll(actual.entrySet())) return false;
+            for (var entry : actual.entrySet()) {
+                Long planned = expected.get(entry.getKey());
+                if (planned == null) return "计划外的文件或目录 " + leaf(entry.getKey());
+                if (!planned.equals(entry.getValue())) return leaf(entry.getKey()) + " 大小或类型不符，计划 "
+                        + planned + "，实际 " + entry.getValue();
+            }
             for (String name : expected.keySet()) {
-                if (name.startsWith(path + "/") && !actual.containsKey(name)) return false;
+                if (name.startsWith(path + "/") && !actual.containsKey(name)) return "缺少 " + leaf(name);
             }
         }
-        return true;
+        return null;
+    }
+
+    private static String leaf(String path) {
+        String name = fileName(path).replaceAll("[\\p{Cntrl}]", " ");
+        return name.substring(0, Math.min(120, name.length()));
     }
 
     private boolean directoryPresent(String parent, String name) {
@@ -346,6 +391,7 @@ final class CloudDrive2Publication {
                 T result = read.get();
                 if (result != null) return result;
             } catch (CloudDrive2ClientException failure) {
+                lastDifference = "目录或队列读取异常 " + failure.getStatusCode();
                 if (!Set.of(Status.Code.NOT_FOUND, Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED,
                         Status.Code.INTERNAL, Status.Code.UNKNOWN).contains(failure.getStatusCode())) throw failure;
             }
@@ -356,7 +402,7 @@ final class CloudDrive2Publication {
                 throw blocked("等待读取 CD2 清单时被中断");
             }
         } while (Instant.now().isBefore(deadline));
-        throw blocked(message);
+        throw blocked(message + (lastDifference == null ? "" : " · " + lastDifference));
     }
 
     private void requireStaging(String path) {

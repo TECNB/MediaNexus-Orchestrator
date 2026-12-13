@@ -257,6 +257,18 @@ public class OpenListIngestTaskCenterService {
         );
     }
 
+    public String inspectPublication(String taskType, String id) {
+        User user = authService.requireCurrentUser();
+        String type = normalizeTaskType(taskType);
+        switch (type) {
+            case MOVIE_TASK_TYPE -> getAccessibleMovieTask(id, user);
+            case SERIES_TASK_TYPE -> getAccessibleSeriesTask(id, user);
+            case ANIME_TASK_TYPE -> getAccessibleAnimeTask(id, user);
+            default -> throw taskNotFoundException();
+        }
+        return journal.inspectPublication(type.toLowerCase(Locale.ROOT), id);
+    }
+
     public String poster(String taskType, String id) {
         User user = authService.requireCurrentUser();
         Task task = switch (normalizeTaskType(taskType)) {

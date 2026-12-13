@@ -66,6 +66,10 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         publication(targetDirectory).prepareParent(targetDirectory);
     }
 
+    public String inspectPublication(Snapshot snapshot, Map<String, ActionState> actions) {
+        return publication(snapshot.plan().targetDirectory()).inspect(snapshot, actions);
+    }
+
     public boolean published(Snapshot snapshot) {
         try {
             verifyFiles(snapshot);

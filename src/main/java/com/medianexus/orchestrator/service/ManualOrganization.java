@@ -142,6 +142,32 @@ class ManualOrganization {
                 s.existing == null ? null : s.existing.pointers().size());
     }
 
+    String inspectPublication(Row row) {
+        Session session = new Session(row);
+        State state = session.s;
+        if (state.snapshot == null || state.step != Step.PUBLISH || !"WAITING".equals(row.status()))
+            return "当前没有等待核查的发布断点";
+        try {
+            session.mapping();
+            return cd2.inspectPublication(state.snapshot, state.actions);
+        } catch (RuntimeException failure) {
+            return diagnostic(failure);
+        }
+    }
+
+    private static String diagnostic(RuntimeException failure) {
+        if (failure instanceof com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException cd2) {
+            if (cd2.getStatusCode() == io.grpc.Status.Code.FAILED_PRECONDITION
+                    || "CD2 写入/传输队列未结清".equals(cd2.getMessage()))
+                return OpenListIngestExecution.safe(cd2.getMessage());
+            return "云盘读取未确认 · " + cd2.getStatusCode();
+        }
+        if (failure instanceof ManualReplacement.Conflict
+                || String.valueOf(failure.getMessage()).startsWith("暂存正片暂不可读"))
+            return OpenListIngestExecution.safe(failure.getMessage());
+        return "核查未完成 · " + failure.getClass().getSimpleName();
+    }
+
     void decide(Row row, String action, long revision) {
         State state = read(row);
         if (!state.pausedAfterPublication()) {
@@ -170,6 +196,7 @@ class ManualOrganization {
             session.transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请再次确认是否替换");
             session.notifyMissing();
         } else {
+            if ("RECHECK".equals(action)) s.milestones.put("CHECK_ACCEPTED", System.currentTimeMillis());
             if ("RESUME".equals(action)) s.step = Step.RESUME_DELIVERY;
             session.transition("ORGANIZING", switch (action) {
                 case "CONFIRM_IDENTITY" -> "已确认作品身份，等待继续整理";
@@ -200,7 +227,7 @@ class ManualOrganization {
             }
             String reason = switch (s.step) {
                 case PLAN -> "暂存目录清单尚未核实";
-                case INSPECT -> "新资源挂载或旧版范围尚未核实";
+                case INSPECT -> "发布前检查未通过";
                 case BACKUP -> "旧版备份待核查";
                 case PUBLISH -> "文件发布待核查";
                 case ENQUEUE, RESUME_DELIVERY, DELIVERY -> "交付任务待核查";
@@ -213,7 +240,13 @@ class ManualOrganization {
             if (saved == null) throw failure;
             if (!saved.ownerToken().equals(row.ownerToken()) || !"RUNNING".equals(saved.status())
                     || saved.version() > session.row.version()) return;
-            new Session(saved).transition("REVIEW", reason + "，已保留现场");
+            Session paused = new Session(saved);
+            paused.s.milestones.put("CHECKED", System.currentTimeMillis());
+            String detail = diagnostic(failure);
+            org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
+                    "整理核查 task={} step={} actions={} reason={} location={}", row.taskId(), s.step,
+                    paused.s.actions, detail, Arrays.stream(failure.getStackTrace()).findFirst().orElse(null));
+            paused.transition("REVIEW", reason + " · " + detail + "。已保留现场，手动核查后续接，无需重新下载");
         }
     }
 

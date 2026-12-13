@@ -110,6 +110,12 @@ public class OpenListIngestTaskCenterController {
         return ApiResponse.success(taskCenterService.getOpenListIngestTaskDetail(taskType, taskId, logLimit));
     }
 
+    @GetMapping("/tasks/{taskType}/{taskId}/publication-check")
+    @Operation(summary = "只读核对发布断点，不移动或下载文件")
+    public ApiResponse<String> inspectPublication(@PathVariable String taskType, @PathVariable String taskId) {
+        return ApiResponse.success(taskCenterService.inspectPublication(taskType, taskId));
+    }
+
     @PostMapping("/tasks/{taskType}/{taskId}/decisions")
     @Operation(summary = "确认、核查或续接本次入库", description = "仅发起人可确认或拒绝。管理员可核查与恢复，Adult 仅管理员可操作。任务版本或可用动作变化后需刷新详情。")
     public ApiResponse<OpenListIngestTaskCenterDetailResponse> decide(

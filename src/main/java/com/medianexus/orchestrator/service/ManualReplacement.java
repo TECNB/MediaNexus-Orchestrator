@@ -95,7 +95,7 @@ public class ManualReplacement {
             try {
                 readability.requireReadable(mounted.toString(), entry.bytes());
             } catch (IllegalStateException unavailable) {
-                throw new IllegalStateException("暂存正片挂载尚未读对，请稍后核查");
+                throw new IllegalStateException("暂存正片暂不可读 · " + entry.targetName());
             }
             videos++;
         }
