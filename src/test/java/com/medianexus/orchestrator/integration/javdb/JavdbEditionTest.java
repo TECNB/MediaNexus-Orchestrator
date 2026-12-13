@@ -14,6 +14,16 @@ class JavdbEditionTest {
 
     @ParameterizedTest
     @CsvSource({
+            "gg5.co@JUQ-123-C_GG5.mp4,JUQ-123,true,false",
+            "390JNT-123c.strm,390JNT-123,true,false",
+            "326FCT-123.mkv,326FCT-123,false,false",
+            "13dsvr01234_1_4k.mp4,13DSVR-1234,false,false",
+            "1pon-031515_828-1080p.strm,031515-828,false,false",
+            "200GANA-3396.mp4,200GANA-3396,false,false",
+            "300MIUM-1446.strm,300MIUM-1446,false,false",
+            "031515-828-C.mp4,031515-828,true,false",
+            "hmn-446ch.mp4,HMN-446,true,false",
+            "ipzz-037ch.strm,IPZZ-037,true,false",
             "JQJ-007-C.mp4,JQJ-007,true,false",
             "JQJ-007-CH.mkv,JQJ-007,true,false",
             "[site99.com]jqj00007-UC.mp4,JQJ-007,true,true",

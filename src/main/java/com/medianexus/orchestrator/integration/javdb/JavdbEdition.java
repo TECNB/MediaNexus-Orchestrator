@@ -16,7 +16,7 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
 
     private static final Pattern CODE = Pattern.compile(
             "(?<![A-Z0-9])(?!(?:H26[45]|X26[45]|MP[34])(?:[^A-Z0-9]|$))"
-                    + "(?:FC2[-_ ]*(?:PPV[-_ ]*)?([0-9]{1,9})|([A-Z]{2,12})[-_ ]*([0-9]{1,7}))(?![A-Z0-9])");
+                    + "(?:FC2[-_ ]*(?:PPV[-_ ]*)?([0-9]{1,9})|(200GANA|300MIUM|326FCT|390JNT|13DSVR|[A-Z]{2,12})[-_ ]*([0-9]{1,7})|([0-9]{6}[-_][0-9]{3}))(?![A-Z0-9])");
     private static final Pattern SITE_PREFIX = Pattern.compile(
             "(?i)(?:[a-z0-9-]+\\.)+(?:com|net|org|cc|tv|me|xyz|club)(?:@|[-_])?");
     private static final Pattern SUBTITLES = Pattern.compile(
@@ -77,9 +77,13 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
             return Declarations.EMPTY;
         }
         name = Normalizer.normalize(name, Normalizer.Form.NFKC).toUpperCase(Locale.ROOT);
+        // A matching distribution watermark must not be counted as a second work number.
+        if (name.startsWith("GG5.CO@") && name.matches(".*_GG5(?:[.][A-Z0-9]+)?$"))
+            name = name.substring(7).replaceFirst("_GG5(?=[.]|$)", "");
         name = SITE_PREFIX.matcher(name).replaceAll(" ");
         // Only this release prefix has been verified against the original site's work identity.
         name = name.replaceAll("(?<![A-Z0-9])390JAC(?=[-_ ]*[0-9])", "JAC");
+        name = name.replaceAll("(?<![A-Z0-9])((?:390JNT|[A-Z]{2,12})-[0-9]{3,7})(CH|C)(?![A-Z0-9])", "$1-$2");
         Set<String> codes = new LinkedHashSet<>();
         Matcher matcher = CODE.matcher(name);
         while (matcher.find()) {
@@ -102,6 +106,7 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
         if (matcher.group(1) != null) {
             return "FC2-PPV-" + matcher.group(1).replaceFirst("^0+(?!$)", "");
         }
+        if (matcher.group(4) != null) return matcher.group(4).replace('_', '-');
         String digits = matcher.group(3).replaceFirst("^0+(?!$)", "");
         return matcher.group(2) + "-" + "0".repeat(Math.max(0, 3 - digits.length())) + digits;
     }
