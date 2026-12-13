@@ -70,8 +70,9 @@ public class ManualIngestPlanner {
                 ? target.titles().get(0) : input.originalTitle().strip();
         var inventory = new ManualReleaseFiles(rename, tags, target, input.category(), fileTitle);
         if (input.season() != null && input.submissionEvidence() != null
-                && input.submissionEvidence().startsWith("SELECTED_")) {
-            inventory.selectSeries(input.submissionEvidence().startsWith("SELECTED_ADMIN;"));
+                && (input.submissionEvidence().startsWith("SELECTED_SERIES;")
+                    || input.submissionEvidence().startsWith("SELECTED_ADMIN;"))) {
+            inventory.receiveSelection();
         }
         inventory.declaration(input.releaseTitle(), "发布标题");
         if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());
@@ -105,18 +106,14 @@ public class ManualIngestPlanner {
             for (String title : titles.group(1).split(", ")) inventory.declaration(title, "受理标题");
         }
         if (!header.contains("; file_table_source=")) return;
-        if (!lines.hasNext()) inventory.conflict("受理文件表缺失");
+        if (!lines.hasNext()) inventory.invalidTable("受理文件表缺失");
         while (lines.hasNext()) {
             var original = ORIGINAL.matcher(lines.next());
             if (!original.matches()) {
-                inventory.conflict("受理文件表不完整或含枪版声明");
+                inventory.invalidTable("受理文件表不完整或含枪版声明");
                 return;
             }
-            inventory.expect(original.group(1), original.group(2));
-            if (original.group(3) != null) {
-                inventory.assign(ManualReleaseFiles.fileKey(original.group(1), Long.parseLong(original.group(2))),
-                        Integer.parseInt(original.group(3)));
-            }
+            inventory.expect(original.group(1), original.group(2), original.group(3));
         }
     }
 }

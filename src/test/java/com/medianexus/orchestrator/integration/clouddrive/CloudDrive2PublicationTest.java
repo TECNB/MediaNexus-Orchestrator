@@ -193,6 +193,17 @@ class CloudDrive2PublicationTest {
         organizer.verifyFiles(snapshot);
     }
 
+    @Test void selectedSeasonDeletesOnlyListedSidecarsAlongsideUnselectedVideo() {
+        var snapshot = organizer.capture(plan(
+                source(1, "Pack/main.mkv", "Show.mkv", "VIDEO", 800),
+                source(2, "Pack/other.mp4", null, "RETAIN", 42),
+                source(3, "Pack/bilgi.txt", null, "DISCARD", 20)));
+        organizer.resume(snapshot, states, states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.deleted).containsExactly(CLOUD + "/Pack/bilgi.txt");
+        assertThat(drive.tree).containsEntry(CLOUD + "/Pack/other.mp4", 42L).containsEntry(FINAL + "/Show.mkv", 800L);
+    }
+
     @Test void retainedTreeSurvivesRestartAndLostReceiptWithoutRepublishing() throws Exception {
         var snapshot = organizer.capture(plan(
                 source(1, "Pack/main.mkv", "Show.mkv", "VIDEO", 800),

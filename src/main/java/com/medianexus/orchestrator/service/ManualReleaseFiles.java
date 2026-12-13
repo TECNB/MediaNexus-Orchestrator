@@ -68,6 +68,12 @@ final class ManualReleaseFiles {
     private static final Pattern MARKED_EPISODE = Pattern.compile("(?i)(?<![a-z0-9])s\\d{1,2}e(\\d{1,3})(?![a-z0-9])");
     private static final Pattern SERIES_PROMO = Pattern.compile(
             "(?i)^(?:[【\\[])?(?:广告|廣告|推广|推廣|宣传|广告说明|推广说明|官网推广图|站点二维码|网站二维码|更多(?:高清|无水印)?(?:剧集|影视|电影|资源)(?:打包)?下载请访问(?:官网)?|扫码关注|关注公众号|更多资源请访问|最新资源下载|本站发布页|永久发布地址|advertisement|promo|ads?)(?:[】\\]]|[ ._：:！!-])*(?:\\d+|(?:https?[:：])?www\\.[\\w.-]+)?\\.(?:txt|url|html?|jpe?g|png|webp|gif|pdf|docx?|mp4|mkv|avi|mov|ts)$");
+    private static final Pattern SEASON_SIDECAR = Pattern.compile("(?i).+\\.(?:txt|url|jpe?g|png|gif|webp|bmp|avif)$");
+    private final Map<String, String> selectedNames = new HashMap<>();
+    private final Set<String> repeatedNames = new HashSet<>();
+    private final Set<String> originalVideos = new HashSet<>();
+    private final Set<String> warnings = new LinkedHashSet<>();
+    private boolean receiving;
     private boolean choosing;
     private boolean interactive;
     private boolean overrideIdentity;
@@ -95,6 +101,13 @@ final class ManualReleaseFiles {
     private boolean catalogEpisode;
 
     void prepareEpisodes(List<String> paths) {
+        if (receiving) {
+            var receivedNames = new HashSet<String>();
+            for (String path : paths) {
+                String name = path.substring(path.lastIndexOf('/') + 1);
+                if (!receivedNames.add(name)) repeatedNames.add(name);
+            }
+        }
         if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict())
             seasonNames = SeriesEpisodeEvidence.completeSeason(paths, target, rename);
         if (!interactive || target.expectedEpisodes() == null) return;
@@ -135,6 +148,12 @@ final class ManualReleaseFiles {
         if (seen.size() == target.expectedEpisodes()) offset = target.priorEpisodes();
     }
 
+    // 只有搜索已受理的选择才可在实收时按用户决定继续。搜索预检仍使用原规则。
+    void receiveSelection() {
+        selectSeries(false);
+        receiving = true;
+    }
+
     void previewSeries() { interactive = true; }
     void selectSeries(boolean override) {
         interactive = choosing = true;
@@ -148,6 +167,13 @@ final class ManualReleaseFiles {
     boolean identityConflict() { return !identityConflicts.isEmpty(); }
     boolean recognized() { return !identity.isEmpty() || overrideIdentity; }
     String unsafeReason() { return String.join("；", conflicts); }
+
+    private boolean malformedTable;
+
+    void invalidTable(String reason) {
+        malformedTable = true;
+        conflict(reason);
+    }
 
     private boolean hasTable;
     private boolean collision;
@@ -264,9 +290,19 @@ final class ManualReleaseFiles {
                 .anyMatch(alias -> !alias.equals(declared) && alias.replaceFirst(" (?:a|an|the) ", " ").equals(declared));
     }
 
-    void expect(String path, String bytes) {
+    void expect(String path, String bytes, String assigned) {
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        if (assigned != null) {
+            String key = fileKey(name, Long.parseLong(bytes));
+            assign(key, Integer.parseInt(assigned));
+            if (receiving) selectedNames.put(name, key);
+        }
+        if (receiving) {
+            if (rename.isVideo(name) && !originalVideos.add(name)) repeatedNames.add(name);
+            if (!rename.isSubtitle(name)) return;
+        }
         hasTable = true;
-        expected.merge(new Original(path.substring(path.lastIndexOf('/') + 1), bytes), 1, Integer::sum);
+        expected.merge(new Original(name, bytes), 1, Integer::sum);
     }
 
     void invalid(String path, long bytes, String reason) {
@@ -283,7 +319,7 @@ final class ManualReleaseFiles {
 
     void add(String path, String relative, long bytes) {
         String name = relative.substring(relative.lastIndexOf('/') + 1);
-        boolean seasonAttachment = series && (SEASON_EXTRA.matcher(name).matches()
+        boolean seasonAttachment = series && (interactive && SEASON_SIDECAR.matcher(name).matches() || SEASON_EXTRA.matcher(name).matches()
                 || SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name));
         // 仅剥离明确网址附件的最后一个后缀做危险路径检查，仍拒绝双后缀和异常父目录。
         String checked = seasonAttachment && name.toLowerCase(Locale.ROOT).endsWith(".url")
@@ -296,33 +332,42 @@ final class ManualReleaseFiles {
             invalid(path, bytes, "源路径重复");
             return;
         }
-        if (hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
+        if (receiving && rename.isSubtitle(name)) {
+            if (expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
+                warnings.add("字幕新增或大小变化：" + name);
+        } else if (!receiving && hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
             conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
-        if (bytes > 0 && bonusFiles.contains(name)) {
-            entries.add(file.entry("DISCARD", null, null, "整季正片已齐，排除发布标题声明的半集特典"));
+        if (bytes > 0 && bonusFiles.contains(name) && !selectedNames.containsKey(name)) {
+            entries.add(file.entry(receiving ? "RETAIN" : "DISCARD", null, null, "整季正片已齐，排除发布标题声明的半集特典"));
             return;
         }
-        if (series && (seasonAttachment && (!rename.isVideo(name) || !target.matches(name))
+        if (series && !selectedNames.containsKey(name) && (seasonAttachment && (!rename.isVideo(name) || !target.matches(name))
                 || rename.isPromotionalVideo(name, bytes)
                 || bytes > 0 && rename.isVideo(name) && (credit(relative)
                     || EXTRA_VIDEO.matcher(name).matches() && !target.matches(name)))) {
-            removable.add(file.ordinal());
-            entries.add(file.entry("RETAIN", null, null, "明确的附加文件，待核对整季与库存"));
+            if (!receiving) removable.add(file.ordinal());
+            entries.add(file.entry(receiving ? "DISCARD" : "RETAIN", null, null,
+                    interactive ? "非交付附件，发布前自动清理" : "明确的附加文件，待核对整季与库存"));
             return;
         }
         if (!adult && !rename.isVideo(name) && !rename.isSubtitle(name) && !DETACHED.matcher(name).matches()) {
             invalid(path, bytes, "文件依赖或类型未判明，不能独立隔离");
             return;
         }
-        if (PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
-                || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
+        if (!receiving && (PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
+                || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name))) {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;
         }
         if (!adult && bytes > 0 && DETACHED.matcher(name).matches()
                 && !ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()) {
             entries.add(file.entry("RETAIN", null, null, "用途未判明，仅保留在任务暂存区，不交付、不删除"));
+            return;
+        }
+        if (receiving && bytes == 0 && (rename.isVideo(name) || rename.isSubtitle(name))) {
+            warnings.add("空文件未交付：" + name);
+            entries.add(file.entry("RETAIN", null, null, "空文件，留在暂存区"));
             return;
         }
         if (bytes <= 0 || !rename.isVideo(name) && !rename.isSubtitle(name)) {
@@ -341,6 +386,29 @@ final class ManualReleaseFiles {
         if (!episodeName.equals(name)) catalogEpisode = true;
         String featureName = extendedEdition && MovieReleaseTitle.matchesExtendedEdition(target, name)
                 ? MovieReleaseTitle.withoutEdition(name) : name;
+        if (receiving) {
+            Integer selected = assignments.remove(fileKey(name, bytes));
+            // 只有原表和实收都同名唯一时才允许忽略字节数，避免误选另一版本。
+            if (selected == null && !repeatedNames.contains(name) && selectedNames.containsKey(name)) {
+                selected = assignments.remove(selectedNames.get(name));
+                if (selected != null) warnings.add("第 " + selected + " 集大小变化，按实收文件交付");
+            }
+            if (selected == null) {
+                if (!originalVideos.contains(name)) warnings.add("新增视频未选中：" + name);
+                entries.add(file.entry("RETAIN", null, null, "未匹配到所选视频，留在暂存区"));
+                return;
+            }
+            var detected = episode(episodeName);
+            if (detected != null && !selected.equals(detected.episodeNumber()))
+                episodeConflicts.add("文件标注第 " + detected.episodeNumber() + " 集，按选择交付第 " + selected + " 集");
+            if (detected == null) {
+                var marked = MARKED_EPISODE.matcher(name);
+                if (marked.find() && Integer.parseInt(marked.group(1)) != selected)
+                    episodeConflicts.add("文件标注 " + marked.group() + "，按选择交付第 " + selected + " 集");
+            }
+            addVideo(file, rename.assignedVideo(name, fileTitle, target.season(), selected));
+            return;
+        }
         if (!adult && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()
                 || (series || adult ? rename.isNonFeatureVideo(episodeName) : rename.isMovieExtra(featureName))
                 || !series && !rename.isMovieFeatureVideo(name, bytes)) {
@@ -389,6 +457,10 @@ final class ManualReleaseFiles {
         } else {
             video = rename.movieVideo(name, fileTitle, target.year());
         }
+        addVideo(file, video);
+    }
+
+    private void addVideo(File file, RenameResult video) {
         if (videos.putIfAbsent(video.episodeNumber(), video) != null) {
             duplicateVideos.add(video.episodeNumber());
             episodeConflicts.add(series ? "第 " + video.episodeNumber() + " 集有多个版本" : "存在多个候选正片，不能自动择优");
@@ -424,6 +496,10 @@ final class ManualReleaseFiles {
         String name = file.name();
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
+        if (receiving && video == null) {
+            warnings.add("字幕未匹配到本次正片：" + name);
+            return file.entry("RETAIN", null, null, "没有对应正片，保留原字幕");
+        }
         if (video == null && detected != null && omitted.contains(detected.episodeNumber()))
             return file.entry("DISCARD", null, null, "对应视频本次未选择");
         if (video == null || duplicateVideos.contains(video.episodeNumber()))
@@ -437,15 +513,21 @@ final class ManualReleaseFiles {
         if (!joinedEpisodes.isEmpty() && (joinedEpisodes.size() != 1 || !videos.keySet().equals(joinedEpisodes)))
             conflict("连写别名声明的单集与视频集号不一致");
         if (catalogEpisode && conflictingYear) conflict("季集声明中的年份与目录首播年不一致");
-        if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
+        if (receiving && !assignments.isEmpty())
+            episodeConflicts.add("未收到所选集号 " + new java.util.TreeSet<>(assignments.values()) + "，继续交付其余正片");
+        else if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
         for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
-        if (!adult) {
+        if (!adult && !receiving) {
             // 未选正片、对应字幕和特典不参与后续整季清理。
             entries.replaceAll(entry -> "DISCARD".equals(entry.kind())
                     ? new Entry(entry.ordinal(), entry.sourcePath(), null, entry.bytes(), null, "RETAIN",
                             entry.reason() + "，原件留在暂存区") : entry);
         }
-        if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
+        if (receiving) {
+            expected.forEach((file, count) -> {
+                if (count > 0) warnings.add("未收到原字幕或大小变化：" + file.name());
+            });
+        } else if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
         long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
         long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();
         long retained = entries.stream().filter(entry -> "RETAIN".equals(entry.kind())).count();
@@ -456,20 +538,23 @@ final class ManualReleaseFiles {
         var reasons = new LinkedHashSet<>(conflicts);
         reasons.addAll(identityConflicts);
         String excluded = adult ? "明确无关 " + discarded + " 项" : "暂存区原地保留 " + retained + " 项，不交付、不删除";
+        if (receiving) excluded = "非交付附件 " + discarded + " 项，暂存保留 " + retained + " 项";
         if (unknown > 0) {
             var first = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).findFirst().orElseThrow();
             excluded += "，另有 " + unknown + " 项未判明，保留原目录。首项原因：" + first.reason();
         }
+        String difference = receiving ? "WARN" : "CONFLICT";
         var checks = List.of(
-                new Check("identity", series ? "作品与季度" : "作品身份", !reasons.isEmpty() ? "CONFLICT" : ambiguous ? "WARN" : "PASS",
+                new Check("identity", series ? "作品与季度" : "作品身份", malformedTable ? "CONFLICT" : !reasons.isEmpty() ? difference : ambiguous ? "WARN" : "PASS",
                         reasons.isEmpty() ? identityReason : String.join("；", reasons)),
-                new Check("episodes", series ? "集号覆盖" : "正片数量", episodeConflicts.isEmpty() ? "PASS" : "CONFLICT",
+                new Check("episodes", series ? "集号覆盖" : "正片数量", episodeConflicts.isEmpty() ? "PASS" : difference,
                         episodeConflicts.isEmpty() ? (series ? "识别到 " + videos.size() + " 个不同集号" : "识别到 " + videos.size() + " 部正片")
                                 : String.join("；", episodeConflicts)),
                 new Check("keep", "保留正片与字幕", videos.isEmpty() || collision ? "CONFLICT" : "PASS",
                         videos.isEmpty() ? "未找到可发布正片" : collision ? "整理后的文件名重复，不能覆盖" : videos.size() + " 个视频、" + keptSubtitles + " 份字幕"),
-                new Check("extra", "交付范围", unknown > 0 ? "CONFLICT" : "PASS", excluded));
+                new Check("extra", "交付范围", unknown > 0 ? "CONFLICT" : warnings.isEmpty() ? "PASS" : "WARN",
+                        warnings.isEmpty() ? excluded : excluded + "；" + String.join("；", warnings)));
         boolean stop = checks.stream().anyMatch(check -> "CONFLICT".equals(check.result()));
-        return new Result(List.copyOf(entries), checks, stop ? "STOP" : ambiguous ? "CONFIRM" : "PASS");
+        return new Result(List.copyOf(entries), checks, stop ? "STOP" : ambiguous && !receiving ? "CONFIRM" : "PASS");
     }
 }

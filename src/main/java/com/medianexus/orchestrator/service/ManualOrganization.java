@@ -351,7 +351,8 @@ class ManualOrganization {
                     return;
                 }
                 save(0);
-                log("identity_check", "身份核验通过，已保存完整整理计划");
+                log("identity_check", s.decision.checks().stream().anyMatch(c -> "WARN".equals(c.result()))
+                        ? "核验有提醒，按搜索选择继续整理，详见核验依据" : "身份核验通过，已保存完整整理计划");
             }
             if (s.step == Step.INSPECT) {
                 var plan = s.decision.plan();

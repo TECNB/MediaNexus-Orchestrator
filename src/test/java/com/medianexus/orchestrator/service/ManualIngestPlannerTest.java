@@ -159,7 +159,7 @@ class ManualIngestPlannerTest {
         var decision = plan(input, "01.mkv", "01.mp4", "广告.png");
         assertThat(decision.verdict()).isEqualTo("PASS");
         assertThat(decision.forNewSeason().plan().publication().entries()).extracting(Entry::kind)
-                .containsExactly("VIDEO", "RETAIN", "RETAIN");
+                .containsExactly("VIDEO", "RETAIN", "DISCARD");
     }
 
     @Test void selectedAbsolutePackKeepsLocalEpisodeNumbersOnReceipt() {
@@ -178,6 +178,35 @@ class ManualIngestPlannerTest {
         assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
         assertThat(result.plan().expectedTargetNames()).containsExactlyInAnyOrder(
                 "3-gatsu no Lion - S02E01.mkv", "3-gatsu no Lion - S02E02.mkv");
-        assertThat(plan(request, a, c).verdict()).isEqualTo("STOP");
+        var partial = plan(request, a, c);
+        assertThat(partial.verdict()).isEqualTo("PASS");
+        assertThat(partial.checks()).anyMatch(check -> check.result().equals("WARN") && check.reason().contains("[2]"));
+    }
+
+    @Test void selectedSeasonIgnoresMissingTextAndCleansActualSidecars() {
+        String suffix = "; bytes=" + BYTES + "; preview=false; camera=false";
+        String evidence = "SELECTED_SERIES; root=Show S01; sourceTitles=[Show S01]; file_table_source=缓存"
+                + "\noriginal_file=01.mkv" + suffix + "; assigned=1"
+                + "\noriginal_file=_CheerfulTomato.txt" + suffix + "\noriginal_file=bilgi.txt" + suffix;
+        var request = new Input("TV", null, "Show", null, null, 1, "Show S01", evidence);
+        var result = plan(request, "01.mkv", "bilgi.txt", "screenshot_1_1080p.jpg", "site.url");
+        assertThat(result.checks()).allMatch(c -> c.result().equals("PASS"));
+        assertThat(result.plan().publication().entries()).extracting(Entry::kind)
+                .containsExactly("VIDEO", "DISCARD", "DISCARD", "DISCARD");
+        assertThat(plan(request, "01.mkv", "video.exe.txt").verdict()).isEqualTo("STOP");
+        assertThat(plan(request, "bilgi.txt").verdict()).isEqualTo("STOP");
+    }
+
+    @Test void selectedSeasonHonorsAssignmentDespiteSizeAndIdentityChanges() {
+        String evidence = "SELECTED_SERIES; root=Show S01; sourceTitles=[Show S01]; file_table_source=缓存"
+                + "\noriginal_file=Show.S01E05.mkv; bytes=111; preview=false; camera=false; assigned=1"
+                + "\noriginal_file=01.srt; bytes=22; preview=false; camera=false";
+        var request = new Input("TV", null, "Show", null, null, 1, "Other S02", evidence);
+        var result = plan(request, "Show.S01E05.mkv");
+        assertThat(result.verdict()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).containsExactly("Show - S01E01.mkv");
+        assertThat(result.checks()).filteredOn(c -> c.result().equals("WARN")).extracting(check -> check.key())
+                .contains("identity", "episodes", "extra");
+        assertThat(plan(request, "a/Show.S01E05.mkv", "b/Show.S01E05.mkv").verdict()).isEqualTo("STOP");
     }
 }

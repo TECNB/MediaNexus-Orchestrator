@@ -396,7 +396,9 @@ class ReleaseSubmissionSafetyTest {
         var decision = planner.plan("/stage", "/library", received, input);
         assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
         assertThat(decision.plan().expectedTargetNames()).containsExactlyInAnyOrder("Show - S01E07.mp4", "Show - S01E08.mkv");
-        assertThat(planner.plan("/stage", "/library", received.subList(1, 5), input).verdict()).isEqualTo("STOP");
+        var withoutUnselected = planner.plan("/stage", "/library", received.subList(1, 5), input);
+        assertThat(withoutUnselected.verdict()).isEqualTo("PASS");
+        assertThat(withoutUnselected.plan().expectedTargetNames()).isEqualTo(decision.plan().expectedTargetNames());
         var multiple = new ReleaseTarget(List.of("Show"), null, 1, null, 12);
         assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, multiple, release)).hasMessageContaining("季度");
         var confirmed = release.forSelection(new SeriesReleaseOpenListIngestRequest.Selection(matches, true, false), null);

@@ -67,6 +67,11 @@ final class CloudDrive2PublicationSteps {
                 throw blocked("源目录链不完整");
         }
         if (publication.entries().stream().anyMatch(entry -> "RETAIN".equals(entry.kind()))) {
+            // 混有未选视频时仅删除计划明确列出的附件，保留其余所有文件及目录。
+            var keep = new LinkedHashSet<>(current.keySet());
+            publication.entries().stream().filter(entry -> "DISCARD".equals(entry.kind()))
+                    .forEach(entry -> keep.remove(entry.sourcePath()));
+            removeUnretained(keep);
             publishSelected(snapshot);
             return;
         }
