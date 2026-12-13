@@ -32,9 +32,58 @@ public interface LtxRunMapper {
         """)
     void createItems();
 
-    @Select("SELECT * FROM ltx_replacement_runs ORDER BY started_at DESC, id DESC")
+    @Update("""
+        CREATE TABLE IF NOT EXISTS ltx_run_feedback (
+          run_id VARCHAR(36) PRIMARY KEY, trigger_type VARCHAR(16), planned_count INT,
+          finished_at VARCHAR(40), summary_json TEXT, report_json LONGTEXT,
+          KEY idx_ltx_history (finished_at, run_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+        """)
+    void createFeedback();
+
+    @Insert("""
+        INSERT INTO ltx_run_feedback (run_id,trigger_type,planned_count)
+        VALUES (#{id},#{triggerType},#{plannedCount})
+        ON DUPLICATE KEY UPDATE planned_count=VALUES(planned_count)
+        """)
+    void plan(RunRow run);
+
+    @Insert("""
+        INSERT INTO ltx_run_feedback (run_id,finished_at,summary_json,report_json)
+        VALUES (#{id},#{finished},#{summary},#{report})
+        ON DUPLICATE KEY UPDATE summary_json=IFNULL(summary_json,VALUES(summary_json)),
+          finished_at=IFNULL(finished_at,VALUES(finished_at)),report_json=IFNULL(report_json,VALUES(report_json))
+        """)
+    void archive(String id, String finished, String summary, String report);
+
+    @Select("SELECT report_json FROM ltx_run_feedback WHERE run_id=#{id}")
+    String report(String id);
+
+    @Select("SELECT COUNT(*) FROM ltx_run_feedback WHERE finished_at IS NOT NULL")
+    int historySize();
+
+    @Select("""
+        SELECT summary_json FROM ltx_run_feedback WHERE finished_at IS NOT NULL
+        ORDER BY finished_at DESC, run_id DESC LIMIT 5 OFFSET #{offset}
+        """)
+    List<String> history(long offset);
+
+    @Select("""
+        SELECT l.task_id, l.stage, l.created_at FROM adult_magnet_ingest_task_logs l
+        JOIN ltx_replacement_items i ON i.task_id=l.task_id
+        WHERE i.run_id=#{runId} AND l.stage LIKE 'LTX_%' ORDER BY l.id
+        """)
+    List<com.medianexus.orchestrator.model.AdultMagnetIngestTaskLog> timeline(String runId);
+
+    String RUNS = "SELECT r.*, f.trigger_type, f.planned_count FROM ltx_replacement_runs r "
+            + "LEFT JOIN ltx_run_feedback f ON f.run_id=r.id ";
+
+    @Select(RUNS + "WHERE r.finished_at IS NOT NULL AND f.report_json IS NULL")
+    List<RunRow> missingReports();
+
+    @Select(RUNS + "ORDER BY r.started_at DESC, r.id DESC")
     List<RunRow> runs();
-    @Select("SELECT * FROM ltx_replacement_runs WHERE id=#{id}")
+    @Select(RUNS + "WHERE r.id=#{id}")
     RunRow run(String id);
     @Select("SELECT * FROM ltx_replacement_items WHERE task_id IS NOT NULL AND stage <> 'DONE' ORDER BY run_id,id")
     List<ItemRow> unresolvedItems();

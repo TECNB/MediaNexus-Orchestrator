@@ -114,6 +114,19 @@ public class LtxReplacementService {
                 last == null ? readRun() : last, ledger.summary(ledger.current()));
     }
 
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public LtxRunReport report(String id) {
+        RunRow row = ledger.find(id);
+        if (row == null) throw new BusinessException(ErrorCode.NOT_FOUND, "该轮次不存在", HttpStatus.NOT_FOUND);
+        return ledger.report(row);
+    }
+
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public LtxRunReport.History history(int page) {
+        if (page < 1) throw new BusinessException(ErrorCode.BAD_REQUEST, "历史页码必须为正整数", HttpStatus.BAD_REQUEST);
+        return ledger.history(page);
+    }
+
     public ItemsPage items(String runId, String outcome, String reason, String query, int page, int pageSize) {
         if (page < 1 || !Set.of(10, 20, 50).contains(pageSize)
                 || (outcome != null && !outcome.isBlank() && !Set.of("REPLACED", "FAILED", "SKIPPED", "PROCESSING").contains(outcome))) {
@@ -151,6 +164,10 @@ public class LtxReplacementService {
     }
 
     public synchronized View start(String scope) {
+        return launch(scope, "MANUAL");
+    }
+
+    private View launch(String scope, String trigger) {
         String normalized = normalizeScope(scope);
         if (!running.compareAndSet(false, true)) {
             throw new BusinessException(ErrorCode.CONFLICT, "已有一轮 LTX 替换在跑", HttpStatus.CONFLICT);
@@ -160,7 +177,7 @@ public class LtxReplacementService {
             if (current != null && !normalized.equals(current.scope)) {
                 throw new BusinessException(ErrorCode.CONFLICT, "已有未完成轮次，请按原范围继续核实", HttpStatus.CONFLICT);
             }
-            RunRow run = current == null ? ledger.begin(normalized, readSettings()) : current;
+            RunRow run = current == null ? ledger.begin(normalized, readSettings(), trigger) : current;
             run.status = "PENDING"; ledger.save(run);
             View accepted = view();
             runner.execute(() -> execute(run));
@@ -210,7 +227,7 @@ public class LtxReplacementService {
         // Startup never submits work. Persisted progress is resumed by a later explicit run or enabled schedule.
         if (!ledger.isReady() || running.get()) return;
         RunRow current = ledger.current();
-        if (current == null || current.scope.equals(scope)) start(scope);
+        if (current == null || current.scope.equals(scope)) launch(scope, "SCHEDULED");
     }
 
     private void execute(RunRow run) {
@@ -240,20 +257,29 @@ public class LtxReplacementService {
             }
             if (!run.scanComplete) {
                 LocalDate today = Instant.parse(run.startedAt).atZone(ZONE).toLocalDate();
+                var known = ledger.items(run.id);
+                Set<Path> inspected = new java.util.HashSet<>();
+                for (var item : known) inspected.add(root.resolve(item.dateDir).resolve(item.folder));
+                List<Path> pending = new ArrayList<>();
                 try (var dates = Files.list(root)) {
                     for (Path date : dates.filter(Files::isDirectory).sorted().toList()) {
                         if (!inWindow(today, date.getFileName().toString(), run.scope, config)) continue;
                         try (var titles = Files.list(date)) {
                             for (Path title : titles.filter(Files::isDirectory).sorted().toList()) {
                                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                                String dateName = date.getFileName().toString(), folder = title.getFileName().toString();
-                                if (ledger.items(run.id).stream().anyMatch(i -> i.dateDir.equals(dateName) && i.folder.equals(folder))) continue;
+                                String folder = title.getFileName().toString();
                                 if (folder.startsWith("adult-task-") || folder.startsWith("__ltx_replace__")) continue;
-                                ItemRow item = ledger.inspect(run, dateName, folder, false);
-                                askedJavdb = inspectTitle(title, adultPrefix, cookie, askedJavdb, item);
+                                if (!inspected.contains(title)) pending.add(title);
                             }
                         }
                     }
+                }
+                ledger.scanned(run, known.size() + pending.size());
+                for (Path title : pending) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                    ItemRow item = ledger.inspect(run, title.getParent().getFileName().toString(),
+                            title.getFileName().toString(), false);
+                    askedJavdb = inspectTitle(title, adultPrefix, cookie, askedJavdb, item);
                 }
                 run.scanComplete = true; ledger.save(run);
             }

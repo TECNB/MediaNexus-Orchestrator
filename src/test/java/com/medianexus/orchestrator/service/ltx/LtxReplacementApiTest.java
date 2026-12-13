@@ -367,6 +367,47 @@ class LtxReplacementApiTest {
         verify(tasks, never()).updateById(any(com.medianexus.orchestrator.model.AdultMagnetIngestTask.class));
     }
 
+    @Test void reportFreezesAtCompletionAndNeverCountsSubmissionAsReplacement() {
+        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30), "SCHEDULED");
+        assertThat(service.report(run.id).summary().total()).isNull();
+        ledger.scanned(run, 1);
+        var item = ledger.inspect(run, "12.6", "ABC-001", false);
+        var p = progress();
+        ledger.attachTask(item, p);
+        ledger.checkpoint(item, p, "DOWNLOADING", "DOWNLOADING", "正在下载");
+        var events = new ArrayList<com.medianexus.orchestrator.model.AdultMagnetIngestTaskLog>();
+        for (String stage : List.of("LTX_READY", "LTX_DOWNLOADING")) {
+            var log = new com.medianexus.orchestrator.model.AdultMagnetIngestTaskLog();
+            log.setStage(stage);
+            log.setTaskId(item.taskId);
+            log.setCreatedAt(LocalDateTime.of(2026, 12, 6, 1, events.size()));
+            events.add(log);
+        }
+        when(mapper.timeline(run.id)).thenReturn(events);
+        var live = service.report(run.id);
+        assertThat(live.summary().run().replaced()).isZero();
+        assertThat(live.summary().total()).isOne();
+        var card = live.items().get(0);
+        assertThat(card.display().step()).isEqualTo("DOWNLOAD");
+        assertThat(card.milestones().get("DOWNLOAD") - card.milestones().get("CREATE")).isEqualTo(60000L);
+        assertThat(card.detailPath()).isEqualTo("/tasks/adult/" + item.taskId);
+        ledger.pause(item, "待核实");
+        run.scanComplete = true;
+        ledger.complete(run);
+        var summary = org.mockito.ArgumentCaptor.forClass(String.class);
+        var report = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mapper).archive(eq(run.id), eq(run.finishedAt), summary.capture(), report.capture());
+        assertThat(report.getValue()).doesNotContain("ed2k", "sourceUrl", "progressJson");
+        when(mapper.history(5L)).thenReturn(List.of(summary.getValue()));
+        when(mapper.report(run.id)).thenReturn(report.getValue());
+        ledger.finish(item, "REPLACED", "REPLACED", "已替换", "后续核实成功");
+        ledger.complete(run);
+        assertThat(service.history(2).items().get(0).triggerType()).isEqualTo("SCHEDULED");
+        assertThat(service.report(run.id).items().get(0).outcome()).isEqualTo("FAILED");
+        assertThat(service.report(run.id).summary().run().replaced()).isZero();
+        assertThatThrownBy(() -> service.history(0)).hasMessageContaining("页码");
+    }
+
     private LtxRunLedger.Progress progress() {
         var p = new LtxRunLedger.Progress(); p.candidateKey = "target-source";
         p.mountFile = root.resolve("old.mp4").toString(); p.ingestFile = "/adult/JAV/12.6/title/old.mp4";

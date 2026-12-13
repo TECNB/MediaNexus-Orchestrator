@@ -28,7 +28,13 @@ public class LtxRunLedger implements ApplicationRunner {
         this.mapper = mapper; this.tasks = tasks; this.logs = logs; this.json = json;
     }
 
-    @Override public void run(ApplicationArguments args) { mapper.createRuns(); mapper.createItems(); ready = true; }
+    @Override public void run(ApplicationArguments args) {
+        mapper.createRuns();
+        mapper.createItems();
+        mapper.createFeedback();
+        for (RunRow row : mapper.missingReports()) archive(row);
+        ready = true;
+    }
     public boolean isReady() { return ready; }
     public RunRow current() { return mapper.runs().stream().filter(r -> r.finishedAt == null).findFirst().orElse(null); }
     public RunRow last() { return mapper.runs().stream().filter(r -> r.finishedAt != null)
@@ -41,9 +47,22 @@ public class LtxRunLedger implements ApplicationRunner {
     public ItemRow taskItem(String taskId) { return mapper.taskItem(taskId); }
 
     public RunRow begin(String scope, LtxReplacement.Settings config) {
+        return begin(scope, config, "MANUAL");
+    }
+
+    @Transactional
+    public RunRow begin(String scope, LtxReplacement.Settings config, String trigger) {
         RunRow row = new RunRow(); row.id = UUID.randomUUID().toString(); row.scope = scope;
         row.status = "PENDING"; row.startedAt = Instant.now().toString();
-        row.dailyDays = config.dailyDays(); row.weeklyDays = config.weeklyDays(); save(row); return row;
+        row.dailyDays = config.dailyDays(); row.weeklyDays = config.weeklyDays(); row.triggerType = trigger;
+        save(row);
+        mapper.plan(row);
+        return row;
+    }
+
+    public void scanned(RunRow row, int total) {
+        row.plannedCount = total;
+        mapper.plan(row);
     }
 
     public ItemRow inspect(RunRow run, String date, String folder, boolean temporary) {
@@ -147,7 +166,10 @@ public class LtxRunLedger implements ApplicationRunner {
 
     public LtxReplacementService.Run summary(RunRow row) {
         if (row == null) return null;
-        List<ItemRow> all = items(row.id);
+        return summarize(row, items(row.id));
+    }
+
+    private LtxReplacementService.Run summarize(RunRow row, List<ItemRow> all) {
         int replaced = (int) all.stream().filter(i -> "REPLACED".equals(i.outcome)).count();
         int skipped = (int) all.stream().filter(i -> "SKIPPED".equals(i.outcome)).count();
         int failed = (int) all.stream().filter(i -> "FAILED".equals(i.outcome)).count();
@@ -155,7 +177,39 @@ public class LtxRunLedger implements ApplicationRunner {
                 replaced, skipped, failed, true, List.of());
     }
 
+    private <T> T decode(String value, Class<T> type) {
+        try { return json.readValue(value, type); }
+        catch (java.io.IOException invalid) { throw new IllegalStateException("LTX 历史快照不可读", invalid); }
+    }
+
+    public LtxRunReport.History history(int page) {
+        var rows = mapper.history((page - 1L) * 5).stream()
+                .map(value -> decode(value, LtxRunReport.Summary.class)).toList();
+        return new LtxRunReport.History(rows, mapper.historySize(), page);
+    }
+
+    public LtxRunReport report(RunRow row) {
+        if (row.finishedAt != null) {
+            String report = mapper.report(row.id);
+            if (report != null) return decode(report, LtxRunReport.class);
+        }
+        return capture(row);
+    }
+
+    private LtxRunReport capture(RunRow row) {
+        var all = items(row.id);
+        return LtxRunReport.capture(row, summarize(row, all), all,
+                all.stream().anyMatch(i -> i.taskId != null) ? mapper.timeline(row.id) : List.of());
+    }
+
+    private void archive(RunRow row) {
+        var report = capture(row);
+        mapper.archive(row.id, row.finishedAt, encode(report.summary()), encode(report));
+    }
+
+    @Transactional
     public void complete(RunRow row) {
+        if (row.finishedAt != null) return;
         var summary = summary(row);
         if (!row.scanComplete || items(row.id).stream().anyMatch(i -> "PROCESSING".equals(i.outcome))) {
             row.status = "INTERRUPTED"; row.finishedAt = null;
@@ -164,6 +218,7 @@ public class LtxRunLedger implements ApplicationRunner {
                     : summary.replaced() + summary.skipped() > 0 ? "PARTIAL_SUCCESS" : "FAILED";
             // A finished failed item retains unresolved evidence; only its own target is blocked.
             row.finishedAt = Instant.now().toString();
+            archive(row);
         }
         save(row);
     }
@@ -172,6 +227,8 @@ public class LtxRunLedger implements ApplicationRunner {
         public String id, scope, status, startedAt, finishedAt;
         public int dailyDays, weeklyDays;
         public boolean scanComplete;
+        public String triggerType;
+        public Integer plannedCount;
     }
     public static class ItemRow {
         public String id, runId, dateDir, folder, outcome, reasonCode, reasonLabel, detail;

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.medianexus.orchestrator.common.response.ApiResponse;
 import com.medianexus.orchestrator.service.AuthService;
 import com.medianexus.orchestrator.service.ltx.LtxReplacementService;
+import com.medianexus.orchestrator.service.ltx.LtxRunReport;
 import com.medianexus.orchestrator.service.ltx.LtxReplacementService.View;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -27,6 +28,20 @@ public class AdminLtxReplacementController {
     public AdminLtxReplacementController(AuthService auth, LtxReplacementService service) {
         this.auth = auth;
         this.service = service;
+    }
+
+    @GetMapping("/runs")
+    @Operation(summary = "分页读取最近替换历史", description = "按结束时间倒序，每页五轮，仅包含已结束轮次")
+    public ApiResponse<LtxRunReport.History> history(@RequestParam(defaultValue = "1") int page) {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.history(page));
+    }
+
+    @GetMapping("/runs/{runId}")
+    @Operation(summary = "读取替换进度", description = "已结束轮次返回归档时的只读快照")
+    public ApiResponse<LtxRunReport> report(@PathVariable String runId) {
+        auth.requireAdminUser();
+        return ApiResponse.success(service.report(runId));
     }
 
     @GetMapping("/runs/{runId}/items")
