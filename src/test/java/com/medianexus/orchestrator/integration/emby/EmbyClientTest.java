@@ -769,4 +769,26 @@ class EmbyClientTest {
     private Set<String> queryParameters(String query) {
         return Arrays.stream(query.split("&")).collect(Collectors.toSet());
     }
+
+    @Test void missingPosterRefreshPreservesImagesAndUsesSupportedMode() {
+        var query = new AtomicReference<String>();
+        server.createContext("/Items/1/Refresh", exchange -> {
+            query.set(exchange.getRequestURI().getQuery());
+            exchange.sendResponseHeaders(204,-1);
+            exchange.close();
+        });
+        server.createContext("/Items", exchange -> {
+            byte[] response = "{\"Items\":[{\"Id\":\"1\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200,response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        var properties = new EmbyProperties();
+        properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        properties.setApiKey("test");
+        properties.setTimeout(Duration.ofSeconds(2));
+        new EmbyClient(properties, new ObjectMapper()).refreshMissingImage("1");
+        assertThat(query.get()).contains("MetadataRefreshMode=Default", "ReplaceAllImages=false", "ReplaceAllMetadata=false");
+    }
 }

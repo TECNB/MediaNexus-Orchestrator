@@ -532,7 +532,7 @@ public class EmbyClient {
         var result = new ArrayList<JsonNode>();
         for (String id : ids) {
             var page = get("/Items", Map.of("Ids", id, "ParentId", libraryId, "Recursive", "true",
-                    "Fields", "Path,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
                     "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false")).path("Items");
             if (page.size() != 1 || !id.equals(page.get(0).path("Id").asText())) continue;
             String path = page.get(0).path("Path").asText("");
@@ -549,7 +549,7 @@ public class EmbyClient {
         java.util.Set<String> seen = new java.util.HashSet<>();
         while (true) {
             JsonNode root = get("/Items", Map.of("ParentId", libraryId, "Recursive", "true",
-                    "Fields", "Path,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
                     "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false",
                     "StartIndex", String.valueOf(result.size()), "Limit", "250", "SortBy", "SortName"));
             JsonNode page = root.path("Items");
@@ -580,6 +580,7 @@ public class EmbyClient {
                 return submitted;
             }
             if (attempt == 2 || item.path("LockData").asBoolean()) break;
+            item.remove("UserData");
             item.put("CommunityRating", score);
             postJson("/Items/" + encodePath(id), Map.of(), writeJson(item));
             submitted = true;
@@ -589,7 +590,7 @@ public class EmbyClient {
 
     public void refreshMissingImage(String id) {
         if (!hasPrimaryImage(id)) postJson("/Items/" + encodePath(id) + "/Refresh", Map.of(
-                "Recursive", "false", "ImageRefreshMode", "Default", "MetadataRefreshMode", "None",
+                "Recursive", "false", "ImageRefreshMode", "Default", "MetadataRefreshMode", "Default",
                 "ReplaceAllImages", "false", "ReplaceAllMetadata", "false"), "{}");
     }
 
