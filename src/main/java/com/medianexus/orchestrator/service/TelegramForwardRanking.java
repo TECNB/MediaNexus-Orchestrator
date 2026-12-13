@@ -138,6 +138,9 @@ final class TelegramForwardRanking {
         if (main == null || !main.path("messageId").canConvertToLong()) {
             return null;
         }
+        // 新 Worker 明确标记主视频，旧记录仍按已转发文件大小确定。冲突时不把评分写给另一版本。
+        if (resource.has("mainMediaMessageId") && (!resource.path("mainMediaMessageId").isIntegralNumber()
+                || resource.path("mainMediaMessageId").asLong() != main.path("messageId").asLong())) return null;
         String fileKey = sourceId + ":" + main.path("messageId").asLong();
         String libraryPath = pathsByFileKey.get(fileKey);
         return new Pending(

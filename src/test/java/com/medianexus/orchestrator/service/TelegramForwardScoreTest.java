@@ -37,6 +37,14 @@ import org.mockito.ArgumentCaptor;
 class TelegramForwardScoreTest {
     private final ObjectMapper json = new ObjectMapper();
 
+    @Test void mismatchedWorkerVideoCannotReceiveAScore() {
+        var files = resource("item", .05, .02, file(2, 20), file(9, 100));
+        files.put("mainMediaMessageId", 2);
+        assertThat(TelegramForwardRanking.scoreRun(List.of(channel(10, files)), java.util.Map.of(), LocalDate.now())).isEmpty();
+        files.put("mainMediaMessageId", 9);
+        assertThat(TelegramForwardRanking.scoreRun(List.of(channel(10, files)), java.util.Map.of(), LocalDate.now())).isNotEmpty();
+    }
+
     @Test
     void scoreUsesFixedRatioAnchors() {
         assertThat(TelegramForwardRanking.score(1.00)).isEqualTo(7.0);

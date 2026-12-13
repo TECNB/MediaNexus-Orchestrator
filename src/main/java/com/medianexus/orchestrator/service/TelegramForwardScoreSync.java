@@ -149,7 +149,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
         boolean cover = item.path("ImageTags").hasNonNull("Primary");
         return MetadataResult.telegram(id, selected.name(), cover ? "FIXED" : "WAIT",
                         cover ? "已保存人工评分，不参与冠军评选" : "已保存人工评分，封面仍需核验")
-                .observed(item, current, "不适用", "不适用", hash);
+                .observed(item, current, "不适用", "不适用", hash).withVersion(pointer);
     }
 
     List<MetadataResult> inspect(Set<String> ids) {
@@ -232,16 +232,16 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
                             empty ? "缺少转发记录，可手动填写评分" : personal != null ? "保留人工评分，不参与冠军评选" : "保留已有评分");
                 } else {
                     var row = rows.get(0);
-                    if (ready) outcome = applyRow(row, id, title, path, collections, owner);
+                    if (ready) outcome = applyRow(row, id, title, path, collections, owner, now);
                     else {
-                        embyClient.fillRating(id, owner, path, row.getScore());
+                        if (embyClient.fillRating(id, owner, path, row.getScore())) now.put("CommunityRating", row.getScore());
                         outcome = MetadataResult.telegram(id, title, "WAIT", "已请求抽取封面，评分已核验");
                     }
-                    if (!now.hasNonNull("CommunityRating")) now.put("CommunityRating", row.getScore());
+                    // 仅以同 ID、同路径的读回确认评分，不能用计划评分补造结果。
                 }
-                if (!video.hasNonNull("CommunityRating") && (personal != null || !rows.isEmpty())) {
+                if (!now.hasNonNull("CommunityRating") && (personal != null || !rows.isEmpty())) {
                     var fresh = embyClient.metadataInventory(library, Set.of(id));
-                    if (fresh.size() == 1 && path.equals(fresh.get(0).path("Path").asText())) {
+                    if (fresh.size() == 1 && id.equals(fresh.get(0).path("Id").asText()) && path.equals(fresh.get(0).path("Path").asText())) {
                         now = ((com.fasterxml.jackson.databind.node.ObjectNode)fresh.get(0)).deepCopy();
                         ready = now.path("ImageTags").hasNonNull("Primary");
                     }
@@ -253,7 +253,9 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
                     else outcome = MetadataResult.telegram(id, title, refreshFailed ? "SYSTEM" : "WAIT", "评分已核验，" + cover);
                 }
                 String after = champion && ready ? posterBadge(id, rows.get(0)) : mark;
-                report.add(outcome.observed(video, now, mark, after, hash));
+                if (!refreshFailed && !now.hasNonNull("CommunityRating") && (personal != null || !rows.isEmpty()))
+                    outcome = MetadataResult.telegram(id, title, "WAIT", "评分尚未读回，等待重新核验");
+                report.add(outcome.observed(video, now, mark, after, hash).withVersion(pointer));
             } catch (RuntimeException | IOException error) {
                 log.warn("电报资料核验失败 item={} type={}", id, error.getClass().getSimpleName());
                 report.add(MetadataResult.telegram(id, title, "SYSTEM", "未能确认封面或评分，重新核验会保留已有资料")
@@ -303,9 +305,11 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
     }
 
     private MetadataResult applyRow(TelegramForwardScore row, String id, String title, String path,
-                                    Map<String, List<EmbyCollection>> collections, String owner) throws IOException {
+                                    Map<String, List<EmbyCollection>> collections, String owner,
+                                    com.fasterxml.jackson.databind.node.ObjectNode now) throws IOException {
         row.setMovieId(id);
         boolean changed = embyClient.fillRating(id, owner, path, row.getScore());
+        if (changed) now.put("CommunityRating", row.getScore());
         boolean champion = Boolean.TRUE.equals(row.getBadge());
         boolean needsBox = row.getFolderName() != null && row.getFileCount() > 1;
         if (champion) changed |= stampMovie(id, row);

@@ -11,6 +11,17 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class MetadataCompletionServiceTest {
+    @Test void registrationAndActualMediaChangesAreDistinguished() throws Exception {
+        var before = new com.fasterxml.jackson.databind.ObjectMapper().readTree("{\"CommunityRating\":9.1}");
+        var item = new MetadataResult("1", "JAVDB", "ABC", "FIXED", "已补齐", null);
+        var same = item.observed(before, before, "破解", "破解", null);
+        assertThat(same.status()).isEqualTo("OK");
+        assertThat(same.registered("WAIT").changes()).containsExactly("后台登记 WAIT → 已完成");
+        var after = ((com.fasterxml.jackson.databind.node.ObjectNode) before).deepCopy().put("LockData", true);
+        assertThat(item.observed(before, after, "破解", "破解", null).changes()).containsExactly("资料锁定 未记录 → true");
+        assertThat(item.observed(before, null, "破解", "未知", null).status()).isEqualTo("WAIT");
+    }
+
     @Test void fullScanAndDeferSurviveRestartAndCannotBypassIdentity() throws Exception {
         var store = mock(MetadataReportMapper.class);
         var settings = mock(SystemSettingMapper.class);

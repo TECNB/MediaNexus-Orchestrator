@@ -563,7 +563,7 @@ public class EmbyClient {
         var result = new ArrayList<JsonNode>();
         for (String id : ids) {
             var page = get("/Items", Map.of("Ids", id, "ParentId", libraryId, "Recursive", "true",
-                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags,OriginalTitle,People,Genres,Studios,Tags,PremiereDate,ProductionYear",
                     "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false")).path("Items");
             if (page.size() != 1 || !id.equals(page.get(0).path("Id").asText())) continue;
             String path = page.get(0).path("Path").asText("");
@@ -580,7 +580,7 @@ public class EmbyClient {
         java.util.Set<String> seen = new java.util.HashSet<>();
         while (true) {
             JsonNode root = get("/Items", Map.of("ParentId", libraryId, "Recursive", "true",
-                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "Fields", "Path,DateCreated,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags,OriginalTitle,People,Genres,Studios,Tags,PremiereDate,ProductionYear",
                     "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false",
                     "StartIndex", String.valueOf(result.size()), "Limit", "250", "SortBy", "SortName"));
             JsonNode page = root.path("Items");
@@ -907,7 +907,11 @@ public class EmbyClient {
 
     /** 每页复核返回总数和条目身份，防止上游忽略分页参数或扫描期间目录变化。 */
     public List<Integer> seasonInventory(int tmdbId, int season) {
-        Set<Integer> numbers = new java.util.TreeSet<>();
+        return List.copyOf(seasonPaths(tmdbId, season).keySet());
+    }
+
+    public Map<Integer, Set<String>> seasonPaths(int tmdbId, int season) {
+        Map<Integer, Set<String>> numbers = new java.util.TreeMap<>();
         // Emby 的 ParentId 可能展开同作品在多个库中的条目，先核实完整的作品 ID 集合。
         Set<String> seriesIds = new HashSet<>();
         for (JsonNode series : inventoryItems("Series", Map.of("AnyProviderIdEquals", "tmdb." + tmdbId))) {
@@ -926,10 +930,11 @@ public class EmbyClient {
                 int first = inventoryNumber(episode.path("IndexNumber"));
                 int last = episode.hasNonNull("IndexNumberEnd") ? inventoryNumber(episode.path("IndexNumberEnd")) : first;
                 if (last < first || last > 10000) throw new AmbiguousInventory();
-                for (int number = first; number <= last; number++) numbers.add(number);
+                for (int number = first; number <= last; number++)
+                    numbers.computeIfAbsent(number, ignored -> new HashSet<>()).add(episode.path("Path").asText());
             }
         }
-        return List.copyOf(numbers);
+        return numbers;
     }
 
     private int inventoryNumber(JsonNode value) {

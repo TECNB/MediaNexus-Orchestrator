@@ -78,6 +78,11 @@ public class JavLibraryInspection {
                     continue;
                 }
                 var outcome = repair(item, path, library, claims.isEmpty() ? null : claims.get(0), confirmed);
+                if (outcome.version() == null) {
+                    String pointer = pointers.resolveOwnedMediaSourcePath(path);
+                    if (pointer != null && registry.ownsMediaSourcePath(pointer, cloud.getMediaSourcePathPrefix()))
+                        outcome = outcome.withVersion(pointer);
+                }
                 results.add(outcome);
             } catch (Exception e) {
                 results.add(result(item, "SYSTEM", "未能完成资料读取或写入验证，请重新核验", null).observed(item, readBack(library, item), badge(item), "待核实", null));
@@ -168,7 +173,9 @@ public class JavLibraryInspection {
         String mark = previous;
         if (!item.path("ImageTags").hasNonNull("Primary") && current != null && current.path("ImageTags").hasNonNull("Primary"))
             mark = subs && cracked ? "破解中字" : subs ? "中字" : cracked ? "破解" : "不适用";
-        return outcome.observed(item, current, previous, mark, null);
+        var observed = outcome.observed(item, current, previous, mark, null).withVersion(pointer);
+        return target != null && (!"COMPLETE".equals(target.state()) || !id.equals(target.embyItemId()))
+                ? observed.registered(target.state()) : observed;
     }
 
     private MetadataResult result(JsonNode item, String status, String detail, String code) {
@@ -184,7 +191,7 @@ public class JavLibraryInspection {
     private JsonNode readBack(String library, JsonNode item) {
         try {
             return emby.metadataInventory(library, Set.of(item.path("Id").asText())).stream()
-                    .filter(i -> i.path("Path").equals(item.path("Path"))).findFirst().orElse(null);
+                    .filter(i -> i.path("Id").equals(item.path("Id")) && i.path("Path").equals(item.path("Path"))).findFirst().orElse(null);
         } catch (RuntimeException unavailable) { return null; }
     }
 

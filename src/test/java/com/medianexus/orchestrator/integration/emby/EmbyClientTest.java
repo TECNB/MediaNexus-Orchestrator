@@ -33,6 +33,33 @@ class EmbyClientTest {
         server.stop(0);
     }
 
+    @Test void staticPlaybackChecksHttpRangeAndExactVersion() {
+        var status = new java.util.concurrent.atomic.AtomicInteger(500);
+        server.createContext("/Videos/item/stream", exchange -> {
+            if (!"bytes=0-1023".equals(exchange.getRequestHeaders().getFirst("Range"))
+                    || !"Static=true".equals(exchange.getRequestURI().getQuery())) {
+                exchange.sendResponseHeaders(400, -1);
+            } else {
+                exchange.getResponseHeaders().add("Content-Range", "bytes 0-1023/2048");
+                exchange.sendResponseHeaders(status.get(), 1024);
+                exchange.getResponseBody().write(new byte[1024]);
+            }
+            exchange.close();
+        });
+        server.start();
+        var props = new EmbyProperties();
+        props.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        props.setApiKey("test");
+        props.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(props, new ObjectMapper());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.playbackPrefix("item", 2048))
+                .isInstanceOf(EmbyClientException.class);
+        status.set(206);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.playbackPrefix("item", 4096))
+                .isInstanceOf(EmbyClientException.class);
+        assertThat(client.playbackPrefix("item", 2048)).hasSize(1024);
+    }
+
     @Test void verifiesActualScoreAfterAcceptedWriteAndPreservesExistingValues() {
         var writes = new java.util.concurrent.atomic.AtomicInteger();
         var item = new ObjectMapper().createObjectNode().put("Id","1").put("Path","/a.strm");
