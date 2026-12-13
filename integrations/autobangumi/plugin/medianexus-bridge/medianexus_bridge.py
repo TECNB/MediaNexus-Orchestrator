@@ -356,7 +356,7 @@ class MediaNexusBridge(Plugin[Options]):
     @provider(points.API_ROUTER, id='subscription-routes')
     def api_router(self):
         from .subscription_routes import create_router
-        return create_router()
+        return create_router(self)
 
     def rule_bound(self, rule_id):
         query = urllib.parse.urlencode({'instanceId': self.config.instance_id})

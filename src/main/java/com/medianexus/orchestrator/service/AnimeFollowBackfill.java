@@ -1,0 +1,155 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig.Binding;
+import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import io.swagger.v3.oas.annotations.media.Schema;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.*;
+import java.util.stream.Collectors;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+
+@Service
+public class AnimeFollowBackfill {
+    private final AuthService auth;
+    private final AutoBangumiBindingRegistry bindings;
+    private final AnimeSeasonInventory inventory;
+    private final TmdbClient tmdb;
+    private final AutoBangumiClient ab;
+    private final AutoBangumiReleaseService releases;
+    private final AnimeBackfillBatches batches;
+
+    public AnimeFollowBackfill(AuthService auth, AutoBangumiBindingRegistry bindings, AnimeSeasonInventory inventory,
+                               TmdbClient tmdb, AutoBangumiClient ab, AutoBangumiReleaseService releases,
+                               AnimeBackfillBatches batches) {
+        this.auth = auth;
+        this.bindings = bindings;
+        this.inventory = inventory;
+        this.tmdb = tmdb;
+        this.ab = ab;
+        this.releases = releases;
+        this.batches = batches;
+    }
+
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    @Schema(description = "补集批次，complete 仅表示本次选源与提交结束，入库以媒体库为准")
+    public record Batch(UUID operationId, boolean complete, String message, List<Item> results) {}
+
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    @Schema(description = "单集补集处理结果")
+    public record Item(int episode,
+            @Schema(description = "SUBMITTED、SKIPPED、VERIFY、FAILED 或 NOT_FOUND") String status, String reason,
+            @Schema(description = "实际字幕组，未选源时为空", nullable = true) String group,
+            @Schema(description = "CURRENT、HISTORY、OTHER，未选源或中断后来源不明时为空", nullable = true) String source,
+            @Schema(description = "关联任务，无法关联时为空", nullable = true) String taskId) {}
+
+    public Batch read(int ruleId, UUID operation) {
+        return batches.read(operation, ruleId, auth.requireAdminUser().getId());
+    }
+
+    public Batch submit(int ruleId, UUID operation) {
+        long owner = auth.requireAdminUser().getId();
+        if (!batches.begin(operation, ruleId, owner)) return batches.read(operation, ruleId, owner);
+        var results = new TreeMap<Integer, Item>();
+        String message;
+        try {
+            message = fill(ruleId, operation, results);
+        } catch (RuntimeException unavailable) {
+            message = "绑定、排期或任务状态待核实，请先刷新追更记录。";
+        }
+        var response = new Batch(operation, true, message, List.copyOf(results.values()));
+        batches.save(response);
+        return response;
+    }
+
+    private String fill(int ruleId, UUID operation, Map<Integer, Item> results) {
+        var binding = bindings.resolve("oracle-ab", Integer.toString(ruleId));
+        int id = binding.tmdbId(), season = binding.season();
+        var schedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
+                LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        if (schedule.airedEpisodes().isEmpty()) return "未找到可核实的已播正片，未提交。";
+        var stock = inventory.check(id, season);
+        if (!"VERIFIED".equals(stock.status())) return "媒体库库存待核实，未提交。";
+        var wanted = schedule.airedEpisodes().stream().filter(n -> !stock.episodes().contains(n)).toList();
+        if (wanted.isEmpty()) return "已确认播出的正片均已收录。";
+
+        results.putAll(batches.otherTasks(id, season, wanted));
+        var candidates = new ArrayList<Integer>();
+        for (int episode : wanted) {
+            if (results.containsKey(episode)) continue;
+            try {
+                var previous = releases.existingEpisode(id, season, episode);
+                if (previous == null) candidates.add(episode);
+                else results.put(episode, new Item(episode, "RESUMED".equals(previous.disposition()) ? "SUBMITTED" : previous.disposition(),
+                        previous.errorMessage(), null, null, previous.taskId()));
+            } catch (RuntimeException unknown) {
+                results.put(episode, verify(episode));
+            }
+        }
+        if (!candidates.isEmpty()) {
+            batches.save(new Batch(operation, false, "正在匹配 RSS", List.copyOf(results.values())));
+            var choices = choices(binding, candidates);
+            var fresh = inventory.check(id, season);
+            var blocked = batches.otherTasks(id, season, candidates);
+            for (int episode : candidates) {
+                Item outcome;
+                if (!"VERIFIED".equals(fresh.status())) outcome = verify(episode);
+                else if (fresh.episodes().contains(episode)) outcome = new Item(episode, "SKIPPED", "媒体库已收录", null, null, null);
+                else if (blocked.containsKey(episode)) outcome = blocked.get(episode);
+                else outcome = submitChoice(binding, operation, episode, choices.get(episode));
+                results.put(episode, outcome);
+                batches.save(new Batch(operation, false, "正在提交补集任务", List.copyOf(results.values())));
+            }
+        }
+        return "已完成本次核查，已提交的任务仍需等待媒体库收录。";
+    }
+
+    private Map<Integer, JsonNode> choices(Binding binding, List<Integer> candidates) {
+        String list = candidates.stream().map(String::valueOf).collect(Collectors.joining(","));
+        try {
+            JsonNode payload = ab.read("plugins/medianexus-bridge/rules/" + binding.ruleId() + "/backfill?episodes=" + list);
+            if (!binding.ruleId().equals(payload.path("rule_id").asText()) || !payload.path("choices").isArray()
+                    || payload.path("season").asInt() != binding.season() || !payload.path("episode_offset").isIntegralNumber()
+                    || payload.path("episode_offset").asInt() != binding.episodeOffset()) return Map.of();
+            var choices = new HashMap<Integer, JsonNode>();
+            for (JsonNode row : payload.path("choices")) {
+                if (!row.path("episode").isIntegralNumber() || choices.put(row.path("episode").asInt(), row) != null) return Map.of();
+            }
+            return choices;
+        } catch (AutoBangumiClient.ApiFailure unavailable) {
+            return Map.of();
+        }
+    }
+
+    private Item submitChoice(Binding binding, UUID operation, int episode, JsonNode choice) {
+        String status = choice == null ? "" : choice.path("status").asText();
+        if ("PROTECTED".equals(status)) return new Item(episode, "VERIFY", "原订阅保护规则阻止提交，请核查已有文件和排除项", null, null, null);
+        if ("NOT_FOUND".equals(status)) return new Item(episode, status, "未发现符合条件的中文单集", null, null, null);
+        if (!"FOUND".equals(status)) return new Item(episode, "FAILED", "来源读取不完整，请稍后重试", null, null, null);
+        String group = choice.path("group").asText(""), source = choice.path("source").asText("");
+        String hash = choice.path("btih").asText("");
+        if (!Set.of("CURRENT", "OTHER", "HISTORY").contains(source) || group.isBlank() || group.length() > 128
+                || !hash.matches("[0-9a-f]{40}")) return verify(episode);
+        try {
+            var request = new AutoBangumiReleaseService.Request(binding.instanceId(), binding.ruleId(), "magnet:?xt=urn:btih:" + hash,
+                    choice.path("title").asText(""), Math.subtractExact(episode, binding.episodeOffset()));
+            var result = releases.acceptBackfill(request, binding, group, operation.toString());
+            if ("DUPLICATE".equals(result.disposition())) return new Item(episode, "SKIPPED", "已接单，请查看原任务", null, null, result.taskId());
+            return new Item(episode, "SUBMITTED", "已接单，等待入库", group, source, result.taskId());
+        } catch (ResponseStatusException rejected) {
+            if (rejected.getStatusCode().value() == 400) return new Item(episode, "FAILED", "资源未通过接单校验", group, source, null);
+            return verify(episode);
+        } catch (RuntimeException unknown) {
+            return verify(episode);
+        }
+    }
+
+    private Item verify(int episode) {
+        return new Item(episode, "VERIFY", "库存或原任务结果待核实，请先查看追更记录", null, null, null);
+    }
+}

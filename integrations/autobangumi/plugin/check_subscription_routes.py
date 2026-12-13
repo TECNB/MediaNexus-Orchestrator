@@ -104,6 +104,43 @@ async def check_migration_guard():
     assert await plugin.migration_rejection(torrent(14), bangumi) == 'migration policy missing or invalid'
 
 
+async def check_backfill(routes):
+    from types import SimpleNamespace
+    rule = SimpleNamespace(season=1, episode_offset=0, official_title='FX战士久留美', title_raw='FX战士久留美', title_aliases=[], dpi=None, subtitle=None, group_name='Nix-Raws',
+                           rss_link='https://mikanani.me/RSS/Bangumi?bangumiId=4059&subgroupid=1')
+    def feed(rows):
+        return ('<rss><channel>' + ''.join(
+            f'<item><title>{title}</title><enclosure url="magnet:?xt=urn:btih:{key * 40}"/></item>'
+            for title, key in rows) + '</channel></rss>').encode()
+    source = feed([(f'[Nix-Raws] FX战士久留美 [{i:02}][1080p][简繁内封]', 'a') for i in [*range(1, 10), 11]])
+    groups = b'<a href="/RSS/Bangumi?bangumiId=4059&amp;subgroupid=2"></a><a href="/RSS/Bangumi?bangumiId=4059&amp;subgroupid=3"></a>'
+    other = feed([('[Low] FX战士久留美 - 10 [720p][简体]', 'b'),
+                  ('[Raw] FX战士久留美 - 10 [1080p][10bit]', 'c'),
+                  ('[Mix] FX战士久留美 S02E10 [1080p][简繁内封]', 'd'),
+                  ('[Mix] FX战士久留美 [01-10][1080p][简繁内封]', 'd'),
+                  ('[Mix] FX战士久留美 [10月新番][1080p][简繁内封]', 'd'),
+                  ('[Mix] FX战士久留美 OVA [10][1080p][简繁内封]', 'd'),
+                  ('[Same] FX战士久留美 - 10 [1080p][简体]', 'e')])
+    best = feed([('[LoliHouse] FX战士久留美 - 10 [1080p][简繁内封]', 'f'),
+                 ('[Other] FX战士久留美 - 10 [1080p][简繁内封]', 'a')])
+    responses = {rule.rss_link: source, 'https://mikanani.me/Home/Bangumi/4059': groups,
+                 rule.rss_link[:-1] + '2': other, rule.rss_link[:-1] + '3': best}
+    with patch.object(routes, 'fetch_feed_bytes', side_effect=responses.__getitem__) as fetch:
+        results = await routes.backfill_choices(rule, [], [10, 12])
+        assert fetch.call_count == 4
+        assert results[0]['group'] == 'LoliHouse' and results[0]['btih'] == 'f' * 40, results
+        assert results[1] == {'episode': 12, 'status': 'NOT_FOUND'}
+    wrong = [('[Nix-Raws] 其他作品 - 10 [1080p][简繁内封]', 'magnet:?xt=urn:btih:' + 'b'*40),
+             ('[Old] FX战士久留美 - 10 [1080p][简繁内封]', 'magnet:?xt=urn:btih:' + 'c'*40)]
+    assert not routes.parse_releases(rule, wrong, 'HISTORY')
+    history = [('[Nix-Raws] FX战士久留美 - 10 [720p][简体]', 'magnet:?xt=urn:btih:' + 'b'*40)]
+    with patch.object(routes, 'fetch_feed_bytes', side_effect=OSError):
+        results = await routes.backfill_choices(rule, history, [10, 12])
+        assert results[0]['source'] == 'HISTORY' and results[1]['status'] == 'FAILED'
+    rule.rss_link = 'https://synthetic.invalid/feed'
+    assert not routes.parse_releases(rule, wrong, 'CURRENT')
+
+
 async def check():
     settings.plugins = Plugins.model_validate({'allow_unsigned': True,
         'enabled': {'medianexus-bridge': True},
@@ -123,6 +160,8 @@ async def check():
         assert any(s.id == 'medianexus-bridge' and s.state == 'active' for s in manager.statuses())
         entry = host.get_registry().providers(points.API_ROUTER)['medianexus-bridge/subscription-routes']
         router = entry.factory()
+        import importlib
+        await check_backfill(importlib.import_module('ab_plugin_medianexus_bridge.subscription_routes'))
         assert isinstance(router, APIRouter)
         from types import SimpleNamespace
         from module.core.plugin_routes import PluginRoutes
@@ -179,6 +218,13 @@ async def check():
         # Fail immediately if this database route accidentally enters the downloader facade.
         with patch('module.downloader.download_client.DownloadClient', side_effect=AssertionError('download forbidden')):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://isolated') as client:
+                with patch('ab_plugin_medianexus_bridge.subscription_routes.fetch_feed_bytes',
+                           return_value=b'<rss><channel/></rss>'):
+                    response = await client.get(PREFIX + '/rules/831/backfill?episodes=1,2')
+                    assert response.status_code == 200
+                    assert response.json()['choices'] == [{'episode': 1, 'status': 'NOT_FOUND'},
+                                                          {'episode': 2, 'status': 'NOT_FOUND'}]
+                    assert await all_tables() == before_tables
                 async def post(payload):
                     return await client.post(path, json=payload)
                 assert (await client.get(PREFIX + '/operations/' + body['operation_id'])).status_code == 404

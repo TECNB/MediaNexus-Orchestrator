@@ -1,4 +1,4 @@
-"""Authenticated host-mounted routes; database-only RSS CAS and legacy projection."""
+"""Authenticated host-mounted routes; RSS CAS, legacy projection and read-only release discovery."""
 import hashlib
 import json
 import re
@@ -229,7 +229,7 @@ def legacy_projection(mapping):
             'last_download_time': original.get('lastDownloadTime')}
 
 
-def create_router():
+def create_router(plugin):
     """The SDK host mounts this router with get_current_user; no machine credentials here."""
     router = APIRouter()
 
@@ -287,4 +287,230 @@ def create_router():
         except SQLAlchemyError:
             raise HTTPException(503, 'legacy metadata unavailable') from None
 
+    @router.get('/rules/{rule_id}/backfill')
+    async def backfill(rule_id: int, episodes: str):
+        from types import SimpleNamespace
+        from module.models import Torrent
+        if not re.fullmatch(r'[1-9]\d{0,4}(,[1-9]\d{0,4})*', episodes):
+            raise HTTPException(422, 'invalid episode list')
+        wanted = list(dict.fromkeys(map(int, episodes.split(','))))
+        async with Database() as db:
+            rule = await db.session.get(Bangumi, rule_id)
+            if not rule or len(urls(rule.rss_link)) != 1:
+                raise HTTPException(409, 'missing or ambiguous rule')
+            feeds = (await db.session.execute(select(RSSItem).where(RSSItem.url == rule.rss_link))).scalars().all()
+            if len(feeds) != 1 or feeds[0].aggregate:
+                raise HTTPException(409, 'missing or ambiguous source')
+            rss_id = feeds[0].id
+            history = (await db.session.execute(select(Torrent).where(
+                Torrent.bangumi_id == rule_id, Torrent.rss_id == rss_id).order_by(Torrent.id))).scalars().all()
+            rows = [(item.name, item.url) for item in history]
+            snapshot_rule = SimpleNamespace(**snapshot(rule))
+            snapshot_rule.episode_offset = snapshot_rule.episode_offset or 0
+            snapshot_rule.season_offset = snapshot_rule.season_offset or 0
+        choices = await backfill_choices(snapshot_rule, rows, wanted)
+        for i, item in enumerate(choices):
+            if item['status'] == 'FOUND':
+                torrent = SimpleNamespace(rss_id=rss_id, name=item['title'])
+                if await plugin.migration_rejection(torrent, snapshot_rule):
+                    choices[i] = {'episode': item['episode'], 'status': 'PROTECTED'}
+        return {'rule_id': rule_id, 'season': snapshot_rule.season + snapshot_rule.season_offset,
+                'episode_offset': snapshot_rule.episode_offset, 'choices': choices}
+
     return router
+
+
+def subtitle_languages(text):
+    value = (text or '').upper()
+    if re.search(r'无字|無字|无字幕|無字幕|NO[ _-]?SUB', value):
+        return None
+    simplified = bool(re.search(r'简|簡|CHS|ZH[-_]?(?:CN|HANS)|\bSC\b', value))
+    traditional = bool(re.search(r'繁|CHT|ZH[-_]?(?:TW|HANT)|\bTC\b', value))
+    if simplified or traditional:
+        return (simplified, traditional)
+    return 'zh' if re.search(r'中文|中字|中日|双语中|雙語中|\bCHI\b', value) else None
+
+
+def resolution(value):
+    match = re.fullmatch(r'(?i)(\d{3,4})[pi]?', (value or '').strip())
+    return int(match[1]) if match else {'4K': 2160, '8K': 4320}.get((value or '').upper())
+
+
+def fetch_feed_bytes(url):
+    from urllib.request import Request, build_opener, ProxyHandler
+    from .medianexus_bridge import NoRedirect
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
+        raise ValueError('invalid feed')
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    with opener.open(Request(url, headers={'User-Agent': 'AutoBangumi-MediaNexus-Bridge/1'}), timeout=6) as stream:
+        data = stream.read(2 * 1024 * 1024 + 1)
+    if len(data) > 2 * 1024 * 1024:
+        raise ValueError('oversized feed')
+    return data
+
+
+def read_releases(url):
+    from xml.etree import ElementTree
+    data = fetch_feed_bytes(url)
+    if b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():
+        raise ValueError('unsupported RSS document')
+    try:
+        channel = ElementTree.fromstring(data).find('channel')
+    except ElementTree.ParseError:
+        raise ValueError('invalid RSS') from None
+    if channel is None:
+        raise ValueError('missing RSS channel')
+    return [(item.findtext('title'), item.find('enclosure').get('url') if item.find('enclosure') is not None
+             else item.findtext('link')) for item in channel.findall('item')]
+
+
+def mikan_groups(url):
+    from html import unescape
+    from urllib.parse import parse_qs, urljoin
+    parsed = urlsplit(url)
+    if parsed.hostname not in ('mikanani.me', 'mikanime.tv') or parsed.path.lower() != '/rss/bangumi':
+        return []
+    query = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
+    show, group = query.get('bangumiid', []), query.get('subgroupid', [])
+    if len(show) != 1 or not show[0].isdigit():
+        raise ValueError('ambiguous show')
+    page = fetch_feed_bytes(urljoin(url, '/Home/Bangumi/' + show[0])).decode()
+    result = {}
+    for href in re.findall(r"""(?i)href\s*=\s*['"]([^'"]+)['"]""", page):
+        feed = urlsplit(urljoin(url, unescape(href)))
+        if (feed.scheme, feed.netloc, feed.path.lower()) != (parsed.scheme, parsed.netloc, '/rss/bangumi'):
+            continue
+        args = {k.lower(): v for k, v in parse_qs(feed.query).items()}
+        ids = args.get('subgroupid', [])
+        if args.get('bangumiid') == show and len(ids) == 1 and ids[0].isdigit():
+            result[ids[0]] = feed.geturl()
+    if not result:
+        raise ValueError('no groups discovered')
+    return [feed for key, feed in result.items() if [key] != group]
+
+
+def matches_work(rule, parsed):
+    import unicodedata
+
+    def normalized(value):
+        return re.sub(r'[\W_]+', '', unicodedata.normalize('NFKC', value or '').casefold())
+
+    aliases = rule.title_aliases if isinstance(rule.title_aliases, list) else []
+    expected = {normalized(v) for v in (rule.official_title, rule.title_raw, *aliases) if isinstance(v, str)}
+    expected.discard('')
+    # AB splits bilingual names and mixed-script titles like “FX战士久留美” into separate parts.
+    parts = [normalized(v) for v in (parsed.title_en, parsed.title_zh, parsed.title_jp) if v]
+    return bool(expected.intersection(parts + [''.join(parts), ''.join(reversed(parts))]))
+
+
+def parse_releases(rule, rows, source):
+    from module.parser.analyser.tokenizer.parser import parse_release_title
+    from module.parser.release_policy import preference_identity, is_offset_signal
+    from .medianexus_bridge import release_episode
+    from urllib.parse import parse_qs
+    feed = urlsplit(rule.rss_link)
+    query = {k.lower(): v for k, v in parse_qs(feed.query).items()}
+    scoped = (feed.hostname in ('mikanani.me', 'mikanime.tv') and feed.path.lower() == '/rss/bangumi'
+              and len(query.get('bangumiid', [])) == 1 and query['bangumiid'][0].isdigit())
+    releases = []
+    for title, reference in rows:
+        if not title or len(title) > 1024 or not reference or re.search(r'(?i)https?://|magnet:|合集|总集|總集|特典|特別篇|特别篇|\b(?:BATCH|COMPLETE)\b', title):
+            continue
+        try:
+            parsed = parse_release_title(title)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not parsed or not is_offset_signal(parsed):
+            continue
+        identity = preference_identity(parsed, default_season=rule.season)
+        try:
+            raw = release_episode(title)
+        except ValueError:
+            continue
+        if not identity or identity[1:] != (rule.season, raw):
+            continue
+        group = parsed.group or (rule.group_name if source == 'CURRENT' else None)
+        if not group or len(group) > 128 or re.search(r'(?i)https?://|magnet:', group):
+            continue
+        # RSS changes retain the same local feed ID, so historical items require fresh title and group evidence.
+        if (source == 'HISTORY' or not scoped) and not matches_work(rule, parsed):
+            continue
+        if source == 'HISTORY' and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
+            continue
+        if source == 'CURRENT' and not scoped and rule.group_name and group.casefold() != rule.group_name.casefold():
+            continue
+        height, languages = resolution(parsed.resolution), subtitle_languages(parsed.subtitle)
+        if not height or height < 720 or not languages:
+            continue
+        releases.append((raw + rule.episode_offset, title, reference, group, height, languages))
+    return releases
+
+
+def reference_hash(reference, origin):
+    from .medianexus_bridge import source_torrent_hash, v1_hash
+    parsed = urlsplit(reference)
+    if parsed.scheme == 'magnet':
+        return v1_hash(reference)
+    if parsed.scheme not in ('http', 'https') or parsed.netloc != origin.netloc or parsed.scheme != origin.scheme:
+        raise ValueError('unexpected torrent origin')
+    return source_torrent_hash(reference)
+
+
+async def backfill_choices(rule, history, episodes):
+    import asyncio
+    origin = urlsplit(rule.rss_link)
+    limited = asyncio.Semaphore(5)
+
+    async def read(url):
+        async with limited:
+            return await asyncio.to_thread(read_releases, url)
+
+    async def choose(episode, releases, source):
+        options = [r for r in releases if r[0] == episode]
+        adjacent = [r for r in current if abs(r[0] - episode) == 1]
+        specs = {r[4:] for r in adjacent}
+        inferred = next(iter(specs)) if len({r[0] for r in adjacent}) == 2 and len(specs) == 1 else (None, None)
+        height = resolution(rule.dpi) or inferred[0]
+        languages = subtitle_languages(rule.subtitle) or inferred[1]
+
+        def rank(row):
+            if row[4] != height:
+                return 2
+            return 0 if row[5] == languages else 1
+
+        for _, title, reference, group, _, _ in sorted(options, key=rank):
+            try:
+                async with limited:
+                    btih = await asyncio.to_thread(reference_hash, reference, origin)
+            except Exception:
+                failed.add(episode)
+                continue
+            found[episode] = {'episode': episode, 'status': 'FOUND', 'title': title, 'source': source,
+                              'group': group, 'btih': btih}
+            return
+
+    found, failed = {}, set()
+    try:
+        current = parse_releases(rule, await read(rule.rss_link), 'CURRENT')
+    except Exception:
+        current = []
+        failed.update(episodes)
+    await asyncio.gather(*(choose(e, current, 'CURRENT') for e in episodes))
+    if len(found) < len(episodes):
+        archived = parse_releases(rule, history, 'HISTORY')
+        await asyncio.gather(*(choose(e, archived, 'HISTORY') for e in episodes if e not in found))
+    if len(found) < len(episodes):
+        other = []
+        try:
+            groups = await asyncio.to_thread(mikan_groups, rule.rss_link)
+            feeds = await asyncio.gather(*(read(url) for url in groups), return_exceptions=True)
+            for feed in feeds:
+                if isinstance(feed, Exception):
+                    failed.update(episodes)
+                else:
+                    other.extend(parse_releases(rule, feed, 'OTHER'))
+        except Exception:
+            failed.update(episodes)
+        await asyncio.gather(*(choose(e, other, 'OTHER') for e in episodes if e not in found))
+    return [found.get(e, {'episode': e, 'status': 'FAILED' if e in failed else 'NOT_FOUND'}) for e in episodes]
