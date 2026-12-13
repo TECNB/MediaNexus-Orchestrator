@@ -99,6 +99,13 @@ public class LocalSubtitleController {
         return ApiResponse.success(subtitles.commit(selection));
     }
 
+    @PostMapping("/{type}/{work}/{video}/remove")
+    @Operation(summary = "管理员按文件版本批量删除当前电影或本季的外挂字幕")
+    public ApiResponse<Outcome> remove(@PathVariable String type, @PathVariable String work,
+            @PathVariable String video, @RequestBody Removal removal) throws IOException {
+        return ApiResponse.success(subtitles.remove(type, work, video, removal));
+    }
+
     @DeleteMapping("/{type}/{work}/{video}/files/{id}")
     @Operation(summary = "管理员删除选定的单个本地外挂文件")
     public ApiResponse<Outcome> delete(@PathVariable String type, @PathVariable String work,

@@ -70,6 +70,9 @@ final class AssrtSubtitles {
                 + (s.endsWith("十") ? 0 : seasonNumber(s.substring(split + 1)));
     }
 
+    private static final Pattern LIST_EPISODE = Pattern.compile(
+            "(?i)(?:^|S[0-9]{1,2}E|(?<![a-z0-9])(?:EP?|#|第))([0-9]{1,3})(?=集|[._ \\]-]|$)(?![.][0-9]{1,2}\\b|[-~至][0-9])");
+
     static List<Card> rank(Query q, JsonNode rows) {
         record Match(Card card, int score) {}
         var matches = new ArrayList<Match>();
@@ -103,14 +106,34 @@ final class AssrtSubtitles {
             if (names.matches("(?is).*S\\d{1,2}\\s*[-~至]\\s*S?\\d{1,2}.*")) continue;
             int score = lang.contains("简") ? 5 : 0;
             if (!q.year().isBlank() && names.contains(q.year())) score += 5;
-            if (q.season() >= 0) score += Math.min(30, files.size()) + (files.size() > 1 ? 35 : 0);
+            Set<Integer> episodes = new HashSet<>();
+            if (q.season() >= 0) {
+                for (var f : files) {
+                    String name = f.path("f").asText().replace('\\', '/');
+                    name = name.substring(name.lastIndexOf('/') + 1);
+                    if (!name.matches("(?i).*[.](ass|srt|vtt|sup)$")) continue;
+                    var match = LIST_EPISODE.matcher(name);
+                    if (match.find()) {
+                        int number = Integer.parseInt(match.group(1));
+                        if (number > 0 && !match.find()) episodes.add(number);
+                    }
+                }
+                score += Math.min(30, episodes.size()) + (episodes.size() > 1 ? 35 : 0);
+            }
             if (files.isEmpty()) score -= 10;
             if (marked) score += 10;
             String version = q.version().toLowerCase(Locale.ROOT);
+            List<String> tags = new ArrayList<>();
             for (String tag : List.of("bluray", "web-dl", "2160p", "1080p", "uhdtv", ".nf."))
-                if (version.contains(tag) && all.toString().toLowerCase(Locale.ROOT).contains(tag)) score += 12;
+                if (all.toString().toLowerCase(Locale.ROOT).contains(tag)) {
+                    boolean same = version.contains(tag);
+                    if (same) score += 12;
+                    tags.add(tag.replace(".", "").toUpperCase(Locale.ROOT) + (same ? " 一致" : ""));
+                }
             String summary = lang.replace("简", "简体").replace("繁", "繁体") + " · " + row.path("subtype").asText("")
-                    + (files.isEmpty() ? "" : " · 包内 " + files.size() + " 个文件");
+                    + (files.isEmpty() ? "" : " · 包内 " + files.size() + " 个文件")
+                    + (episodes.isEmpty() ? "" : " · 预计 " + episodes.size() + " 集")
+                    + (tags.isEmpty() ? "" : " · " + String.join(" / ", tags));
             String revision = row.path("revision").asText("0");
             matches.add(new Match(new Card(id, "", title, summary, revision), score));
         }

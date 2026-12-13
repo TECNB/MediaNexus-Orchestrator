@@ -5,7 +5,7 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.config.SubtitleUploadProperties;
-import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Selection;
+import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.*;
 import com.medianexus.orchestrator.integration.emby.*;
 import com.medianexus.orchestrator.model.User;
 import java.nio.file.*;
@@ -61,6 +61,77 @@ class LocalSubtitleImportTest {
     @AfterEach void cleanup() { if (imports != null) imports.close(); }
     private MockMultipartFile sub(String name) {
         return new MockMultipartFile("file",name,"application/octet-stream",SRT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test void batchReplace() throws Exception {
+        Path old = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
+        Path keep = Files.writeString(dir.resolve("Show.S01E01.cht.ass"), "keep");
+        var p = imports.preview("tv","2",video,"","und", List.of(sub("E01.chs.srt"),sub("E02.chs.srt")));
+        assertTrue(p.files().get(0).autoReplace());
+        String id = p.files().get(0).replaceIds().get(0);
+        assertThrows(BusinessException.class, () -> imports.commit(new Selection(p.id(), List.of(0))));
+        assertThrows(BusinessException.class, () -> imports.commit(new Selection(p.id(), List.of(0),
+                List.of(new Replacement(0, LocalSubtitleFiles.currentId(keep))))));
+        var request = new Selection(p.id(), List.of(0,1), List.of(new Replacement(0,id)));
+        assertEquals(2,imports.commit(request).completed());
+        assertFalse(Files.exists(old));
+        assertEquals("keep",Files.readString(keep));
+        for (int i : List.of(1,2)) assertEquals(SRT, Files.readString(dir.resolve("Show.S01E0"+i+".zh-CN.srt")));
+    }
+
+    @Test void changedOptions() throws Exception {
+        Path original = Files.writeString(dir.resolve("Show.S01E01.zh-CN.srt"), "original");
+        var preview = imports.preview("tv","2",video,"","und",List.of(sub("E01.chs.srt")));
+        assertTrue(preview.files().get(0).autoReplace());
+        var request = new Selection(preview.id(), List.of(0),
+                List.of(new Replacement(0,LocalSubtitleFiles.currentId(original))));
+        Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "another");
+        assertThrows(BusinessException.class, () -> imports.commit(request));
+        assertEquals("original",Files.readString(original));
+        var ambiguous = imports.preview("tv","2",video,"","zh-CN",List.of(sub("E01.srt")));
+        assertFalse(ambiguous.files().get(0).autoReplace());
+    }
+
+    @Test void estimatedCoverage() throws Exception {
+        var q = new SubhdSubtitles.Query("剧", "", "2023", 1, "Show.WEB-DL.strm", false);
+        var rows = new ObjectMapper().readTree("""
+            [{"id":1,"filename":"剧 S01","lang":{"desc":"简"},"filelist":[{"f":"E01.chs.srt"},{"f":"E01.cht.srt"},{"f":"E01.en.srt"}]},
+             {"id":2,"filename":"剧 S01 WEB-DL","lang":{"desc":"简"},"filelist":[{"f":"S01E01.srt"},{"f":"S01E02.srt"}]}]
+            """);
+        var cards = AssrtSubtitles.rank(q,rows);
+        assertEquals("2",cards.get(0).id());
+        assertTrue(cards.get(0).summary().contains("预计 2 集"));
+        assertTrue(cards.get(1).summary().contains("预计 1 集"));
+    }
+
+    @Test void batchGuards() throws Exception {
+        Path a = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "first");
+        Path b = Files.writeString(dir.resolve("Show.S01E01.chs.srt"), "second");
+        var p = imports.preview("tv","2",video,"","und", List.of(sub("E01.chs.srt")));
+        assertFalse(p.files().get(0).autoReplace());
+        assertEquals(2,p.files().get(0).replaceIds().size());
+        String id = LocalSubtitleFiles.currentId(a);
+        var selection = new Selection(p.id(), List.of(0), List.of(new Replacement(0,id)));
+        var removal = new Removal(List.of(id,LocalSubtitleFiles.currentId(b)));
+        Files.writeString(a,"changed");
+        assertThrows(BusinessException.class, () -> imports.commit(selection));
+        assertThrows(BusinessException.class, () -> imports.remove("tv","2",video,removal));
+        assertEquals("second", Files.readString(b));
+        when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.BAD_REQUEST,"denied"));
+        assertThrows(BusinessException.class, () -> imports.remove("tv","2",video,removal));
+        assertThrows(BusinessException.class, () -> imports.commit(selection));
+        verify(auth,times(4)).requireAdminUser();
+    }
+
+    @Test void batchRemove() throws Exception {
+        Path a = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "first");
+        Path b = Files.writeString(dir.resolve("Show.S01E02.chs.srt"), "second");
+        Path keep = Files.writeString(dir.resolve("Show.S01E02.cht.srt"), "keep");
+        var ids = List.of(LocalSubtitleFiles.currentId(a),LocalSubtitleFiles.currentId(b));
+        assertThrows(BusinessException.class, () -> imports.remove("tv","2",video,new Removal(List.of(video))));
+        assertEquals(2,imports.remove("tv","2",video,new Removal(ids)).completed());
+        assertFalse(Files.exists(a) || Files.exists(b));
+        assertTrue(Files.exists(keep) && Files.exists(first));
     }
 
     @Test void season() throws Exception {

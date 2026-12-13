@@ -21,10 +21,18 @@ public final class LocalSubtitles {
     public record Event(String time, String text) {}
     @Schema(description = "本地预览结果，30 分钟内单次有效")
     public record Preview(String id, List<Candidate> files, List<String> skipped) {}
-    @Schema(description = "匹配到的字幕；reason 非空表示不可选")
-    public record Candidate(int index, String original, String video, String target, String reason) {}
+    @Schema(description = "匹配到的字幕；reason 非空不可直接新增，replaceIds 为可明确替换的原文件版本")
+    public record Candidate(int index, String original, String video, String target, String reason,
+                            String language, List<String> replaceIds, boolean autoReplace) {}
     @Schema(description = "确认预览中勾选的条目")
-    public record Selection(String id, List<Integer> indexes) {}
+    public record Selection(String id, List<Integer> indexes,
+            @Schema(description = "可选，每个替换项必须明确指定原文件版本") List<Replacement> replacements) {
+        public Selection(String id, List<Integer> indexes) { this(id, indexes, List.of()); }
+    }
+    @Schema(description = "预览行号与同视频同语言的原文件版本")
+    public record Replacement(int index, String file) {}
+    @Schema(description = "当前电影版本或整季中明确勾选的外挂文件版本")
+    public record Removal(List<String> files) {}
     @Schema(description = "写入结果，失败按文件返回")
     public record Outcome(int completed, List<String> warnings) {}
 }

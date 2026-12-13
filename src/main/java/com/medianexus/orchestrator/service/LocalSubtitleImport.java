@@ -131,16 +131,24 @@ public class LocalSubtitleImport {
                     int index = plans.size();
                     if (hits.size() != 1) {
                         plans.add(new Plan(new Candidate(index, entry.originalPath(), "", "",
-                                hits.isEmpty() ? "未匹配本季视频" : "同集有多个版本"), "", "", null, null));
+                                hits.isEmpty() ? "未匹配本季视频" : "同集有多个版本", "und", List.of(), false), "", "", null, null));
                         continue;
                     }
                     Target t = hits.get(0);
-                    String lang = old == null ? detected(entry, fallback) : old.language();
+                    String evidence = old == null ? detected(entry) : old.language();
+                    String lang = evidence.equals("und") && old == null ? fallback : evidence;
                     Path path = t.video().path();
                     String base = old == null ? stem(path) + "." + lang : stem(old.path());
                     Path dest = path.resolveSibling(base + "." + entry.extension());
                     String blocked = blocked(t, lang, dest, old);
-                    var row = new Candidate(index, entry.originalPath(), t.id(), dest.getFileName().toString(), blocked);
+                    var options = old == null && !blocked.isEmpty()
+                            ? t.files().stream().filter(f -> f.language().equals(lang)).toList() : List.<FileRef>of();
+                    var ids = options.stream().filter(f -> blocked(t, lang, dest, f).isEmpty()).map(FileRef::id).toList();
+                    boolean automatic = options.size() == 1 && ids.size() == 1 && !lang.equals("zh") && !lang.equals("und")
+                            && evidence.equals(lang) && !ambiguousLanguage(entry.originalPath())
+                            && !ambiguousLanguage(options.get(0).path().getFileName().toString());
+                    var row = new Candidate(index, entry.originalPath(), t.id(), dest.getFileName().toString(),
+                            blocked, lang, ids, automatic);
                     plans.add(new Plan(row, t.id(), lang, entry.localPath(), dest));
                 }
             }
@@ -182,13 +190,20 @@ public class LocalSubtitleImport {
     private static final java.util.regex.Pattern CHINESE_DIALOGUE = java.util.regex.Pattern.compile(
             "(?im)^Dialogue:[^,\\r\\n]*,[^,\\r\\n]*,[^,\\r\\n]*,([^,\\r\\n]*?)(?:_|\\b)(CH|CHS|CHT|zh-CN|zh-TW),[^\\r\\n]*\\p{IsHan}");
 
-    private String detected(ExtractedSubtitleEntry entry, String fallback) throws IOException {
+    private static boolean ambiguousLanguage(String name) {
+        String text = name.toLowerCase(Locale.ROOT);
+        return text.matches(".*(简繁|繁简|簡繁|繁簡).*")
+                || text.matches(".*(chs|zh[-_]cn|简体|简中|簡體).*") && text.matches(".*(cht|zh[-_]tw|繁体|繁中|繁體).*");
+    }
+
+    private String detected(ExtractedSubtitleEntry entry) throws IOException {
+        if (ambiguousLanguage(entry.originalName())) return "zh";
         String code = names.language(entry, "unknown").language();
         if (code.equals("chs")) return "zh-CN";
         if (code.equals("cht")) return "zh-TW";
         String detected = language(entry.originalName());
         if (!detected.equals("und")) return detected;
-        if (fallback.equals("und") && entry.extension().equals("ass")) {
+        if (entry.extension().equals("ass")) {
             try (var input = Files.newInputStream(entry.localPath())) {
                 var text = new String(input.readNBytes(65536), java.nio.charset.StandardCharsets.UTF_8);
                 var dialogue = CHINESE_DIALOGUE.matcher(text);
@@ -200,7 +215,7 @@ public class LocalSubtitleImport {
                 }
             }
         }
-        return fallback;
+        return "und";
     }
 
     private static String blocked(Target target, String lang, Path dest, FileRef old) {
@@ -229,16 +244,33 @@ public class LocalSubtitleImport {
         var picked = selection.indexes();
         if (picked == null || picked.isEmpty() || !p.oldId().isEmpty() && picked.size() != 1)
             throw conflict("请选择需要写入的字幕，替换仅支持一份");
+        Map<Integer, String> replacements = new HashMap<>();
+        if (selection.replacements() != null && !selection.replacements().isEmpty()) {
+            auth.requireAdminUser();
+            for (var r : selection.replacements()) {
+                if (r == null || r.file() == null || !picked.contains(r.index())
+                        || replacements.put(r.index(), r.file()) != null) throw conflict("无效的替换目标");
+            }
+        }
         var targets = inspect(p.type(), p.work());
         Set<String> occupied = new HashSet<>();
         List<Plan> ready = new ArrayList<>();
         for (Integer i : picked) {
             if (i == null || i < 0 || i >= p.plans().size()) throw conflict("无效的预览选项");
             Plan plan = p.plans().get(i);
-            if (!plan.row().reason().isEmpty() || !occupied.add(plan.videoId() + ":" + plan.language()))
+            String id = replacements.get(i);
+            if (id != null && !plan.row().replaceIds().contains(id)) throw conflict("替换目标与预览不符");
+            if ((id == null && !plan.row().reason().isEmpty()) || !occupied.add(plan.videoId() + ":" + plan.language()))
                 throw conflict("每个视频的同一种语言只能选择一份可用字幕");
             Target t = single(targets, plan.videoId());
-            var old = p.oldId().isEmpty() ? null : t.require(p.oldId());
+            var old = id != null ? t.require(id) : p.oldId().isEmpty() ? null : t.require(p.oldId());
+            if (id != null) {
+                var current = t.files().stream().filter(f -> f.language().equals(plan.language())).toList();
+                var options = current.stream().filter(f -> blocked(t, plan.language(), plan.destination(), f).isEmpty())
+                        .map(FileRef::id).toList();
+                if (!options.equals(plan.row().replaceIds()) || (plan.row().autoReplace() && current.size() != 1))
+                    throw conflict("同语言字幕已变化，请重新预览");
+            }
             if (!blocked(t, plan.language(), plan.destination(), old).isEmpty())
                 throw conflict("已有文件发生变化，请重新预览");
             ready.add(plan);
@@ -249,7 +281,8 @@ public class LocalSubtitleImport {
         try {
             for (var plan : ready) {
                 Target target = single(targets, plan.videoId());
-                var old = p.oldId().isEmpty() ? null : target.require(p.oldId());
+                String original = replacements.getOrDefault(plan.row().index(), p.oldId());
+                var old = original.isEmpty() ? null : target.require(original);
                 try {
                     files.write(target, plan.source(), plan.destination(), old, p.trace());
                     added.add(target.video().indexedPath(plan.destination()));
@@ -262,6 +295,31 @@ public class LocalSubtitleImport {
         } finally {
             p.dirs().forEach(archives::deleteQuietly);
         }
+    }
+
+    public synchronized Outcome remove(String type, String work, String video, Removal removal) throws IOException {
+        auth.requireAdminUser();
+        var ids = removal.files();
+        if (ids == null || ids.isEmpty() || ids.stream().anyMatch(Objects::isNull) || new HashSet<>(ids).size() != ids.size())
+            throw conflict("请选择不重复的外挂文件");
+        var selected = new HashSet<>(ids);
+        Map<FileRef, Target> batch = new LinkedHashMap<>();
+        for (Target t : scope(type, inspect(type, work), video)) {
+            for (FileRef file : t.files()) {
+                if (selected.contains(file.id())) batch.put(file, t);
+            }
+        }
+        if (batch.size() != ids.size()) throw conflict("字幕已变化或不在当前范围，请刷新后重新选择");
+        List<String> removed = new ArrayList<>(), warnings = new ArrayList<>();
+        batch.forEach((file, target) -> {
+            try {
+                files.remove(target, file);
+                removed.add(target.video().indexedPath(file.path()));
+            } catch (IOException | BusinessException failure) {
+                warnings.add(file.path().getFileName() + " 删除未确认，请刷新核对");
+            }
+        });
+        return notifyChanges(List.of(), removed, removed.size(), warnings);
     }
 
     public synchronized Outcome delete(String type, String work, String video, String id) throws IOException {
