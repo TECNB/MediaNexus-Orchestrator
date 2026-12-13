@@ -92,11 +92,7 @@ public class ManualReplacement {
                 throw new Conflict("新正片集号缺失或重复，无法计算缺集");
             Path mounted = media.resolve(root.relativize(source)).normalize();
             if (!sameObject(mounted, source)) throw new Conflict("新正片挂载与暂存盘不一致");
-            try {
-                readability.requireReadable(mounted.toString(), entry.bytes());
-            } catch (IllegalStateException unavailable) {
-                throw new IllegalStateException("暂存正片暂不可读 · " + entry.targetName());
-            }
+            verifyStagedVideo(mounted, entry.bytes(), entry.targetName());
             videos++;
         }
         if (videos == 0) throw new Conflict("新资源没有可核验的正片");
@@ -138,6 +134,19 @@ public class ManualReplacement {
                 List.copyOf(missing));
         archive.requireOriginal(existing);
         return existing;
+    }
+
+    private void verifyStagedVideo(Path path, long bytes, String name) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                readability.requireReadable(path.toString(), bytes);
+                return;
+            } catch (IllegalStateException failure) {
+                String reason = failure.getMessage();
+                if (!"MEDIA_READ_TIMEOUT".equals(reason) && !"MEDIA_READ_NOT_READY".equals(reason)) throw failure;
+                if (attempt >= 3) throw new IllegalStateException("暂存正片暂不可读 · " + name, failure);
+            }
+        }
     }
 
     // An incorrect Emby identity cannot establish ownership. Require every pointer to resolve

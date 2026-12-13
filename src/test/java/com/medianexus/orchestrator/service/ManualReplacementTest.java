@@ -182,7 +182,8 @@ class ManualReplacementTest {
     void unreadableMountNeverStartsReplacement() {
         doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).when(reads)
                 .requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
-        assertThatThrownBy(this::inspect).hasMessageContaining("挂载尚未读对");
+        assertThatThrownBy(this::inspect).hasMessageContaining("暂存正片暂不可读");
+        verify(reads, org.mockito.Mockito.times(3)).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
         verifyNoInteractions(emby, cd2, organizer);
     }
 
@@ -288,5 +289,13 @@ class ManualReplacementTest {
         assertThatThrownBy(() -> replacement.existingAt("TV", 42, 1, TARGET)).isInstanceOf(ManualReplacement.Conflict.class);
         directories.put(SOURCE, List.of());
         assertThat(replacement.existingAt("TV", 42, 1, TARGET)).isFalse();
+    }
+
+    @Test void transientStagingReadIsRetriedBeforeInspectingTheLibrary() {
+        doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).doNothing().when(reads)
+                .requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
+        assertThat(inspect()).isNull();
+        verify(reads, org.mockito.Mockito.times(2)).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
+        verifyNoInteractions(organizer);
     }
 }
