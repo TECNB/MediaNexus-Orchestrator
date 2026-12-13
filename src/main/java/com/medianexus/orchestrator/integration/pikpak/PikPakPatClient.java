@@ -97,6 +97,8 @@ public class PikPakPatClient {
         return "pat:" + account.key + ":" + taskId;
     }
 
+    public String accountRoot(String path) { return requiredAccount(path).prefix; }
+
     public boolean matches(String path) {
         return match(normalize(path)) != null;
     }

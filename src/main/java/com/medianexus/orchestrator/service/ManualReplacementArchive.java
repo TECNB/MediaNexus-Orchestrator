@@ -24,7 +24,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import org.springframework.stereotype.Component;
 
-/** 备份操作按原任务留存断点。只接受双端及清单证明，不依赖移动后会变化的 CD2 文件 ID。 */
+/** 备份操作按原任务留存断点。只接受双端及清单证明，不依赖移动后会变化的 网盘文件 ID。 */
 @Component
 class ManualReplacementArchive {
     private static final String MOVE = "replacement:move";
@@ -36,6 +36,13 @@ class ManualReplacementArchive {
     private final MovieSeriesFileRenameService names;
     private final LocalStrmDeletion strm;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    ManualReplacementArchive(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient pat,
+                             CloudDrive2LibraryOrganizer organizer, IngestTargetRegistry targets,
+                             CloudDrive2Properties properties, MovieSeriesFileRenameService names, LocalStrmDeletion strm) {
+        this(CloudDrive2Files.staged(pat), organizer, targets, properties, names, strm);
+    }
+
     ManualReplacementArchive(CloudDrive2Files files, CloudDrive2LibraryOrganizer organizer, IngestTargetRegistry targets,
                              CloudDrive2Properties properties, MovieSeriesFileRenameService names, LocalStrmDeletion strm) {
         this.files = files;
@@ -44,10 +51,6 @@ class ManualReplacementArchive {
         this.properties = properties;
         this.names = names;
         this.strm = strm;
-    }
-
-    String cloud(Path path) {
-        return targets.toCloudDrivePath(path.toString(), properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
     }
 
     void requireVacant(Path root, Path directory, Path output) {
@@ -60,12 +63,12 @@ class ManualReplacementArchive {
         Path parent = root;
         for (Path part : root.relativize(directory)) {
             Path child = parent.resolve(part);
-            var matches = files.list(cloud(parent), true).stream()
+            var matches = files.list(parent.toString(), true).stream()
                     .filter(f -> part.toString().equalsIgnoreCase(f.name())).toList();
             if (matches.isEmpty()) return false;
             if (matches.size() != 1 || !matches.get(0).directory() || !part.toString().equals(matches.get(0).name())
-                    || !cloud(child).equals(matches.get(0).fullPath()))
-                throw new Conflict("CD2 目录路径存在重名或类型冲突");
+                    || !child.toString().equals(matches.get(0).fullPath()))
+                throw new Conflict("网盘目录路径存在重名或类型冲突");
             parent = child;
         }
         return true;
@@ -76,17 +79,17 @@ class ManualReplacementArchive {
     }
 
     Map<String, Long> inventory(Path root, Path directory, Set<String> videos) {
-        if (!present(root, directory)) throw new IllegalStateException("CD2 暂未看到旧版目录");
+        if (!present(root, directory)) throw new IllegalStateException("网盘暂未看到旧版目录");
         Map<String, Long> manifest = manifest(directory);
         Set<String> remaining = new HashSet<>(manifest.keySet());
-        if (!remaining.containsAll(videos)) throw new IllegalStateException("旧版指针对应的 CD2 正片清单不完整");
+        if (!remaining.containsAll(videos)) throw new IllegalStateException("旧版指针对应的 网盘正片清单不完整");
         remaining.removeAll(videos);
         if (!remaining.stream().allMatch(name -> names.isSubtitle(name) || name.endsWith("/"))) throw new Conflict("旧目录含未匹配的文件，无法隔离替换范围");
         return manifest;
     }
 
     private Map<String, Long> manifest(Path directory) {
-        String folder = cloud(directory);
+        String folder = directory.toString();
         var manifest = new TreeMap<String, Long>(String.CASE_INSENSITIVE_ORDER);
         var seen = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         for (var f : files.list(folder, true)) {
@@ -131,10 +134,9 @@ class ManualReplacementArchive {
             prepare(backup, actions, checkpoint, "replacement:task");
             requireOriginal(old);
             requireManifest(old, original);
-            if (!files.list(cloud(task), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
-            organizer.requireRecoveryWritersQuiet();
+            if (!files.list(task.toString(), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
             checkpoint.save(MOVE, SENT);
-            files.move(cloud(original), cloud(task));
+            files.move(original.toString(), task.toString());
         }
         if (present(original.getParent(), original) || !present(task, backup))
             throw new IllegalStateException("旧版目录移动结果待核实，未重发移动");
@@ -176,7 +178,7 @@ class ManualReplacementArchive {
         Path backup = Path.of(old.backupDirectory());
         Path task = backup.getParent();
         if (!actions.containsKey(DELETE)) {
-            if (files.list(cloud(task), true).size() != 1 || !present(task, backup))
+            if (files.list(task.toString(), true).size() != 1 || !present(task, backup))
                 throw new IllegalStateException("备份目录内容已变化，停止清理");
             requireManifest(old, backup);
             for (int i = 0; i < old.pointers().size(); i++) {
@@ -194,9 +196,8 @@ class ManualReplacementArchive {
                 if (!Files.notExists(saved, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版指针备份仍在，未重发清理");
                 if (actions.get(key) != DONE) checkpoint.save(key, DONE);
             }
-            organizer.requireRecoveryWritersQuiet();
             checkpoint.save(DELETE, SENT);
-            files.delete(List.of(cloud(task)));
+            files.delete(List.of(task.toString()));
         }
         if (present(task.getParent(), task)) throw new IllegalStateException("旧版目录备份清理结果待核实，未重发清理");
         checkpoint.save(DELETE, DONE);

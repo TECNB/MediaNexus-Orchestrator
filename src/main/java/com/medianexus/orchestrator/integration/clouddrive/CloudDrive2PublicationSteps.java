@@ -3,7 +3,6 @@ package com.medianexus.orchestrator.integration.clouddrive;
 import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2GrpcClient.MAX_MUTATION_ITEMS;
 import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2GrpcClient.MUTATION_WAVE_SIZE;
 import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.DIRECTORY;
-import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.PROVIDER;
 import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2Publication.blocked;
 import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.fileName;
 import static com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.join;
@@ -22,8 +21,8 @@ import java.util.function.Consumer;
 
 /** 由快照确定每一波写操作和清单变化。重启时不根据残余文件重新分组或重排步骤。 */
 final class CloudDrive2PublicationSteps {
-    record Step(int index, String operation, Consumer<Map<String, Long>> change, Runnable write) {
-        String key() { return PROVIDER + ":" + index + ":" + operation; }
+    record Step(String provider, int index, String operation, Consumer<Map<String, Long>> change, Runnable write) {
+        String key() { return provider + ":" + index + ":" + operation; }
 
         boolean affectsTree() {
             return !operation.equals("rename") && !operation.equals("gather");
@@ -35,6 +34,9 @@ final class CloudDrive2PublicationSteps {
     }
 
     private final CloudDrive2FileOperations files;
+    private final String provider;
+    private final int waveSize;
+    private final int deleteSize;
     private final String stage;
     private final String target;
     private final String sourceCloud;
@@ -46,6 +48,11 @@ final class CloudDrive2PublicationSteps {
 
     CloudDrive2PublicationSteps(Snapshot snapshot, CloudDrive2FileOperations files) {
         this.files = files;
+        provider = snapshot.provider();
+        // PAT 每个对象独立提交，断点不能跨多个请求，否则中断后无法区分已发与未发。
+        boolean single = PikPakStagedFiles.PROVIDER.equals(provider);
+        waveSize = single ? 1 : MUTATION_WAVE_SIZE;
+        deleteSize = single ? 1 : MAX_MUTATION_ITEMS;
         var publication = snapshot.plan().publication();
         stage = publication.stagingDirectory();
         target = snapshot.plan().targetDirectory();
@@ -101,8 +108,8 @@ final class CloudDrive2PublicationSteps {
                 byParent.computeIfAbsent(parentPath(path), ignored -> new ArrayList<>()).add(path);
         }
         for (List<String> candidates : byParent.values()) {
-            for (int i = 0; i < candidates.size(); i += MAX_MUTATION_ITEMS) {
-                var paths = candidates.subList(i, Math.min(i + MAX_MUTATION_ITEMS, candidates.size()));
+            for (int i = 0; i < candidates.size(); i += deleteSize) {
+                var paths = candidates.subList(i, Math.min(i + deleteSize, candidates.size()));
                 var cloudPaths = paths.stream().map(this::cloud).toList();
                 add("discard", manifest -> manifest.keySet().removeIf(path -> paths.stream()
                         .anyMatch(root -> root.equals(path) || path.startsWith(root + "/"))),
@@ -117,8 +124,8 @@ final class CloudDrive2PublicationSteps {
             if (!file.originalPath().equalsIgnoreCase(file.renamedPath()) && current.containsKey(file.renamedPath()))
                 throw blocked("暂存改名路径冲突");
         }
-        for (int i = 0; i < changes.size(); i += MUTATION_WAVE_SIZE) {
-            var wave = changes.subList(i, Math.min(i + MUTATION_WAVE_SIZE, changes.size()));
+        for (int i = 0; i < changes.size(); i += waveSize) {
+            var wave = changes.subList(i, Math.min(i + waveSize, changes.size()));
             var operations = wave.stream().map(file -> new CloudDrive2RenameOperation(cloud(file.originalPath()),
                     fileName(file.renamedPath()))).toList();
             add("rename", manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
@@ -133,8 +140,8 @@ final class CloudDrive2PublicationSteps {
             if (!directory.equals(parent)) byParent.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(file.renamedPath());
         }
         for (List<String> paths : byParent.values()) {
-            for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
-                var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
+            for (int i = 0; i < paths.size(); i += waveSize) {
+                var wave = paths.subList(i, Math.min(i + waveSize, paths.size()));
                 var sources = wave.stream().map(this::cloud).toList();
                 add("gather", manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
                         () -> files.move(sources, cloud(directory)));
@@ -169,7 +176,7 @@ final class CloudDrive2PublicationSteps {
 
     private void add(String operation, Consumer<Map<String, Long>> change, Runnable write) {
         change.accept(current);
-        steps.add(new Step(steps.size(), operation, change, write));
+        steps.add(new Step(provider, steps.size(), operation, change, write));
     }
 
     private String cloud(String path) {

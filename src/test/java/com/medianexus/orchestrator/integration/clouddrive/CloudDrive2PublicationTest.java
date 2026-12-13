@@ -12,6 +12,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
+import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.FileEntry;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
@@ -62,6 +67,73 @@ class CloudDrive2PublicationTest {
 
     private LibraryOrganizationPlan plan(Entry... entries) {
         return LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(entries));
+    }
+
+    @Test void patStagingUsesIngestPathsAndResumesWithoutReplayingMoves() {
+        var pat = mock(PikPakPatClient.class);
+        ReflectionTestUtils.setField(organizer, "pat", pat);
+        var tree = new LinkedHashMap<String, FileEntry>();
+        java.util.function.BiConsumer<String,String> folder = (path,id) ->
+                tree.put(path, new FileEntry(id, fileName(path), "", 0, true, null));
+        folder.accept("/pikpak/TV", "tv");
+        folder.accept(parentPath(TARGET), "show");
+        when(pat.accountRoot(anyString())).thenReturn("/pikpak");
+        when(pat.children(anyString())).thenAnswer(call -> {
+            String parent = call.getArgument(0);
+            assertThat(parent).startsWith("/pikpak");
+            return tree.entrySet().stream().filter(e -> parentPath(e.getKey()).equals(parent))
+                    .map(Map.Entry::getValue).toList();
+        });
+        doAnswer(call -> {
+            String path = call.getArgument(0);
+            folder.accept(path, fileName(path));
+            return null;
+        }).when(pat).ensureDirectoryReady(anyString(), anyString());
+        organizer.prepareStaging(STAGE);
+        verify(pat).ensureDirectoryReady(STAGE, parentPath(STAGE));
+        organizer.prepareParent(TARGET);
+        String raw = STAGE + "/raw.mkv";
+        tree.put(raw, new FileEntry("file", "raw.mkv", "stage", 42, false, "hash"));
+        assertThat(organizer.readStaging(STAGE)).containsExactly(new OpenListFileInfo("raw.mkv", 42L, false, STAGE));
+        when(pat.fileAtPath(anyString())).thenAnswer(call -> tree.get(call.getArgument(0)));
+        when(pat.sameAccount(anyString(), anyString())).thenReturn(true);
+        when(pat.directoryId(parentPath(TARGET))).thenReturn("show");
+        java.util.function.BiConsumer<String,String> relocate = (from,to) -> {
+            for (var path : List.copyOf(tree.keySet())) {
+                if (!path.equals(from) && !path.startsWith(from + "/")) continue;
+                var old = tree.remove(path);
+                String next = to + path.substring(from.length());
+                tree.put(next, new FileEntry(old.id(), fileName(next), "", old.bytes(), old.directory(), old.gcid()));
+            }
+        };
+        doAnswer(call -> {
+            String path = call.getArgument(0);
+            relocate.accept(path, join(parentPath(path), call.getArgument(2)));
+            return null;
+        }).when(pat).rename(anyString(), anyString(), anyString());
+        String named = join(parentPath(STAGE), fileName(TARGET));
+        doAnswer(call -> { relocate.accept(named, TARGET); return null; })
+                .when(pat).move(named, fileName(STAGE), "show");
+        var snapshot = organizer.capture(plan(new Entry(1, raw, "01.mkv", 42, 1, "VIDEO", "")));
+        assertThat(snapshot.provider()).isEqualTo("PIKPAK_STAGED");
+        assertThat(snapshot.cloudPaths()).containsEntry(STAGE, STAGE);
+        assertThatThrownBy(() -> organizer.resume(snapshot, Map.of("CD2_STAGED:0:rename", DONE), states::put))
+                .hasMessageContaining("断点");
+        organizer.resume(snapshot, states, states::put);
+        organizer.verifyFiles(snapshot);
+        organizer.resume(snapshot, states, states::put);
+        verify(pat).move(named, fileName(STAGE), "show");
+        assertThat(drive.writes()).isZero();
+        assertThat(tree).containsKey(TARGET + "/01.mkv").doesNotContainKey(STAGE);
+    }
+
+    @Test void patRefusesForeignMovesAndNonStagingCleanup() {
+        var pat = mock(PikPakPatClient.class);
+        var files = new PikPakStagedFiles(pat);
+        when(pat.accountRoot(TARGET)).thenReturn("/pikpak");
+        assertThatThrownBy(() -> files.move(List.of(STAGE), "/other/TV")).hasMessageContaining("跨盘");
+        assertThatThrownBy(() -> files.delete(List.of(TARGET))).hasMessageContaining("禁止清理");
+        verify(pat, never()).trashById(anyString(), anyString());
     }
 
     @Test void oversizedTreeCannotProducePartialPlanOrWrites() {

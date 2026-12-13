@@ -45,6 +45,10 @@ final class CloudDrive2Publication {
         this.accounts = accounts;
     }
 
+    private String provider() {
+        return files instanceof PikPakStagedFiles ? PikPakStagedFiles.PROVIDER : PROVIDER;
+    }
+
     void prepareStaging(String staging) {
         requireStaging(staging);
         ensureDirectory(staging);
@@ -87,7 +91,7 @@ final class CloudDrive2Publication {
                 if (size != DIRECTORY) found.add(new OpenListFileInfo(fileName(path), size, false, parentPath(path)));
             });
             return found.isEmpty() ? null : List.copyOf(found);
-        }, "CD2 暂存文件清单尚未稳定");
+        }, "暂存文件清单尚未稳定");
     }
 
     Snapshot capture(LibraryOrganizationPlan plan) {
@@ -105,8 +109,8 @@ final class CloudDrive2Publication {
                     throw blocked("暂存区有计划外文件");
             }
             return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
-        }, "CD2 暂存源文件或大小与计划不符");
-        Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
+        }, "暂存源文件或大小与计划不符");
+        Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, provider(),
                 source.directoryIds(), account);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
         if (!layout.initial().equals(source.manifest()) || !matches(layout, layout.initial()))
@@ -129,7 +133,8 @@ final class CloudDrive2Publication {
             if (actions.containsKey(layout.steps().get(i).key())) throw blocked("整理断点顺序冲突");
         }
         for (String key : actions.keySet()) {
-            if ((key.startsWith(PROVIDER + ":") || actions.get(key) == ActionState.SENT)
+            if ((key.startsWith(PROVIDER + ":") || key.startsWith(PikPakStagedFiles.PROVIDER + ":")
+                    || actions.get(key) == ActionState.SENT)
                     && layout.steps().stream().noneMatch(step -> step.key().equals(key)))
                 throw blocked("整理断点与计划不符");
         }
@@ -170,11 +175,11 @@ final class CloudDrive2Publication {
             }
             if (matches(layout, layout.complete())) return;
         }
-        throw blocked("CD2 源仍在或目标目录清单不符");
+        throw blocked("源仍在或目标目录清单不符");
     }
 
     private CloudDrive2PublicationSteps validated(Snapshot snapshot) {
-        if (!PROVIDER.equals(snapshot.provider()) || snapshot.plan().publication() == null
+        if (!provider().equals(snapshot.provider()) || snapshot.plan().publication() == null
                 || !evidence(snapshot.plan()).equals(snapshot.files())) throw blocked("发布快照不符");
         requireMapping(snapshot);
         return new CloudDrive2PublicationSteps(snapshot, files);
@@ -246,7 +251,7 @@ final class CloudDrive2Publication {
     }
 
     private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
-        await(() -> matches(layout, expected) ? Boolean.TRUE : null, "CD2 写入结果未结清或清单不符，禁止重发");
+        await(() -> matches(layout, expected) ? Boolean.TRUE : null, "写入结果未结清或清单不符，禁止重发");
     }
 
     private boolean matches(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
@@ -286,17 +291,17 @@ final class CloudDrive2Publication {
             String parent = queue.removeFirst();
             var children = list(parent);
             if (children.size() > MAX_TREE_ENTRIES - (manifest.size() - 1))
-                throw blocked("CD2 目录清单超过读取上限，禁止使用部分清单");
+                throw blocked("目录清单超过读取上限，禁止使用部分清单");
             for (var entry : children) {
                 String child = join(parent, entry.name());
                 if (entry.directory()) {
                     if (child.substring(path.length()).chars().filter(c -> c == '/').count() > MAX_TREE_DEPTH)
-                        throw blocked("CD2 目录层级超过读取上限，禁止使用部分清单");
+                        throw blocked("目录层级超过读取上限，禁止使用部分清单");
                     queue.addLast(child);
                     directories.put(child, entry.id() == null ? "" : entry.id());
                     manifest.put(child, DIRECTORY);
                 } else {
-                    if (entry.size() < 0) throw blocked("CD2 文件大小未知");
+                    if (entry.size() < 0) throw blocked("文件大小未知");
                     manifest.put(child, entry.size());
                 }
             }
@@ -311,20 +316,20 @@ final class CloudDrive2Publication {
         for (var entry : entries) {
             requireName(entry.name());
             if (!names.add(entry.name()) || !join(mapped, entry.name()).equals(entry.fullPath()))
-                throw blocked("CD2 子项重名或路径不符");
+                throw blocked("子项重名或路径不符");
         }
         return entries;
     }
 
     private void writeAndConfirm(Runnable write, Supplier<Boolean> confirmed) {
-        CloudDrive2ClientException uncertain = null;
+        RuntimeException uncertain = null;
         try {
             write.run();
-        } catch (CloudDrive2ClientException failure) {
+        } catch (CloudDrive2ClientException | com.medianexus.orchestrator.integration.openlist.OpenListClientException failure) {
             uncertain = failure;
         }
         try {
-            await(() -> confirmed.get() ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+            await(() -> confirmed.get() ? Boolean.TRUE : null, "写入后双端清单未确认，禁止重发");
         } catch (CloudDrive2ClientException failure) {
             if (uncertain != null) failure.addSuppressed(uncertain);
             throw failure;
@@ -345,17 +350,19 @@ final class CloudDrive2Publication {
                 Thread.sleep(properties.getVisibilityPollInterval().toMillis());
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw blocked("等待读取 CD2 清单时被中断");
+                throw blocked("等待读取清单时被中断");
             }
         } while (Instant.now().isBefore(deadline));
         throw blocked(message);
     }
 
     private String root(String path) {
+        if (files instanceof PikPakStagedFiles pat) return pat.root(path);
         return registry.cloudDriveRootForIngestPath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
     }
 
     private String cloud(String path) {
+        if (files instanceof PikPakStagedFiles) return path;
         return registry.toCloudDrivePath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
     }
 
