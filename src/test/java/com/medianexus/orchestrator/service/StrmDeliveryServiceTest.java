@@ -452,6 +452,14 @@ class StrmDeliveryServiceTest {
         Files.createDirectories(Path.of(source).getParent());
         Files.writeString(Path.of(source),"test");
         assertEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",source));
+        Path sub = Files.createDirectories(mounted.resolve("Movie/film"));
+        String nested = Files.writeString(sub.resolve("one.mkv"),"test").toString();
+        Files.createDirectories(root.resolve("Movie/film"));
+        String entry = pointer("film/one.strm","film/one.mkv").toString();
+        when(emby.findLibraryVideoItemsByPath("jav",entry)).thenReturn(List.of(new EmbyItem("id","","Movie",entry,null,null)));
+        assertEquals("VERIFIED",delivery.legacyJavEvidence("task",entry,"jav","id",nested));
+        Files.writeString(Path.of(one), nested);
+        assertNotEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",nested));
         verifyNoInteractions(refresh,events);
     }
 }

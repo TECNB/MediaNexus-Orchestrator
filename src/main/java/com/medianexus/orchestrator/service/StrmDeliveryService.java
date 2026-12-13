@@ -219,9 +219,13 @@ public class StrmDeliveryService {
             if (binding == null) return "原入库目录未登记，无法确认文件归属";
             Path root = safePath(json.readTree(binding.asRequestBodyJson()).path("media_dir").asText());
             Path relative = safePath(binding.rootPath()).relativize(safePath(directory));
+            Path sourceDirectory = root.resolve(relative);
+            Path outputDirectory = safePath(binding.strmRootPath()).resolve(relative);
+            Path nested = sourceDirectory.relativize(file.getParent());
+            // Older imports may use a per-film folder beneath the task's dated directory.
             if (relative.startsWith("..") || relative.toString().isBlank()
-                    || !root.resolve(relative).equals(file.getParent())
-                    || !safePath(binding.strmRootPath()).resolve(relative).equals(Path.of(output).getParent())
+                    || !file.getParent().startsWith(sourceDirectory) || nested.getNameCount() > 1
+                    || !outputDirectory.resolve(nested).equals(Path.of(output).getParent())
                     || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                 return "缺少历史交付记录，当前文件与原入库目录无法对应";
             readability.requireReadable(source, Files.size(file));

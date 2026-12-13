@@ -192,7 +192,9 @@ class JavMetadataCompletionTest {
         when(queue.source("source")).thenReturn(sourceRow("READY"));
         when(pointers.resolveOwnedMediaSourcePath(PATH)).thenReturn("/mounted/JUQ-986-C.mp4");
         when(targets.ownsMediaSourcePath(anyString(),anyString())).thenReturn(true);
-        when(delivery.acceptsMetadata("task",PATH,"library")).thenReturn(false,true);
+        when(delivery.acceptsMetadata("task",PATH,"library"))
+                .thenThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).thenReturn(false,true);
+        assertThat(inspect.inspect(null,null).get(0).status()).isEqualTo("WAIT");
         assertThat(inspect.inspect(null,null).get(0).status()).isEqualTo("SYSTEM");
         verifyNoInteractions(writer);
         when(writer.fillMissing(eq("123"),eq(PATH),eq(snapshot()),eq(true),eq(false),any())).thenReturn(true);

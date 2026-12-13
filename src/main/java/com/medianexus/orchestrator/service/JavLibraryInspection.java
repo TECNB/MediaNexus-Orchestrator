@@ -120,10 +120,17 @@ public class JavLibraryInspection {
             if (row == null || !JavMetadataCompletion.sameCode(code, row.code())
                     || target.embyItemId() != null && !id.equals(target.embyItemId()))
                 return result(item, "SYSTEM", "历史登记与当前影片不符，需核对影片来源", null);
-            if (!delivery.acceptsMetadata(row.taskId(), path, library)) {
-                String evidence = delivery.legacyJavEvidence(row.taskId(), path, library, id, pointer);
-                if (!"VERIFIED".equals(evidence))
-                    return result(item, "SYSTEM", evidence == null ? "交付记录未能核实" : evidence, null);
+            try {
+                if (!delivery.acceptsMetadata(row.taskId(), path, library)) {
+                    String evidence = delivery.legacyJavEvidence(row.taskId(), path, library, id, pointer);
+                    if (!"VERIFIED".equals(evidence))
+                        return result(item, "SYSTEM", evidence == null ? "交付记录未能核实" : evidence, null);
+                }
+            } catch (IllegalStateException unavailable) {
+                if ("MEDIA_READ_TIMEOUT".equals(unavailable.getMessage())
+                        || "MEDIA_READ_NOT_READY".equals(unavailable.getMessage()))
+                    return result(item, "WAIT", "源文件暂时无法读出或大小与登记不符，已保留原资料，下次检查会重试", null);
+                return result(item, "SYSTEM", "未能核实历史交付记录，请检查入库目录和源文件关联", null);
             }
         }
         boolean subs = row == null ? version.chineseSubtitles() : row.chineseSubtitles();
