@@ -108,7 +108,8 @@ public class ManualReplacement {
             if (old == null) old = isolatedScope(binding, target, season, movie);
         }
         if (old == null) {
-            archive.requireVacant(root, target, output);
+            if (movie) archive.requireVacant(root, target, output);
+            else archive.requireVacantSeason(root, target, output);
             return null;
         }
         Path directory = old.directory();
@@ -193,7 +194,10 @@ public class ManualReplacement {
             throw new Conflict("旧版不在同盘目标媒体库内，禁止跨盘替换");
         Path directory = root.resolve(output.relativize(folder));
         List<ReplacementItem> items = movie ? List.of(old) : emby.replacementEpisodes(old.id(), season);
-        if (items.isEmpty()) throw new Conflict("旧季没有可核验的正片，无法确认替换范围");
+        if (items.isEmpty()) {
+            archive.requireVacantSeason(root, directory, output);
+            return null;
+        }
         var pointers = new ArrayList<Pointer>();
         var episodes = new TreeSet<Integer>();
         var names = new HashSet<String>();
@@ -245,7 +249,14 @@ public class ManualReplacement {
 
     private ReplacementItem oldSeason(int tmdbId, int season) {
         var seasons = new ArrayList<ReplacementItem>();
-        for (var series : emby.replacementSeries(tmdbId)) seasons.addAll(emby.replacementSeasons(series.id()));
+        var shows = emby.replacementSeries(tmdbId);
+        var parents = shows.stream().map(ReplacementItem::id).collect(java.util.stream.Collectors.toSet());
+        // Emby may merge seasons from multiple libraries sharing this exact TMDB identity.
+        for (var series : shows) {
+            var found = parents.size() == 1 ? emby.replacementSeasons(series.id())
+                    : emby.replacementSeasons(series.id(), parents);
+            for (var item : found) if (!seasons.contains(item)) seasons.add(item);
+        }
         var selected = unique(seasons.stream().filter(s -> s.index() == season).toList());
         if (selected == null) return null;
         Path folder = path(selected.path());

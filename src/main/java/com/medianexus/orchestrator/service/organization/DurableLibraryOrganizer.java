@@ -15,7 +15,12 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
 
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                     List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
-                    Map<String, Long> retainedFiles) {
+                    Map<String, Long> retainedFiles, boolean existingEmptySeason) {
+        public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
+                        List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
+                        Map<String, Long> retainedFiles) {
+            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, retainedFiles, false);
+        }
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                         List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof) {
             this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, Map.of());

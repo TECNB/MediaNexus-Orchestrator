@@ -832,8 +832,13 @@ public class EmbyClient {
     }
 
     public List<ReplacementItem> replacementSeasons(String seriesId) {
+        return replacementSeasons(seriesId, Set.of(seriesId));
+    }
+
+    public List<ReplacementItem> replacementSeasons(String seriesId, Set<String> parents) {
         return replacementItems("Season", Map.of("ParentId", seriesId), item -> {
-            if (!seriesId.equals(item.path("ParentId").textValue()))
+            String parent = item.path("ParentId").textValue();
+            if (parent == null || !parents.contains(parent))
                 throw new EmbyClientException("Emby 季度所属剧集不明");
         });
     }

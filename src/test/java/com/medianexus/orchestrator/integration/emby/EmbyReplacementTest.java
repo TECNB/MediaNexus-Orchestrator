@@ -80,4 +80,14 @@ class EmbyReplacementTest {
         response.set(episode.replace("Count\":1", "Count\":20"));
         assertThatThrownBy(() -> client.replacementEpisodes("s", 2)).isInstanceOf(EmbyClientException.class);
     }
+
+    @Test void mergedSeasonsAllowOnlyKnownSiblingParents() {
+        response.set("""
+                {"Items":[{"Id":"s","Type":"Season","ParentId":"peer","Path":"/season","IndexNumber":1}],"TotalRecordCount":1}
+                """);
+        var parents = java.util.Set.of("show", "peer");
+        assertThat(client.replacementSeasons("show", parents)).hasSize(1);
+        assertThatThrownBy(() -> client.replacementSeasons("show", java.util.Set.of("show")))
+                .isInstanceOf(EmbyClientException.class);
+    }
 }

@@ -173,6 +173,7 @@ class ManualReplacementTest {
         verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
         verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
         directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
+        directories.put(SOURCE, files(SOURCE));
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
         verifyNoInteractions(organizer);
     }
@@ -276,5 +277,16 @@ class ManualReplacementTest {
         verify(cd2).delete(List.of(TASK));
         assertThat(folder.resolve("two.strm.bak-task")).doesNotExist();
         assertThat(Files.readString(fresh)).endsWith("new.mkv");
+    }
+
+    @Test void vacantSeasonShellPermitsAdditionOnlyWithoutCloudFilesOrPointers() throws Exception {
+        oldSeason();
+        when(emby.replacementEpisodes("season", 1)).thenReturn(List.of());
+        assertThatThrownBy(() -> replacement.existingAt("TV", 42, 1, TARGET)).isInstanceOf(ManualReplacement.Conflict.class);
+        Files.delete(folder.resolve("one.strm"));
+        Files.delete(folder.resolve("two.strm"));
+        assertThatThrownBy(() -> replacement.existingAt("TV", 42, 1, TARGET)).isInstanceOf(ManualReplacement.Conflict.class);
+        directories.put(SOURCE, List.of());
+        assertThat(replacement.existingAt("TV", 42, 1, TARGET)).isFalse();
     }
 }

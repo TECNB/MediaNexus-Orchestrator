@@ -380,4 +380,16 @@ class CloudDrive2PublicationTest {
             for (String path : paths) tree.keySet().removeIf(item -> item.equals(path) || item.startsWith(path + "/"));
         }
     }
+
+    @Test void emptySeasonDirectoryAcceptsFilesWithoutReplacingDirectory() throws Exception {
+        drive.put(FINAL, -1);
+        drive.put(CLOUD + "/raw.mkv", 1024);
+        var snapshot = organizer.capture(plan(new Entry(1, STAGE + "/raw.mkv", "S01E01.mkv", 1024, 1, "VIDEO", "")));
+        var json = new ObjectMapper();
+        var saved = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
+        organizer.resume(saved, states, states::put);
+        organizer.resume(saved, states, states::put);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(organizer.published(saved)).isTrue();
+    }
 }

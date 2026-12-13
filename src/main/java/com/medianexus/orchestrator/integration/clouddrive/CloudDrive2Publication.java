@@ -118,8 +118,13 @@ final class CloudDrive2Publication {
             }
             return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
         }, "CD2 暂存源文件或大小与计划不符");
+        String destination = paths.fromIngest(plan.targetDirectory());
+        // Only an already empty season may reuse the directory. matches() checks the entire tree before each wave.
+        boolean emptySeason = retained.isEmpty() && plan.publication().entries().stream()
+                .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
+                && directoryPresent(parentPath(destination), fileName(destination));
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
-                source.directoryIds(), account, retained);
+                source.directoryIds(), account, retained, emptySeason);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
         if (!layout.initial().entrySet().containsAll(source.manifest().entrySet()) || !matches(layout, layout.initial()))
             throw blocked("源清单变化或发布目标已存在");

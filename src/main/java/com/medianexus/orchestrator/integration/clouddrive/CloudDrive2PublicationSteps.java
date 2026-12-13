@@ -88,7 +88,7 @@ final class CloudDrive2PublicationSteps {
         if (current.entrySet().stream().anyMatch(item -> item.getValue() != DIRECTORY && !assembled.contains(item.getKey())))
             throw blocked("归拢后仍有残余文件");
         removeUnretained(assembled);
-        if (snapshot.retainedFiles().isEmpty()) publish(common);
+        if (!snapshot.existingEmptySeason() && snapshot.retainedFiles().isEmpty()) publish(common);
         else supplement(snapshot, common);
     }
 

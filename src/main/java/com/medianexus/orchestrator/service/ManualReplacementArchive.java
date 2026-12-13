@@ -56,6 +56,12 @@ class ManualReplacementArchive {
             throw new Conflict("发布目录或 STRM 已被占用，不能作为新增或覆盖其他版本");
     }
 
+    void requireVacantSeason(Path root, Path directory, Path output) {
+        if (!strm.strmFiles(output.resolve(root.relativize(directory))).isEmpty()
+                || present(root, directory) && !files.list(cloud(directory), true).isEmpty())
+            throw new Conflict("发布目录或 STRM 已被占用，不能作为新增或覆盖其他版本");
+    }
+
     private boolean present(Path root, Path directory) {
         Path parent = root;
         for (Path part : root.relativize(directory)) {
