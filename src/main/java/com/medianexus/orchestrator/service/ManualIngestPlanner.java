@@ -2,8 +2,10 @@ package com.medianexus.orchestrator.service;
 
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
@@ -12,7 +14,31 @@ import org.springframework.stereotype.Component;
 public class ManualIngestPlanner {
     public record Input(String category, Integer tmdbId, String title, String originalTitle, Integer year,
                         Integer season, String releaseTitle, String submissionEvidence) {}
-    public record Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict) {}
+    public record Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict, Set<Integer> seasonExtras) {
+        public Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict) {
+            this(plan, checks, verdict, Set.of());
+        }
+        public Decision {
+            // 历史计划没有候选编号，绝不从旧 RETAIN 或说明文字反推删除权限。
+            seasonExtras = seasonExtras == null ? Set.of() : Set.copyOf(seasonExtras);
+        }
+
+        public Decision forNewSeason() {
+            if (seasonExtras.isEmpty() || !"PASS".equals(verdict)) return this;
+            var publication = plan.publication();
+            var entries = publication.entries();
+            // 混有未选正片等保留项时沿用隔离流程，不能把它们随目录移入正式库。
+            if (entries.stream().anyMatch(e -> !"VIDEO".equals(e.kind()) && !"SUBTITLE".equals(e.kind())
+                    && !("RETAIN".equals(e.kind()) && seasonExtras.contains(e.ordinal())))) return this;
+            var cleaned = entries.stream().map(e -> "RETAIN".equals(e.kind())
+                    ? new Entry(e.ordinal(), e.sourcePath(), null, e.bytes(), null, "DISCARD", "整季已核实，清理明确无用附件")
+                    : e).toList();
+            var updated = checks.stream().map(c -> "extra".equals(c.key())
+                    ? new Check(c.key(), c.label(), c.result(), "发布前清理 " + seasonExtras.size() + " 项明确附件") : c).toList();
+            return new Decision(LibraryOrganizationPlan.publish(publication.stagingDirectory(),
+                    plan.targetDirectory(), cleaned), updated, verdict);
+        }
+    }
     public record Check(String key, String label, String result, String reason) {}
 
     private static final Pattern TITLES = Pattern.compile("; sourceTitles=\\[(.*)](?:; file_table_source=|; preview=|$)");
@@ -65,7 +91,7 @@ public class ManualIngestPlanner {
         }
         var result = inventory.finish();
         return new Decision(LibraryOrganizationPlan.publish(root, targetDirectory, result.entries()),
-                result.checks(), result.verdict());
+                result.checks(), result.verdict(), inventory.seasonExtras());
     }
 
     private void readSubmission(ManualReleaseFiles inventory, String evidence) {

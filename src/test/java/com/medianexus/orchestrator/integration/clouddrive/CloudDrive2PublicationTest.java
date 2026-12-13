@@ -15,6 +15,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.ManualIngestPlanner;
+import com.medianexus.orchestrator.service.MovieReleaseAliases;
+import com.medianexus.orchestrator.service.MovieSeriesFileRenameService;
+import com.medianexus.orchestrator.service.ReleaseTarget;
+import com.medianexus.orchestrator.service.ReleaseTitleTagParser;
+import com.medianexus.orchestrator.service.SeriesReleaseAliases;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
@@ -154,6 +160,36 @@ class CloudDrive2PublicationTest {
         drive.put(FINAL + "/other.txt", 2);
         assertThatThrownBy(() -> organizer.verifyFiles(snapshot)).isInstanceOf(CloudDrive2ClientException.class);
         assertThat(drive.writes()).isEqualTo(before);
+    }
+
+    @Test void newSeasonDeletesOnlyTwoPromosBeforeOneDirectoryMove() throws Exception {
+        var aliases = mock(SeriesReleaseAliases.class);
+        var target = ReleaseTarget.of("山花烂漫时", null, null, null, 1, null);
+        when(aliases.enrich(42, target)).thenReturn(new ReleaseTarget(target.titles(), null, 1, null, 23, true, 0));
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(),
+                mock(MovieReleaseAliases.class), aliases);
+        var files = new ArrayList<OpenListFileInfo>();
+        for (int i = 1; i <= 23; i++)
+            files.add(new OpenListFileInfo("山花烂漫时.S01E%02d.mkv".formatted(i), 210000000L, false, STAGE + "/Pack"));
+        String suffix = "【更多剧集打包下载请访问 www.example.org】";
+        for (String promo : List.of("【更多电视剧集下载请访问 www.example.org】" + suffix + ".MKV",
+                "【更多高清剧集下载请访问 www.example.org】" + suffix + ".mkv"))
+            files.add(new OpenListFileInfo(promo, 636976L, false, STAGE + "/Pack"));
+        files.forEach(file -> drive.put(CLOUD + "/Pack/" + file.name(), file.size()));
+        var input = new ManualIngestPlanner.Input("TV", 42, "山花烂漫时", null, null, 1, "山花烂漫时 S01", null);
+        var decision = planner.plan(STAGE, TARGET, files, input);
+        assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
+        var json = new ObjectMapper();
+        var saved = json.readValue(json.writeValueAsBytes(decision), ManualIngestPlanner.Decision.class);
+        var snapshot = organizer.capture(saved.forNewSeason().plan());
+        organizer.resume(snapshot, states, states::put);
+        assertThat(states.keySet().stream().map(k -> k.substring(k.lastIndexOf(':') + 1)))
+                .containsExactly("discard", "rename", "directory", "publish", "cleanup");
+        assertThat(drive.deleted).containsExactlyInAnyOrder(CLOUD + "/Pack/" + files.get(23).name(),
+                CLOUD + "/Pack/" + files.get(24).name(), CLOUD);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Season 01"));
+        assertThat(snapshot.files()).hasSize(23);
+        organizer.verifyFiles(snapshot);
     }
 
     @Test void retainedTreeSurvivesRestartAndLostReceiptWithoutRepublishing() throws Exception {

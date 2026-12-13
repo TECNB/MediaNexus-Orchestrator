@@ -52,6 +52,13 @@ final class ManualReleaseFiles {
     private final Set<Integer> duplicateVideos = new HashSet<>();
     private final List<File> subtitles = new ArrayList<>();
 
+    // 仅限用途明确的附件。普通文档、半集特典、未选正片及其字幕均不在清理范围内。
+    private static final Pattern SEASON_EXTRA = Pattern.compile(
+            "(?i)^(?:(?:cover|poster|banner|folder|封面|海报|宣传图|二维码|扫码关注)[ ._-]*[0-9]*\\.(?:jpe?g|png|webp|gif)"
+            + "|(?:read[ _-]?me|说明|下载说明|使用说明|资源说明|网址|官网|网站|link|website|www\\.[a-z0-9.-]+)\\.(?:txt|url|nfo|docx?|pdf))$");
+    private static final Pattern EXTRA_VIDEO = Pattern.compile(
+            "(?i)^(?:trailer|预告片?|ncop|nced|pv)[ ._-]*[0-9]{0,2}\\.[a-z0-9]+$");
+    private final Set<Integer> removable = new HashSet<>();
     private final List<Entry> entries = new ArrayList<>();
     private final Map<String, Integer> assignments = new HashMap<>();
     private final Map<String, String> pending = new HashMap<>();
@@ -77,7 +84,7 @@ final class ManualReleaseFiles {
     private static final Pattern ORDINAL_EPISODE = Pattern.compile("(?i)\\d{1,2}(?:st|nd|rd|th)[ ._-]+season[ ._]+-[ ._]+(\\d{1,3})(?=[ ._(\\[])");
 
     private boolean credit(String path) {
-        return interactive && series && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(path).find()
+        return series && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(path).find()
                 && !MARKED_EPISODE.matcher(path).find()
                 && CREDIT.matcher(path.substring(path.lastIndexOf('/') + 1)).find();
     }
@@ -266,9 +273,22 @@ final class ManualReleaseFiles {
         entries.add(new Entry(entries.size() + 1, path, null, bytes, null, "UNKNOWN", reason));
     }
 
+    Set<Integer> seasonExtras() {
+        Integer count = target.expectedEpisodes();
+        if (!series || count == null || count <= 0 || videos.size() != count || !duplicateVideos.isEmpty()
+                || !java.util.stream.IntStream.rangeClosed(1, count).allMatch(videos::containsKey))
+            return Set.of();
+        return Set.copyOf(removable);
+    }
+
     void add(String path, String relative, long bytes) {
         String name = relative.substring(relative.lastIndexOf('/') + 1);
-        if (!adult && (UNSAFE_PATH.matcher(relative).find() || relative.endsWith("/"))) {
+        boolean seasonAttachment = series && (SEASON_EXTRA.matcher(name).matches()
+                || SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name));
+        // 仅剥离明确网址附件的最后一个后缀做危险路径检查，仍拒绝双后缀和异常父目录。
+        String checked = seasonAttachment && name.toLowerCase(Locale.ROOT).endsWith(".url")
+                ? relative.substring(0, relative.length() - 4) : relative;
+        if (!adult && (UNSAFE_PATH.matcher(checked).find() || relative.endsWith("/"))) {
             invalid(path, bytes, "路径不安全或疑似伪装文件，不能隔离交付");
             return;
         }
@@ -283,17 +303,19 @@ final class ManualReleaseFiles {
             entries.add(file.entry("DISCARD", null, null, "整季正片已齐，排除发布标题声明的半集特典"));
             return;
         }
-        if (bytes > 0 && rename.isVideo(name) && credit(relative)) {
-            entries.add(file.entry("DISCARD", null, null, "附加目录中的无字幕片头或片尾"));
+        if (series && (seasonAttachment && (!rename.isVideo(name) || !target.matches(name))
+                || rename.isPromotionalVideo(name, bytes)
+                || bytes > 0 && rename.isVideo(name) && (credit(relative)
+                    || EXTRA_VIDEO.matcher(name).matches() && !target.matches(name)))) {
+            removable.add(file.ordinal());
+            entries.add(file.entry("RETAIN", null, null, "明确的附加文件，待核对整季与库存"));
             return;
         }
-        if (!adult && !rename.isVideo(name) && !rename.isSubtitle(name) && !DETACHED.matcher(name).matches()
-                && !(interactive && SERIES_PROMO.matcher(name).matches())) {
+        if (!adult && !rename.isVideo(name) && !rename.isSubtitle(name) && !DETACHED.matcher(name).matches()) {
             invalid(path, bytes, "文件依赖或类型未判明，不能独立隔离");
             return;
         }
-        if (interactive && (SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name))
-                || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
+        if (PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
                 || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;
@@ -418,7 +440,7 @@ final class ManualReleaseFiles {
         if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
         for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
         if (!adult) {
-            // DISCARD 属于旧快照的删除语义。新计划的未选视频和明确推广也只原地保留。
+            // 未选正片、对应字幕和特典不参与后续整季清理。
             entries.replaceAll(entry -> "DISCARD".equals(entry.kind())
                     ? new Entry(entry.ordinal(), entry.sourcePath(), null, entry.bytes(), null, "RETAIN",
                             entry.reason() + "，原件留在暂存区") : entry);

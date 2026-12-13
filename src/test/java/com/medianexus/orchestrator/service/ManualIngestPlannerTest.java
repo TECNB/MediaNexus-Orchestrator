@@ -65,7 +65,7 @@ class ManualIngestPlannerTest {
             assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactlyInAnyOrder("VIDEO", "RETAIN");
             assertThat(decision.plan().expectedTargetNames()).containsExactly("Show - S01E01.mkv");
         }
-        for (String extra : List.of("font.ttf", "sound.ac3", "ad.url", "video.exe.txt", "file.zip", "../a.png",
+        for (String extra : List.of("font.ttf", "sound.ac3", "unknown.url", "video.exe.txt", "file.zip", "../a.png",
                 "setup.cmd.mkv", "Extras/interview.mp4", "other.mkv", "notes.pdf", "file.lnk", "ad.html")) {
             assertThat(plan(series, "Show.S01E01.mkv", extra).verdict()).as(extra).isEqualTo("STOP");
         }
@@ -75,7 +75,7 @@ class ManualIngestPlannerTest {
         var decision = plan(series, "01.mkv", "Extras/广告.url", "Extras/unknown.mp4", "01.chs.srt", "01.简体.srt");
         assertThat(decision.verdict()).isEqualTo("STOP");
         assertThat(decision.plan().publication().entries()).filteredOn(e -> e.sourcePath().contains("Extras"))
-                .extracting(Entry::kind).containsExactlyInAnyOrder("UNKNOWN", "UNKNOWN");
+                .extracting(Entry::kind).containsExactlyInAnyOrder("RETAIN", "UNKNOWN");
         assertThat(decision.checks().get(2).reason()).contains("重复");
     }
 
@@ -124,6 +124,42 @@ class ManualIngestPlannerTest {
                     slash < 0 ? STAGE : STAGE + "/" + path.substring(0, slash));
         }).toList();
         return planner.plan(STAGE, "/B/target", files, input);
+    }
+
+    @Test void cleanupRequiresFullSeasonAndKeepsMatchedSubtitleAndLegacyPlan() throws Exception {
+        var target = ReleaseTarget.of("剧名", "Show", null, null, 1, null);
+        when(aliases.enrich(42, target)).thenReturn(new ReleaseTarget(target.titles(), null, 1, null, 2, false, 0));
+        var input = new Input("TV", 42, "剧名", "Show", null, 1, "Show S01", null);
+        var decision = plan(input, "01.mkv", "02.mkv", "01.chs.srt", "广告.url", "官网推广图.png",
+                "使用说明.txt", "trailer.mp4", "NCOP01.mkv", "Extras/Show NCED 02.mkv");
+        assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
+        assertThat(decision.plan().publication().entries()).extracting(Entry::kind).doesNotContain("DISCARD");
+        assertThat(decision.forNewSeason().plan().publication().entries()).extracting(Entry::kind)
+                .containsExactlyInAnyOrder("VIDEO", "VIDEO", "SUBTITLE", "DISCARD", "DISCARD", "DISCARD",
+                        "DISCARD", "DISCARD", "DISCARD");
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.node.ObjectNode old = json.valueToTree(decision);
+        old.remove("seasonExtras");
+        var legacy = json.treeToValue(old, Decision.class);
+        assertThat(legacy.forNewSeason()).isSameAs(legacy);
+        for (var other : List.of(plan(input, "01.mkv", "广告.url"),
+                plan(input, "01.mkv", "02.mkv", "proof.doc", "广告.url"),
+                plan(input, "01.mkv", "02.mkv", "unknown.mp4", "广告.url")))
+            assertThat(other.forNewSeason().plan().publication().entries()).extracting(Entry::kind).doesNotContain("DISCARD");
+    }
+
+    @Test void unselectedAlternativeIsNotAnAttachmentEvenWhenEveryEpisodeIsCovered() {
+        var target = ReleaseTarget.of("剧名", "Show", null, null, 1, null);
+        when(aliases.enrich(42, target)).thenReturn(new ReleaseTarget(target.titles(), null, 1, null, 1, true, 0));
+        String suffix = "; bytes=" + BYTES + "; preview=false; camera=false";
+        String evidence = "SELECTED_SERIES; reason=已齐集; root=Show S01; sourceTitles=[Show S01]; file_table_source=缓存"
+                + "\noriginal_file=01.mkv" + suffix + "; assigned=1"
+                + "\noriginal_file=01.mp4" + suffix + "\noriginal_file=广告.png" + suffix;
+        var input = new Input("TV", 42, "剧名", "Show", null, 1, "Show S01", evidence);
+        var decision = plan(input, "01.mkv", "01.mp4", "广告.png");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.forNewSeason().plan().publication().entries()).extracting(Entry::kind)
+                .containsExactly("VIDEO", "RETAIN", "RETAIN");
     }
 
     @Test void selectedAbsolutePackKeepsLocalEpisodeNumbersOnReceipt() {

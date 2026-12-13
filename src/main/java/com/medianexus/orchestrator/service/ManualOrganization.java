@@ -336,8 +336,8 @@ class ManualOrganization {
                 save(0);
                 log("identity_check", "身份核验通过，已保存完整整理计划");
             }
-            var plan = s.decision.plan();
             if (s.step == Step.INSPECT) {
+                var plan = s.decision.plan();
                 s.predecessor = scheduler.isolatedPredecessor(s.replacementTarget());
                 s.existing = inspect(plan);
                 if (s.predecessor == null && s.existing != null && s.target.equals(s.existing.directory())
@@ -350,6 +350,8 @@ class ManualOrganization {
                     s.supplement = s.existing;
                     s.existing = null;
                 }
+                if (s.existing == null && s.supplement == null && s.predecessor == null && input.season() != null)
+                    s.decision = s.decision.forNewSeason();
                 s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
                 if (s.existing != null) {
                     transition("REPLACE_CONFIRM", (s.predecessor == null ? "已找到同盘旧版，" :
@@ -359,6 +361,7 @@ class ManualOrganization {
                 }
                 save(0);
             }
+            var plan = s.decision.plan();
             if (s.step == Step.BACKUP) {
                 if (!ManualReplacementArchive.moveStarted(s.actions) && !s.existing.equals(inspect(plan)))
                     throw new ManualReplacement.Conflict("原版清单已变化，已停止替换");
