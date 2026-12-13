@@ -28,6 +28,14 @@ final class SeriesEpisodeEvidence {
         return ANNIVERSARY.matcher(text).find() || making.find() && target.matches(making.group(1));
     }
 
+    private static final Pattern FEATURETTE = Pattern.compile(
+            "(?i)(?:^|/)Featurettes/(?:[^/]+/)*(?:Anatomy of an Episode - S\\d{2}E\\d{2} [^/]+"
+            + "|S\\d{2}E\\d{2} - [^/]+ - (?:Inside the Episode|Recap|Preview|Deleted Scene))\\.[a-z0-9]+$");
+
+    static boolean episodeFeaturette(String path) {
+        return FEATURETTE.matcher(path).find();
+    }
+
     private static final Pattern AIR_DATE = Pattern.compile(
             "(?i)^((?:\\[[a-z0-9]+\\] )?(.+?)[.]E\\d{2})[.](\\d{6})(?=[.]HDTV[.])");
 

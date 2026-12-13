@@ -218,4 +218,15 @@ class ManualIngestPlannerTest {
         assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
         assertThat(decision.plan().expectedTargetNames()).hasSize(1);
     }
+    @Test void episodeExtrasAndMovieSamplesStayInStaging() {
+        String extra = "Featurettes/Trailers/S01E01 - The Story - Recap.mkv";
+        var episodes = plan(series, "Show.S01E01.mkv", extra);
+        assertThat(episodes.verdict()).isEqualTo("PASS");
+        assertThat(episodes.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
+        assertThat(plan(series, "Show.S01E01.mkv", extra, "Featurettes/S01E01.en.srt").verdict()).isEqualTo("STOP");
+        var movie = new Input("MOVIE", null, "Film", null, 2003, null, "Film 2003", null);
+        var decision = plan(movie, "Film.2003.mkv", "Sample/sample-film.2003.mkv");
+        assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
+        assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
+    }
 }

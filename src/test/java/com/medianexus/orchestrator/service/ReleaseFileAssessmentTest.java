@@ -421,4 +421,25 @@ class ReleaseFileAssessmentTest {
                         .as(bad).isNotEqualTo("RECOMMENDABLE");
         }
     }
+    @Test void featurettesNeverSupplyOrCompeteForEpisodes() {
+        var show = new ReleaseTarget(List.of("True Detective"), null, 1, null, 1);
+        String root = "True Detective S01 1080p";
+        String main = "True Detective S01E01 The Long Bright Dark.mkv";
+        for (String extra : List.of("Featurettes/Anatomy of an Episode - S01E01 The Long Bright Dark.mkv",
+                "Featurettes/Trailers/S01E01 - The Long Bright Dark - Recap.mkv",
+                "Featurettes/Featurettes/S01E01 - The Long Bright Dark - Inside the Episode.mkv",
+                "Featurettes/Deleted Scenes/S01E01 - The Long Bright Dark - Deleted Scene.mkv",
+                "Featurettes/Trailers/S01E01 - The Long Bright Dark - Preview.mkv")) {
+            var pack = table(root, main, extra);
+            var result = assessment.seriesPreview(show, List.of(root), pack);
+            assertThat(result.status()).as(result.reason()).isEqualTo("RECOMMENDABLE");
+            assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO", "RETAIN");
+            assertThat(assessment.seriesPreview(show, List.of(root), table(root, extra)).status()).isEqualTo("UNSUITABLE");
+            assertThat(assessment.assess(show, List.of(root), pack).evidence().status()).isNotEqualTo("RECOMMENDABLE");
+        }
+        for (String other : List.of("Featurettes/True Detective S01E01.mkv", "Featurettes/../S01E01 - Title - Recap.mkv",
+                "S01E01 - Title - Recap.mkv", "Featurettes/Trailers/S01E01 - Title - Recap.exe.mkv"))
+            assertThat(assessment.seriesPreview(show, List.of(root), table(root, main, other)).status())
+                    .as(other).isNotEqualTo("RECOMMENDABLE");
+    }
 }

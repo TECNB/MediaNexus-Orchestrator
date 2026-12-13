@@ -402,6 +402,14 @@ final class ManualReleaseFiles {
         }
         String[] segments = relative.split("/");
         for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
+        if (series && rename.isSubtitle(name) && relative.matches("(?i)(?:.*/)?Featurettes/.*")) {
+            invalid(path, bytes, "花絮目录字幕不能自动对应正片");
+            return;
+        }
+        if (series && !selectedNames.containsKey(name) && SeriesEpisodeEvidence.episodeFeaturette(relative)) {
+            entries.add(file.entry("RETAIN", null, null, "分集花絮，原件留在暂存区"));
+            return;
+        }
         if (!path.equals(samplePath)) declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");
         if (rename.isSubtitle(name)) {
             subtitles.add(file);
