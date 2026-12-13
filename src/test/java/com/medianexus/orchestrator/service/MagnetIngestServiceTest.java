@@ -363,7 +363,7 @@ class MagnetIngestServiceTest {
         verify(client, never()).remove(anyString(), org.mockito.ArgumentMatchers.anyList());
     }
 
-    @Test void seriesSkipsOnlyStandalonePromotionalVideoEvenWhenPaddedBeforeOrganization() {
+    @Test void seriesStopsWhenStandalonePromotionCannotBeIsolated() {
         OpenListClient client = mock(OpenListClient.class);
         stubPathHelpers(client);
         SeriesMagnetIngestTask task = animeSeriesTask();
@@ -372,9 +372,9 @@ class MagnetIngestServiceTest {
                 new OpenListFileInfo("01.1080p.HD.mkv", 900_000_000L, false, task.getTempPath()),
                 new OpenListFileInfo("【更多无水印高品质资源请访问 www.Butailing.com】.MKV", 500L * 1024 * 1024, false, task.getTempPath())));
         RecordingLibraryOrganizer organizer = new RecordingLibraryOrganizer();
-        ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeSeriesFiles", task);
-        assertThat(organizer.plan.expectedTargetNames()).hasSize(1);
-        assertThat(organizer.plan.deletions()).hasSize(1);
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeSeriesFiles", task))
+                .hasMessageContaining("无法隔离");
+        assertThat(organizer.plan).isNull();
     }
 
     @Test
@@ -477,7 +477,7 @@ class MagnetIngestServiceTest {
         RecordingLibraryOrganizer organizer = new RecordingLibraryOrganizer();
 
         assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeSeriesFiles", task))
-                .hasMessageContaining("没有识别到可入库的视频文件").hasMessageContaining("保留源文件");
+                .hasMessageContaining("无法隔离").hasMessageContaining("保留原件");
         assertThat(organizer.plan).isNull();
     }
 
@@ -721,31 +721,29 @@ class MagnetIngestServiceTest {
         RecordingLibraryOrganizer organizer = new RecordingLibraryOrganizer();
         MagnetIngestService service = service(openListClient, organizer);
 
-        Object result = ReflectionTestUtils.invokeMethod(service, "organizeMovieFiles", movieTask(savePath));
-
-        LibraryOrganizationPlan plan = organizer.plan;
-        String targetName = "Furious 7 (2015) 2160p WEB-DL H.265.mp4";
-        assertThat(plan.renames()).containsExactly(
-                new LibraryOrganizationPlan.RenameOperation(releasePath + "/" + mainVideo, targetName)
-        );
-        assertThat(plan.moves()).containsExactly(
-                new LibraryOrganizationPlan.MoveOperation(releasePath + "/" + targetName, savePath)
-        );
-        assertThat(plan.deletions())
-                .extracting(LibraryOrganizationPlan.DeleteOperation::path)
-                .containsExactlyInAnyOrder(
-                        releasePath + "/" + adMkv,
-                        releasePath + "/" + adMp4,
-                        releasePath + "/" + advertisement
-        );
-        assertThat(plan.expectedTargetNames()).containsExactly(targetName);
-        assertThat(ReflectionTestUtils.getField(result, "organizedCount")).isEqualTo(1);
-        assertThat(ReflectionTestUtils.getField(result, "skippedCount")).isEqualTo(3);
-        assertThat(ReflectionTestUtils.getField(result, "videoCount")).isEqualTo(1);
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "organizeMovieFiles", movieTask(savePath)))
+                .hasMessageContaining("保留原件");
+        assertThat(organizer.plan).isNull();
     }
 
     @Test
-    void movieOrganizeKeepsLargestFilePerLogicalVersionAndRetainsDistinctQualities() {
+    void movieOrganizeBlocksUnisolatedDocumentsAndExplicitPromotions() {
+        for (String name : List.of("notes.doc", "【更多无水印高品质资源请访问 www.example.com】.mp4")) {
+            var client = mock(OpenListClient.class);
+            stubPathHelpers(client);
+            String root = "/movies/Furious 7 (2015)";
+            when(client.findFiles(root)).thenReturn(List.of(
+                    new OpenListFileInfo("release.mkv", 900_000_000L, false, root),
+                    new OpenListFileInfo(name, 600_000L, false, root)));
+            var organizer = new RecordingLibraryOrganizer();
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeMovieFiles", movieTask(root)))
+                    .hasMessageContaining("无法隔离");
+            assertThat(organizer.plan).isNull();
+        }
+    }
+
+    @Test
+    void movieOrganizeStopsOnCompetingCopiesWithoutPickingTheLargest() {
         OpenListClient openListClient = mock(OpenListClient.class);
         stubPathHelpers(openListClient);
         String savePath = "/movies/Furious 7 (2015)";
@@ -762,24 +760,25 @@ class MagnetIngestServiceTest {
         RecordingLibraryOrganizer organizer = new RecordingLibraryOrganizer();
         MagnetIngestService service = service(openListClient, organizer);
 
-        Object result = ReflectionTestUtils.invokeMethod(service, "organizeMovieFiles", movieTask(savePath));
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "organizeMovieFiles", movieTask(savePath)))
+                .hasMessageContaining("禁止自动选副本");
+        assertThat(organizer.plan).isNull();
+    }
 
-        assertThat(organizer.plan.renames()).containsExactlyInAnyOrder(
-                new LibraryOrganizationPlan.RenameOperation(
-                        releasePath + "/" + largerContainer,
-                        "Furious 7 (2015).mp4"
-                ),
-                new LibraryOrganizationPlan.RenameOperation(
-                        releasePath + "/" + distinctQuality,
-                        "Furious 7 (2015) 1080p.mkv"
-                )
-        );
-        assertThat(organizer.plan.deletions()).containsExactly(
-                new LibraryOrganizationPlan.DeleteOperation(releasePath + "/" + smallerContainer)
-        );
-        assertThat(ReflectionTestUtils.getField(result, "organizedCount")).isEqualTo(2);
-        assertThat(ReflectionTestUtils.getField(result, "skippedCount")).isEqualTo(1);
-        assertThat(ReflectionTestUtils.getField(result, "videoCount")).isEqualTo(2);
+    @Test
+    void movieOrganizeStopsForUnclassifiedSmallVideosAndExtras() {
+        for (String name : List.of("unknown.mp4", "release.Special.mkv", "release.SP33.mp4")) {
+            var client = mock(OpenListClient.class);
+            stubPathHelpers(client);
+            String root = "/movies/Furious 7 (2015)";
+            when(client.findFiles(root)).thenReturn(List.of(
+                    new OpenListFileInfo("release.mkv", 900_000_000L, false, root),
+                    new OpenListFileInfo(name, name.startsWith("unknown") ? 600_000L : 300_000_000L, false, root)));
+            var organizer = new RecordingLibraryOrganizer();
+            assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(client, organizer), "organizeMovieFiles", movieTask(root)))
+                    .hasMessageContaining("保留原件");
+            assertThat(organizer.plan).isNull();
+        }
     }
 
     @Test
@@ -806,7 +805,7 @@ class MagnetIngestServiceTest {
     }
 
     @Test
-    void animeSeriesOrganizeDeletesAuxiliaryDirectoryWithoutScanningIt() {
+    void animeSeriesOrganizePreservesAuxiliaryDirectoryWithoutScanningIt() {
         OpenListClient openListClient = mock(OpenListClient.class);
         stubPathHelpers(openListClient);
         when(openListClient.listFiles("/anime/Show/Season 2")).thenReturn(List.of(
@@ -818,13 +817,9 @@ class MagnetIngestServiceTest {
         ));
         MagnetIngestService service = service(openListClient);
 
-        ReflectionTestUtils.invokeMethod(service, "organizeSeriesFiles", animeSeriesTask());
-
-        @SuppressWarnings("unchecked")
-        ArgumentCaptor<List<String>> deletedNames = ArgumentCaptor.forClass(List.class);
-        verify(openListClient).remove(eq("/anime/Show/Season 2/[Release]"), deletedNames.capture());
-        assertThat(deletedNames.getValue()).containsExactly("Scans");
-        verify(openListClient).findFiles("/anime/Show/Season 2");
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service, "organizeSeriesFiles", animeSeriesTask()))
+                .hasMessageContaining("保留原件");
+        verify(openListClient, never()).remove(anyString(), org.mockito.ArgumentMatchers.any());
         verify(openListClient, never()).findFiles("/anime/Show/Season 2/[Release]/Scans");
         verify(openListClient, never()).listFiles("/anime/Show/Season 2/[Release]/Scans");
     }
@@ -916,7 +911,7 @@ class MagnetIngestServiceTest {
                     "[Sakurato] Watashi o Tabetai, Hitodenashi [%02dv2][AVC-8bit 1080P AAC][CHS].mp4".formatted(episode),
                     652_507_402L, false, releasePath));
         }
-        files.add(new OpenListFileInfo("[Sakurato] Poster.jpg", 1_051_820L, false, releasePath));
+
         when(openListClient.listFiles(releasePath)).thenReturn(files);
         SeriesMagnetIngestTask task = animeSeriesTask();
         task.setTitle("想吃掉我的非人少女");
@@ -928,6 +923,9 @@ class MagnetIngestServiceTest {
         assertThat(ReflectionTestUtils.getField(result, "videoCount")).isEqualTo(13);
         assertThat(organizer.plan.expectedTargetNames()).hasSize(13)
                 .contains("想吃掉我的非人少女 - S01E01 1080p AVC.mp4", "想吃掉我的非人少女 - S01E13 1080p AVC.mp4");
+        files.add(new OpenListFileInfo("[Sakurato] Poster.jpg", 1_051_820L, false, releasePath));
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(service(openListClient, organizer), "organizeSeriesFiles", task))
+                .hasMessageContaining("无法隔离");
     }
 
     private MagnetIngestService service(OpenListClient openListClient) {

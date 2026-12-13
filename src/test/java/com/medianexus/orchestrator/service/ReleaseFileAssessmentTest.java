@@ -87,11 +87,11 @@ class ReleaseFileAssessmentTest {
     }
 
     @Test
-    void filmExtrasDoNotInflateTargetSizeOrRejectMainFeature() {
+    void filmExtrasRequireReviewWithoutInflatingTargetSize() {
         var film = ReleaseTarget.of("死亡诗社", "Dead Poets Society", null, 1989, null, "1080p");
         var evidence = assessment.assess(film, List.of("Dead Poets Society 1989 1080p"),
                 table("Dead Poets Society 1989 1080p", "Dead.Poets.Society.1989.mkv", "Extras/Interview.mkv")).evidence();
-        assertThat(evidence.status()).isEqualTo("RECOMMENDABLE");
+        assertThat(evidence.status()).isEqualTo("NEEDS_PROCESSING");
         assertThat(evidence.totalBytes()).isEqualTo(2L * 100 * 1024 * 1024);
         assertThat(evidence.targetBytes()).isEqualTo(100L * 1024 * 1024);
     }
@@ -148,13 +148,13 @@ class ReleaseFileAssessmentTest {
 
     @Test void movieSmallVideoSidecarsDoNotInflateFeatureCountOrBytes() {
         var film = ReleaseTarget.of("疯狂舞蹈办公室", "Mad Dance Office", null, 2026, null, "1080p");
-        // 真实广告的大小与后缀；任意 basename 都适用同一落地门槛。
+        // 未知视频不能仅凭体积认作广告。
         var table = sizedTable("Mad Dance Office 2026 1080p",
                 new TorrentFileTable.Entry("Mad.Dance.Office.2026.1080p.mkv", 7844369377L),
                 new TorrentFileTable.Entry("unknown.MP4", 296080),
                 new TorrentFileTable.Entry("unknown.MKV", 636976));
         var evidence = assessment.assess(film, List.of("Mad Dance Office 2026 1080p"), table).evidence();
-        assertThat(evidence.status()).isEqualTo("RECOMMENDABLE");
+        assertThat(evidence.status()).isEqualTo("NEEDS_PROCESSING");
         assertThat(evidence.targetFiles()).isEqualTo(1);
         assertThat(evidence.targetBytes()).isEqualTo(7844369377L);
         assertThat(evidence.totalBytes()).isEqualTo(7845302433L);
@@ -162,7 +162,7 @@ class ReleaseFileAssessmentTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
-            "104857599, RECOMMENDABLE, 1", "104857600, NEEDS_PROCESSING, 2", "104857601, NEEDS_PROCESSING, 2",
+            "104857599, NEEDS_PROCESSING, 1", "104857600, NEEDS_PROCESSING, 2", "104857601, NEEDS_PROCESSING, 2",
             "2147483648, NEEDS_PROCESSING, 2"
     })
     void movieSizeBoundaryNeverHidesUnknownLargeVideo(long sidecarBytes, String status, int count) {
@@ -262,7 +262,7 @@ class ReleaseFileAssessmentTest {
         var result = assessment.seriesPreview(second, List.of(root), pack);
         assertThat(result.status()).as(result.reason()).isEqualTo("NEEDS_PROCESSING");
         assertThat(result.inventory().identityConflict()).isTrue();
-        assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO","VIDEO","DISCARD","DISCARD");
+        assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO","VIDEO","RETAIN","RETAIN");
     }
 
     @Test void secondaryIndexerDroppingAnArticleRequiresIndependentExactEvidence() {

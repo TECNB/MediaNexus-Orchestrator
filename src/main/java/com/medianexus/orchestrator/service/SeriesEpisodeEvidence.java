@@ -1,0 +1,78 @@
+package com.medianexus.orchestrator.service;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+/** 只为解析生成候选名称，原始路径和所有身份声明仍按原文核验。 */
+final class SeriesEpisodeEvidence {
+    private static final Pattern MARKER = Pattern.compile("(?i)(?<![a-z0-9])(se?)(\\d{1,2})e(\\d{1,3})(?![a-z0-9])");
+    private static final Pattern EXTRA_NUMBER = Pattern.compile(
+            "(?i)(?:s\\d{1,2}[ ._-]*e|(?<![a-z])ep?|第|\\[|\\d{1,2}x)\\s*\\d{1,3}(?!\\d)");
+    private static final Pattern TITLE = Pattern.compile(
+            "(?i)^(?: +- +|\\.)(\\d{1,3})[ .]+\\p{L}{2,}(?:[ .]+\\p{L}+){1,16}(?= +\\(|\\.(?:bluray|web-dl|1080p|2160p|720p)\\.|\\.[a-z]+$)");
+    private static final Pattern YEAR = Pattern.compile("^\\.((?:19|20)\\d{2})(?=\\.[a-zA-Z])");
+    private static final Pattern COMMENTARY = Pattern.compile("(?i)评论音轨|評論音軌|导演解说|導演解說|\\bcommentary\\b");
+    private static final Pattern ADDITIONAL = Pattern.compile(
+            "(?i)(?:原声|原聲|原音|正片音轨)\\s*(?:[+＋&、]|和|及)\\s*(?:导演)?评论音轨"
+            + "|(?:original[ ._-]+audio|main[ ._-]+audio)\\s*(?:[+&]|and|with)\\s*(?:director['’]?s?[ ._-]+)?commentary");
+
+    static boolean requiresCatalog(String path) {
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        var marker = MARKER.matcher(name);
+        if (!marker.find()) return false;
+        String suffix = name.substring(marker.end());
+        return marker.group(1).length() == 2 || YEAR.matcher(suffix).find() || TITLE.matcher(suffix).find();
+    }
+
+    static boolean unclearCommentary(String text) {
+        return COMMENTARY.matcher(ADDITIONAL.matcher(text).replaceAll(" ")).find();
+    }
+
+    // 非标准季标记和疑似范围只有在全季逐集互证时才可消歧。
+    static Map<String, String> completeSeason(List<String> paths, ReleaseTarget target, MovieSeriesFileRenameService rename) {
+        var seen = new HashSet<Integer>();
+        var replacements = new HashMap<String, String>();
+        String edition = null;
+        int alternative = 0;
+        for (String path : paths) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            if (!rename.isVideo(name)) continue;
+            var marker = MARKER.matcher(name);
+            if (!marker.find() || !Integer.valueOf(marker.group(2)).equals(target.season())) return Map.of();
+            int number = Integer.parseInt(marker.group(3));
+            if (number < 1 || number > target.expectedEpisodes() || !seen.add(number)) return Map.of();
+            String prefix = name.substring(0, marker.start());
+            String suffix = name.substring(marker.end());
+            if (EXTRA_NUMBER.matcher(suffix).find() || EXTRA_NUMBER.matcher(prefix).find()) return Map.of();
+            if (marker.group(1).length() == 2) {
+                if (!target.matches(prefix) || !suffix.matches("(?i)\\.(?:2160p|1080p|720p|4k)\\..+")) return Map.of();
+                if (edition != null && !edition.equals(prefix + suffix)) return Map.of();
+                edition = prefix + suffix;
+                alternative++;
+                replacements.put(name, prefix + "S" + marker.group(2) + "E" + marker.group(3) + suffix);
+            } else {
+                var title = TITLE.matcher(suffix);
+                if (title.find() && Integer.parseInt(title.group(1)) > target.expectedEpisodes()
+                        && target.matches(prefix)) {
+                    replacements.put(name, name.substring(0, marker.end()) + " " + suffix.substring(title.start(1)));
+                }
+            }
+        }
+        if (seen.size() != target.expectedEpisodes() || alternative > 0 && alternative != seen.size()) return Map.of();
+        return replacements;
+    }
+
+    static String separateYear(String name, ReleaseTarget target) {
+        var marker = MARKER.matcher(name);
+        if (!marker.find() || marker.group(1).length() != 1
+                || !Integer.valueOf(marker.group(2)).equals(target.season())) return name;
+        String suffix = name.substring(marker.end());
+        var year = YEAR.matcher(suffix);
+        if (!year.find() || !Integer.valueOf(year.group(1)).equals(target.firstAirYear())
+                || EXTRA_NUMBER.matcher(suffix).find()) return name;
+        return name.substring(0, marker.end()) + " " + suffix.substring(1);
+    }
+}

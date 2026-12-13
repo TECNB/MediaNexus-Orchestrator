@@ -151,6 +151,21 @@ class DoubanChartEligibilityTest {
         assertFalse(eligibility.completeRelease(assessed,release()));
     }
 
+    @Test void completeReleaseChecksCatalogAgainstNonstandardEpisodeNames() throws Exception {
+        var assessed = new DoubanChartEligibility.Assessment(identity, BgmWishlistService.target(identity), List.of(1,2), null);
+        when(tables.knownMagnet(null, magnet)).thenReturn(Optional.of(magnet));
+        var details = json.readTree("""
+                {"id":123,"name":"测试剧","original_name":"Series","first_air_date":"2024-01-01",
+                 "seasons":[{"season_number":2,"episode_count":2}]}
+                """);
+        when(tmdb.getTvDetails(eq(123), anyString())).thenReturn(details);
+        when(tmdb.getTvAlternativeTitles(123)).thenReturn(json.createObjectNode());
+        cache(List.of("Series.S02E01.2024.Repack.mkv", "Series.S02E02.2024.Repack.mkv"));
+        assertTrue(eligibility.completeRelease(assessed, release()));
+        cache(List.of("Series.S02E01.2024.Repack.mkv", "Series.S02E02.2025.Repack.mkv"));
+        assertFalse(eligibility.completeRelease(assessed, release()));
+    }
+
     @Test void fullSeasonKeepsExactCoverageWhenExplicitSmallAdvertisementsArePresent() {
         var assessed = new DoubanChartEligibility.Assessment(identity, BgmWishlistService.target(identity), List.of(1,2), null);
         when(tables.knownMagnet(null, magnet)).thenReturn(Optional.of(magnet));

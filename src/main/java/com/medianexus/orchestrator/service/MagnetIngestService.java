@@ -333,6 +333,7 @@ public class MagnetIngestService {
                     task.getReleaseSize(), task.getReleaseIndexerId(), task.getReleaseGuid(), List.of(), List.of());
             String evidence = submissionSafety.checkMovie(task.getTmdbId(), task.getMagnet(),
                     ReleaseTarget.of(task.getTitle(), task.getOriginalTitle(), null, task.getYear(), null, null), metadata);
+            ReleaseSubmissionSafety.requireDirectDelivery(evidence);
             writeMovieLog(task.getId(), "INFO", "restart_revalidated", "原排队任务已重新核验，沿用任务 ID", evidence);
             runMovieTask(task.getId());
         } catch (RuntimeException failure) {
@@ -353,6 +354,7 @@ public class MagnetIngestService {
                     task.getReleaseSize(), task.getReleaseIndexerId(), task.getReleaseGuid(), List.of(), List.of());
             String evidence = submissionSafety.checkSeries(task.getTmdbId(), task.getMagnet(),
                     ReleaseTarget.of(task.getTitle(), task.getOriginalTitle(), null, null, task.getSeasonNumber(), null), metadata);
+            ReleaseSubmissionSafety.requireDirectDelivery(evidence);
             writeSeriesLog(task.getId(), "INFO", "restart_revalidated", "原排队任务已重新核验，沿用任务 ID", evidence);
             runSeriesTask(task.getId());
         } catch (RuntimeException failure) {
@@ -703,6 +705,11 @@ public class MagnetIngestService {
         String safetyRecord = staged ? submissionSafety.checkManualMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
                 : submissionSafety.checkMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
         String taskId = UUID.randomUUID().toString();
+        if (ReleaseSubmissionSafety.requiresIsolation(safetyRecord)) {
+            if (!manualEnabled() || plan.tmdbId() == null) ReleaseSubmissionSafety.requireDirectDelivery(safetyRecord);
+            mediaLibraryPresenceService.requireManualDestination("MOVIE", plan.tmdbId(), null, plan.savePath());
+            staged = true;
+        }
         String tempPath = staged ? manualPaths.media(taskId, "MOVIE", plan.savePath()) : plan.savePath();
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         LocalDateTime now = LocalDateTime.now();
@@ -880,6 +887,11 @@ public class MagnetIngestService {
         String safetyRecord = staged ? submissionSafety.checkManualSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
                 : submissionSafety.checkSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
         String taskId = UUID.randomUUID().toString();
+        if (ReleaseSubmissionSafety.requiresIsolation(safetyRecord)) {
+            if (!manualEnabled() || plan.tmdbId() == null) ReleaseSubmissionSafety.requireDirectDelivery(safetyRecord);
+            mediaLibraryPresenceService.requireManualDestination(category, plan.tmdbId(), plan.seasonNumber(), plan.savePath());
+            staged = true;
+        }
         String tempPath = staged ? manualPaths.media(taskId, category, plan.savePath()) : plan.savePath();
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         LocalDateTime now = LocalDateTime.now();
@@ -1680,11 +1692,6 @@ public class MagnetIngestService {
         for (MovieVideoCandidate candidate : videoSelection.videos()) {
             OpenListFileInfo file = candidate.file();
             MovieSeriesFileRenameService.RenameResult rename = candidate.rename();
-            if (durableOrganization(movieLibraryOrganizer, task.getSavePath())
-                    && targetNames.contains(rename.fileName())
-                    && !(openListClient.normalizePath(file.path()).equals(openListClient.normalizePath(task.getSavePath()))
-                    && file.name().equals(rename.fileName())))
-                throw new OpenListClientException("电影目标文件名冲突，持久整理禁止自动选副本");
             boolean accepted = planFile(taskLogWriter, task.getSavePath(), targetNames, plan, file, rename.fileName());
             if (accepted) {
                 if (!durableOrganization(movieLibraryOrganizer, task.getSavePath()))
@@ -1705,9 +1712,7 @@ public class MagnetIngestService {
                 continue;
             }
             if (!renameService.isSubtitle(file.name())) {
-                skipped++;
-                skipFile(taskLogWriter, plan, file, "跳过无法识别的文件");
-                continue;
+                throw new OpenListClientException("电影附件无法隔离，停止整理并保留原件: " + file.name());
             }
             if (videoCount < 1) {
                 skipped++;
@@ -1769,15 +1774,14 @@ public class MagnetIngestService {
                         "OpenList 未返回电影视频文件大小: " + file.path() + "/" + file.name()
                 );
             }
-            if (!renameService.isMovieFeatureVideo(file.name(), file.size())) {
-                skipped++;
-                skipFile(
-                        taskLogWriter,
-                        plan,
-                        file,
-                        "跳过不足 100 MiB 或名称明确为独立推广附件的视频（size=" + file.size() + "）"
-                );
-                continue;
+            if (renameService.isPromotionalVideo(file.name(), file.size())) {
+                throw new OpenListClientException("电影附件无法隔离，停止整理并保留原件: " + file.name());
+            }
+            if (!renameService.isMovieFeatureVideo(file.name(), file.size())
+                    || MovieReleaseTitle.splitOrSupplement(file.name())
+                    || ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(file.path()).find()
+                    || renameService.isMovieExtra(featureName(task, file.name()))) {
+                throw new OpenListClientException("电影视频无法确认为正片，停止整理并保留原件: " + file.name());
             }
 
             MovieSeriesFileRenameService.RenameResult rename = renameService.movieVideo(
@@ -1792,15 +1796,7 @@ public class MagnetIngestService {
                 continue;
             }
 
-            if (durableOrganization(movieLibraryOrganizer, task.getSavePath()))
-                throw new OpenListClientException("同一电影版本存在多份文件；持久整理禁止自动选副本或删除");
-            skipped++;
-            if (compareMovieVideoCandidates(candidate, retained) > 0) {
-                skipFile(taskLogWriter, plan, retained.file(), "跳过同一电影版本的较小重复视频");
-                videoByBaseName.put(rename.baseName(), candidate);
-            } else {
-                skipFile(taskLogWriter, plan, file, "跳过同一电影版本的较小重复视频");
-            }
+            throw new OpenListClientException("同一电影版本存在多份文件，禁止自动选副本或删除");
         }
 
         List<MovieVideoCandidate> videos = videoByBaseName.values().stream()
@@ -1812,25 +1808,22 @@ public class MagnetIngestService {
         return new MovieVideoSelection(videos, skipped);
     }
 
-    private int compareMovieVideoCandidates(MovieVideoCandidate left, MovieVideoCandidate right) {
-        int sizeComparison = Long.compare(left.file().size(), right.file().size());
-        if (sizeComparison != 0) {
-            return sizeComparison;
-        }
-        return String.CASE_INSENSITIVE_ORDER.compare(left.file().name(), right.file().name());
+    private String featureName(MovieMagnetIngestTask task, String name) {
+        if (task.getReleaseTitle() == null) return name;
+        var target = ReleaseTarget.of(task.getTitle(), task.getOriginalTitle(), null, task.getYear(), null, null);
+        return MovieReleaseTitle.declaresExtendedEdition(target, task.getReleaseTitle())
+                && MovieReleaseTitle.matchesExtendedEdition(target, name) ? MovieReleaseTitle.withoutEdition(name) : name;
     }
 
     private OrganizeResult organizeSeriesFiles(SeriesMagnetIngestTask task) {
         TaskLogWriter taskLogWriter = (level, stage, message, detail) ->
                 writeSeriesLog(task.getId(), level, stage, message, detail);
         taskLogWriter.write("INFO", "organizing", "正在扫描下载目录并生成整理计划", task.getTempPath());
-        AnimeSeriesOrganizeSelection selection = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
-                ? selectAnimeSeriesOrganizeFiles(taskLogWriter, task)
-                : AnimeSeriesOrganizeSelection.passthrough(openListClient.findFiles(task.getTempPath()));
-        List<OpenListFileInfo> files = selection.files();
+        List<OpenListFileInfo> files = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())
+                ? selectAnimeSeriesOrganizeFiles(task) : openListClient.findFiles(task.getTempPath());
         taskLogWriter.write("INFO", "organizing", "扫描完成", "count=" + files.size());
         Set<String> targetNames = targetNames(task.getSavePath());
-        OrganizationPlan plan = new OrganizationPlan(selection.contentToDeleteByDir());
+        OrganizationPlan plan = new OrganizationPlan();
         Set<String> episodeQualityKeys = new HashSet<>();
         Map<Integer, String> mainQualityByEpisode = new HashMap<>();
         int organized = 0;
@@ -1845,9 +1838,7 @@ public class MagnetIngestService {
             if (file.size() == null || file.size() <= 0)
                 throw new OpenListClientException("正式视频字节数缺失，停止整理并保留源文件");
             if (renameService.isPromotionalVideo(file.name(), file.size())) {
-                skipped++;
-                skipFile(taskLogWriter, plan, file, "跳过文件名完全由明确推广文案组成的辅助视频");
-                continue;
+                throw new OpenListClientException("当前目录无法隔离附加文件，已停止整理并保留原件");
             }
             Optional<MovieSeriesFileRenameService.RenameResult> rename = renameService.seriesVideo(
                     file.name(),
@@ -1856,9 +1847,7 @@ public class MagnetIngestService {
             );
             if (rename.isEmpty()) {
                 if (renameService.isNonFeatureVideo(file.name())) {
-                    skipped++;
-                    skipFile(taskLogWriter, plan, file, "跳过已识别的辅助视频");
-                    continue;
+                    throw new OpenListClientException("当前目录无法隔离附加文件，已停止整理并保留原件");
                 }
                 throw new OpenListClientException("无法识别集数，已停止整理并保留源文件: "
                         + file.path() + "/" + file.name());
@@ -1892,9 +1881,7 @@ public class MagnetIngestService {
                 continue;
             }
             if (!renameService.isSubtitle(file.name())) {
-                skipped++;
-                skipFile(taskLogWriter, plan, file, "跳过无法识别的文件");
-                continue;
+                throw new OpenListClientException("当前目录无法隔离附加文件，已停止整理并保留原件");
             }
             String sourceQuality = renameService.qualityFull(file.name());
             Optional<MovieSeriesFileRenameService.RenameResult> detected = renameService.seriesSubtitle(
@@ -1943,59 +1930,29 @@ public class MagnetIngestService {
                 plan,
                 organized,
                 skipped,
-                ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? selection.skippedDirectoryPaths() : Set.of(),
+                Set.of(),
                 new OrganizationTask("series", task.getId(), task.getMagnetHash(), videoCount,
                         task.getTmdbId(), task.getSeasonNumber())
         );
         return new OrganizeResult(organized, skipped, videoCount, List.copyOf(videos));
     }
 
-    private AnimeSeriesOrganizeSelection selectAnimeSeriesOrganizeFiles(
-            TaskLogWriter taskLogWriter,
-            SeriesMagnetIngestTask task
-    ) {
-        String rootPath = openListClient.normalizePath(task.getTempPath());
-        List<OpenListFileInfo> rootChildren = openListClient.listFiles(rootPath);
-        List<OpenListFileInfo> rootFiles = directFiles(rootChildren);
-        List<OpenListFileInfo> rootDirectories = directDirectories(rootChildren);
-        Map<String, List<String>> contentToDeleteByDir = new LinkedHashMap<>();
-        Set<String> skippedDirectoryPaths = new LinkedHashSet<>();
-
-        if (hasRecognizableAnimeSeriesVideo(rootFiles, task)) {
-            addAnimeDirectoriesToDelete(taskLogWriter, contentToDeleteByDir, skippedDirectoryPaths, rootPath,
-                    rootDirectories.stream().filter(directory -> isKnownAnimeAuxiliaryDirectory(directory.name())).toList());
-            return new AnimeSeriesOrganizeSelection(rootFiles, contentToDeleteByDir, skippedDirectoryPaths);
+    private List<OpenListFileInfo> selectAnimeSeriesOrganizeFiles(SeriesMagnetIngestTask task) {
+        String root = openListClient.normalizePath(task.getTempPath());
+        var children = openListClient.listFiles(root);
+        var files = new ArrayList<>(directFiles(children));
+        var directories = directDirectories(children);
+        if (hasRecognizableAnimeSeriesVideo(files, task) && !directories.isEmpty())
+            throw new OpenListClientException("正片旁有未隔离目录，停止整理并保留原件");
+        for (var directory : directories) {
+            if (isKnownAnimeAuxiliaryDirectory(directory.name()))
+                throw new OpenListClientException("无法独立隔离辅助目录，停止整理并保留原件");
+            var contents = openListClient.listFiles(openListClient.joinPath(root, directory.name()));
+            if (!directDirectories(contents).isEmpty() || !hasRecognizableAnimeSeriesVideo(directFiles(contents), task))
+                throw new OpenListClientException("目录内容无法完整对应正片，停止整理并保留原件");
+            files.addAll(contents);
         }
-
-        List<OpenListFileInfo> knownAuxiliaryDirectories = rootDirectories.stream()
-                .filter(directory -> isKnownAnimeAuxiliaryDirectory(directory.name()))
-                .toList();
-        addAnimeDirectoriesToDelete(
-                taskLogWriter,
-                contentToDeleteByDir,
-                skippedDirectoryPaths,
-                rootPath,
-                knownAuxiliaryDirectories
-        );
-
-        List<OpenListFileInfo> selectedFiles = new ArrayList<>();
-        selectedFiles.addAll(rootFiles);
-        for (OpenListFileInfo directory : rootDirectories) {
-            if (isKnownAnimeAuxiliaryDirectory(directory.name())) {
-                continue;
-            }
-            String directoryPath = openListClient.joinPath(rootPath, directory.name());
-            List<OpenListFileInfo> children = openListClient.listFiles(directoryPath);
-            List<OpenListFileInfo> files = directFiles(children);
-            List<OpenListFileInfo> directories = directDirectories(children);
-            if (hasRecognizableAnimeSeriesVideo(files, task)) {
-                selectedFiles.addAll(files);
-                addAnimeDirectoriesToDelete(taskLogWriter, contentToDeleteByDir, skippedDirectoryPaths, directoryPath,
-                        directories.stream().filter(child -> isKnownAnimeAuxiliaryDirectory(child.name())).toList());
-            }
-        }
-
-        return new AnimeSeriesOrganizeSelection(selectedFiles, contentToDeleteByDir, skippedDirectoryPaths);
+        return files;
     }
 
     private List<OpenListFileInfo> directFiles(List<OpenListFileInfo> children) {
@@ -2024,28 +1981,6 @@ public class MagnetIngestService {
             return displayTitle(task.getTitle(), task.getOriginalTitle(), "动漫标题不能为空");
         }
         return fileTitle(task.getTitle(), task.getOriginalTitle(), "剧集标题不能为空");
-    }
-
-    private void addAnimeDirectoriesToDelete(
-            TaskLogWriter taskLogWriter,
-            Map<String, List<String>> contentToDeleteByDir,
-            Set<String> skippedDirectoryPaths,
-            String parentPath,
-            List<OpenListFileInfo> directories
-    ) {
-        addAnimeContentToDelete(contentToDeleteByDir, parentPath, directories.stream().map(OpenListFileInfo::name).toList());
-        for (OpenListFileInfo directory : directories) {
-            String directoryPath = openListClient.normalizePath(openListClient.joinPath(parentPath, directory.name()));
-            skippedDirectoryPaths.add(directoryPath);
-            taskLogWriter.write("WARN", "organizing", "跳过辅助目录", directoryPath);
-        }
-    }
-
-    private void addAnimeContentToDelete(Map<String, List<String>> contentToDeleteByDir, String sourceDir, List<String> names) {
-        if (names.isEmpty()) {
-            return;
-        }
-        contentToDeleteByDir.computeIfAbsent(sourceDir, ignored -> new ArrayList<>()).addAll(names);
     }
 
     private boolean isKnownAnimeAuxiliaryDirectory(String name) {
@@ -2093,9 +2028,7 @@ public class MagnetIngestService {
         }
 
         if (targetNames.contains(targetName) || plan.plannedTargetNames().contains(targetName)) {
-            taskLogWriter.write("WARN", "organizing", "目标文件已存在或重复，删除当前文件", file.path() + "/" + file.name());
-            plan.deleteByDir().computeIfAbsent(file.path(), ignored -> new ArrayList<>()).add(file.name());
-            return false;
+            throw new OpenListClientException("目标文件已存在或重复，停止整理并保留原件: " + file.name());
         }
 
         if (!file.name().equals(targetName)) {
@@ -2106,16 +2039,6 @@ public class MagnetIngestService {
         }
         plan.plannedTargetNames().add(targetName);
         return true;
-    }
-
-    private void skipFile(
-            TaskLogWriter taskLogWriter,
-            OrganizationPlan plan,
-            OpenListFileInfo file,
-            String message
-    ) {
-        taskLogWriter.write("WARN", "organizing", message, file.path() + "/" + file.name());
-        plan.deleteByDir().computeIfAbsent(file.path(), ignored -> new ArrayList<>()).add(file.name());
     }
 
     private void executeOrganizationPlan(
@@ -3006,19 +2929,6 @@ public class MagnetIngestService {
             this(new HashMap<>(), new HashMap<>(), new LinkedHashMap<>(), new HashSet<>(), new LinkedHashSet<>());
         }
 
-        private OrganizationPlan(Map<String, List<String>> deleteByDir) {
-            this(new HashMap<>(), new HashMap<>(), new LinkedHashMap<>(deleteByDir), new HashSet<>(), new LinkedHashSet<>());
-        }
-    }
-
-    private record AnimeSeriesOrganizeSelection(
-            List<OpenListFileInfo> files,
-            Map<String, List<String>> contentToDeleteByDir,
-            Set<String> skippedDirectoryPaths
-    ) {
-        private static AnimeSeriesOrganizeSelection passthrough(List<OpenListFileInfo> files) {
-            return new AnimeSeriesOrganizeSelection(files, Map.of(), Set.of());
-        }
     }
 
     private record MovieVideoCandidate(

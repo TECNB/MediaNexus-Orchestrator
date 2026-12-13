@@ -1,0 +1,45 @@
+package com.medianexus.orchestrator.service;
+
+import java.util.regex.Pattern;
+
+/** 电影文件名变体只允许省略标点或定冠词，保留分部、数字和副标题。 */
+final class MovieReleaseTitle {
+    private static final Pattern POSSESSIVE = Pattern.compile("(?i)(?<=\\p{IsLatin})['’](?=s\\b)");
+    private static final Pattern EXTENDED = Pattern.compile("(?i)(?<![a-z0-9])special[ ._-]+extended[ ._-]+edition(?![a-z0-9])");
+    private static final Pattern SPLIT_OR_EXTRA = Pattern.compile(
+            "(?i)(?<![a-z0-9])(?:cd|disc|disk|pt)[ ._-]*\\d+(?![a-z0-9])|(?:part)[ ._-]*\\d+[ ._-]*(?:of|/)[ ._-]*\\d+|making[ ._-]+of|featurette|documentary|behind[ ._-]+the[ ._-]+scenes|花絮|纪录片");
+
+    private MovieReleaseTitle() {}
+
+    static boolean splitOrSupplement(String text) {
+        return SPLIT_OR_EXTRA.matcher(text).find();
+    }
+
+    static boolean matchesPossessive(ReleaseTarget target, String normalized) {
+        if (target.year() == null || !normalized.contains(target.year().toString())) return false;
+        for (String title : target.titles()) {
+            var apostrophe = POSSESSIVE.matcher(title);
+            if (!apostrophe.find()) continue;
+            String alias = ReleaseTarget.comparable(apostrophe.replaceAll(""));
+            if (alias.contains(" ") && normalized.matches(Pattern.quote(alias + " " + target.year()) + "(?:[ .].*)?")) return true;
+        }
+        return false;
+    }
+
+    static boolean declaresExtendedEdition(ReleaseTarget target, String title) {
+        return EXTENDED.matcher(title).find() && target.declaresYear(title) && target.matches(title);
+    }
+
+    static boolean matchesExtendedEdition(ReleaseTarget target, String name) {
+        var edition = EXTENDED.matcher(name);
+        if (!edition.find() || splitOrSupplement(name)) return false;
+        String declared = ReleaseTarget.comparable(name.substring(0, edition.start()));
+        if (!declared.matches("[a-z]+(?: [a-z]+){3,}")) return false;
+        return target.titles().stream().anyMatch(title -> declared.equals(ReleaseTarget.comparable(title))
+                || declared.equals(ReleaseTarget.comparable(title.replaceAll("(?i)(^|[:：]\\s*)the ", "$1"))));
+    }
+
+    static String withoutEdition(String name) {
+        return EXTENDED.matcher(name).replaceFirst(" ");
+    }
+}

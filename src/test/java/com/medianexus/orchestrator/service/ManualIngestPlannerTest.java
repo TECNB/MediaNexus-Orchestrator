@@ -26,7 +26,7 @@ class ManualIngestPlannerTest {
                 .containsExactly("identity", "episodes", "keep", "extra");
         var entries = decision.plan().publication().entries();
         assertThat(entries).extracting(Entry::ordinal).containsExactly(1, 2, 3, 4);
-        assertThat(entries).extracting(Entry::kind).containsExactly("DISCARD", "SUBTITLE", "VIDEO", "VIDEO");
+        assertThat(entries).extracting(Entry::kind).containsExactly("RETAIN", "SUBTITLE", "VIDEO", "VIDEO");
         assertThat(entries).extracting(Entry::episode).containsExactly(null, 1, 1, 2);
         assertThat(entries.get(1).sourcePath()).isEqualTo(STAGE + "/a/01.chs.srt");
         assertThat(entries.get(2).bytes()).isEqualTo(BYTES);
@@ -58,18 +58,16 @@ class ManualIngestPlannerTest {
         }
     }
 
-    @Test void releaseSiteRequiresMatchingDirectoryAndEverySiblingVideo() {
-        String folder = STAGE + "/Show.S01-Group";
-        var video = new OpenListFileInfo("Show.S01E01-GROUP.mkv", BYTES, false, folder);
-        var site = new OpenListFileInfo("group.TOP.txt", 4203L, false, folder);
-        var pass = planner.plan(STAGE, "/B/target", List.of(site, video), series);
-        assertThat(pass.verdict()).isEqualTo("PASS");
-        assertThat(pass.plan().publication().entries()).extracting(Entry::kind).containsExactlyInAnyOrder("VIDEO", "DISCARD");
-        for (var files : List.of(List.of(site, video, new OpenListFileInfo("Show.S01E02-Other.mkv", BYTES, false, folder)),
-                List.of(video, new OpenListFileInfo("other.top.txt", 4203L, false, folder)),
-                List.of(video, new OpenListFileInfo(site.name(), BYTES, false, folder)),
-                List.of(video, new OpenListFileInfo(site.name(), 4203L, false, STAGE)))) {
-            assertThat(planner.plan(STAGE, "/B/target", files, series).verdict()).isEqualTo("STOP");
+    @Test void ordinaryAttachmentsStayInStagingAndDependenciesStopPublication() {
+        for (String extra : List.of("group.TOP.txt", "cover.jpg", "proof/notes.doc", "poster.png", "readme.nfo")) {
+            var decision = plan(series, "Show.S01E01.mkv", extra);
+            assertThat(decision.verdict()).as(extra).isEqualTo("PASS");
+            assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactlyInAnyOrder("VIDEO", "RETAIN");
+            assertThat(decision.plan().expectedTargetNames()).containsExactly("Show - S01E01.mkv");
+        }
+        for (String extra : List.of("font.ttf", "sound.ac3", "ad.url", "video.exe.txt", "file.zip", "../a.png",
+                "setup.cmd.mkv", "Extras/interview.mp4", "other.mkv", "notes.pdf", "file.lnk", "ad.html")) {
+            assertThat(plan(series, "Show.S01E01.mkv", extra).verdict()).as(extra).isEqualTo("STOP");
         }
     }
 
@@ -77,7 +75,7 @@ class ManualIngestPlannerTest {
         var decision = plan(series, "01.mkv", "Extras/广告.url", "Extras/unknown.mp4", "01.chs.srt", "01.简体.srt");
         assertThat(decision.verdict()).isEqualTo("STOP");
         assertThat(decision.plan().publication().entries()).filteredOn(e -> e.sourcePath().contains("Extras"))
-                .extracting(Entry::kind).containsExactlyInAnyOrder("UNKNOWN", "DISCARD");
+                .extracting(Entry::kind).containsExactlyInAnyOrder("UNKNOWN", "UNKNOWN");
         assertThat(decision.checks().get(2).reason()).contains("重复");
     }
 

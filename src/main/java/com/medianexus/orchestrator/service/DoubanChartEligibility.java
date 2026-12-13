@@ -24,6 +24,7 @@ public class DoubanChartEligibility {
             "(?i)\\s*[:·.-]?\\s*(?:第\\s*([0-9]{1,2}|[一二三四五六七八九]|[二三四五六七八九]?十[一二三四五六七八九]?)\\s*季"
                     + "|(?<![a-z0-9])s(?:eason)?\\s*([0-9]{1,2}))$");
     private static final int MAX_SEASON_LOOKUPS = 5;
+    private final SeriesReleaseAliases seriesAliases;
     private final TmdbClient tmdb;
     private final ReleaseFileAssessment fileAssessment;
     private final ReleaseFileTables tables;
@@ -31,10 +32,20 @@ public class DoubanChartEligibility {
     private final java.time.Clock clock;
 
     @org.springframework.beans.factory.annotation.Autowired
-    public DoubanChartEligibility(TmdbClient tmdb, ReleaseFileTables tables, MovieSeriesFileRenameService names) {
+    public DoubanChartEligibility(TmdbClient tmdb, ReleaseFileTables tables, MovieSeriesFileRenameService names,
+                                  SeriesReleaseAliases seriesAliases) {
+        this(tmdb, tables, names, java.time.Clock.system(DoubanChartStore.ZONE), seriesAliases);
+    }
+
+    DoubanChartEligibility(TmdbClient tmdb, ReleaseFileTables tables, MovieSeriesFileRenameService names) {
         this(tmdb, tables, names, java.time.Clock.system(DoubanChartStore.ZONE));
     }
     DoubanChartEligibility(TmdbClient tmdb, ReleaseFileTables tables, MovieSeriesFileRenameService names, java.time.Clock clock) {
+        this(tmdb, tables, names, clock, new SeriesReleaseAliases(tmdb));
+    }
+    private DoubanChartEligibility(TmdbClient tmdb, ReleaseFileTables tables, MovieSeriesFileRenameService names,
+                                   java.time.Clock clock, SeriesReleaseAliases seriesAliases) {
+        this.seriesAliases = seriesAliases;
         this.tmdb = tmdb; this.tables = tables; this.names = names; this.clock = clock;
         this.fileAssessment = new ReleaseFileAssessment(names, new ReleaseTitleTagParser());
     }
@@ -247,6 +258,18 @@ public class DoubanChartEligibility {
         if (magnet == null) return false;
         var evidence = tables.cached(magnet).orElse(null);
         if (evidence == null) return false;
+        var table = evidence.table();
+        if (table.files().stream().anyMatch(file -> SeriesEpisodeEvidence.requiresCatalog(file.path()))) {
+            var id = assessment.identity();
+            var base = ReleaseTarget.of(id.title(), id.originalTitle(), null, null, id.seasonNumber(), null);
+            var target = seriesAliases.enrich(id.tmdbId(), base);
+            var preview = fileAssessment.seriesPreview(target, List.of(release.title()), table);
+            if (!"RECOMMENDABLE".equals(preview.status())) return false;
+            var episodes = preview.inventory().files().stream().filter(file -> "VIDEO".equals(file.kind()))
+                    .map(file -> file.episode()).toList();
+            return !episodes.isEmpty() && episodes.size() == assessment.expectedEpisodes().size()
+                    && new HashSet<>(episodes).equals(new HashSet<>(assessment.expectedEpisodes()));
+        }
         Set<Integer> covered = new HashSet<>();
         int season = assessment.identity().seasonNumber();
         for (var file : evidence.table().files()) {

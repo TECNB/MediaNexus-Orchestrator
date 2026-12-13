@@ -194,6 +194,7 @@ public class ReleaseFileAssessment {
     }
 
     public Assessment assess(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {
+        var shared = review(target, sourceTitles, table, Map.of());
         for (String title : sourceTitles) {
             String conflict = target.conflict(title);
             if (conflict != null) return assessment("UNSUITABLE", conflict + "；保留来源冲突证据", table, null, null, false, false, List.of());
@@ -208,12 +209,21 @@ public class ReleaseFileAssessment {
                 || table.files().stream().anyMatch(file -> !tags.explicitSeasonTags(file.path()).isEmpty()))) {
             return assessment("UNSUITABLE", "来源或文件表明确为季度内容，与目标电影身份冲突", table, null, null, false, false, List.of());
         }
+        var mappedEpisodes = shared.result().entries().stream()
+                .filter(entry -> entry.episode() != null && "VIDEO".equals(entry.kind()))
+                .collect(Collectors.toMap(entry -> entry.sourcePath(), entry -> entry.episode(), (a, b) -> a));
+        if (target.season() != null && (target.matchesJoinedSeriesTitles(table.rootName())
+                || sourceTitles.stream().anyMatch(target::matchesJoinedSeriesTitles)
+                || table.files().stream().anyMatch(file -> target.matchesJoinedSeriesTitles(
+                        file.path().substring(file.path().lastIndexOf('/') + 1)))))
+            return assessment("NEEDS_PROCESSING", "连写别名对应单集，请按分集选择入库", table, null, null, false, false, List.of());
         boolean identity = target.matches(table.rootName());
         Set<Integer> rootSeasons = seasons(table.rootName());
         List<TorrentFileTable.Entry> main = new ArrayList<>();
         Set<Integer> episodes = new HashSet<>();
         Set<String> resolutions = new LinkedHashSet<>();
         boolean relativeNumbering = false;
+        boolean requiresEpisodePlan = false;
         boolean unknown = false;
         boolean otherSeason = false;
         boolean duplicate = false;
@@ -227,7 +237,13 @@ public class ReleaseFileAssessment {
             if (rename.isPromotionalVideo(name, file.sizeBytes())) continue;
             if (target.season() == null && !rename.isMovieFeatureVideo(name, file.sizeBytes())) continue;
             String relative = file.path().startsWith(table.rootName() + "/") ? file.path().substring(table.rootName().length() + 1) : file.path();
-            if (isAuxiliaryVideo(relative)) continue;
+            if (target.season() == null) {
+                boolean extended = MovieReleaseTitle.matchesExtendedEdition(target, name)
+                        && sourceTitles.stream().anyMatch(title -> MovieReleaseTitle.declaresExtendedEdition(target, title));
+                if (AUXILIARY_DIRECTORY.matcher(relative).find()
+                        || rename.isMovieExtra(extended ? MovieReleaseTitle.withoutEdition(name) : name)) continue;
+                identity |= extended;
+            } else if (isAuxiliaryVideo(relative) && !mappedEpisodes.containsKey(file.path())) continue;
             if (target.conflict(name) != null) return assessment("UNSUITABLE", "包内正片存在明确作品/年份冲突", table, null, null, false, false, List.of());
             identity |= target.matches(name);
             Set<Integer> localSeasons = seasons(relative);
@@ -237,9 +253,21 @@ public class ReleaseFileAssessment {
                 if (fileSeasons.size() > 1 || fileSeasons.isEmpty() && target.season() != 1) { unknown = true; continue; }
                 var planned = rename.seriesVideo(name, target.titles().get(0), target.season(),
                         target.titles().size() > 1 ? target.titles().get(1) : target.titles().get(0));
-                if (planned.isEmpty()) { unknown = true; continue; }
-                if (!episodes.add(planned.get().episodeNumber())) duplicate = true;
-                relativeNumbering |= planned.get().episodeNumber() == 1
+                Integer episode = mappedEpisodes.get(file.path());
+                if (episode == null || episode < 1 || target.expectedEpisodes() != null && episode > target.expectedEpisodes()) {
+                    unknown = true;
+                    continue;
+                }
+                // 旧自动整理无法执行的映射必须走暂存复核，实收清单重算相同的季集证据。
+                if (planned.isEmpty() || !episode.equals(planned.get().episodeNumber())) {
+                    if (!SeriesEpisodeEvidence.requiresCatalog(name)) {
+                        unknown = true;
+                        continue;
+                    }
+                    requiresEpisodePlan = true;
+                }
+                if (!episodes.add(episode)) duplicate = true;
+                relativeNumbering |= episode == 1
                         || Pattern.compile("(?i)(?:s\\d{1,2}e|\\d{1,2}x)\\d").matcher(name).find();
             }
             main.add(file);
@@ -264,14 +292,18 @@ public class ReleaseFileAssessment {
         if (unknown || duplicate || otherSeason || target.season() == null && main.size() != 1) {
             return assessment("NEEDS_PROCESSING", "包含目标，但有未知视频、跨季或重复版本；现有整包整理不能安全执行", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         }
+        if ("STOP".equals(shared.result().verdict()))
+            return assessment("NEEDS_PROCESSING", shared.evidence().reason(), table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         if (missingQuality) return assessment("UNVERIFIED", "目标范围已识别，画质声明尚未取得", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         if (target.season() == null && target.year() != null && !target.declaresYear(table.rootName())
                 && sourceTitles.stream().noneMatch(target::declaresYear)
                 && main.stream().noneMatch(file -> target.declaresYear(file.path()))) {
             return assessment("UNVERIFIED", "目标文件已识别，发行年份待核对", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         }
-        return assessment("RECOMMENDABLE", "文件表目标范围可由现有整理执行；画质/版本/字幕为名称声明，非媒体检测"
+        var accepted = assessment("RECOMMENDABLE", "文件表目标范围可由现有整理执行；画质/版本/字幕为名称声明，非媒体检测"
                 + (preview ? "；含允许的尝鲜/抢先版本" : ""), table, bytes, main.size(), preview, false, List.copyOf(resolutions));
+        return new Assessment(accepted.evidence(), accepted.resolutions(),
+                requiresEpisodePlan || shared.result().entries().stream().anyMatch(entry -> "RETAIN".equals(entry.kind())));
     }
 
     /** 共享正片边界，全集覆盖核验不能把花絮、特典或 sample 当作正片。 */
@@ -291,5 +323,9 @@ public class ReleaseFileAssessment {
         return result;
     }
 
-    public record Assessment(ReleaseFileEvidence evidence, List<String> resolutions) {}
+    public record Assessment(ReleaseFileEvidence evidence, List<String> resolutions, boolean isolationRequired) {
+        public Assessment(ReleaseFileEvidence evidence, List<String> resolutions) {
+            this(evidence, resolutions, false);
+        }
+    }
 }

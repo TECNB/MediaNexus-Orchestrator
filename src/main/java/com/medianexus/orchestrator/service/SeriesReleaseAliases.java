@@ -66,11 +66,18 @@ public class SeriesReleaseAliases {
             }
             return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality(), count,
                     onlyRegularSeason(names.local()) && onlyRegularSeason(names.english()) && target.season() > 0,
-                    priorEpisodes(names, target.season(), count));
+                    priorEpisodes(names, target.season(), count), firstAirYear(names));
         } catch (RuntimeException failure) {
             log.warn("Series release aliases unavailable tmdbId={}; retaining original identity", tmdbId);
             return target;
         }
+    }
+
+    private Integer firstAirYear(CatalogNames names) {
+        String date = names.local().path("first_air_date").asText("");
+        if (!date.matches("(?:19|20)\\d{2}-\\d{2}-\\d{2}") || !date.equals(names.english().path("first_air_date").asText("")))
+            return null;
+        return Integer.valueOf(date.substring(0, 4));
     }
 
     private static int priorEpisodes(CatalogNames names, int season, Integer count) {

@@ -130,6 +130,29 @@ class ReleaseSubmissionAcceptanceTest {
     }
 
     @Test
+    void ownerIsolationCannotFallBackToTheLibraryWhenStagingIsUnavailable() {
+        when(downloads.normalizePath(anyString())).thenAnswer(call -> call.getArgument(0));
+        var safety = mock(ReleaseSubmissionSafety.class);
+        when(safety.checkMovie(eq(42), eq(MAGNET), any(), any())).thenReturn("ISOLATED; reason=仅交付正片");
+        ReflectionTestUtils.setField(ingest, "submissionSafety", safety);
+        var request = new MovieMagnetIngestRequest(MAGNET, "Arrival", null, 2016, 42);
+        assertThatThrownBy(() -> ingest.createMovieTaskForOwner(request, ReleaseIngestMetadata.manual(), owner))
+                .hasMessageContaining("独立暂存区");
+        verifyNoInteractions(quota, executor);
+        var staging = mock(ManualIngestPaths.class);
+        when(staging.enabled()).thenReturn(true);
+        when(staging.media(anyString(), eq("MOVIE"), anyString())).thenAnswer(call -> "/MediaNexus-Ingest/" + call.getArgument(0));
+        ReflectionTestUtils.setField(ingest, "manualPaths", staging);
+        ingest.createMovieTaskForOwner(request, ReleaseIngestMetadata.manual(), owner);
+        var saved = ArgumentCaptor.forClass(MovieMagnetIngestTask.class);
+        verify(movies).insert(saved.capture());
+        assertThat(saved.getValue().getTempPath()).isEqualTo("/MediaNexus-Ingest/" + saved.getValue().getId())
+                .isNotEqualTo(saved.getValue().getSavePath());
+        verify(quota).consumeDailyContentCreate(eq(owner), any());
+        verify(downloads, never()).addOfflineDownload(anyString(), anyString());
+    }
+
+    @Test
     void ownerAutomationCannotBorrowManualRiskPermission() {
         var permission = ReleaseIngestMetadata.manual().withUnverifiedRisk(true);
         assertThatThrownBy(() -> ingest.createMovieTaskForOwner(new MovieMagnetIngestRequest(MAGNET, "Arrival", null, 2016, null, true), permission, owner))

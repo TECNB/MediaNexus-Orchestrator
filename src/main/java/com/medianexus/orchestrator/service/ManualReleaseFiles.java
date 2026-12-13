@@ -27,7 +27,11 @@ final class ManualReleaseFiles {
     private static final Pattern NUMBER = Pattern.compile("(?i)^(\\d{1,3})(?:v\\d+)?(?:[._ -](?:chs|cht|zh[-_]?(?:cn|tw)|eng|en|ja|jpn|简体|繁体|简中|繁中))*\\.[a-z0-9]+$");
     private static final Pattern MULTIPLE = Pattern.compile("(?i)(?:s\\d{1,2}e|ep?|^|\\[)\\d{1,3}(?:[ ._-]*(?:e|ep)|[-~+&]\\s*(?:s\\d{1,2}e|ep?)?)\\d{1,3}(?![a-z0-9])");
     private static final Pattern PROMOTION = Pattern.compile("(?i)^(?:广告|廣告|推广|推廣|宣传|推广说明|广告说明|更多(?:无水印)?(?:高清|高品质)?资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+|advertisement|promo|ads?)(?:[._ -]*\\d+)?\\.(?:txt|url|html?|jpg|png)$");
-    private static final Pattern GROUP_SITE = Pattern.compile("(?i)^([a-z0-9]{3,63})\\.(?:com|net|org|top|tv|cc)\\.txt$");
+    // 仅定义可以原地封存的范围，不推断内容可信，也不授予打开或清理权限。
+    private static final Pattern DETACHED = Pattern.compile("(?i).+\\.(?:txt|nfo|sfv|docx?|jpe?g|png|gif|webp)$");
+    private static final Pattern UNSAFE_PATH = Pattern.compile(
+            "(?:^|/)(?:\\.{1,2}|\\s[^/]*|[^/]*\\s)(?:/|$)|^/|//|[\\\\:\\p{Cc}\\p{Cf}]"
+            + "|(?i)\\.(?:exe|bat|cmd|msi|scr|pif|lnk|url|desktop|sh|ps1|js|vbs|hta|html?|jar|dll|apk|app|iso|zip|rar|7z|tar|gz)(?:[ .]|$)");
     private static final Pattern SAMPLE = Pattern.compile("(?i)^(?:sample|trailer|ncop|nced|pv|预告片|花絮)\\d*\\.[a-z0-9]+$");
     private static final Pattern NAMED_RELEASE = Pattern.compile("(?i)^(.+?)[ ._-]+(?:S(?:eason)?[ ._-]*\\d{1,2}(?:E\\d{1,3})?|(?:19|20)\\d{2})(?!\\d)");
     private final MovieSeriesFileRenameService rename;
@@ -36,6 +40,7 @@ final class ManualReleaseFiles {
     private final String fileTitle;
     private final boolean adult;
     private final boolean series;
+    private boolean extendedEdition;
     private final String adultCode;
     private final Set<String> identity = new LinkedHashSet<>();
     private final Set<String> conflicts = new LinkedHashSet<>();
@@ -46,7 +51,7 @@ final class ManualReleaseFiles {
     private final Map<Integer, RenameResult> videos = new HashMap<>();
     private final Set<Integer> duplicateVideos = new HashSet<>();
     private final List<File> subtitles = new ArrayList<>();
-    private final List<File> sites = new ArrayList<>();
+
     private final List<Entry> entries = new ArrayList<>();
     private final Map<String, Integer> assignments = new HashMap<>();
     private final Map<String, String> pending = new HashMap<>();
@@ -77,7 +82,14 @@ final class ManualReleaseFiles {
                 && CREDIT.matcher(path.substring(path.lastIndexOf('/') + 1)).find();
     }
 
+    private Map<String, String> seasonNames = Map.of();
+    private final Set<Integer> joinedEpisodes = new HashSet<>();
+    private boolean conflictingYear;
+    private boolean catalogEpisode;
+
     void prepareEpisodes(List<String> paths) {
+        if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict())
+            seasonNames = SeriesEpisodeEvidence.completeSeason(paths, target, rename);
         if (!interactive || target.expectedEpisodes() == null) return;
         if (includesSpecial) identifySpecials(paths);
         if (explicitTargetSeason && target.priorEpisodes() > 0 && recognized() && !identityConflict())
@@ -188,9 +200,19 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (series && target.hasDifferentAirYear(text)) conflictingYear = true;
+        if (interactive && target.matchesJoinedSeriesTitles(text)) {
+            var declared = MARKED_EPISODE.matcher(text);
+            if (declared.find()) joinedEpisodes.add(Integer.valueOf(declared.group(1)));
+        }
+        if (SeriesEpisodeEvidence.unclearCommentary(text))
+            conflict(source + "声明评论音轨，未确认包含正常原声");
         if (interactive && SPECIAL_SEASON.matcher(text).find()) conflict(source + "标注特别篇，不能作为正季入库");
         if (series && (source.equals("发布标题") || source.equals("发布根目录") || source.equals("受理标题"))
                 && text.matches("(?i).*\\+\\s*specials?\\b.*")) includesSpecial = true;
+        if (!series && MovieReleaseTitle.splitOrSupplement(text)) conflict(source + "含分盘或附加内容声明，不能确认完整正片");
+        if (!series && (source.equals("发布标题") || source.equals("受理标题"))
+                && MovieReleaseTitle.declaresExtendedEdition(target, text)) extendedEdition = true;
         if (ReleaseVersion.isCamera(text)) conflict(source + "含明确枪版声明");
         String reason = target.conflict(text);
         if (reason != null) identityConflict(source + "中" + reason);
@@ -210,12 +232,15 @@ final class ManualReleaseFiles {
         if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
                 && !target.matchesSeriesRelease(text) && !tags.explicitSeasonTags(text).isEmpty()
                 && indexerVariant(text)) return;
-        if (interactive ? target.matchesSeriesRelease(text) : target.matches(text)) identity.add(source);
+        if (interactive ? target.matchesSeriesRelease(text) : target.matches(text))
+            identity.add(source);
         else if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
                 && !target.possiblyRelated(text) && !isNumberOnly(text) && !"全集".equals(text.strip())) identityConflict(source + "与目标作品不符");
         else {
             var named = NAMED_RELEASE.matcher(text);
-            if (named.find() && !target.matches(named.group(1)) && !named.group(1).matches("(?i)(?:season|s|ep?|\\d+|video|disc|cd|part|s\\d{1,2}e\\d{1,3})"))
+            if (named.find() && !target.matches(named.group(1))
+                    && !(("发布根目录".equals(source) || "下载目录".equals(source)) && named.group(1).equalsIgnoreCase("download"))
+                    && !named.group(1).matches("(?i)(?:season|s|ep?|\\d+|video|disc|cd|part|s\\d{1,2}e\\d{1,3})"))
                 identityConflict(source + "标注的作品名称与目标不符");
         }
     }
@@ -243,7 +268,11 @@ final class ManualReleaseFiles {
 
     void add(String path, String relative, long bytes) {
         String name = relative.substring(relative.lastIndexOf('/') + 1);
-        if (!paths.add(path.toLowerCase(Locale.ROOT))) {
+        if (!adult && (UNSAFE_PATH.matcher(relative).find() || relative.endsWith("/"))) {
+            invalid(path, bytes, "路径不安全或疑似伪装文件，不能隔离交付");
+            return;
+        }
+        if (!paths.add(java.text.Normalizer.normalize(path, java.text.Normalizer.Form.NFC).toLowerCase(Locale.ROOT))) {
             invalid(path, bytes, "源路径重复");
             return;
         }
@@ -258,14 +287,21 @@ final class ManualReleaseFiles {
             entries.add(file.entry("DISCARD", null, null, "附加目录中的无字幕片头或片尾"));
             return;
         }
+        if (!adult && !rename.isVideo(name) && !rename.isSubtitle(name) && !DETACHED.matcher(name).matches()
+                && !(interactive && SERIES_PROMO.matcher(name).matches())) {
+            invalid(path, bytes, "文件依赖或类型未判明，不能独立隔离");
+            return;
+        }
         if (interactive && (SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name))
                 || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
                 || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;
         }
-        if (bytes > 0 && bytes <= 64 * 1024 && relative.contains("/") && GROUP_SITE.matcher(name).matches()) {
-            sites.add(file);
+        if (!adult && bytes > 0 && DETACHED.matcher(name).matches()
+                && !ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()) {
+            entries.add(file.entry("RETAIN", null, null, "用途未判明，仅保留在任务暂存区，不交付、不删除"));
+            return;
         }
         if (bytes <= 0 || !rename.isVideo(name) && !rename.isSubtitle(name)) {
             invalid(path, bytes, "文件内容或用途未判明，保留原件");
@@ -279,18 +315,23 @@ final class ManualReleaseFiles {
             entries.add(null); // 字幕可能排在对应视频之前，保留清单中的原编号。
             return;
         }
-        if (series && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()
-                || rename.isNonFeatureVideo(name) || !series && !rename.isMovieFeatureVideo(name, bytes)) {
+        String episodeName = series ? SeriesEpisodeEvidence.separateYear(seasonNames.getOrDefault(name, name), target) : name;
+        if (!episodeName.equals(name)) catalogEpisode = true;
+        String featureName = extendedEdition && MovieReleaseTitle.matchesExtendedEdition(target, name)
+                ? MovieReleaseTitle.withoutEdition(name) : name;
+        if (!adult && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()
+                || (series || adult ? rename.isNonFeatureVideo(episodeName) : rename.isMovieExtra(featureName))
+                || !series && !rename.isMovieFeatureVideo(name, bytes)) {
             invalid(path, bytes, "无法判明为正片，保留原视频");
             return;
         }
         RenameResult video;
         if (series) {
-            if (MULTIPLE.matcher(name).find() || interactive && MERGED_EPISODES.matcher(name).find()) {
+            if (MULTIPLE.matcher(episodeName).find() || interactive && MERGED_EPISODES.matcher(episodeName).find()) {
                 invalid(path, bytes, "包含多个集号或季度不符");
                 return;
             }
-            video = episode(name);
+            video = episode(episodeName);
             if (video == null && interactive) {
                 var marked = MARKED_EPISODE.matcher(name);
                 if (marked.find()) video = rename.assignedVideo(name, fileTitle, target.season(), Integer.parseInt(marked.group(1)));
@@ -370,38 +411,33 @@ final class ManualReleaseFiles {
                 normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记");
     }
 
-    // 仅认定同目录正片和发布目录都标注了该发布组的小型站点附件。
-    private boolean groupSite(File file) {
-        String parent = file.path().substring(0, file.path().lastIndexOf('/'));
-        String suffix = "-" + file.name().substring(0, file.name().indexOf('.')).toLowerCase(Locale.ROOT);
-        if (!parent.toLowerCase(Locale.ROOT).endsWith(suffix)) return false;
-        boolean matched = false;
-        for (var entry : entries) {
-            if (!"VIDEO".equals(entry.kind())) continue;
-            String video = entry.sourcePath();
-            if (!video.startsWith(parent + "/") || video.lastIndexOf('/') != parent.length()) continue;
-            if (!video.substring(0, video.lastIndexOf('.')).toLowerCase(Locale.ROOT).endsWith(suffix)) return false;
-            matched = true;
-        }
-        return matched;
-    }
-
     Result finish() {
+        if (!joinedEpisodes.isEmpty() && (joinedEpisodes.size() != 1 || !videos.keySet().equals(joinedEpisodes)))
+            conflict("连写别名声明的单集与视频集号不一致");
+        if (catalogEpisode && conflictingYear) conflict("季集声明中的年份与目录首播年不一致");
         if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
         for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
-        for (var file : sites) {
-            if (groupSite(file)) entries.set(file.ordinal() - 1,
-                    file.entry("DISCARD", null, null, "与目录及正片发布组一致的站点推广文本"));
+        if (!adult) {
+            // DISCARD 属于旧快照的删除语义。新计划的未选视频和明确推广也只原地保留。
+            entries.replaceAll(entry -> "DISCARD".equals(entry.kind())
+                    ? new Entry(entry.ordinal(), entry.sourcePath(), null, entry.bytes(), null, "RETAIN",
+                            entry.reason() + "，原件留在暂存区") : entry);
         }
         if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
         long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
         long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();
+        long retained = entries.stream().filter(entry -> "RETAIN".equals(entry.kind())).count();
         long keptSubtitles = entries.stream().filter(entry -> "SUBTITLE".equals(entry.kind())).count();
         boolean ambiguous = !recognized() || series && !seasonDeclared && !Integer.valueOf(1).equals(target.season());
         String identityReason = identity.isEmpty() ? "未找到明确对应目标的作品声明" : String.join("、", identity) + "与目标匹配";
         if (series && !seasonDeclared) identityReason += "，未明确标注季度";
         var reasons = new LinkedHashSet<>(conflicts);
         reasons.addAll(identityConflicts);
+        String excluded = adult ? "明确无关 " + discarded + " 项" : "暂存区原地保留 " + retained + " 项，不交付、不删除";
+        if (unknown > 0) {
+            var first = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).findFirst().orElseThrow();
+            excluded += "，另有 " + unknown + " 项未判明，保留原目录。首项原因：" + first.reason();
+        }
         var checks = List.of(
                 new Check("identity", series ? "作品与季度" : "作品身份", !reasons.isEmpty() ? "CONFLICT" : ambiguous ? "WARN" : "PASS",
                         reasons.isEmpty() ? identityReason : String.join("；", reasons)),
@@ -410,8 +446,7 @@ final class ManualReleaseFiles {
                                 : String.join("；", episodeConflicts)),
                 new Check("keep", "保留正片与字幕", videos.isEmpty() || collision ? "CONFLICT" : "PASS",
                         videos.isEmpty() ? "未找到可发布正片" : collision ? "整理后的文件名重复，不能覆盖" : videos.size() + " 个视频、" + keptSubtitles + " 份字幕"),
-                new Check("extra", "无关文件", unknown > 0 ? "CONFLICT" : "PASS",
-                        "明确无关 " + discarded + " 项" + (unknown > 0 ? "，另有 " + unknown + " 项未判明，保留原目录" : "")));
+                new Check("extra", "交付范围", unknown > 0 ? "CONFLICT" : "PASS", excluded));
         boolean stop = checks.stream().anyMatch(check -> "CONFLICT".equals(check.result()));
         return new Result(List.copyOf(entries), checks, stop ? "STOP" : ambiguous ? "CONFIRM" : "PASS");
     }

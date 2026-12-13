@@ -229,16 +229,15 @@ class ReleaseSubmissionSafetyTest {
                 .contains("RECOMMENDABLE", "preview=true", "Show S01E02 尝鲜版 1080p.ts");
     }
 
-    @Test void movieSmallSidecarsPassButUnknownLargeVideosCannotBeAcknowledged() {
+    @Test void unknownVideosOfAnySizeCannotBeAcknowledged() {
         var entries = List.of(new TorrentFileTable.Entry("Arrival.2016.1080p.mkv", 2000000000L),
                 new TorrentFileTable.Entry("unknown.MP4", 296080),
                 new TorrentFileTable.Entry("unknown.MKV", 636976));
         when(client.cached(MAGNET)).thenReturn(Optional.of(new TorrentFileTable(
                 PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), "Arrival 2016 1080p", entries, 2000933056L)));
-        assertThat(safety.check(MAGNET, movie, ReleaseIngestMetadata.manual())).contains("RECOMMENDABLE");
-        cacheTable("Arrival 2016 1080p", "Arrival 2016 1080p.mkv", "unknown.mkv");
+        assertThatThrownBy(() -> safety.check(MAGNET, movie, ReleaseIngestMetadata.manual())).hasMessageContaining("未判明");
         assertThatThrownBy(() -> safety.check(MAGNET, movie, ReleaseIngestMetadata.manual().withUnverifiedRisk(true)))
-                .hasMessageContaining("不能安全执行");
+                .hasMessageContaining("未判明");
     }
 
     @Test
@@ -272,6 +271,21 @@ class ReleaseSubmissionSafetyTest {
         }
         assertThat(new MovieMagnetIngestRequest(MAGNET, "Arrival", null, 2016, null).acceptUnverifiedRisk()).isFalse();
         assertThat(new OpenListManualMagnetRetryRequest(MAGNET).acceptUnverifiedRisk()).isFalse();
+    }
+
+    @Test void isolationIsRequiredForAutomationAndReceiptMustMatchSubmission() {
+        cacheTable("Arrival 2016 1080p", "Arrival.2016.1080p.mkv", "notes.txt");
+        var record = safety.checkMovie(null, MAGNET, movie, ReleaseIngestMetadata.manual());
+        assertThat(record).startsWith("ISOLATED;");
+        assertThatThrownBy(() -> ReleaseSubmissionSafety.requireDirectDelivery(record)).hasMessageContaining("独立暂存区");
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
+        var input = new ManualIngestPlanner.Input("MOVIE", null, "Arrival", null, 2016, null, null, record);
+        var video = new OpenListFileInfo("Arrival.2016.1080p.mkv", 104857600L, false, "/stage");
+        var notes = new OpenListFileInfo("notes.txt", 104857600L, false, "/stage");
+        var plan = planner.plan("/stage", "/library", List.of(video, notes), input);
+        assertThat(plan.verdict()).isEqualTo("PASS");
+        assertThat(plan.plan().expectedTargetNames()).hasSize(1);
+        assertThat(planner.plan("/stage", "/library", List.of(video), input).verdict()).isEqualTo("STOP");
     }
 
     @Test void selectedMovieRequiresAFeatureWithoutSeasonChecks() {
@@ -345,13 +359,13 @@ class ReleaseSubmissionSafetyTest {
         cacheTable("Show", "01.mp4", "01.mkv", doc, png);
         var preview = safety.preview(MAGNET, target, client.cached(MAGNET).orElseThrow());
         assertThat(preview.status()).as(preview.reason()).isEqualTo("NEEDS_PROCESSING");
-        assertThat(preview.inventory().files()).extracting("kind").containsExactly("VIDEO", "VIDEO", "DISCARD", "DISCARD");
+        assertThat(preview.inventory().files()).extracting("kind").containsExactly("VIDEO", "VIDEO", "RETAIN", "RETAIN");
         String key = preview.inventory().files().get(1).key();
         var release = metadata("Show", false).forSelection(
                 new SeriesReleaseOpenListIngestRequest.Selection(Map.of(key, 1), false, false), null);
         assertThat(safety.checkManualSeries(null, MAGNET, target, release)).contains("assigned=1");
-        cacheTable("Show", "01.mkv", "Show." + png);
-        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("未判明");
+        cacheTable("Show", "01.mkv", "Show." + png + ".zip");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("伪装");
     }
 
     @Test void mergedFilesAndSpecialsAreNeverSelectableAsRegularEpisodes() {

@@ -62,7 +62,7 @@ public class ReleaseSubmissionSafety {
     ReleaseFileEvidence preview(String magnet, ReleaseTarget target, TorrentFileTable table) {
         try {
             // 手动选片的偏好只影响排序，允许范围与创建任务时的 ReleaseTarget 一致。
-            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes(), target.uniqueSeason(), target.priorEpisodes());
+            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes(), target.uniqueSeason(), target.priorEpisodes(), target.firstAirYear());
             if (target.season() != null) {
                 var sources = recordedTitles(magnet, ReleaseIngestMetadata.manual());
                 return assessment.seriesPreview(target, sources, table);
@@ -213,16 +213,31 @@ public class ReleaseSubmissionSafety {
         }
     }
 
+    static boolean requiresIsolation(String record) {
+        return record != null && record.startsWith("ISOLATED;");
+    }
+
+    static void requireDirectDelivery(String record) {
+        if (requiresIsolation(record)) throw rejected("当前任务没有独立暂存区，不能隔离附件或复核季集映射");
+    }
+
     private String assessTable(String hash, ReleaseTarget target, List<String> titles, TorrentFileTable table,
                                String tableSource, ReleaseIngestMetadata release) {
         requireSafeTable(hash, target, table);
-        var evidence = assessment.assess(target, titles, table).evidence();
+        var reviewed = assessment.assess(target, titles, table);
+        var evidence = reviewed.evidence();
         if ("UNSUITABLE".equals(evidence.status()) || "NEEDS_PROCESSING".equals(evidence.status())) {
             String scope = "NEEDS_PROCESSING".equals(evidence.status()) ? "legacy:" : "";
             unsafeTargets.put(scope + hash + ":" + target, evidence.reason());
             throw rejected(evidence.reason());
         }
+        if ("UNVERIFIED".equals(evidence.status())) {
+            var inventory = assessment.selected(target, titles, table, java.util.Map.of()).inventory();
+            if (inventory.files().stream().anyMatch(file -> "UNKNOWN".equals(file.kind()) || "RETAIN".equals(file.kind())))
+                throw rejected("未核实正片或附件范围，不能直接交付");
+        }
         String permission = "UNVERIFIED".equals(evidence.status()) ? acceptUnknown(release, evidence.reason()) : evidence.status();
+        if (reviewed.isolationRequired()) permission = "ISOLATED";
         return tableRecord(titles, table, tableSource, permission, evidence);
     }
 
@@ -328,7 +343,9 @@ public class ReleaseSubmissionSafety {
             titles = checkedSourceTitles(magnet, target, metadata);
             source = "原任务持久文件表；live=" + failure.reason();
         }
-        return assessTable(identity.btih(), target, titles, table, source, ReleaseIngestMetadata.manual());
+        String record = assessTable(identity.btih(), target, titles, table, source, ReleaseIngestMetadata.manual());
+        requireDirectDelivery(record);
+        return record;
     }
 
     private TorrentFileTable originalSubmissionTable(PanSouMagnetIdentity identity, String record) {
@@ -402,7 +419,7 @@ public class ReleaseSubmissionSafety {
         return new ArrayList<>(titles);
     }
 
-    private BusinessException rejected(String reason) {
+    private static BusinessException rejected(String reason) {
         return new BusinessException(ErrorCode.BAD_REQUEST, "提交安全检查拒绝：" + reason, HttpStatus.BAD_REQUEST);
     }
 }

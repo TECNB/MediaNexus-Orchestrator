@@ -385,7 +385,7 @@ class ManualOrganization {
             var entries = plan.publication().entries();
             var videos = entries.stream().filter(e -> "VIDEO".equals(e.kind())).map(e -> new StrmDeliveryService.Video(
                     LibraryOrganizationPlan.join(s.target, e.targetName()), e.bytes())).toList();
-            int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind())).count();
+            int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind()) || "RETAIN".equals(e.kind())).count();
             String type = "manual_" + row.taskType();
             if (s.step == Step.ENQUEUE || s.step == Step.RESUME_DELIVERY) {
                 // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。

@@ -152,6 +152,11 @@ public class MovieSeriesFileRenameService {
         return SUBTITLE_EXTENSIONS.contains(extension(name).toLowerCase(Locale.ROOT));
     }
 
+    // SP 后的连续数字必须完整结束，避免把含数字的发布组名截断为特典编号。
+    boolean isMovieExtra(String name) {
+        return isNonFeatureVideo(name.replaceAll("(?i)(?<![a-z0-9])sp\\d+(?=[a-z])", "group"));
+    }
+
     public boolean isNonFeatureVideo(String sourceName) {
         return isVideo(sourceName) && NON_FEATURE_EPISODE.matcher(mainName(sourceName)).find();
     }

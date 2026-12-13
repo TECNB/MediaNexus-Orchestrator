@@ -7,7 +7,12 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** 目录身份与既有画质允许范围；未知与明确冲突分离，不从集数或容量推导身份。 */
-public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason, int priorEpisodes) {
+public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason, int priorEpisodes, Integer firstAirYear) {
+    public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes,
+                         boolean uniqueSeason, int priorEpisodes) {
+        this(titles, year, season, quality, expectedEpisodes, uniqueSeason, priorEpisodes, year);
+    }
+
     public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason) {
         this(titles, year, season, quality, expectedEpisodes, uniqueSeason, 0);
     }
@@ -16,7 +21,19 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
         this(titles, year, season, quality, expectedEpisodes, false);
     }
 
+    private static final Pattern JOINED_TITLES = Pattern.compile(
+            "(?i)^(\\p{IsHan}{2,})([a-z]+(?: [a-z]+)+) s\\d{1,2}e\\d{1,3}(?:[ .](?:2160p|1080p|720p|4k))?(?: (?:mkv|mp4|avi|ts))?$");
+
+    boolean matchesJoinedSeriesTitles(String text) {
+        if (season == null) return false;
+        var match = JOINED_TITLES.matcher(comparable(text));
+        if (!match.find()) return false;
+        var aliases = titles.stream().map(ReleaseTarget::comparable).toList();
+        return aliases.contains(match.group(1)) && aliases.contains(match.group(2));
+    }
+
     public boolean matchesSeriesRelease(String text) {
+        if (matchesJoinedSeriesTitles(text)) return true;
         if (matches(text)) return true;
         if (season == null || text == null) return false;
         return matches(text.replaceAll("(?i)(?:第\\s*)?(?:ep?)?\\d{1,3}\\s*[-~～至–]\\s*(?:ep?)?\\d{1,3}(?!\\d)集?|全集", " "));
@@ -46,6 +63,11 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
         }
         return null;
     }
+    boolean hasDifferentAirYear(String text) {
+        return firstAirYear != null && YEAR.matcher(yearText(text)).results()
+                .anyMatch(match -> !match.group().equals(firstAirYear.toString()));
+    }
+
     public boolean declaresYear(String text) {
         return year != null && YEAR.matcher(yearText(text)).results().anyMatch(match -> match.group().equals(year.toString()));
     }
@@ -57,6 +79,7 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
 
     public boolean matches(String text) {
         String normalized = comparable(text);
+        if (season == null && MovieReleaseTitle.matchesPossessive(this, normalized)) return true;
         var groups = Pattern.compile("^(?:\\s*\\[[^\\]]+\\]\\s*)+").matcher(text == null ? "" : text);
         String groupPrefix = groups.find() ? comparable(groups.group()) : "";
         return titles.stream().map(ReleaseTarget::comparable).filter(alias -> !alias.isBlank()).anyMatch(alias -> {
@@ -71,7 +94,10 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
                 if (rest.matches("^\\d{1,3}(?:\\s|$).*") && !rest.matches("^0?1\\s+\\d{1,3}(?:\\s|$).*")) continue;
                 String prefix = normalized.substring(0, match.start()).strip();
                 if (prefix.equals(groupPrefix)) prefix = "";
-                if (alias.matches("[\\p{IsLatin}]{1,10}") && !shortAliasRelease(prefix, rest)) continue;
+                if (season == null && alias.matches(".*\\p{IsCyrillic}.*")
+                        && (!declaresYear(text) || !shortAliasRelease(prefix, rest))) continue;
+                if ((alias.matches("[\\p{IsLatin}]{1,10}") || season == null && alias.matches("\\p{IsHan}{1,3}") && !declaresYear(text))
+                        && !shortAliasRelease(prefix, rest)) continue;
                 return true;
             }
             return false;
