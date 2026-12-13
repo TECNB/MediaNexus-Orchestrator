@@ -6,6 +6,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.onboarding.CloudDriveAccountClient;
+import com.medianexus.orchestrator.integration.clouddrive.proto.MountOption;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.mapper.SystemSettingMapper;
 import java.util.List;
@@ -17,6 +20,33 @@ class IngestTargetRegistryTest {
     private final ObjectMapper json = new ObjectMapper();
     private final SystemSettingMapper mapper = mock(SystemSettingMapper.class);
     private final IngestTargetRegistry registry = new IngestTargetRegistry(mapper, json);
+
+    @Test
+    void resolvesWritableMountAliasWithoutChangingSavedPaths() throws Exception {
+        var mounts = mock(CloudDriveAccountClient.class);
+        ReflectionTestUtils.setField(registry, "mounts", mounts);
+        var cloud = new com.medianexus.orchestrator.config.CloudDrive2Properties();
+        var original = state("new");
+        var target = new IngestTargetState.Target("new", "新盘", "/new", "/play", "/mnt/play", true,
+                List.of(binding("/new", "/mnt/play")));
+        store(new IngestTargetState(1, 1, true, List.of(original.targets().get(0), target), original.categoryDefaults()));
+        var mapping = MountOption.newBuilder().setMountPoint("/mnt/play").setSourceDir("/WebDAV(B)");
+        when(mounts.readMountTemplate(cloud, "/mnt/play")).thenReturn(mapping.build());
+        String proof = registry.organizationNamespaceProof();
+        var paths = registry.organizationPaths("/new/MediaNexus-Ingest/task", cloud);
+        assertThat(paths.root()).isEqualTo("/WebDAV(B)");
+        assertThat(paths.fromIngest("/new/MediaNexus-Ingest/task")).isEqualTo("/WebDAV(B)/MediaNexus-Ingest/task");
+        assertThat(paths.fromMedia("/mnt/play/Media/Movie/A")).isEqualTo(paths.fromIngest("/new/Media/Movie/A"));
+        assertThat(paths.fromIngest("/new/MediaNexus-Backup/task")).isEqualTo("/WebDAV(B)/MediaNexus-Backup/task");
+        assertThatThrownBy(() -> paths.fromMedia("/mnt/play-other/A")).isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> paths.fromIngest("/old/A")).isInstanceOf(BusinessException.class);
+        assertThat(registry.toCloudDrivePath("/new/A", null, null)).isEqualTo("/play/A");
+        assertThat(registry.organizationNamespaceProof()).isEqualTo(proof);
+        when(mounts.readMountTemplate(cloud, "/mnt/play")).thenReturn(mapping.setReadOnly(true).build(),
+                mapping.setReadOnly(false).setSourceDir("/OldCloud").build());
+        assertThatThrownBy(() -> registry.organizationPaths("/new/A", cloud)).hasMessageContaining("只读");
+        assertThatThrownBy(() -> registry.organizationPaths("/new/A", cloud)).hasMessageContaining("冲突");
+    }
 
     @Test
     void unadoptedRegistryUsesOnlyExplicitLegacyMappings() {

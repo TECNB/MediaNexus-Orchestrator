@@ -45,20 +45,21 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         this.properties = properties;
     }
 
-    private CloudDrive2Publication publication() {
-        return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList);
+    private CloudDrive2Publication publication(String path) {
+        return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList,
+                targetRegistry.organizationPaths(path, properties));
     }
 
     public void prepareStaging(String stagingDirectory) {
-        publication().prepareStaging(stagingDirectory);
+        publication(stagingDirectory).prepareStaging(stagingDirectory);
     }
 
     public List<OpenListFileInfo> readStaging(String stagingDirectory) {
-        return publication().readStaging(stagingDirectory);
+        return publication(stagingDirectory).readStaging(stagingDirectory);
     }
 
     public void prepareParent(String targetDirectory) {
-        publication().prepareParent(targetDirectory);
+        publication(targetDirectory).prepareParent(targetDirectory);
     }
 
     public boolean published(Snapshot snapshot) {
@@ -161,7 +162,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     @Override
     public Snapshot capture(LibraryOrganizationPlan plan) {
-        if (plan.publication() != null) return publication().capture(plan);
+        if (plan.publication() != null) return publication(plan.targetDirectory()).capture(plan);
         validatePlanMapping(plan);
         fileOperations.requireWritersQuiet();
         var account = openList.offlineDirectoryForPath(plan.targetDirectory());
@@ -223,7 +224,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     @Override
     public void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
         if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
-            publication().resume(snapshot, actions, checkpoint);
+            publication(snapshot.plan().targetDirectory()).resume(snapshot, actions, checkpoint);
             return;
         }
         validateDurableMapping(snapshot);
@@ -278,7 +279,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     @Override
     public void verifyFiles(Snapshot snapshot) {
         if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
-            publication().verifyFiles(snapshot);
+            publication(snapshot.plan().targetDirectory()).verifyFiles(snapshot);
             return;
         }
         validateDurableMapping(snapshot);
@@ -537,9 +538,9 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     }
 
     private void refreshAncestorDirectories(String ingestDirectory) {
-        String cloudDriveDirectory = toCloudDrivePath(ingestDirectory);
-        String cloudDrivePrefix = targetRegistry.cloudDriveRootForIngestPath(
-                ingestDirectory, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+        var paths = targetRegistry.organizationPaths(ingestDirectory, properties);
+        String cloudDriveDirectory = paths.fromIngest(ingestDirectory);
+        String cloudDrivePrefix = paths.root();
         String relativeDirectory = cloudDriveDirectory.substring(cloudDrivePrefix.length());
         String current = cloudDrivePrefix;
         for (String segment : relativeDirectory.split("/")) {
@@ -614,8 +615,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     }
 
     private String toCloudDrivePath(String ingestPath) {
-        return targetRegistry.toCloudDrivePath(ingestPath,
-                properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+        return targetRegistry.organizationPaths(ingestPath, properties).fromIngest(ingestPath);
     }
 
     private List<MoveEvidence> captureMoveEvidence(List<MoveOperation> operations, String targetDirectory) {

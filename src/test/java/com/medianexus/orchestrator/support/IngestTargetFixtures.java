@@ -5,6 +5,9 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.onboarding.CloudDriveAccountClient;
+import com.medianexus.orchestrator.integration.clouddrive.proto.MountOption;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.medianexus.orchestrator.mapper.SystemSettingMapper;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetState;
@@ -18,6 +21,18 @@ public final class IngestTargetFixtures {
     private IngestTargetState state;
     public final IngestTargetRegistry registry = new IngestTargetRegistry(mapper, json);
 
+    private final CloudDriveAccountClient mounts = mock(CloudDriveAccountClient.class);
+
+    public IngestTargetFixtures() {
+        ReflectionTestUtils.setField(registry, "mounts", mounts);
+        for (String id : List.of("old", "new")) {
+            String point = "/mount/" + id;
+            when(mounts.readMountTemplate(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(point)))
+                    .thenReturn(MountOption.newBuilder().setMountPoint(point)
+                            .setSourceDir(id.equals("old") ? "/OldCloud" : "/NewCloud").build());
+        }
+    }
+
     public static IngestTargetRegistry legacy() {
         return new IngestTargetFixtures().registry;
     }
@@ -26,6 +41,13 @@ public final class IngestTargetFixtures {
         store(new IngestTargetState(1, 1, true,
                 List.of(target("old", "原主号", "/OldCloud"), target("new", "新账号", "/NewCloud")),
                 Map.of("MOVIE", targetId, "TV", targetId, "ANIME", targetId, "ADULT", targetId)));
+    }
+
+    public void useAliasSource(String source) {
+        store(new IngestTargetState(1, 1, true, List.of(target("new", "新账号", "/new")),
+                Map.of("MOVIE", "new", "TV", "new", "ANIME", "new", "ADULT", "new")));
+        when(mounts.readMountTemplate(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("/mount/new")))
+                .thenReturn(MountOption.newBuilder().setMountPoint("/mount/new").setSourceDir(source).build());
     }
 
     public void stopOriginal() {

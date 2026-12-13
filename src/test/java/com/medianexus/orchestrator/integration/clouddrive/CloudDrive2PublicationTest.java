@@ -64,6 +64,30 @@ class CloudDrive2PublicationTest {
         return LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(entries));
     }
 
+    @Test void aliasPublishesThroughActualCd2RootAndRejectsRemappedRecovery() {
+        var targets = new IngestTargetFixtures();
+        targets.useAliasSource("/Cloud");
+        var cd2 = new CloudDrive2LibraryOrganizer(drive, new CloudDrive2Properties(), targets.registry);
+        ReflectionTestUtils.setField(cd2, "openList", accounts);
+        String stage = STAGE.replace("/pikpak", "/new");
+        String target = TARGET.replace("/pikpak", "/new");
+        cd2.prepareStaging(stage);
+        drive.put(CLOUD + "/raw.mkv", 42);
+        var plan = LibraryOrganizationPlan.publish(stage, target,
+                List.of(new Entry(1, stage + "/raw.mkv", "01.mkv", 42, 1, "VIDEO", "")));
+        var snapshot = cd2.capture(plan);
+        assertThat(snapshot.provider()).isEqualTo("CD2_STAGED");
+        assertThat(snapshot.cloudPaths()).containsEntry(stage, CLOUD).containsEntry(target, FINAL);
+        targets.useAliasSource("/Different");
+        assertThatThrownBy(() -> cd2.resume(snapshot, states, states::put)).hasMessageContaining("映射已改变");
+        assertThat(drive.writes()).isZero();
+        targets.useAliasSource("/Cloud");
+        cd2.resume(snapshot, states, states::put);
+        cd2.verifyFiles(snapshot);
+        assertThat(drive.tree).containsEntry(FINAL + "/01.mkv", 42L);
+        assertThat(drive.moves).containsExactly(List.of("/Cloud/MediaNexus-Ingest/Season 01"));
+    }
+
     @Test void oversizedTreeCannotProducePartialPlanOrWrites() {
         drive.put(CLOUD + "/movie.mkv", 42);
         drive.put(CLOUD + "/sub".repeat(65) + "/unknown.txt", 1);

@@ -47,7 +47,7 @@ class ManualReplacementArchive {
     }
 
     String cloud(Path path) {
-        return targets.toCloudDrivePath(path.toString(), properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
+        return targets.organizationPaths(path.toString(), properties).fromIngest(path.toString());
     }
 
     void requireVacant(Path root, Path directory, Path output) {
@@ -133,8 +133,10 @@ class ManualReplacementArchive {
             requireManifest(old, original);
             if (!files.list(cloud(task), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
             organizer.requireRecoveryWritersQuiet();
+            var paths = targets.organizationPaths(original.toString(), properties);
+            String destination = paths.fromIngest(task.toString());
             checkpoint.save(MOVE, SENT);
-            files.move(cloud(original), cloud(task));
+            files.move(paths.fromIngest(original.toString()), destination);
         }
         if (present(original.getParent(), original) || !present(task, backup))
             throw new IllegalStateException("旧版目录移动结果待核实，未重发移动");
@@ -176,7 +178,8 @@ class ManualReplacementArchive {
         Path backup = Path.of(old.backupDirectory());
         Path task = backup.getParent();
         if (!actions.containsKey(DELETE)) {
-            if (files.list(cloud(task), true).size() != 1 || !present(task, backup))
+            String archiveRoot = cloud(task);
+            if (files.list(archiveRoot, true).size() != 1 || !present(task, backup))
                 throw new IllegalStateException("备份目录内容已变化，停止清理");
             requireManifest(old, backup);
             for (int i = 0; i < old.pointers().size(); i++) {
@@ -195,8 +198,9 @@ class ManualReplacementArchive {
                 if (actions.get(key) != DONE) checkpoint.save(key, DONE);
             }
             organizer.requireRecoveryWritersQuiet();
+            if (!archiveRoot.equals(cloud(task))) throw new Conflict("备份挂载源已变化，禁止清理");
             checkpoint.save(DELETE, SENT);
-            files.delete(List.of(cloud(task)));
+            files.delete(List.of(archiveRoot));
         }
         if (present(task.getParent(), task)) throw new IllegalStateException("旧版目录备份清理结果待核实，未重发清理");
         checkpoint.save(DELETE, DONE);

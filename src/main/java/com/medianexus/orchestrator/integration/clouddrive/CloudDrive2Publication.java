@@ -36,13 +36,16 @@ final class CloudDrive2Publication {
     private final CloudDrive2Properties properties;
     private final IngestTargetRegistry registry;
     private final OpenListClient accounts;
+    private final IngestTargetRegistry.OrganizationPaths paths;
 
     CloudDrive2Publication(CloudDrive2FileOperations files, CloudDrive2Properties properties,
-                           IngestTargetRegistry registry, OpenListClient accounts) {
+                           IngestTargetRegistry registry, OpenListClient accounts,
+                           IngestTargetRegistry.OrganizationPaths paths) {
         this.files = files;
         this.properties = properties;
         this.registry = registry;
         this.accounts = accounts;
+        this.paths = paths;
     }
 
     void prepareStaging(String staging) {
@@ -53,13 +56,13 @@ final class CloudDrive2Publication {
 
     void prepareParent(String target) {
         requirePath(target);
-        if (cloud(target).equals(root(target))) throw blocked("不能发布到挂载根");
+        if (paths.fromIngest(target).equals(paths.root())) throw blocked("不能发布到挂载根");
         ensureDirectory(parentPath(target));
     }
 
     private void ensureDirectory(String directory) {
-        String prefix = root(directory);
-        String path = cloud(directory);
+        String prefix = paths.root();
+        String path = paths.fromIngest(directory);
         String current = prefix;
         for (String name : path.substring(prefix.length()).split("/")) {
             if (name.isEmpty()) continue;
@@ -162,8 +165,8 @@ final class CloudDrive2Publication {
             if (unavailable.getStatusCode() != Status.Code.INTERNAL) throw unavailable;
             // DAV 父目录视图过期时，从映射根逐级强刷一次。验收阶段不能创建目录。
             String target = snapshot.plan().targetDirectory();
-            String parent = root(target);
-            for (String name : cloud(target).substring(parent.length()).split("/")) {
+            String parent = paths.root();
+            for (String name : paths.fromIngest(target).substring(parent.length()).split("/")) {
                 if (name.isEmpty()) continue;
                 if (!directoryPresent(parent, name)) throw unavailable;
                 parent = join(parent, name);
@@ -182,7 +185,8 @@ final class CloudDrive2Publication {
 
     private void requireMapping(Snapshot snapshot) {
         var plan = snapshot.plan();
-        if (!registry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())
+        if (!paths.equals(registry.organizationPaths(plan.targetDirectory(), properties))
+                || !registry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())
                 || !accountProof(plan.publication().stagingDirectory(), plan.targetDirectory()).equals(snapshot.accountProof())
                 || !mappings(plan, snapshot.files()).equals(snapshot.cloudPaths())) throw blocked("发布账号或路径映射已改变");
     }
@@ -218,7 +222,7 @@ final class CloudDrive2Publication {
         requireStaging(stage);
         requirePath(target);
         String stagingRoot = parentPath(stage) + "/";
-        if (!root(stage).equals(root(target)) || cloud(target).equals(root(target))
+        if (paths.fromIngest(target).equals(paths.root())
                 || (target + "/").regionMatches(true, 0, stagingRoot, 0, stagingRoot.length()))
             throw blocked("发布目标跨盘或与暂存区重叠");
         var source = accounts.offlineDirectoryForPath(stage);
@@ -232,17 +236,17 @@ final class CloudDrive2Publication {
     private Map<String, String> mappings(LibraryOrganizationPlan plan, List<FileEvidence> evidence) {
         String stage = plan.publication().stagingDirectory();
         String target = plan.targetDirectory();
-        String sourceRoot = cloud(stage);
-        String targetRoot = cloud(target);
-        var paths = new LinkedHashMap<String, String>();
-        paths.put(stage, sourceRoot);
-        paths.put(target, targetRoot);
-        plan.publication().entries().forEach(entry -> paths.put(entry.sourcePath(), sourceRoot + entry.sourcePath().substring(stage.length())));
+        String sourceRoot = paths.fromIngest(stage);
+        String targetRoot = paths.fromIngest(target);
+        var mapped = new LinkedHashMap<String, String>();
+        mapped.put(stage, sourceRoot);
+        mapped.put(target, targetRoot);
+        plan.publication().entries().forEach(entry -> mapped.put(entry.sourcePath(), sourceRoot + entry.sourcePath().substring(stage.length())));
         for (var file : evidence) {
-            paths.put(file.renamedPath(), sourceRoot + file.renamedPath().substring(stage.length()));
-            paths.put(file.finalPath(), targetRoot + file.finalPath().substring(target.length()));
+            mapped.put(file.renamedPath(), sourceRoot + file.renamedPath().substring(stage.length()));
+            mapped.put(file.finalPath(), targetRoot + file.finalPath().substring(target.length()));
         }
-        return paths;
+        return mapped;
     }
 
     private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
@@ -251,7 +255,7 @@ final class CloudDrive2Publication {
 
     private boolean matches(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
         for (String path : layout.roots()) {
-            String mapped = cloud(path);
+            String mapped = paths.fromIngest(path);
             if (directoryPresent(parentPath(mapped), fileName(mapped)) != expected.containsKey(path)) return false;
             if (!expected.containsKey(path)) continue;
             var actual = readTree(path).manifest();
@@ -305,7 +309,7 @@ final class CloudDrive2Publication {
     }
 
     private List<CloudDrive2FileEntry> list(String parent) {
-        String mapped = cloud(parent);
+        String mapped = paths.fromIngest(parent);
         var entries = files.list(mapped, true);
         var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         for (var entry : entries) {
@@ -351,17 +355,9 @@ final class CloudDrive2Publication {
         throw blocked(message);
     }
 
-    private String root(String path) {
-        return registry.cloudDriveRootForIngestPath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
-    }
-
-    private String cloud(String path) {
-        return registry.toCloudDrivePath(path, properties.getIngestPathPrefix(), properties.getCloudDrivePathPrefix());
-    }
-
     private void requireStaging(String path) {
         requirePath(path);
-        if (!parentPath(cloud(path)).equals(join(root(path), "MediaNexus-Ingest"))) throw blocked("非任务暂存目录");
+        if (!parentPath(paths.fromIngest(path)).equals(join(paths.root(), "MediaNexus-Ingest"))) throw blocked("非任务暂存目录");
     }
 
     static void requirePath(String path) {

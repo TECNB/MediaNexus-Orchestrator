@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.mapper.SystemSettingMapper;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.onboarding.CloudDriveAccountClient;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -31,6 +33,8 @@ public class IngestTargetRegistry {
             "symlink_creator", "metadata_copyer", "symlink_dir_checker", "symlink_checker", "metadata_checker");
     private static final Set<String> AS_STRINGS = Set.of(
             "task_name", "media_dir", "num_threads", "symlink_size", "symlink_ext", "metadata_ext");
+    @org.springframework.beans.factory.annotation.Autowired
+    private CloudDriveAccountClient mounts;
     private final SystemSettingMapper mapper;
     private final ObjectMapper objectMapper;
 
@@ -73,6 +77,44 @@ public class IngestTargetRegistry {
                 .flatMap(target -> target.bindings().stream())
                 .filter(binding -> binding.category().equals(category))
                 .map(IngestTargetState.Binding::rootPath).toList();
+    }
+
+    /** 整理用实时挂载源；历史快照和非整理调用仍按登记值核对，不能改写其命名空间。 */
+    public record OrganizationPaths(String ingest, String media, String root) {
+        public String fromIngest(String path) {
+            return mappedPath(normalizePath(path), ingest, root);
+        }
+
+        public String fromMedia(String path) {
+            String normalized = normalizePath(path);
+            if (normalized.equals(media)) throw badRequest("媒体对象不能是目标挂载根目录");
+            return mappedPath(normalized, media, root);
+        }
+    }
+
+    public OrganizationPaths organizationPaths(String ingestPath, CloudDrive2Properties connection) {
+        String path = normalizePath(ingestPath);
+        var state = readState();
+        if (!state.managed()) {
+            String ingest = normalizePath(connection.getIngestPathPrefix());
+            requireWithin(path, ingest);
+            return new OrganizationPaths(ingest, connection.getMediaSourcePathPrefix(),
+                    normalizePath(connection.getCloudDrivePathPrefix()));
+        }
+        var target = targetForPath(state, path, IngestTargetState.Target::ingestPrefix);
+        String point = target.mediaSourcePrefix();
+        var mount = mounts.readMountTemplate(connection, point);
+        if (mount.getReadOnly()) throw conflict("CD2 整理挂载为只读，禁止写入");
+        String source = normalizePath(mount.getSourceDir());
+        String registered = target.cloudDrivePrefix();
+        // 旧登记可能把挂载点末段当作云盘根。只接受精确挂载映射，不能按盘名猜测其他来源。
+        if (source.equals("/") || !source.equals(mount.getSourceDir()) || source.contains("\\")
+                || !point.equals(mount.getMountPoint())
+                || !(registered.equals(source) || registered.equals(point.substring(point.lastIndexOf('/'))))
+                || state.targets().stream().anyMatch(other -> !other.id().equals(target.id())
+                    && (within(source, other.cloudDrivePrefix()) || within(other.cloudDrivePrefix(), source))))
+            throw conflict("CD2 挂载源与已登记目标冲突，禁止整理");
+        return new OrganizationPaths(target.ingestPrefix(), point, source);
     }
 
     public String toCloudDrivePath(String ingestPath, String legacyIngest, String legacyCloud) {

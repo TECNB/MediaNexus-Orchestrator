@@ -91,7 +91,7 @@ public class ManualReplacement {
             if (!movie && (entry.episode() == null || !episodes.add(entry.episode())))
                 throw new Conflict("新正片集号缺失或重复，无法计算缺集");
             Path mounted = media.resolve(root.relativize(source)).normalize();
-            if (!cloudSource(mounted).equals(archive.cloud(source))) throw new Conflict("新正片挂载与暂存盘不一致");
+            if (!sameObject(mounted, source)) throw new Conflict("新正片挂载与暂存盘不一致");
             try {
                 readability.requireReadable(mounted.toString(), entry.bytes());
             } catch (IllegalStateException unavailable) {
@@ -154,7 +154,7 @@ public class ManualReplacement {
             String name = file.getFileName().toString();
             if (!folder.equals(path(link).getParent()) || !sourceFolder.equals(file.getParent())
                     || !VideoFileExtensions.isVideo(name) || !names.add(name)
-                    || !cloudSource(file).equals(archive.cloud(directory.resolve(name))))
+                    || !sameObject(file, directory.resolve(name)))
                 throw new Conflict("历史 STRM 指针重复或不在原目录内");
             Integer episode = movie ? null : archive.recordedEpisode(name, season);
             if (!movie && !episodes.add(episode)) throw new Conflict("历史目录集号重复，停止替换");
@@ -208,7 +208,7 @@ public class ManualReplacement {
             String version = item.sources().get(0);
             if (!sourceFolder.equals(file.getParent()) || !(version.equals(source) || version.equals(item.path()))
                     || !names.add(file.getFileName().toString()) || !VideoFileExtensions.isVideo(source)
-                    || !cloudSource(file).equals(archive.cloud(directory.resolve(file.getFileName()))))
+                    || !sameObject(file, directory.resolve(file.getFileName())))
                 throw new Conflict("旧版指针与媒体源不一致、重复或跨盘，已停止替换");
             if (!movie) {
                 long last = item.end() == null ? item.index() : item.end();
@@ -271,8 +271,9 @@ public class ManualReplacement {
         }
     }
 
-    private String cloudSource(Path source) {
-        return targets.toCloudDriveMediaPath(source.toString(), properties.getMediaSourcePathPrefix(), properties.getCloudDrivePathPrefix());
+    private boolean sameObject(Path source, Path ingest) {
+        var paths = targets.organizationPaths(ingest.toString(), properties);
+        return paths.fromMedia(source.toString()).equals(paths.fromIngest(ingest.toString()));
     }
 
     private static Path path(String value) {
