@@ -43,6 +43,7 @@ public class ReleaseFileAssessment {
                 .collect(Collectors.toSet());
         sourceTitles.forEach(title -> inventory.declaration(title, filenames.contains(title) ? "来源文件名" : "发布标题"));
         inventory.declaration(table.rootName(), filenames.contains(table.rootName()) ? "文件表根文件名" : "发布根目录");
+        inventory.prepareEpisodes(table.files().stream().map(TorrentFileTable.Entry::path).toList());
         boolean preview = ReleaseVersion.isPreview(table.rootName()) || sourceTitles.stream().anyMatch(ReleaseVersion::isPreview);
         for (var file : table.files()) {
             inventory.add(file.path(), file.path(), file.sizeBytes());

@@ -62,6 +62,59 @@ final class ManualReleaseFiles {
     private final Set<String> identityConflicts = new LinkedHashSet<>();
     private final Set<Integer> omitted = new HashSet<>();
     private boolean seasonDeclared;
+    private boolean explicitTargetSeason;
+    private boolean includesSpecial;
+    private final Set<String> bonusFiles = new HashSet<>();
+    private static final Pattern HALF_EPISODE = Pattern.compile("^(.+?)\\s+-\\s+(\\d{1,3})\\.5(?=[ ._(\\[])");
+    private int offset;
+    private static final Pattern CREDIT = Pattern.compile("(?i)(?:^|[ ._\\-])NC(?:OP|ED)[ ._\\-]*[0-9]{0,2}(?=$|[ ._\\[(-])");
+    private static final Pattern ABSOLUTE = Pattern.compile("^(.+?)\\s+-\\s+(\\d{1,3})(?=[ ._(\\[])");
+    private static final Pattern ORDINAL_EPISODE = Pattern.compile("(?i)\\d{1,2}(?:st|nd|rd|th)[ ._-]+season[ ._]+-[ ._]+(\\d{1,3})(?=[ ._(\\[])");
+
+    private boolean credit(String path) {
+        return interactive && series && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(path).find()
+                && !MARKED_EPISODE.matcher(path).find()
+                && CREDIT.matcher(path.substring(path.lastIndexOf('/') + 1)).find();
+    }
+
+    void prepareEpisodes(List<String> paths) {
+        if (!interactive || target.expectedEpisodes() == null) return;
+        if (includesSpecial) identifySpecials(paths);
+        if (explicitTargetSeason && target.priorEpisodes() > 0 && recognized() && !identityConflict())
+            identifyAbsoluteRange(paths);
+    }
+
+    private void identifySpecials(List<String> paths) {
+        var regular = new HashSet<Integer>();
+        var extras = new HashSet<String>();
+        for (String path : paths) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            if (!rename.isVideo(name) || credit(path)) continue;
+            var extra = HALF_EPISODE.matcher(name);
+            if (extra.find() && target.matches(extra.group(1)) && Integer.parseInt(extra.group(2)) > 0
+                    && Integer.parseInt(extra.group(2)) <= target.expectedEpisodes()) extras.add(name);
+            else {
+                var parsed = episode(name);
+                if (parsed == null || parsed.episodeNumber() < 1 || parsed.episodeNumber() > target.expectedEpisodes()
+                        || !regular.add(parsed.episodeNumber())) return;
+            }
+        }
+        if (regular.size() == target.expectedEpisodes()) bonusFiles.addAll(extras);
+    }
+
+    // Require a complete, unique absolute range backed by the catalog and a season declaration.
+    private void identifyAbsoluteRange(List<String> paths) {
+        Set<Integer> seen = new HashSet<>();
+        for (String path : paths) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            if (!rename.isVideo(name) || credit(path)) continue;
+            var match = ABSOLUTE.matcher(name);
+            if (HALF_EPISODE.matcher(name).find() || !match.find() || !target.matches(match.group(1)) || !tags.explicitSeasonTags(name).isEmpty()) return;
+            int local = Integer.parseInt(match.group(2)) - target.priorEpisodes();
+            if (local < 1 || local > target.expectedEpisodes() || !seen.add(local)) return;
+        }
+        if (seen.size() == target.expectedEpisodes()) offset = target.priorEpisodes();
+    }
 
     void previewSeries() { interactive = true; }
     void selectSeries(boolean override) {
@@ -136,6 +189,8 @@ final class ManualReleaseFiles {
             return;
         }
         if (interactive && SPECIAL_SEASON.matcher(text).find()) conflict(source + "标注特别篇，不能作为正季入库");
+        if (series && (source.equals("发布标题") || source.equals("发布根目录") || source.equals("受理标题"))
+                && text.matches("(?i).*\\+\\s*specials?\\b.*")) includesSpecial = true;
         if (ReleaseVersion.isCamera(text)) conflict(source + "含明确枪版声明");
         String reason = target.conflict(text);
         if (reason != null) identityConflict(source + "中" + reason);
@@ -143,7 +198,7 @@ final class ManualReleaseFiles {
             if (!series) conflict(source + "明确为季度内容，与目标电影冲突");
             else if (!Integer.valueOf(season.substring(1)).equals(target.season()))
                 identityConflict(source + seasonEvidence(text, season) + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
-            else seasonDeclared = true;
+            else explicitTargetSeason = seasonDeclared = true;
         }
         if (series) {
             var cross = CROSS.matcher(text);
@@ -151,6 +206,12 @@ final class ManualReleaseFiles {
                 if (!Integer.valueOf(cross.group(1)).equals(target.season())) identityConflict(source + "「" + cross.group() + "」与目标第 " + target.season() + " 季冲突");
                 else seasonDeclared = true;
             }
+        }
+        if (interactive && !target.matchesSeriesRelease(text) && (source.equals("发布标题") || source.equals("受理标题"))
+                && text.matches("^[0-9]{1,3}[A-Za-z].*") && !tags.explicitSeasonTags(text).isEmpty()
+                && target.matchesSeriesRelease(text.replaceFirst("^[0-9]+", ""))) {
+            // A leading tracker count is tolerated only as a hint. The root or files must still prove identity.
+            return;
         }
         if (interactive ? target.matchesSeriesRelease(text) : target.matches(text)) identity.add(source);
         else if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
@@ -180,6 +241,14 @@ final class ManualReleaseFiles {
         if (hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
             conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
+        if (bytes > 0 && bonusFiles.contains(name)) {
+            entries.add(file.entry("DISCARD", null, null, "整季正片已齐，排除发布标题声明的半集特典"));
+            return;
+        }
+        if (bytes > 0 && rename.isVideo(name) && credit(relative)) {
+            entries.add(file.entry("DISCARD", null, null, "附加目录中的无字幕片头或片尾"));
+            return;
+        }
         if (interactive && (SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name))
                 || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
                 || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
@@ -257,6 +326,12 @@ final class ManualReleaseFiles {
 
     private RenameResult episode(String name) {
         if (target.season() == null || MULTIPLE.matcher(name).find()) return null;
+        var absolute = ABSOLUTE.matcher(name);
+        if (offset > 0 && absolute.find() && Integer.parseInt(absolute.group(2)) > offset)
+            return rename.assignedVideo(name, fileTitle, target.season(), Integer.parseInt(absolute.group(2)) - offset);
+        var ordinal = ORDINAL_EPISODE.matcher(name);
+        if (interactive && ordinal.find() && Integer.parseInt(ordinal.group(1)) > 0)
+            return rename.assignedVideo(name, fileTitle, target.season(), Integer.parseInt(ordinal.group(1)));
         var number = NUMBER.matcher(name);
         if (number.matches()) name = "E" + number.group(1) + name.substring(name.lastIndexOf('.'));
         for (String alias : target.titles()) {

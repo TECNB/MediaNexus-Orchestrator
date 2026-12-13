@@ -105,7 +105,9 @@ public class ReleaseTitleTagParser {
 
     public List<String> explicitSeasonTags(String title) {
         Set<Integer> seasons = new TreeSet<>();
-        Matcher rangeMatcher = SEASON_RANGE_PATTERN.matcher(title);
+        // In "2nd Season - 03", Season belongs to the ordinal, not to episode 03.
+        String withoutOrdinals = ORDINAL_SEASON_PATTERN.matcher(title).replaceAll(" ");
+        Matcher rangeMatcher = SEASON_RANGE_PATTERN.matcher(withoutOrdinals);
         while (rangeMatcher.find()) {
             int start = Integer.parseInt(rangeMatcher.group("start"));
             int end = Integer.parseInt(rangeMatcher.group("end"));
@@ -116,7 +118,7 @@ public class ReleaseTitleTagParser {
             }
         }
 
-        addSeasonMatches(seasons, SEASON_NUMBER_PATTERN.matcher(title));
+        addSeasonMatches(seasons, SEASON_NUMBER_PATTERN.matcher(withoutOrdinals));
         addSeasonMatches(seasons, ORDINAL_SEASON_PATTERN.matcher(title));
         addSeasonMatches(seasons, CJK_SEASON_NUMBER_PATTERN.matcher(title));
         addCjkSeasonMatches(seasons, CJK_SEASON_TEXT_PATTERN.matcher(title));

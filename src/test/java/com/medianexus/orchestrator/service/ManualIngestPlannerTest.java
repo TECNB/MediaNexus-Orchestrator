@@ -127,4 +127,23 @@ class ManualIngestPlannerTest {
         }).toList();
         return planner.plan(STAGE, "/B/target", files, input);
     }
+
+    @Test void selectedAbsolutePackKeepsLocalEpisodeNumbersOnReceipt() {
+        var input = ReleaseTarget.of("3-gatsu no Lion", null, null, null, 2, null);
+        when(aliases.enrich(42, input)).thenReturn(new ReleaseTarget(input.titles(), null, 2, null, 2, false, 22));
+        String root = "[sam] 3-gatsu no Lion 2nd Season";
+        String a = "[sam] 3-gatsu no Lion - 23 [BD].mkv";
+        String b = "[sam] 3-gatsu no Lion - 24 [BD].mkv";
+        String c = "Extras/[sam] 3-gatsu no Lion - NCOP 03 [BD].mkv";
+        String header = "SELECTED_SERIES; reason=已齐集; root=" + root + "; sourceTitles=[" + root + "]; file_table_source=缓存";
+        String suffix = "; bytes=" + BYTES + "; preview=false; camera=false";
+        var evidence = header + "\noriginal_file=" + a + suffix + "; assigned=1\noriginal_file=" + b + suffix
+                + "; assigned=2\noriginal_file=" + c + suffix;
+        var request = new Input("ANIME", 42, "3-gatsu no Lion", null, null, 2, root, evidence);
+        var result = plan(request, a, b, c);
+        assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).containsExactlyInAnyOrder(
+                "3-gatsu no Lion - S02E01.mkv", "3-gatsu no Lion - S02E02.mkv");
+        assertThat(plan(request, a, c).verdict()).isEqualTo("STOP");
+    }
 }

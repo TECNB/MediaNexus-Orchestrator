@@ -219,4 +219,49 @@ class ReleaseFileAssessmentTest {
         return new TorrentFileTable(new PanSouMagnetIdentity("a".repeat(40)), root,
                 java.util.Arrays.stream(paths).map(path -> new TorrentFileTable.Entry(root + "/" + path, 100L * 1024 * 1024)).toList(), paths.length * 100L * 1024 * 1024);
     }
+
+    @Test void ordinalSeasonAndIndexedReleaseDoNotCreateFalseConflicts() {
+        var target = new ReleaseTarget(List.of("March Comes In Like a Lion"), null, 2, null, 2);
+        String root = "March Comes In Like a Lion 2nd Season";
+        var result = assessment.seriesPreview(target, List.of(root), table(root,
+                root + " - 01 [BD 1080p].mkv", root + " - 02 [BD 1080p].mkv"));
+        assertThat(result.status()).as(result.reason()).isEqualTo("RECOMMENDABLE");
+        String dotted = "March.Comes.in.Like.a.Lion.S02";
+        var ye = assessment.seriesPreview(target, List.of("6" + dotted), table(dotted, dotted+"E01.mkv", dotted+"E02.mkv"));
+        assertThat(ye.status()).as(ye.reason()).isEqualTo("RECOMMENDABLE");
+    }
+
+    @Test void catalogOffsetRequiresCompleteContinuousSecondSeasonAndKnownExtras() throws Exception {
+        var tmdb = org.mockito.Mockito.mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        var details = new com.fasterxml.jackson.databind.ObjectMapper().readTree("""
+            {"id":42,"name":"3-gatsu no Lion","seasons":[{"season_number":1,"episode_count":22},{"season_number":2,"episode_count":22}]}
+            """);
+        org.mockito.Mockito.when(tmdb.getTvDetails(org.mockito.Mockito.eq(42), org.mockito.Mockito.anyString())).thenReturn(details);
+        var second = new SeriesReleaseAliases(tmdb).enrich(42, ReleaseTarget.of("3-gatsu no Lion", null, null, null, 2, null));
+        String root = "[sam] 3-gatsu no Lion 2nd Season";
+        var paths = new java.util.ArrayList<String>();
+        for (int i = 23; i <= 44; i++) paths.add("[sam] 3-gatsu no Lion - " + i + " [BD 1080p FLAC].mkv");
+        paths.add("Extras/[sam] 3-gatsu no Lion - NCED 04 [BD 1080p FLAC].mkv");
+        var pack = table(root, paths.toArray(String[]::new));
+        var e = assessment.seriesPreview(second, List.of(root), pack);
+        assertThat(e.status()).as(e.reason()).isEqualTo("RECOMMENDABLE");
+        var selected = new java.util.HashMap<String,Integer>();
+        for (var f : e.inventory().files()) if (f.key()!=null) selected.put(f.key(), f.episode());
+        assertThat(selected.values()).containsExactlyInAnyOrderElementsOf(java.util.stream.IntStream.rangeClosed(1,22).boxed().toList());
+        var choice = new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(selected,false,false);
+        assertThat(assessment.selectedSeries(second, List.of(root), pack, choice).status()).isEqualTo("RECOMMENDABLE");
+        paths.remove(0);
+        assertThat(assessment.seriesPreview(second, List.of(root), table(root, paths.toArray(String[]::new))).status()).isNotEqualTo("RECOMMENDABLE");
+    }
+
+    @Test void completeFirstSeasonWithBonusRemainsAnExplicitAdminChoiceForSeasonTwo() {
+        var second = new ReleaseTarget(List.of("3-gatsu no Lion"), null, 2, null, 2);
+        String root = "[sam] 3-gatsu no Lion Season 1 + Special";
+        var pack = table(root, "[sam] 3-gatsu no Lion - 01 [BD].mkv", "[sam] 3-gatsu no Lion - 02 [BD].mkv",
+                "[sam] 3-gatsu no Lion - 01.5 [BD].mkv", "Extras/[sam] 3-gatsu no Lion - NCOP 01 [BD].mkv");
+        var result = assessment.seriesPreview(second, List.of(root), pack);
+        assertThat(result.status()).as(result.reason()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(result.inventory().identityConflict()).isTrue();
+        assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO","VIDEO","DISCARD","DISCARD");
+    }
 }

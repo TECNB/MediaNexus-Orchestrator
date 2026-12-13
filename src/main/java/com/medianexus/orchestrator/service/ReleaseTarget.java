@@ -7,7 +7,11 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** 目录身份与既有画质允许范围；未知与明确冲突分离，不从集数或容量推导身份。 */
-public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason) {
+public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason, int priorEpisodes) {
+    public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason) {
+        this(titles, year, season, quality, expectedEpisodes, uniqueSeason, 0);
+    }
+
     public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes) {
         this(titles, year, season, quality, expectedEpisodes, false);
     }

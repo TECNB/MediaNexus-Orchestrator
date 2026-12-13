@@ -65,11 +65,32 @@ public class SeriesReleaseAliases {
                     count = node.path("episode_count").asInt();
             }
             return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality(), count,
-                    onlyRegularSeason(names.local()) && onlyRegularSeason(names.english()) && target.season() > 0);
+                    onlyRegularSeason(names.local()) && onlyRegularSeason(names.english()) && target.season() > 0,
+                    priorEpisodes(names, target.season(), count));
         } catch (RuntimeException failure) {
             log.warn("Series release aliases unavailable tmdbId={}; retaining original identity", tmdbId);
             return target;
         }
+    }
+
+    private static int priorEpisodes(CatalogNames names, int season, Integer count) {
+        if (season <= 1 || season > 99 || count == null) return 0;
+        int offset = 0;
+        for (int number = 1; number <= season; number++) {
+            int local = episodeCount(names.local(), number);
+            if (local <= 0 || local != episodeCount(names.english(), number)) return 0;
+            if (number < season) offset = Math.addExact(offset, local);
+        }
+        return offset;
+    }
+
+    private static int episodeCount(JsonNode details, int season) {
+        if (!uniqueSeason(details, season)) return 0;
+        for (JsonNode node : details.path("seasons")) {
+            if (node.path("season_number").asInt(-1) == season && node.path("episode_count").isInt())
+                return node.path("episode_count").intValue();
+        }
+        return 0;
     }
 
     private static boolean onlyRegularSeason(JsonNode details) {

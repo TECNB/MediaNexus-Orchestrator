@@ -50,6 +50,7 @@ public class ManualIngestPlanner {
         inventory.declaration(input.releaseTitle(), "发布标题");
         if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());
         String root = LibraryOrganizationPlan.normalizePath(stagingDirectory);
+        inventory.prepareEpisodes(files.stream().map(file -> file.path() + "/" + file.name()).toList());
         for (var file : files.stream().sorted(Comparator.comparing(OpenListFileInfo::path)
                 .thenComparing(OpenListFileInfo::name)).toList()) {
             String path = file.path() + "/" + file.name();

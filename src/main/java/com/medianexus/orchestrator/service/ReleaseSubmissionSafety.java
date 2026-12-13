@@ -62,7 +62,7 @@ public class ReleaseSubmissionSafety {
     ReleaseFileEvidence preview(String magnet, ReleaseTarget target, TorrentFileTable table) {
         try {
             // 手动选片的偏好只影响排序，允许范围与创建任务时的 ReleaseTarget 一致。
-            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes(), target.uniqueSeason());
+            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes(), target.uniqueSeason(), target.priorEpisodes());
             if (target.season() != null) {
                 var sources = recordedTitles(magnet, ReleaseIngestMetadata.manual());
                 return assessment.seriesPreview(target, sources, table);
