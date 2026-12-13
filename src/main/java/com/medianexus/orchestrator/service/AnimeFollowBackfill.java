@@ -23,6 +23,8 @@ public class AnimeFollowBackfill {
     private final AutoBangumiClient ab;
     private final AutoBangumiReleaseService releases;
     private final AnimeBackfillBatches batches;
+    @org.springframework.beans.factory.annotation.Autowired
+    private SeasonDelivery delivery;
 
     public AnimeFollowBackfill(AuthService auth, AutoBangumiBindingRegistry bindings, AnimeSeasonInventory inventory,
                                TmdbClient tmdb, AutoBangumiClient ab, AutoBangumiReleaseService releases,
@@ -99,11 +101,17 @@ public class AnimeFollowBackfill {
         if (wanted.isEmpty()) return selected == null ? "已播剧集已收齐。" : "所选剧集已收录或尚未确认播出。";
 
         if (approved != null) wanted = wanted.stream().filter(n -> approved.has(n.toString())).toList();
+        var target = new SeasonDelivery.Target(id, season, "ANIME", binding.title(), binding.originalTitle());
+        var initial = delivery.check(target);
         var parents = new HashMap<Integer,String>();
         results.putAll(batches.otherTasks(id, season, wanted));
         var candidates = new ArrayList<Integer>();
         for (int episode : wanted) {
             if (results.containsKey(episode)) continue;
+            if (initial.reason(episode) != null) {
+                results.put(episode, new Item(episode, "VERIFY", initial.reason(episode) + "，不重复下载", null, null, null));
+                continue;
+            }
             try {
                 var previous = releases.existingEpisode(id, season, episode);
                 if (previous == null) candidates.add(episode);
@@ -124,11 +132,14 @@ public class AnimeFollowBackfill {
             var choices = choices(binding, candidates);
             var fresh = inventory.check(id, season);
             var blocked = batches.otherTasks(id, season, candidates);
+            var current = delivery.check(target);
             for (int episode : candidates) {
                 Item outcome;
                 if (!"VERIFIED".equals(fresh.status())) outcome = verify(episode);
                 else if (fresh.episodes().contains(episode)) outcome = new Item(episode, "SKIPPED", "媒体库已收录", null, null, null);
                 else if (blocked.containsKey(episode)) outcome = blocked.get(episode);
+                else if (current.reason(episode) != null)
+                    outcome = new Item(episode, "VERIFY", current.reason(episode) + "，未下载", null, null, null);
                 else if (approved != null && !matches(approved.path(String.valueOf(episode)), choices.get(episode),
                         parents.getOrDefault(episode, "")))
                     outcome = new Item(episode, "SKIPPED", "资源或任务已变化，请重新核对", null, null, null);

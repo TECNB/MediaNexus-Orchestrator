@@ -257,6 +257,28 @@ public class OpenListIngestTaskCenterService {
         );
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private SeasonDelivery seasonDelivery;
+
+    public SeasonDelivery.Stock taskStock(String taskType, String id) {
+        User user = authService.requireCurrentUser();
+        String type = normalizeTaskType(taskType);
+        Task task;
+        String category;
+        if (SERIES_TASK_TYPE.equals(type)) {
+            var series = getAccessibleSeriesTask(id, user);
+            task = new Task(series);
+            category = "ANIME".equals(series.getTaskProductType()) ? "ANIME" : "TV";
+        } else if (ANIME_TASK_TYPE.equals(type)) {
+            task = new Task(getAccessibleAnimeTask(id, user));
+            category = "ANIME";
+        } else throw taskNotFoundException();
+        if (task.tmdbId() == null || task.season() == null) throw badRequest("缺少季度绑定");
+        var stock = seasonDelivery.checkDirectory(new SeasonDelivery.Target(task.tmdbId(), task.season(), category, "原任务", null),
+                task.target());
+        return isAdmin(user) ? stock : new SeasonDelivery.Stock(stock.checked(), stock.blocked(), null, stock.episodes());
+    }
+
     public String inspectPublication(String taskType, String id) {
         User user = authService.requireCurrentUser();
         String type = normalizeTaskType(taskType);
@@ -321,7 +343,14 @@ public class OpenListIngestTaskCenterService {
             throw new BusinessException(ErrorCode.CONFLICT, "任务状态已变化，请刷新后操作", HttpStatus.CONFLICT);
         }
         try {
-            if (ops.manual() != null) {
+            if ("REQUEUE".equals(request.action())) {
+                var original = getAccessibleSeriesTask(taskId, user);
+                if (!Objects.equals(task.updatedAt(), original.getUpdatedAt())) throw new IllegalStateException();
+                var stock = taskStock("series", taskId);
+                if (stock.blocked() != null || !stock.episodes().isEmpty())
+                    throw badRequest("季度已有占用或库存，禁止重新下载，请先核查原任务");
+                magnetIngestService.requeueSeries(original);
+            } else if (ops.manual() != null) {
                 journal.decide(task.type(), task.id(), request.action(), request.revision());
             } else if (task.adult()) {
                 if ("RECHECK".equals(request.action())) adultMagnetIngestService.recheckPublication(task.id());
@@ -1414,7 +1443,7 @@ public class OpenListIngestTaskCenterService {
             SFunction<T, String> stage, SFunction<T, String> message, SFunction<T, Long> id,
             Function<T, OpenListIngestTaskCenterLogResponse> response) {
         var query = new LambdaQueryWrapper<T>().eq(task, taskId)
-                .and(q -> q.in(stage, "created", "submitted").or().likeRight(message, "确认下载成功")
+                .and(q -> q.in(stage, "created", "submitted", "succeeded", "delivery", "strm_delivery").or().eq(message, "文件整理完成").or().likeRight(message, "确认下载成功")
                         .or().eq(message, "离线下载完成，开始整理文件"))
                 .orderByAsc(id);
         return OpenListIngestExecution.downloadTimes(logs.selectList(query).stream().map(response).toList());

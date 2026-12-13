@@ -46,14 +46,18 @@ class OpenListIngestExecution {
     }
 
     record Task(String type, String id, Long owner, String status, String stage, LocalDateTime updatedAt,
-                Integer tmdbId, Integer season, String hashes, String target) {
+                Integer tmdbId, Integer season, String hashes, String target, boolean queueBlocked) {
+        Task(String type, String id, Long owner, String status, String stage, LocalDateTime updatedAt,
+             Integer tmdbId, Integer season, String hashes, String target) {
+            this(type, id, owner, status, stage, updatedAt, tmdbId, season, hashes, target, false);
+        }
         Task(MovieMagnetIngestTask t) {
             this("movie", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
                     t.getTmdbId(), null, t.getMagnetHash(), t.getSavePath());
         }
         Task(SeriesMagnetIngestTask t) {
             this("series", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
-                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath());
+                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath(), MagnetIngestService.queueBlocked(t));
         }
         Task(AnimeMagnetIngestTask t) {
             this("anime", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
@@ -80,6 +84,9 @@ class OpenListIngestExecution {
         }
         if (task.updatedAt() != null) {
             long revision = epoch(task.updatedAt());
+            if (task.queueBlocked() && task.owner(userId) && !times.containsKey("T1") && !times.containsKey("T2")
+                    && journal.status("series", task.id()) == null)
+                return new Operations(null, revision, List.of("REQUEUE"));
             if (task.adult()) {
                 if ("ORGANIZING".equals(task.status()) && "review".equals(task.stage()))
                     return new Operations(null, revision, List.of("RECHECK"));
@@ -177,6 +184,9 @@ class OpenListIngestExecution {
             if (log.createdAt() == null || log.message() == null || !"INFO".equals(log.level())) continue;
             long time = epoch(log.createdAt());
             if ("created".equals(log.stage()) && log.message().startsWith("已创建")) times.putIfAbsent("T0", time);
+            if (("organizing".equals(log.stage()) && "文件整理完成".equals(log.message())) ||
+                    Set.of("delivery", "strm_delivery").contains(log.stage())) times.putIfAbsent("T4", time);
+            if ("succeeded".equals(log.stage())) times.putIfAbsent("T8", time);
             if ("submitted".equals(log.stage())) times.putIfAbsent("T1", time);
             if (("downloading".equals(log.stage()) || "scheduling".equals(log.stage())) && log.message().startsWith("确认下载成功")
                     || "organizing".equals(log.stage()) && "离线下载完成，开始整理文件".equals(log.message()))

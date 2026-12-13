@@ -34,6 +34,24 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class MagnetIngestServiceTest {
+    @Test void onlyKnownPreSubmissionQueueFailureCanRequeue() {
+        var task = new SeriesMagnetIngestTask();
+        task.setId("original");
+        task.setTempPath("/disk/MediaNexus-Ingest/original");
+        task.setStage("created");
+        task.setStatus("FAILED");
+        task.setErrorMessage("CD2 写入/传输队列未结清");
+        assertThat(MagnetIngestService.queueBlocked(task)).isTrue();
+        task.setOpenlistTaskId("upstream");
+        assertThat(MagnetIngestService.queueBlocked(task)).isFalse();
+        task.setOpenlistTaskId(null);
+        task.setStage("submitted");
+        assertThat(MagnetIngestService.queueBlocked(task)).isFalse();
+        task.setStage("created");
+        task.setErrorMessage("提交结果未知");
+        assertThat(MagnetIngestService.queueBlocked(task)).isFalse();
+    }
+
 
     @Test void movieLandingKeepsExplicitSampleWithoutTreatingItAsDuplicateFeature() {
         var client = mock(OpenListClient.class); stubPathHelpers(client);

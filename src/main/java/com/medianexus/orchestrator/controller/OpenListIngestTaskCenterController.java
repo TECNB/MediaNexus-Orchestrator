@@ -110,6 +110,13 @@ public class OpenListIngestTaskCenterController {
         return ApiResponse.success(taskCenterService.getOpenListIngestTaskDetail(taskType, taskId, logLimit));
     }
 
+    @GetMapping("/tasks/{taskType}/{taskId}/stock")
+    @Operation(summary = "按原任务冻结的季度目标只读核对库存")
+    public ApiResponse<com.medianexus.orchestrator.service.SeasonDelivery.Stock> stock(
+            @PathVariable String taskType, @PathVariable String taskId) {
+        return ApiResponse.success(taskCenterService.taskStock(taskType, taskId));
+    }
+
     @GetMapping("/tasks/{taskType}/{taskId}/publication-check")
     @Operation(summary = "只读核对发布断点，不移动或下载文件")
     public ApiResponse<String> inspectPublication(@PathVariable String taskType, @PathVariable String taskId) {

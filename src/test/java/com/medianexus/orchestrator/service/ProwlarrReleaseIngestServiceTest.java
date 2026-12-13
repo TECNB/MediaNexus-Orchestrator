@@ -26,7 +26,11 @@ class ProwlarrReleaseIngestServiceTest {
     private final ReleaseFileTables tables = new ReleaseFileTables(mock(com.medianexus.orchestrator.integration.guangya.GuangyaClient.class), client);
     private final ProwlarrReleaseIngestService service = new ProwlarrReleaseIngestService(auth, ingest, anime, comparisons, tables);
 
+    private final SeasonDelivery delivery = mock(SeasonDelivery.class);
+
     @BeforeEach void setup() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "seasonDelivery", delivery);
+        when(delivery.check(any())).thenReturn(new SeasonDelivery.Stock("now", null, null, List.of()));
         User owner = new User(); owner.setId(1L); when(auth.requireCurrentUser()).thenReturn(owner);
         when(client.resolveTorrent(any(), any())).thenReturn(new ResolvedTorrent(MAGNET, java.util.Optional.empty()));
     }
@@ -110,6 +114,12 @@ class ProwlarrReleaseIngestServiceTest {
         service.ingestSelectedSeriesRetry(old, request, chain);
         verify(auth).requireAdminUser();
         verify(ingest).createSeriesRetryTask(eq(old), eq(MAGNET), argThat(m -> choice.equals(m.selection())), eq(chain));
+    }
+
+    @Test void isolatedSeasonBlocksBeforeResolvingAnyPackage() {
+        when(delivery.check(any())).thenReturn(new SeasonDelivery.Stock("now", "目录隔离", "series:1", List.of()));
+        assertThatThrownBy(() -> service.combineSeries(List.of(part(1, false), part(2, false)))).hasMessageContaining("隔离");
+        verifyNoInteractions(ingest);
     }
 
     @Test void combinationRejectsOverlapBeforeCreationAndOverrideRequiresAdmin() {

@@ -204,6 +204,9 @@ public class ProwlarrReleaseIngestService {
         );
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private SeasonDelivery seasonDelivery;
+
     @org.springframework.transaction.annotation.Transactional
     public String combineSeries(List<SeriesReleaseOpenListIngestRequest> packages) {
         authService.requireCurrentUser();
@@ -220,12 +223,35 @@ public class ProwlarrReleaseIngestService {
                     || part.selection().files().values().stream().anyMatch(n -> !episodes.add(n)))
                 throw badRequest("每个资源包至少选择一集，重复集必须选定唯一来源");
         }
+        var stock = stock(first);
+        for (int episode : episodes) {
+            String reason = stock.reason(episode);
+            if (reason != null) throw badRequest("第 " + episode + " 集 · " + reason + "，组合未提交");
+        }
         String group = java.util.UUID.randomUUID().toString();
         for (var part : packages) submitSeries(part, group);
         return group;
     }
 
+    private SeasonDelivery.Stock stock(SeriesReleaseOpenListIngestRequest request) {
+        return seasonDelivery.check(new SeasonDelivery.Target(request.tmdbId(), validateSeasonNumber(request.seasonNumber()),
+                requiresAnimeSeriesTask(request.taskProductType()) ? "ANIME" : "TV", request.title(), request.originalTitle()));
+    }
+
     public SeriesMagnetIngestTaskResponse ingestSelectedSeries(SeriesReleaseOpenListIngestRequest request) {
+        if (request != null && request.tmdbId() != null) {
+            authService.requireCurrentUser();
+            if (request.selection() != null && request.selection().overrideIdentity()) authService.requireAdminUser();
+            var current = stock(request);
+            if (current.blocked() != null) throw badRequest(current.blocked());
+            var selected = request.selection() == null || request.selection().files() == null
+                    ? current.episodes().stream().map(SeasonDelivery.Episode::number).toList()
+                    : request.selection().files().values();
+            for (int episode : selected) {
+                String reason = current.reason(episode);
+                if (reason != null && !"已收录".equals(reason)) throw badRequest("第 " + episode + " 集 · " + reason + "，请先核查原任务");
+            }
+        }
         return submitSeries(request, null);
     }
 

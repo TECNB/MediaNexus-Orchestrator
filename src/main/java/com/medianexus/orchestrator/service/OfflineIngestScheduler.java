@@ -414,6 +414,21 @@ public class OfflineIngestScheduler implements AutoCloseable {
         return target != null && target.equals(isolatedTargets.get(claim.owner()));
     }
 
+    record Occupant(String owner, boolean isolated) {}
+
+    synchronized Occupant occupant(OpenListClient.OfflineDirectory directory) {
+        for (var claim : organizationRecoveryClaims)
+            if (directoriesConflict(directory, claim.directory()))
+                return new Occupant(claim.owner(), isolatedOwners.contains(claim.owner()));
+        for (var job : claimed)
+            if (jobDirectories(job).stream().anyMatch(other -> directoriesConflict(directory, other)))
+                return new Occupant(jobOwner(job), false);
+        for (var job : waiting)
+            if (job.directoryResolved && jobDirectories(job).stream().anyMatch(other -> directoriesConflict(directory, other)))
+                return new Occupant(jobOwner(job), false);
+        return null;
+    }
+
     synchronized List<String> replaceableIds(String type, Integer tmdb, Integer season, String path) {
         String prefix = type + ":";
         return isolatedTargets.entrySet().stream().filter(e -> e.getKey().startsWith(prefix)

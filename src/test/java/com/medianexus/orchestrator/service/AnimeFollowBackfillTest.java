@@ -21,6 +21,22 @@ class AnimeFollowBackfillTest {
     private final AutoBangumiReleaseService releases = mock(AutoBangumiReleaseService.class);
     private final AnimeBackfillBatches batches = mock(AnimeBackfillBatches.class);
     private final AnimeFollowBackfill backfill = new AnimeFollowBackfill(auth, bindings, inventory, tmdb, ab, releases, batches);
+    private final SeasonDelivery delivery = mock(SeasonDelivery.class);
+    @org.junit.jupiter.api.BeforeEach void stock() {
+        org.springframework.test.util.ReflectionTestUtils.setField(backfill, "delivery", delivery);
+        when(delivery.check(any())).thenReturn(new SeasonDelivery.Stock("now", null, null, List.of()));
+    }
+
+    @Test void existingVideoWithoutPointerIsNeverDownloaded() throws Exception {
+        aired();
+        when(inventory.check(4059, 1)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED", List.of(), "now"));
+        when(delivery.check(any())).thenReturn(new SeasonDelivery.Stock("now", null, null, List.of(
+                new SeasonDelivery.Episode(1, true, false, false, false, "缺少播放入口"))));
+        var result = backfill.submitSelected(65, id, true, java.util.Set.of(1));
+        assertThat(result.results()).singleElement().satisfies(row -> assertThat(row.reason()).contains("缺少播放入口"));
+        verifyNoInteractions(ab);
+    }
+
     private final ObjectMapper json = new ObjectMapper();
     private final Binding binding = new Binding("oracle-ab", "65", "FX战士久留美", "FX", 4059, 1, 0, 7L);
     private final UUID id = UUID.randomUUID();

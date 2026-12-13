@@ -1294,6 +1294,41 @@ public class MagnetIngestService {
         }
     }
 
+    static boolean queueBlocked(SeriesMagnetIngestTask task) {
+        String error = task.getErrorMessage();
+        return "FAILED".equals(task.getStatus()) && "created".equals(task.getStage())
+                && task.getOpenlistTaskId() == null && task.getTempPath() != null
+                && task.getTempPath().endsWith("/MediaNexus-Ingest/" + task.getId())
+                && error != null && ("CD2 写入/传输队列未结清".equals(error)
+                    || error.startsWith("创建目录前传输队列繁忙，未发起下载"));
+    }
+
+    void requeueSeries(SeriesMagnetIngestTask task) {
+        String id = task.getId();
+        if (!queueBlocked(task) || !manualEnabled() || organizationJournal.status("series", id) != null
+                || seriesTaskLogMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>()
+                    .eq(SeriesMagnetIngestTaskLog::getTaskId, id)
+                    .in(SeriesMagnetIngestTaskLog::getStage, List.of("submitted", "downloading", "organizing"))) != 0
+                || seriesTaskMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
+                    .ne(SeriesMagnetIngestTask::getId, id)
+                    .eq(SeriesMagnetIngestTask::getSavePath, task.getSavePath())
+                    .eq(SeriesMagnetIngestTask::getMagnetHash, task.getMagnetHash())
+                    .ge(SeriesMagnetIngestTask::getCreatedAt, task.getCreatedAt())) != 0)
+            throw new IllegalStateException("任务已受理或已存在后续尝试");
+        int updated = seriesTaskMapper.update(new LambdaUpdateWrapper<SeriesMagnetIngestTask>()
+                .eq(SeriesMagnetIngestTask::getId, id).eq(SeriesMagnetIngestTask::getStatus, "FAILED")
+                .eq(SeriesMagnetIngestTask::getStage, "created").isNull(SeriesMagnetIngestTask::getOpenlistTaskId)
+                .eq(SeriesMagnetIngestTask::getUpdatedAt, task.getUpdatedAt())
+                .eq(SeriesMagnetIngestTask::getErrorMessage, task.getErrorMessage())
+                .set(SeriesMagnetIngestTask::getStatus, "PENDING").set(SeriesMagnetIngestTask::getErrorMessage, null)
+                .set(SeriesMagnetIngestTask::getFinishedAt, null));
+        if (updated != 1) throw new IllegalStateException("任务已变化");
+        writeSeriesCheckpointLog(id, "INFO", "created", "队列繁忙后原任务重新排队，无新增额度",
+                task.getErrorMessage());
+        try { executorService.submit(() -> runSeriesTask(id)); }
+        catch (RuntimeException rejected) { markSeriesFailed(id, task.getErrorMessage()); throw rejected; }
+    }
+
     private void runSeriesTask(String taskId) {
         try (var binding = IngestStageTiming.task("SERIES", taskId)) {
             SeriesMagnetIngestTask task = getExistingSeriesTask(taskId);
@@ -2290,6 +2325,13 @@ public class MagnetIngestService {
                 rootPath,
                 savePath
         );
+    }
+
+    String seasonDirectory(String category, String title, String originalTitle, int season) {
+        if ("ANIME".equals(category)) return renderAnimeSeasonPath(title, season);
+        String root = configuredRootPath(targetRegistry.creationRoot("TV", openListProperties.getTvRootPath()), "剧集基础路径尚未配置");
+        String folder = renameService.seriesFolderName(fileTitle(title, originalTitle, "剧集标题不能为空"));
+        return openListClient.joinPath(openListClient.joinPath(root, folder), renameService.seasonFolderName(season));
     }
 
     private SeriesTaskPlan buildSeriesPlan(SeriesMagnetIngestRequest request) {

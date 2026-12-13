@@ -70,7 +70,11 @@ final class CloudDrive2Publication {
             String parent = current;
             current = join(parent, name);
             if (directoryPresent(parent, name)) continue;
-            files.requireWritersQuiet();
+            await(() -> {
+                files.requireWritersQuiet();
+                return Boolean.TRUE;
+            }, "创建目录前传输队列繁忙，未发起下载");
+            if (directoryPresent(parent, name)) continue;
             writeAndConfirm(() -> files.createFolder(parent, name), () -> directoryPresent(parent, name));
         }
     }
