@@ -70,10 +70,10 @@ public class LocalSubtitleImport {
         return files.inspect(library.videos(type, work));
     }
 
-    public List<Video> check(String type, String work, String video) throws IOException {
+    public List<Video> check(String type, String work, String video, boolean pendingOnly) throws IOException {
         var targets = inspect(type, work);
         var selected = scope(type, targets, video);
-        for (var target : selected) files.verify(target);
+        for (var target : selected) files.verify(target, pendingOnly);
         return targets.stream().map(files::describe).toList();
     }
 

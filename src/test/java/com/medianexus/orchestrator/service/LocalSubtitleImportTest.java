@@ -146,11 +146,24 @@ class LocalSubtitleImportTest {
         assertEquals(SRT,Files.readString(dir.resolve("Show.S01E02.zh-CN.srt")));
         assertEquals("existing",Files.readString(original));
         assertThrows(BusinessException.class, () -> imports.commit(request));
-        assertFalse(imports.check("tv","2",video).get(1).files().get(0).readable());
+        assertFalse(imports.check("tv","2",video,false).get(1).files().get(0).readable());
         when(emby.matchesTrack(eq("ep2"),eq("s2"),eq(2),eq("srt"),any())).thenReturn(true);
-        var checked = imports.check("tv","2",video).get(1).files().get(0);
+        var checked = imports.check("tv","2",video,false).get(1).files().get(0);
         assertTrue(checked.readable());
         assertTrue(checked.events().size() >= 5);
+    }
+
+    @Test void pendingOnly() throws Exception {
+        for (int ep : List.of(1, 2)) Files.writeString(dir.resolve("Show.S01E0"+ep+".zh-CN.srt"), SRT);
+        when(emby.matchesTrack(eq("ep1"),any(),eq(2),eq("srt"),any())).thenReturn(true);
+        when(emby.matchesTrack(eq("ep2"),any(),eq(2),eq("srt"),any())).thenReturn(false, true);
+        assertFalse(imports.check("tv","2",video,true).get(1).files().get(0).readable());
+        assertTrue(imports.check("tv","2",video,true).get(1).files().get(0).readable());
+        imports.check("tv","2",video,true);
+        verify(emby,times(1)).matchesTrack(eq("ep1"),any(),eq(2),eq("srt"),any());
+        verify(emby,times(2)).matchesTrack(eq("ep2"),any(),eq(2),eq("srt"),any());
+        imports.check("tv","2",video,false);
+        verify(emby,times(2)).matchesTrack(eq("ep1"),any(),eq(2),eq("srt"),any());
     }
 
     @Test void episodeBeforeYear() throws Exception {
@@ -230,7 +243,9 @@ class LocalSubtitleImportTest {
             admin.setId(6L);
             assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref, false, true));
             admin.setId(5L);
-            var initial = subhd.preview("tv", "2", video, ref, false, true);
+            assertThrows(BusinessException.class, () -> subhd.preview("tv", "2", video, ref, false, true));
+            assertEquals(0, downloads.get());
+            var initial = subhd.preview("tv", "2", video, ref, false, false);
             Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
             var fresh = subhd.search("tv", "2", video, false).get(0).id();
             var preview = subhd.preview("tv", "2", video, fresh, false, false);
@@ -361,7 +376,7 @@ class LocalSubtitleImportTest {
         assertEquals(SRT, Files.readString(actual.resolve("Film.zh-CN.srt")));
         verify(emby).notifyMediaCreated(List.of(alias.resolve("Film.zh-CN.srt").toString()));
         when(emby.matchesTrack(eq("3"),eq("mediasource_3"),eq(2),eq("srt"),any())).thenReturn(true);
-        var subtitle = imports.check("movies","3",v.id()).get(0).files().get(0);
+        var subtitle = imports.check("movies","3",v.id(),false).get(0).files().get(0);
         assertTrue(subtitle.readable());
         imports.delete("movies","3",v.id(),subtitle.id());
         assertTrue(Files.exists(file));

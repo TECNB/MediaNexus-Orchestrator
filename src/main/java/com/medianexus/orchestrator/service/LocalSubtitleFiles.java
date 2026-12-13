@@ -135,16 +135,21 @@ public class LocalSubtitleFiles {
         VideoSource video = target.video();
         List<Sidecar> files = target.files().stream().map(f -> {
             var log = events.getOrDefault(f.id(), List.of());
-            boolean readable = !log.isEmpty() && log.get(log.size()-1).text().equals("Emby 可读");
+            boolean readable = readable(log);
             return new Sidecar(f.id(), f.language(), f.format(), f.size(), f.path().toString(), readable, log);
         }).toList();
         return new Video(target.id(), video.path().getFileName().toString(), video.season(), video.episode(),
                 files, target.internal(), target.other(), history.getOrDefault(target.id(), List.of()));
     }
 
-    void verify(Target target) throws IOException {
+    private static boolean readable(List<Event> log) {
+        return !log.isEmpty() && log.get(log.size() - 1).text().equals("Emby 可读");
+    }
+
+    void verify(Target target, boolean pendingOnly) throws IOException {
         var video = target.video();
         for (var file : target.files()) {
+            if (pendingOnly && readable(events.getOrDefault(file.id(), List.of()))) continue;
             String status = "等待 Emby 识别";
             for (var track : video.source().path("MediaStreams")) {
                 if (!"Subtitle".equals(track.path("Type").asText()) || !track.path("IsExternal").asBoolean()

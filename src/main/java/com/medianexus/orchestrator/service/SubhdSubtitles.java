@@ -35,7 +35,6 @@ public class SubhdSubtitles {
     private final SubtitleCache<Search, List<Card>> searches = new SubtitleCache<>(Duration.ofMinutes(5), 128, cards -> cards.isEmpty() ? 0 : 1);
     private final SubtitleCache<PackageKey, Download> packages = new SubtitleCache<>(Duration.ofHours(1), 64L << 20, Download::getSize);
     private final AssrtSubtitles assrt;
-    private final Deque<Instant> subhdDownloads = new ArrayDeque<>();
 
     private final Map<String, Ticket> tickets = new LinkedHashMap<>();
     private final ReentrantLock browser = new ReentrantLock();
@@ -103,7 +102,8 @@ public class SubhdSubtitles {
         var card = ticket.card();
         var key = new PackageKey(scope.owner(), primary, card.id(), card.revision());
         long limit = limits.snapshot().getMaxUploadSize().toBytes();
-        var file = packages.get(key, () -> primary ? assrt.download(card, limit) : download(query, card, limit, automatic));
+        if (!primary && automatic) throw conflict("SubHD 需手动点击下载并预览");
+        var file = packages.get(key, () -> primary ? assrt.download(card, limit) : download(query, card, limit));
         String language = card.summary().contains("简体") && !card.summary().matches(".*(繁体|英语|日语|韩语).*")
                 ? "zh-CN" : card.summary().contains("繁体") && !card.summary().matches(".*(简体|英语|日语|韩语).*") ? "zh-TW" : "und";
         try {
@@ -113,16 +113,11 @@ public class SubhdSubtitles {
         }
     }
 
-    private Download download(Query query, Card card, long limit, boolean automatic) {
+    private Download download(Query query, Card card, long limit) {
         if (!browser.tryLock()) throw conflict("SubHD 浏览器正在处理另一项请求，请稍后重试");
         try {
-            Instant cutoff = Instant.now().minus(Duration.ofDays(1));
-            while (!subhdDownloads.isEmpty() && !subhdDownloads.peekFirst().isAfter(cutoff)) subhdDownloads.removeFirst();
-            if (automatic && subhdDownloads.size() >= 40)
-                throw new BusinessException(ErrorCode.BAD_GATEWAY, "SubHD 近 24 小时已下载 40 次。为保留额度，已暂停自动下载，可手动选择或重试。", HttpStatus.TOO_MANY_REQUESTS);
             var reply = request("/download", Map.of("id", card.id(), "name", card.name(),
                     "year", query.year(), "season", query.season()), limit);
-            subhdDownloads.addLast(Instant.now());
             String encoded = reply.headers().firstValue("X-Subtitle-Name")
                     .orElseThrow(() -> unavailable("SubHD 未返回字幕文件名"));
             return new Download(URLDecoder.decode(encoded, StandardCharsets.UTF_8), reply.body());

@@ -42,7 +42,7 @@ public class LocalSubtitleController {
     }
 
     @PostMapping("/{type}/{work}/{video}/{provider:assrt|subhd}/{id}/preview")
-    @Operation(summary = "按当前账号复用原包并重新预览，确认前不写入媒体库")
+    @Operation(summary = "按当前账号复用原包并重新预览，SubHD 仅允许手动下载")
     public ApiResponse<Preview> subhdPreview(@PathVariable String type, @PathVariable String work,
             @PathVariable String video, @PathVariable String provider, @PathVariable String id,
             @RequestParam(defaultValue = "false") boolean automatic) throws IOException {
@@ -71,10 +71,10 @@ public class LocalSubtitleController {
     }
 
     @PostMapping("/{type}/{work}/{video}/check")
-    @Operation(summary = "按所选版本或季从 Emby 读回核验")
+    @Operation(summary = "按所选版本或季从 Emby 读回核验，pendingOnly 为真时跳过已可读文件")
     public ApiResponse<List<Video>> check(@PathVariable String type, @PathVariable String work,
-            @PathVariable String video) throws IOException {
-        return ApiResponse.success(subtitles.check(type, work, video));
+            @PathVariable String video, @RequestParam(defaultValue = "false") boolean pendingOnly) throws IOException {
+        return ApiResponse.success(subtitles.check(type, work, video, pendingOnly));
     }
 
     @PostMapping(value = "/{type}/{work}/{video}/preview", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
