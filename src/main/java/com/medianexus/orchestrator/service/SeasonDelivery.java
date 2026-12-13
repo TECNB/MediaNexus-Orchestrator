@@ -38,16 +38,16 @@ public class SeasonDelivery {
     private final EmbyClient emby;
     private final AnimeEpisodeRenameService names;
     private final LocalStrmDeletion pointers;
-    private final OrganizationMediaReadability readability;
+    private final MountedVideoMetadata mountedVideos;
     private final ObjectMapper json;
 
     SeasonDelivery(@org.springframework.context.annotation.Lazy MagnetIngestService ingest, IngestTargetRegistry targets,
                    OpenListClient client, PikPakPatClient cloud, OfflineIngestScheduler scheduler, EmbyClient emby,
-                   AnimeEpisodeRenameService names, LocalStrmDeletion pointers, OrganizationMediaReadability readability,
+                   AnimeEpisodeRenameService names, LocalStrmDeletion pointers, MountedVideoMetadata mountedVideos,
                    ObjectMapper json) {
         this.ingest = ingest; this.targets = targets; this.client = client; this.cloud = cloud;
         this.scheduler = scheduler; this.emby = emby; this.names = names; this.pointers = pointers;
-        this.readability = readability; this.json = json;
+        this.mountedVideos = mountedVideos; this.json = json;
     }
 
     private static final Pattern NUMBER = Pattern.compile("(?i)S(\\d{1,3})E(\\d{1,4})(?!\\d)");
@@ -141,7 +141,7 @@ public class SeasonDelivery {
             String reason = observed.stock().reason(episode);
             if (!"缺少播放入口".equals(reason) && !"等待收录".equals(reason)) throw new IOException();
             File video = observed.files().stream().filter(f -> f.number() == episode).findFirst().orElseThrow();
-            readability.requireReadable(video.source().toString(), video.bytes());
+            mountedVideos.requireRegularFile(video.source().toString(), video.bytes());
             Path pointer = video.pointer();
             if (!pointer.getParent().toRealPath().equals(observed.outputRoot().toRealPath()
                     .resolve(observed.outputRoot().relativize(pointer.getParent())))

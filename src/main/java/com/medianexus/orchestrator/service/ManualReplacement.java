@@ -42,18 +42,18 @@ public class ManualReplacement {
     private final IngestTargetRegistry targets;
     private final CloudDrive2Properties properties;
     private final ObjectMapper json;
-    private final OrganizationMediaReadability readability;
+    private final MountedVideoMetadata mountedVideos;
     private final LocalStrmDeletion strm;
     private final ManualReplacementArchive archive;
 
     public ManualReplacement(EmbyClient emby, IngestTargetRegistry targets, CloudDrive2Properties properties,
-                             ObjectMapper json, OrganizationMediaReadability readability, LocalStrmDeletion strm,
+                             ObjectMapper json, MountedVideoMetadata mountedVideos, LocalStrmDeletion strm,
                              ManualReplacementArchive archive) {
         this.emby = emby;
         this.targets = targets;
         this.properties = properties;
         this.json = json;
-        this.readability = readability;
+        this.mountedVideos = mountedVideos;
         this.strm = strm;
         this.archive = archive;
     }
@@ -92,7 +92,7 @@ public class ManualReplacement {
                 throw new Conflict("新正片集号缺失或重复，无法计算缺集");
             Path mounted = media.resolve(root.relativize(source)).normalize();
             if (!sameObject(mounted, source)) throw new Conflict("新正片挂载与暂存盘不一致");
-            verifyStagedVideo(mounted, entry.bytes(), entry.targetName());
+            mountedVideos.requireRegularFile(mounted.toString(), entry.bytes());
             videos++;
         }
         if (videos == 0) throw new Conflict("新资源没有可核验的正片");
@@ -134,19 +134,6 @@ public class ManualReplacement {
                 List.copyOf(missing));
         archive.requireOriginal(existing);
         return existing;
-    }
-
-    private void verifyStagedVideo(Path path, long bytes, String name) {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                readability.requireReadable(path.toString(), bytes);
-                return;
-            } catch (IllegalStateException failure) {
-                String reason = failure.getMessage();
-                if (!"MEDIA_READ_TIMEOUT".equals(reason) && !"MEDIA_READ_NOT_READY".equals(reason)) throw failure;
-                if (attempt >= 3) throw new IllegalStateException("暂存正片暂不可读 · " + name, failure);
-            }
-        }
     }
 
     // An incorrect Emby identity cannot establish ownership. Require every pointer to resolve

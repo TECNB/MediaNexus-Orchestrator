@@ -19,10 +19,10 @@ class OrganizationRecoveryAcceptanceTest {
     final AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
     final OrganizationRecoveryAcceptance acceptance = new OrganizationRecoveryAcceptance(emby, targets, links,
             new CloudDrive2Properties(), refresh, new MovieSeriesFileRenameService());
-    final OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
+    final MountedVideoMetadata mountedVideos = mock(MountedVideoMetadata.class);
     final OrganizationRecoveryJournal.Payload payload;
     OrganizationRecoveryAcceptanceTest() {
-        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "readability", readability);
+        org.springframework.test.util.ReflectionTestUtils.setField(acceptance, "mountedVideos", mountedVideos);
         when(targets.ownsMediaSourcePath(anyString(), anyString())).thenReturn(true);
         when(targets.bindingForPath("MOVIE", "/ingest/Movie")).thenReturn(Optional.of(new IngestTargetRegistry.CategoryBinding(
                 "target", "B", "MOVIE", "/ingest", "uuid", "{}", "/strm", "library")));
@@ -136,9 +136,9 @@ class OrganizationRecoveryAcceptanceTest {
         verify(emby, never()).applyRemoteMetadata(anyString(), any(), anyBoolean());
     }
 
-    @Test void zeroBytePlaybackReadCannotCompleteDespiteCorrectIndex() {
-        doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).when(readability).requireReadable("/source/video.mkv", 100);
-        assertThatThrownBy(() -> acceptance.verify("movie", payload)).hasMessage("MEDIA_READ_NOT_READY");
+    @Test void mountMetadataMismatchPreventsCompletionDespiteCorrectIndex() {
+        doThrow(new IllegalStateException("MEDIA_METADATA_NOT_READY")).when(mountedVideos).requireRegularFile("/source/video.mkv", 100);
+        assertThatThrownBy(() -> acceptance.verify("movie", payload)).hasMessage("MEDIA_METADATA_NOT_READY");
     }
 
     OrganizationRecoveryJournal.Payload provenance(String status) {

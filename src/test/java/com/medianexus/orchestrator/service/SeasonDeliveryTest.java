@@ -49,7 +49,7 @@ class SeasonDeliveryTest {
         Files.writeString(first, "/source/Show/Season 1/Show S01E01.mkv");
         when(emby.seasonPaths(42, 1)).thenReturn(Map.of(1, Set.of(first.toString()), 3, Set.of("/other.strm")));
         service = new SeasonDelivery(ingest, targets, client, cloud, scheduler, emby, names,
-                new LocalStrmDeletion(props), mock(OrganizationMediaReadability.class), new ObjectMapper());
+                new LocalStrmDeletion(props), mock(MountedVideoMetadata.class), new ObjectMapper());
     }
 
     @Test void repairsOnlyMissingEntryAndRefreshesWithoutOverwriting() throws Exception {

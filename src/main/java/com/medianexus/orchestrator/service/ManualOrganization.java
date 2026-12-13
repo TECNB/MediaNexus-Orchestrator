@@ -170,8 +170,9 @@ class ManualOrganization {
                 default -> "交付核验未通过 · " + verification.reason();
             };
         }
-        if (failure instanceof ManualReplacement.Conflict
-                || String.valueOf(failure.getMessage()).startsWith("暂存正片暂不可读"))
+        if ("MEDIA_METADATA_NOT_READY".equals(failure.getMessage()))
+            return "挂载正片尚未就绪或大小与清单不符";
+        if (failure instanceof ManualReplacement.Conflict)
             return OpenListIngestExecution.safe(failure.getMessage());
         return "核查未完成 · " + failure.getClass().getSimpleName();
     }

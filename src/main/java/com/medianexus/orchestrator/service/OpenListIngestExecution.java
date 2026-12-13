@@ -138,7 +138,7 @@ class OpenListIngestExecution {
         if (phase == null) return task.deliveryFailed() ? "交付失败，原记录未注明失败环节" : null;
         if (manual != null && phase.equals(manual.phase()) && !task.deliveryFailed()) return safe(manual.message());
         return switch (phase) {
-            case "MOUNT" -> task.deliveryFailed() ? "CD2 挂载读取失败" : "正在核验 CD2 挂载";
+            case "MOUNT" -> task.deliveryFailed() ? "CD2 挂载文件核验失败" : "正在核验 CD2 挂载";
             case "STRM" -> task.deliveryFailed() ? "STRM 播放指针交付失败" : "正在生成并核验 STRM 播放指针";
             case "EMBY" -> task.deliveryFailed() ? "Emby 收录核验失败" : "正在核验 Emby 收录";
             case "COMPLETE" -> "交付验收完成";

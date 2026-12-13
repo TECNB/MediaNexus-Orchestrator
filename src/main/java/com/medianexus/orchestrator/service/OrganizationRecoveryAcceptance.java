@@ -66,7 +66,7 @@ public class OrganizationRecoveryAcceptance {
     private IngestTaskNotifier notifier;
 
     @org.springframework.beans.factory.annotation.Autowired
-    private OrganizationMediaReadability readability;
+    private MountedVideoMetadata mountedVideos;
 
     void startEpisodeDelivery(String id) {
         animeTasks.startEpisodeDelivery(id);
@@ -243,7 +243,7 @@ public class OrganizationRecoveryAcceptance {
             String cloud = map.apply(source);
             if (!targets.ownsMediaSourcePath(source, properties.getMediaSourcePathPrefix()))
                 throw new IllegalStateException("MEDIA_READ_PATH_OUTSIDE_TARGET");
-            readability.requireReadable(source, expectedBytes.get(cloud));
+            mountedVideos.requireRegularFile(source, expectedBytes.get(cloud));
         }
         return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected), map);
     }

@@ -51,7 +51,7 @@ class ManualReplacementTest {
     private final EmbyClient emby = mock(EmbyClient.class);
     private final CloudDrive2Files cd2 = mock(CloudDrive2Files.class);
     private final CloudDrive2LibraryOrganizer organizer = mock(CloudDrive2LibraryOrganizer.class);
-    private final OrganizationMediaReadability reads = mock(OrganizationMediaReadability.class);
+    private final MountedVideoMetadata mountedVideos = mock(MountedVideoMetadata.class);
     private final Map<String, List<Listed>> directories = new HashMap<>();
     private final Map<String, ActionState> actions = new HashMap<>();
     private final ObjectMapper json = new ObjectMapper();
@@ -77,7 +77,7 @@ class ManualReplacementTest {
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
         var archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
-        replacement = new ManualReplacement(emby, targets, properties, json, reads, strm, archive);
+        replacement = new ManualReplacement(emby, targets, properties, json, mountedVideos, strm, archive);
         folder = output.resolve("Show/Season 01");
         when(cd2.list(anyString(), eq(true))).thenAnswer(call -> {
             String path = call.getArgument(0);
@@ -133,7 +133,7 @@ class ManualReplacementTest {
         replacement.verifyPublished(input, published);
         when(emby.replacementEpisodes("season", 1)).thenReturn(List.of(episode("two", 1), episode("one", 2)));
         assertThatThrownBy(() -> replacement.verifyPublished(input, published)).hasMessageContaining("集号");
-        verifyNoInteractions(cd2, organizer, reads);
+        verifyNoInteractions(cd2, organizer, mountedVideos);
     }
 
     @Test
@@ -143,7 +143,7 @@ class ManualReplacementTest {
         assertThat(replacement.preview("MOVIE", 42, null)).isFalse();
         assertThatThrownBy(() -> replacement.preview("MOVIE", 42, null)).hasMessageContaining("跨盘");
         assertThatThrownBy(() -> replacement.existingAt("MOVIE", 42, null, "/new/Movies/Film")).hasMessageContaining("多个");
-        verifyNoInteractions(cd2, organizer, reads);
+        verifyNoInteractions(cd2, organizer, mountedVideos);
     }
 
     @Test void isolatedDirectoryRequiresFrozenFilesAndTracksMissingEpisodes() throws Exception {
@@ -168,10 +168,10 @@ class ManualReplacementTest {
     }
 
     @Test
-    void probesAllStagedVideosBeforeAllowingAdditionAndRejectsOccupiedTargets() {
+    void checksAllStagedVideoSizesBeforeAllowingAdditionAndRejectsOccupiedTargets() {
         assertThat(inspect()).isNull();
-        verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
-        verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
+        verify(mountedVideos).requireRegularFile("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
+        verify(mountedVideos).requireRegularFile("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
         directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
         directories.put(SOURCE, files(SOURCE));
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
@@ -179,11 +179,11 @@ class ManualReplacementTest {
     }
 
     @Test
-    void unreadableMountNeverStartsReplacement() {
-        doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).when(reads)
-                .requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
-        assertThatThrownBy(this::inspect).hasMessageContaining("暂存正片暂不可读");
-        verify(reads, org.mockito.Mockito.times(3)).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
+    void stagingMetadataMismatchStopsBeforeReplacementWithoutRetry() {
+        doThrow(new IllegalStateException("MEDIA_METADATA_NOT_READY")).when(mountedVideos)
+                .requireRegularFile("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
+        assertThatThrownBy(this::inspect).hasMessageContaining("MEDIA_METADATA_NOT_READY");
+        verify(mountedVideos).requireRegularFile("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
         verifyNoInteractions(emby, cd2, organizer);
     }
 
@@ -289,13 +289,5 @@ class ManualReplacementTest {
         assertThatThrownBy(() -> replacement.existingAt("TV", 42, 1, TARGET)).isInstanceOf(ManualReplacement.Conflict.class);
         directories.put(SOURCE, List.of());
         assertThat(replacement.existingAt("TV", 42, 1, TARGET)).isFalse();
-    }
-
-    @Test void transientStagingReadIsRetriedBeforeInspectingTheLibrary() {
-        doThrow(new IllegalStateException("MEDIA_READ_NOT_READY")).doNothing().when(reads)
-                .requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
-        assertThat(inspect()).isNull();
-        verify(reads, org.mockito.Mockito.times(2)).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
-        verifyNoInteractions(organizer);
     }
 }

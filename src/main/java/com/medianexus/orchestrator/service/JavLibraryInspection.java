@@ -132,9 +132,8 @@ public class JavLibraryInspection {
                         return result(item, "SYSTEM", evidence == null ? "交付记录未能核实" : evidence, null);
                 }
             } catch (IllegalStateException unavailable) {
-                if ("MEDIA_READ_TIMEOUT".equals(unavailable.getMessage())
-                        || "MEDIA_READ_NOT_READY".equals(unavailable.getMessage()))
-                    return result(item, "WAIT", "源文件暂时无法读出或大小与登记不符，已保留原资料，下次检查会重试", null);
+                if ("MEDIA_METADATA_NOT_READY".equals(unavailable.getMessage()))
+                    return result(item, "WAIT", "源文件尚未就绪或大小与登记不符，已保留原资料，下次检查会重试", null);
                 return result(item, "SYSTEM", "未能核实历史交付记录，请检查入库目录和源文件关联", null);
             }
         }

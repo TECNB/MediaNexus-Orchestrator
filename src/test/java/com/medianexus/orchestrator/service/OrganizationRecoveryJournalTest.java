@@ -659,7 +659,7 @@ class OrganizationRecoveryJournalTest {
     class AnimeDiscoveryFixture {
         final EmbyClient emby = mock(EmbyClient.class);
         final LocalStrmDeletion links = mock(LocalStrmDeletion.class);
-        final OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
+        final MountedVideoMetadata mountedVideos = mock(MountedVideoMetadata.class);
         final AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
         final OrganizationRecoveryJournal discoveryJournal;
         final String directory = "/library/Show/Season 01";
@@ -676,7 +676,9 @@ class OrganizationRecoveryJournalTest {
             properties.setCloudDrivePathPrefix("/cloud");
             var realAcceptance = new OrganizationRecoveryAcceptance(emby, targets, links, properties, refresh,
                     new MovieSeriesFileRenameService());
-            ReflectionTestUtils.setField(realAcceptance, "readability", readability);
+            ReflectionTestUtils.setField(realAcceptance, "mountedVideos", mountedVideos);
+            ReflectionTestUtils.setField(realAcceptance, "animeTasks",
+                    mock(com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper.class));
             discoveryJournal = new OrganizationRecoveryJournal(db, json, lane, openList, files, realAcceptance);
             var animePlan = new LibraryOrganizationPlan(directory, List.of(), List.of(), List.of(), Set.of("video.mkv"), Set.of());
             var animeSnapshot = new Snapshot(animePlan, "mapping", Map.of(directory + "/video.mkv", "/cloud/video.mkv"),
@@ -714,11 +716,11 @@ class OrganizationRecoveryJournalTest {
         assertThat(f.marked()).isFalse();
         verifyNoInteractions(f.emby);
         f.ready();
-        doThrow(new IllegalStateException("source not ready")).when(f.readability).requireReadable("/source/video.mkv", 100L);
+        doThrow(new IllegalStateException("source not ready")).when(f.mountedVideos).requireRegularFile("/source/video.mkv", 100L);
         f.discoveryJournal.refreshAfterOrganization("anime", "id");
         assertThat(f.marked()).isFalse();
         verifyNoInteractions(f.emby);
-        doNothing().when(f.readability).requireReadable("/source/video.mkv", 100L);
+        doNothing().when(f.mountedVideos).requireRegularFile("/source/video.mkv", 100L);
         doAnswer(call -> {
             assertThat(f.marked()).isTrue();
             assertThat(row.get().phase()).isEqualTo("VERIFY");

@@ -78,7 +78,7 @@ public class StrmDeliveryService {
     private final ObjectMapper json;
     private final IngestTargetRegistry targets;
     private final LocalStrmDeletion strm;
-    private final OrganizationMediaReadability readability;
+    private final MountedVideoMetadata mountedVideos;
     private final AutoSymlinkRefreshService refresh;
     private final EmbyClient emby;
     private final SmartStrmProperties properties;
@@ -93,10 +93,10 @@ public class StrmDeliveryService {
     });
 
     public StrmDeliveryService(StrmDeliveryMapper mapper, ObjectMapper json, IngestTargetRegistry targets,
-            LocalStrmDeletion strm, OrganizationMediaReadability readability, AutoSymlinkRefreshService refresh,
+            LocalStrmDeletion strm, MountedVideoMetadata mountedVideos, AutoSymlinkRefreshService refresh,
             EmbyClient emby, SmartStrmProperties properties, ApplicationEventPublisher events) {
         this.mapper = mapper; this.json = json; this.targets = targets; this.strm = strm;
-        this.readability = readability; this.refresh = refresh; this.emby = emby;
+        this.mountedVideos = mountedVideos; this.refresh = refresh; this.emby = emby;
         this.properties = properties; this.events = events;
     }
 
@@ -167,7 +167,7 @@ public class StrmDeliveryService {
         Manifest m = manifest(category, directory, videos, null, null);
         Progress progress = new Progress(m, "MOUNT", "PENDING");
         List<String> outputs = verifyOutputs(m, progress);
-        readMount(m, progress);
+        verifyMount(m, progress);
         return outputs;
     }
 
@@ -186,7 +186,7 @@ public class StrmDeliveryService {
         List<Expected> matches = expected(manifest).stream()
                 .filter(e -> e.source().equals(source) && e.parent().equals(Path.of(output).getParent())).toList();
         if (matches.size() != 1) return false;
-        readability.requireReadable(source, matches.get(0).bytes());
+        mountedVideos.requireRegularFile(source, matches.get(0).bytes());
         return true;
     }
 
@@ -211,7 +211,7 @@ public class StrmDeliveryService {
             var exact = expected(m).stream().filter(e -> source.equals(e.source())
                     && Path.of(output).getParent().equals(e.parent())).toList();
             if (exact.size() != 1) return "历史登记的源文件与当前播放入口不符，需核对文件归属";
-            readability.requireReadable(source, exact.get(0).bytes());
+            mountedVideos.requireRegularFile(source, exact.get(0).bytes());
         } else {
             String directory = mapper.javDirectory(taskId);
             if (directory == null) return "缺少历史交付记录，无法确定原入库目录";
@@ -228,7 +228,7 @@ public class StrmDeliveryService {
                     || !outputDirectory.resolve(nested).equals(Path.of(output).getParent())
                     || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                 return "缺少历史交付记录，当前文件与原入库目录无法对应";
-            readability.requireReadable(source, Files.size(file));
+            mountedVideos.requireRegularFile(source, Files.size(file));
         }
         return "VERIFIED";
     }
@@ -348,8 +348,8 @@ public class StrmDeliveryService {
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
                 if (!exact(payload, payload.paths())) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
-                // Waiting for indexing needs no media reads. Revalidate every source before completion.
-                readMount(m, progress);
+                // Revalidate source metadata once indexing has completed.
+                verifyMount(m, progress);
                 progress.phase = "EMBY";
                 Row verified = checkpoint(row, payload, "VERIFY", null);
                 if (verified == null) return;
@@ -370,12 +370,12 @@ public class StrmDeliveryService {
         int index = payload.paths().size();
         if (index == m.videos().size()) {
             List<String> outputs = verifyOutputs(m, payload.progress());
-            readMount(m, payload.progress());
+            verifyMount(m, payload.progress());
             checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
             return;
         }
         Expected candidate = expected(m).get(index);
-        if (!readFile(candidate, index, payload.progress())) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
+        if (!verifyMountedFile(candidate, index, payload.progress())) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
         payload.progress().phase = "STRM";
         smart.requirePublishedSources(m.pilot().smartTask(), Map.of(candidate.source(), candidate.bytes()));
         if (candidate.source().equals(strm.resolveOwnedMediaSourcePath(pilotOutput(candidate).toString()))) {
@@ -414,7 +414,7 @@ public class StrmDeliveryService {
     private void notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
         if (exact(payload, payload.paths())) { checkpoint(row, payload, "VERIFY", null); return; }
-        readMount(payload.manifest(), payload.progress());
+        verifyMount(payload.manifest(), payload.progress());
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = payload.range(payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
@@ -512,10 +512,10 @@ public class StrmDeliveryService {
         }).toList();
     }
 
-    private boolean readFile(Expected file, int index, Progress progress) {
+    private boolean verifyMountedFile(Expected file, int index, Progress progress) {
         progress.phase = "MOUNT";
         try {
-            readability.requireReadable(file.source(), file.bytes());
+            mountedVideos.requireRegularFile(file.source(), file.bytes());
             progress.mount(index, "VERIFIED");
             return true;
         } catch (RuntimeException unavailable) {
@@ -524,11 +524,11 @@ public class StrmDeliveryService {
         }
     }
 
-    private void readMount(Manifest m, Progress progress) {
+    private void verifyMount(Manifest m, Progress progress) {
         List<Expected> files = expected(m);
         boolean complete = true;
         for (int i = 0; i < files.size(); i++) {
-            if (!readFile(files.get(i), i, progress)) complete = false;
+            if (!verifyMountedFile(files.get(i), i, progress)) complete = false;
             if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("DELIVERY_MOUNT_INTERRUPTED");
         }
         if (!complete) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
@@ -536,7 +536,7 @@ public class StrmDeliveryService {
     }
 
     private void requireSources(Manifest manifest, Progress progress) {
-        readMount(manifest, progress);
+        verifyMount(manifest, progress);
         progress.phase = "STRM";
         Map<String, Long> files = new LinkedHashMap<>();
         for (Expected e : expected(manifest)) files.put(e.source(), e.bytes());

@@ -27,7 +27,7 @@ class StrmDeliveryServiceTest {
     IngestTargetRegistry targets = mock(IngestTargetRegistry.class);
     StrmDeliveryMapper mapper = mock(StrmDeliveryMapper.class);
     AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
-    OrganizationMediaReadability readability = mock(OrganizationMediaReadability.class);
+    MountedVideoMetadata mountedVideos = mock(MountedVideoMetadata.class);
     EmbyClient emby = mock(EmbyClient.class);
     ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
     AtomicReference<StrmDeliveryMapper.Row> stored = new AtomicReference<>();
@@ -76,7 +76,7 @@ class StrmDeliveryServiceTest {
     StrmDeliveryService service() {
         var cloud = new CloudDrive2Properties(); cloud.setStrmPathPrefix(root.toString());
         return new StrmDeliveryService(mapper, new ObjectMapper(), targets, new LocalStrmDeletion(cloud),
-                readability, refresh, emby, properties, events);
+                mountedVideos, refresh, emby, properties, events);
     }
     Path pointer(String name, String source) throws Exception {
         Path dir = Files.createDirectories(root.resolve("Movie"));
@@ -100,7 +100,7 @@ class StrmDeliveryServiceTest {
         assertTrue(delivery.acceptsMetadata("task", one.toString(), "library"));
         assertFalse(delivery.acceptsMetadata("task", bad.toString(), "library"));
         assertFalse(delivery.acceptsMetadata("task", one.toString(), "other"));
-        verify(readability).requireReadable(mounted + "/Movie/one.mkv",32);
+        verify(mountedVideos).requireRegularFile(mounted + "/Movie/one.mkv",32);
         assertEquals("FAILED",stored.get().phase());
         verifyNoInteractions(refresh,events);
     }
@@ -120,8 +120,8 @@ class StrmDeliveryServiceTest {
     @Test void manualMountAndUnsentFailuresResumeTheRightStepWithoutInventingAcceptance() throws Exception {
         completion = new StrmDeliveryService.Completion("manual_movie", "task", "SUCCEEDED", 2, 0);
         assertNull(evidence());
-        doThrow(new IllegalStateException("private failure")).doNothing().when(readability)
-                .requireReadable(mounted + "/Movie/one.mkv", 32);
+        doThrow(new IllegalStateException("private failure")).doNothing().when(mountedVideos)
+                .requireRegularFile(mounted + "/Movie/one.mkv", 32);
         when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
                 .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.skipped("unsent"),
                         AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
@@ -171,28 +171,28 @@ class StrmDeliveryServiceTest {
                 .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
         enqueue(); tick(1);
         assertEquals("GENERATING", stored.get().phase());
-        verify(readability).requireReadable(mounted + "/Movie/one.mkv", 32);
+        verify(mountedVideos).requireRegularFile(mounted + "/Movie/one.mkv", 32);
         verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
         Path one = pointer("one.strm", "one.mkv");
         Path two = pointer("two.strm", "two.mp4");
-        doThrow(new IllegalStateException()).doNothing().when(readability).requireReadable(mounted + "/Movie/two.mp4", 64);
+        doThrow(new IllegalStateException()).doNothing().when(mountedVideos).requireRegularFile(mounted + "/Movie/two.mp4", 64);
         tick(2);
         assertEquals("NOTIFY", stored.get().phase());
         verify(emby, never()).notifyMediaCreated(any());
         tick(1);
         verify(emby).notifyMediaCreated(any());
-        clearInvocations(readability);
+        clearInvocations(mountedVideos);
         tick(3);
-        verifyNoInteractions(readability);
+        verifyNoInteractions(mountedVideos);
         indexed(one); indexed(two);
-        doThrow(new IllegalStateException()).doNothing().when(readability).requireReadable(mounted + "/Movie/one.mkv", 32);
+        doThrow(new IllegalStateException()).doNothing().when(mountedVideos).requireRegularFile(mounted + "/Movie/one.mkv", 32);
         tick(1);
         assertEquals("VERIFY", stored.get().phase());
         assertEquals("FAILED", evidence().files().get(0).mount());
         verifyNoInteractions(events);
         tick(1);
         assertEquals("COMPLETE", stored.get().phase());
-        verify(readability, times(2)).requireReadable(mounted + "/Movie/two.mp4", 64);
+        verify(mountedVideos, times(2)).requireRegularFile(mounted + "/Movie/two.mp4", 64);
         verify(refresh).submitDeliveryRefresh(anyString(), anyString());
         verify(emby).notifyMediaCreated(any());
     }
@@ -289,8 +289,8 @@ class StrmDeliveryServiceTest {
         verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
         verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
         verify(emby, never()).notifyMediaCreated(any());
-        verify(readability, atLeastOnce()).requireReadable(mounted + "/Movie/one.mkv", 32);
-        verify(readability, atLeastOnce()).requireReadable(mounted + "/Movie/two.mp4", 64);
+        verify(mountedVideos, atLeastOnce()).requireRegularFile(mounted + "/Movie/one.mkv", 32);
+        verify(mountedVideos, atLeastOnce()).requireRegularFile(mounted + "/Movie/two.mp4", 64);
     }
 
     @Test void unknownNotificationIsObservedAcrossRestartNeverReplayed() throws Exception {
