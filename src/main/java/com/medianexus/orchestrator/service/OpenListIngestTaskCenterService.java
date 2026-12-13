@@ -542,7 +542,8 @@ public class OpenListIngestTaskCenterService {
                 safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
-                splitTags(task.getDynamicRangeTags())
+                splitTags(task.getDynamicRangeTags()),
+                task.getTmdbId()
         );
     }
 
@@ -562,7 +563,8 @@ public class OpenListIngestTaskCenterService {
                 safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
-                splitTags(task.getDynamicRangeTags())
+                splitTags(task.getDynamicRangeTags()),
+                task.getTmdbId()
         );
     }
 
@@ -675,7 +677,8 @@ public class OpenListIngestTaskCenterService {
                 safe(task.getReleaseIndexer()),
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
-                splitTags(task.getDynamicRangeTags())
+                splitTags(task.getDynamicRangeTags()),
+                task.getTmdbId()
         );
     }
 

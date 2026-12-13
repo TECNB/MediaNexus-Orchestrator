@@ -42,6 +42,31 @@ class ReleaseCandidateComparisonTest {
     }
     @AfterEach void close() { search.close(); }
 
+    @Test void interactivePreviewUsesCatalogCountAndTheSameAdmissionAsSubmission() throws Exception {
+        var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        when(tmdb.getTvDetails(eq(10), anyString())).thenReturn(json.readTree("""
+                {"id":10,"name":"Show","original_name":"剧名","seasons":[{"season_number":1,"episode_count":2}]}
+                """));
+        var aliases = new SeriesReleaseAliases(tmdb);
+        var safety = new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags));
+        org.springframework.test.util.ReflectionTestUtils.setField(search, "seriesAliases", aliases);
+        org.springframework.test.util.ReflectionTestUtils.setField(safety, "seriesAliases", aliases);
+        search.shareSubmissionEvidence(safety);
+        when(prowlarr.search("Show S01")).thenReturn(List.of(new com.medianexus.orchestrator.integration.prowlarr.ProwlarrRelease(
+                "Show S01 1080p", 209715200L, 2, null, null, "Indexer", null, 7, "guid", magnet(2))));
+        when(guangya.resolve(eq(magnet(2)), any())).thenReturn(table(magnet(2), "Show S01 1080p", "01.mkv", "video_04.mkv"));
+        var result = search.previewSeries(new SeriesReleaseRecommendationRequest(null, 10, null, "剧名", null, 1, "1080p"));
+        assertThat(result.item()).isNull();
+        var evidence = result.items().get(0).evidence();
+        assertThat(evidence.status()).as(evidence.reason()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(evidence.inventory().titles()).contains("Show", "剧名");
+        var key = evidence.inventory().files().get(1).key();
+        var selected = ReleaseIngestMetadata.manual().selectedRelease(java.util.Map.of(key, 2));
+        assertThat(safety.checkManualSeries(10, magnet(2), ReleaseTarget.of("剧名", null, null, null, 1, null), selected))
+                .contains("assigned=2");
+    }
+
     @Test void verifiedSeriesEnglishNameReachesBoundedSearchAndFinalSubmission() throws Exception {
         var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();

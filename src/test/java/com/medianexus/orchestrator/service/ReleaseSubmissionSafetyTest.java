@@ -18,6 +18,8 @@ import com.medianexus.orchestrator.integration.guangya.GuangyaException;
 import com.medianexus.orchestrator.integration.guangya.TorrentFileTable;
 import com.medianexus.orchestrator.integration.pansou.PanSouMagnetIdentity;
 import java.util.List;
+import java.util.Map;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -270,6 +272,70 @@ class ReleaseSubmissionSafetyTest {
         }
         assertThat(new MovieMagnetIngestRequest(MAGNET, "Arrival", null, 2016, null).acceptUnverifiedRisk()).isFalse();
         assertThat(new OpenListManualMagnetRetryRequest(MAGNET).acceptUnverifiedRisk()).isFalse();
+    }
+
+    @Test void selectedMovieRequiresAFeatureWithoutSeasonChecks() {
+        var selected = metadata("Arrival 2016", false).selectedRelease(null);
+        cacheTable("Arrival 2016", "Arrival.2016.1080p.mkv");
+        var result = safety.preview(MAGNET, movie, client.cached(MAGNET).orElseThrow());
+        assertThat(result.inventory().expected()).isNull();
+        assertThat(result.status()).isEqualTo("RECOMMENDABLE");
+        assertThat(safety.checkManualMovie(null, MAGNET, movie, selected)).contains("正片已核验");
+        cacheTable("Arrival 2016", "Arrival.S01E01.mkv");
+        assertThatThrownBy(() -> safety.checkManualMovie(null, MAGNET, movie, selected)).hasMessageContaining("季度");
+    }
+
+    @Test void selectedRealSeasonExcludesOnlyStandaloneSitePromotions() {
+        String title = "【高清剧集网发布 www.DDHDTV.com】异人之下[全27集][国语配音+中文字幕].I.Am.Nobody.S01.2023.2160p.WEB-DL.H265.AAC-SeeWEB";
+        var target = new ReleaseTarget(List.of("异人之下", "I Am Nobody"), null, 1, "2160p", 27);
+        var files = new java.util.ArrayList<TorrentFileTable.Entry>();
+        for (String prefix : List.of("电视", "高清"))
+            files.add(new TorrentFileTable.Entry("【更多" + prefix + "剧集下载请访问 www.DDHDTV.com】【更多剧集打包下载请访问 www.DDHDTV.com】.MKV", 636976));
+        for (int i = 1; i <= 27; i++)
+            files.add(new TorrentFileTable.Entry("异人之下.I.Am.Nobody.S01E%02d.2023.2160p.WEB-DL.H265.AAC-SeeWEB.mp4".formatted(i), 1120481410));
+        var table = new TorrentFileTable(PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), title, files,
+                files.stream().mapToLong(TorrentFileTable.Entry::sizeBytes).sum());
+        when(client.cached(MAGNET)).thenReturn(Optional.of(table));
+        safety.rememberSourceTitles(MAGNET, List.of(title));
+        var preview = safety.preview(MAGNET, target, table);
+        assertThat(preview.status()).as(preview.reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(preview.targetFiles()).isEqualTo(27);
+        assertThat(safety.checkManualSeries(null, MAGNET, target, metadata(title, false).selectedRelease(null))).contains("已齐集");
+    }
+
+    @Test void selectedMappingSurvivesStagingAndRejectsStaleOrDuplicateChoices() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, null, 2);
+        cacheTable("Show S01", "01.mkv", "video_04.mkv");
+        var preview = safety.preview(MAGNET, target, client.cached(MAGNET).orElseThrow());
+        assertThat(preview.status()).as(preview.reason()).isEqualTo("NEEDS_PROCESSING");
+        String key = preview.inventory().files().get(1).key();
+        var release = metadata("Show S01", false);
+        for (var choices : List.of(Map.of(key, 1), Map.of(key, 3), Map.of("stale", 2), Map.of(key, 2, "other", 1))) {
+            assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release.selectedRelease(choices)))
+                    .hasMessageContaining("拒绝");
+        }
+        var record = safety.checkManualSeries(null, MAGNET, target, release.selectedRelease(Map.of(key, 2)));
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
+        for (String category : List.of("TV", "ANIME")) {
+            var input = new ManualIngestPlanner.Input(category, null, "Show", null, null, 1, "Show S01", record);
+            var files = List.of(new OpenListFileInfo("video_04.mkv", 104857600L, false, "/stage/dir"),
+                    new OpenListFileInfo("01.mkv", 104857600L, false, "/stage"));
+            var decision = planner.plan("/stage", "/library", files, input);
+            assertThat(decision.verdict()).isEqualTo("PASS");
+            assertThat(decision.plan().expectedTargetNames()).contains("Show - S01E02.mkv");
+            assertThat(planner.plan("/stage", "/library", files.subList(1, 2), input).verdict()).isEqualTo("STOP");
+        }
+    }
+
+    @Test void selectedSeasonNeverTreatsMissingOrUnknownAsComplete() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, null, 10);
+        var release = metadata("Show", true).selectedRelease(null);
+        assertThatThrownBy(() -> safety.checkSeries(null, MAGNET, target, release)).hasMessageContaining("文件清单");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("文件清单");
+        cacheTable("Show", "01.mkv");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("季度");
+        cacheTable("Show S01", "01.mkv", "02.mkv", "03.mkv", "04.mkv", "05.mkv", "06.mkv", "07.mkv", "08.mkv", "09.mkv");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("缺第 10 集");
     }
 
     private ReleaseIngestMetadata metadata(String title, boolean accepted) {

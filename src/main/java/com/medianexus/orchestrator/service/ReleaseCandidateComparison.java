@@ -331,7 +331,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             for (Discovered candidate : queue.subList(i, Math.min(i + 2, queue.size()))) {
                 Future<Checked> future = pool.submit(() -> {
                     try (var binding = IngestStageTiming.bind(timingContext)) {
-                        return evaluate(comparison.target, candidate, budget);
+                        return evaluate(comparison, candidate, budget);
                     }
                 });
                 batch.add(future); futures.add(future);
@@ -365,7 +365,20 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         }
     }
 
-    private Checked evaluate(ReleaseTarget target, Discovered candidate, ResolveBudget budget) {
+    private ProwlarrReleaseItemResponse inspect(Comparison comparison, Discovered candidate, ReleaseFileTables.Evidence resolved) {
+        if (comparison.owner != null && submissionSafety != null) {
+            var evidence = submissionSafety.preview(candidate.magnet, comparison.target, resolved.table());
+            var resolutions = resolved.table().files().stream().flatMap(file -> tags.parse(file.path()).resolutionTags().stream())
+                    .distinct().toList();
+            return candidate.item.withEvidence(evidence, resolutions.isEmpty() ? candidate.item.resolutionTags() : resolutions);
+        }
+        var assessed = assessment.assess(comparison.target, List.copyOf(candidate.titles), resolved.table());
+        var evidence = assessed.evidence();
+        return candidate.item.withEvidence(new ReleaseFileEvidence(evidence.status(), evidence.reason() + "；证据来源：" + resolved.source(),
+                evidence.totalBytes(), evidence.targetBytes(), evidence.targetFiles(), evidence.preview(), evidence.camera()), assessed.resolutions());
+    }
+
+    private Checked evaluate(Comparison comparison, Discovered candidate, ResolveBudget budget) {
         try (var timing = IngestStageTiming.start("evidence", candidate.item.indexer(), candidate.item.title());
              var children = timing.children()) {
             try {
@@ -374,13 +387,11 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             candidate.magnet = "magnet:?xt=urn:btih:" + resolved.table().identity().btih();
             candidate.titles.addAll(fileTables.sourceTitles(candidate.magnet));
             rememberTitles(candidate);
-            var assessment = this.assessment.assess(target, List.copyOf(candidate.titles), resolved.table());
-            var evidence = assessment.evidence();
-            evidence = new ReleaseFileEvidence(evidence.status(), evidence.reason() + "；证据来源：" + resolved.source(),
-                    evidence.totalBytes(), evidence.targetBytes(), evidence.targetFiles(), evidence.preview(), evidence.camera());
+            var item = inspect(comparison, candidate, resolved);
+            var evidence = item.evidence();
             timing.finish(evidence.status(), "source=" + resolved.source() + ";targetFiles=" + evidence.targetFiles()
                     + ";targetBytes=" + evidence.targetBytes());
-            return new Checked(candidate, candidate.item.withEvidence(evidence, assessment.resolutions()), null);
+            return new Checked(candidate, item, null);
             } catch (RuntimeException failure) {
                 timing.finish("FAILED", failure instanceof GuangyaException g ? g.reason().name() : failure.getClass().getSimpleName());
                 throw failure;
@@ -418,11 +429,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         try {
             var resolved = fileTables.cached(previous.magnet).orElse(null);
             if (resolved == null) return;
-            var assessed = assessment.assess(comparison.target, List.copyOf(previous.titles), resolved.table());
-            var evidence = assessed.evidence();
-            evidence = new ReleaseFileEvidence(evidence.status(), evidence.reason() + "；证据来源：" + resolved.source(),
-                    evidence.totalBytes(), evidence.targetBytes(), evidence.targetFiles(), evidence.preview(), evidence.camera());
-            previous.item = previous.item.withEvidence(evidence, assessed.resolutions());
+            previous.item = inspect(comparison, previous, resolved);
             comparison.checkedFailures.add(previous);
         } catch (GuangyaException failure) {
             previous.item = previous.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE", failure.getMessage(),

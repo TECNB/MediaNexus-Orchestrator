@@ -16,7 +16,7 @@ public class ManualIngestPlanner {
     public record Check(String key, String label, String result, String reason) {}
 
     private static final Pattern TITLES = Pattern.compile("; sourceTitles=\\[(.*)](?:; file_table_source=|; preview=|$)");
-    private static final Pattern ORIGINAL = Pattern.compile("original_file=(.+); bytes=(\\d+); preview=(?:true|false); camera=false");
+    private static final Pattern ORIGINAL = Pattern.compile("original_file=(.+); bytes=(\\d+); preview=(?:true|false); camera=false(?:; assigned=(\\d{1,9}))?");
     private final MovieSeriesFileRenameService rename;
     private final ReleaseTitleTagParser tags;
     private final MovieReleaseAliases movieAliases;
@@ -82,6 +82,10 @@ public class ManualIngestPlanner {
                 return;
             }
             inventory.expect(original.group(1), original.group(2));
+            if (original.group(3) != null) {
+                inventory.assign(ManualReleaseFiles.fileKey(original.group(1), Long.parseLong(original.group(2))),
+                        Integer.parseInt(original.group(3)));
+            }
         }
     }
 }

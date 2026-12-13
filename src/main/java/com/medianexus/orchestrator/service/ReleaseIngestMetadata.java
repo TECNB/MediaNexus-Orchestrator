@@ -11,8 +11,21 @@ public record ReleaseIngestMetadata(
         String releaseGuid,
         List<String> resolutionTags,
         List<String> dynamicRangeTags,
-        boolean acceptUnverifiedRisk
+        boolean acceptUnverifiedRisk,
+        // null 表示沿用原入口；资源选择即使没有人工指定，也提供空映射并要求完整核验。
+        java.util.Map<String, Integer> episodeMatches
 ) {
+    public ReleaseIngestMetadata(String sourceType, String releaseTitle, String releaseIndexer, Long releaseSize,
+            Integer releaseIndexerId, String releaseGuid, List<String> resolutionTags, List<String> dynamicRangeTags, boolean risk) {
+        this(sourceType, releaseTitle, releaseIndexer, releaseSize, releaseIndexerId, releaseGuid,
+                resolutionTags, dynamicRangeTags, risk, null);
+    }
+
+    public ReleaseIngestMetadata selectedRelease(java.util.Map<String, Integer> matches) {
+        return new ReleaseIngestMetadata(sourceType, releaseTitle, releaseIndexer, releaseSize, releaseIndexerId,
+                releaseGuid, resolutionTags, dynamicRangeTags, false, matches == null ? java.util.Map.of() : matches);
+    }
+
 
     public ReleaseIngestMetadata(String sourceType, String releaseTitle, String releaseIndexer, Long releaseSize,
             Integer releaseIndexerId, String releaseGuid, List<String> resolutionTags, List<String> dynamicRangeTags) {

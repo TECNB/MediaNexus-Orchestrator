@@ -42,6 +42,9 @@ public record OpenListReleaseRetryContextResponse(
         List<String> resolutionTags,
         @Schema(description = "原任务当前发布动态范围标签；没有记录时为空列表")
         @JsonProperty("dynamic_range_tags")
-        List<String> dynamicRangeTags
+        List<String> dynamicRangeTags,
+        @JsonProperty("tmdb_id")
+        @Schema(description = "原任务 TMDB 编号，旧任务未记录时为空", nullable = true)
+        Integer tmdbId
 ) {
 }

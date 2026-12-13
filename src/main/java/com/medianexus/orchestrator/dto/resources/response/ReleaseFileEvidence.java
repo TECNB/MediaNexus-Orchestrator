@@ -11,8 +11,20 @@ public record ReleaseFileEvidence(
         @JsonProperty("target_bytes") @Schema(description = "已识别目标正片大小；未识别时为 null", nullable = true) Long targetBytes,
         @JsonProperty("target_files") @Schema(description = "已识别目标正片文件数；未核验时为 null，不代表 TMDB 精确齐集", nullable = true) Integer targetFiles,
         @Schema(description = "是否含允许的尝鲜或抢先版") boolean preview,
-        @Schema(description = "是否存在明确枪版证据") boolean camera
+        @Schema(description = "是否存在明确枪版证据") boolean camera,
+        @Schema(description = "手动入库预检，未取得清单或自动任务时为空", nullable = true) Inventory inventory
 ) {
+    public ReleaseFileEvidence(String status, String reason, Long totalBytes, Long targetBytes, Integer targetFiles,
+                               boolean preview, boolean camera) {
+        this(status, reason, totalBytes, targetBytes, targetFiles, preview, camera, null);
+    }
+
+    public record Inventory(@Schema(description = "TMDB 目标季集数，电影或目录未知时为空", nullable = true) Integer expected,
+                            @Schema(description = "目标名称与目录别名") java.util.List<String> titles,
+                            @Schema(description = "受理清单") java.util.List<File> files) {}
+    public record File(String path, long bytes, String kind, Integer episode, String reason,
+                       @Schema(description = "仅可人工匹配的视频返回文件标识", nullable = true) String key) {}
+
     public static ReleaseFileEvidence unverified(String reason) {
         return new ReleaseFileEvidence("UNVERIFIED", reason, null, null, null, false, false);
     }

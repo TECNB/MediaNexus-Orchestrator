@@ -23,6 +23,7 @@ final class ManualReleaseFiles {
         }
     }
     private record Original(String name, String bytes) {}
+    private static final Pattern CROSS = Pattern.compile("(?i)(?<![a-z0-9])(\\d{1,2})x\\d{1,3}(?![a-z0-9])");
     private static final Pattern NUMBER = Pattern.compile("(?i)^(\\d{1,3})(?:v\\d+)?(?:[._ -](?:chs|cht|zh[-_]?(?:cn|tw)|eng|en|ja|jpn|简体|繁体|简中|繁中))*\\.[a-z0-9]+$");
     private static final Pattern MULTIPLE = Pattern.compile("(?i)(?:s\\d{1,2}e|ep?|^|\\[)\\d{1,3}(?:[ ._-]*(?:e|ep)|[-~+&]\\s*(?:s\\d{1,2}e|ep?)?)\\d{1,3}(?![a-z0-9])");
     private static final Pattern PROMOTION = Pattern.compile("(?i)^(?:广告|廣告|推广|推廣|宣传|推广说明|广告说明|更多(?:无水印)?(?:高清|高品质)?资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+|advertisement|promo|ads?)(?:[._ -]*\\d+)?\\.(?:txt|url|html?|jpg|png)$");
@@ -47,9 +48,24 @@ final class ManualReleaseFiles {
     private final List<File> subtitles = new ArrayList<>();
     private final List<File> sites = new ArrayList<>();
     private final List<Entry> entries = new ArrayList<>();
+    private final Map<String, Integer> assignments = new HashMap<>();
+    private final Map<String, String> pending = new HashMap<>();
     private boolean seasonDeclared;
     private boolean hasTable;
     private boolean collision;
+
+    static String fileKey(String path, long bytes) {
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        return java.util.UUID.nameUUIDFromBytes((name + "\0" + bytes).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    void assign(String key, Integer episode) {
+        if (episode == null || episode <= 0 || assignments.putIfAbsent(key, episode) != null)
+            conflict("手动匹配集号无效或重复");
+    }
+
+    Map<String, String> pending() { return Map.copyOf(pending); }
+    boolean seasonDeclared() { return seasonDeclared; }
 
     ManualReleaseFiles(MovieSeriesFileRenameService rename, ReleaseTitleTagParser tags, ReleaseTarget target,
                        String category, String fileTitle) {
@@ -91,6 +107,13 @@ final class ManualReleaseFiles {
             else if (!Integer.valueOf(season.substring(1)).equals(target.season()))
                 conflict(source + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
             else seasonDeclared = true;
+        }
+        if (series) {
+            var cross = CROSS.matcher(text);
+            while (cross.find()) {
+                if (!Integer.valueOf(cross.group(1)).equals(target.season())) conflict(source + "季度与目标季冲突");
+                else seasonDeclared = true;
+            }
         }
         if (target.matches(text)) identity.add(source);
         else {
@@ -138,13 +161,24 @@ final class ManualReleaseFiles {
             entries.add(null); // 字幕可能排在对应视频之前，保留清单中的原编号。
             return;
         }
-        if (rename.isNonFeatureVideo(name) || !series && !rename.isMovieFeatureVideo(name, bytes)) {
+        if (series && ReleaseFileAssessment.AUXILIARY_DIRECTORY.matcher(relative).find()
+                || rename.isNonFeatureVideo(name) || !series && !rename.isMovieFeatureVideo(name, bytes)) {
             invalid(path, bytes, "无法判明为正片，保留原视频");
             return;
         }
         RenameResult video;
         if (series) {
+            if (MULTIPLE.matcher(name).find()) {
+                invalid(path, bytes, "包含多个集号或季度不符");
+                return;
+            }
             video = episode(name);
+            if (video == null && target.season() != null) {
+                String key = fileKey(name, bytes);
+                Integer chosen = assignments.remove(key);
+                if (chosen != null) video = rename.assignedVideo(name, fileTitle, target.season(), chosen);
+                else pending.put(path, key);
+            }
             if (video == null) {
                 episodeConflicts.add("视频集号无法唯一确定");
                 invalid(path, bytes, "无法唯一对应本季集号");
@@ -212,6 +246,7 @@ final class ManualReleaseFiles {
     }
 
     Result finish() {
+        if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
         for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
         for (var file : sites) {
             if (groupSite(file)) entries.set(file.ordinal() - 1,

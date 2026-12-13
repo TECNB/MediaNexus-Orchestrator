@@ -32,8 +32,18 @@ public record SeriesReleaseOpenListIngestRequest(
         Integer tmdbId,
         @Schema(description = "显式接受未核验风险；默认 false，已知冲突及整理不安全不可绕过")
         @JsonProperty("accept_unverified_risk")
-        boolean acceptUnverifiedRisk
+        boolean acceptUnverifiedRisk,
+        @JsonProperty("episode_matches")
+        @Schema(description = "预检返回的待确认文件标识到集号，缺省不指定", nullable = true, requiredMode = Schema.RequiredMode.NOT_REQUIRED)
+        java.util.Map<String, Integer> episodeMatches
 ) {
+    public SeriesReleaseOpenListIngestRequest(String title, String originalTitle, Integer seasonNumber,
+            String taskProductType, String releaseTitle, String indexer, Long size, Integer indexerId,
+            String downloadRef, List<String> resolutionTags, List<String> dynamicRangeTags, Integer tmdbId, boolean risk) {
+        this(title, originalTitle, seasonNumber, taskProductType, releaseTitle, indexer, size, indexerId,
+                downloadRef, resolutionTags, dynamicRangeTags, tmdbId, risk, null);
+    }
+
 
     public SeriesReleaseOpenListIngestRequest(String title, String originalTitle, Integer seasonNumber,
             String taskProductType, String releaseTitle, String indexer, Long size, Integer indexerId,

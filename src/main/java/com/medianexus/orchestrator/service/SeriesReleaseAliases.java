@@ -58,7 +58,13 @@ public class SeriesReleaseAliases {
             titles.add(target.titles().get(0));
             titles.addAll(names.titles());
             titles.addAll(target.titles());
-            return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality());
+            Integer count = null;
+            for (JsonNode node : names.local().path("seasons")) {
+                if (node.path("season_number").asInt(-1) == target.season()
+                        && node.path("episode_count").isIntegralNumber() && node.path("episode_count").asInt() > 0)
+                    count = node.path("episode_count").asInt();
+            }
+            return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality(), count);
         } catch (RuntimeException failure) {
             log.warn("Series release aliases unavailable tmdbId={}; retaining original identity", tmdbId);
             return target;

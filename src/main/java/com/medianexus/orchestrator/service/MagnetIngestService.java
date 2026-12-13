@@ -850,6 +850,8 @@ public class MagnetIngestService {
                 .last("LIMIT 1"));
         if (activeTask != null) {
             if (canAccessSeriesTask(user, activeTask)) {
+                if (releaseMetadata.episodeMatches() != null && !releaseMetadata.episodeMatches().isEmpty())
+                    throw badRequest("该资源已有进行中的任务，不能改写原任务的集号匹配");
                 writeSeriesLog(activeTask.getId(), "INFO", activeTask.getStage(), "发现相同 magnet 正在处理，返回已有任务", null);
                 return toSeriesResponse(activeTask);
             }

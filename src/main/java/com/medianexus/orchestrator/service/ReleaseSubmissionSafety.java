@@ -59,25 +59,48 @@ public class ReleaseSubmissionSafety {
         return checkManual(magnet, tmdbId == null ? target : seriesAliases.enrich(tmdbId, target), metadata);
     }
 
-    /** 手动任务先下载到独立目录，发布仍需按实收清单重新核验。 */
-    private String checkManual(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
+    ReleaseFileEvidence preview(String magnet, ReleaseTarget target, TorrentFileTable table) {
+        try {
+            // 手动选片的偏好只影响排序，允许范围与创建任务时的 ReleaseTarget 一致。
+            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes());
+            var titles = manualTitles(magnet, target, ReleaseIngestMetadata.manual());
+            requireSafeTable(table.identity().btih(), target, table);
+            return assessment.selected(target, titles, table, java.util.Map.of());
+        } catch (BusinessException reject) {
+            return new ReleaseFileEvidence("UNSUITABLE", reject.getMessage(), table.totalBytes(), null, null, false, false);
+        }
+    }
+
+    private List<String> manualTitles(String magnet, ReleaseTarget target, ReleaseIngestMetadata release) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
         String unsafe = unsafeTargets.getIfPresent("manual:" + hash + ":" + target);
         if (unsafe != null) throw rejected(unsafe);
-        var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
         var titles = sourceDeclarations(magnet, target, release);
         for (String title : titles) {
             if (!target.possiblyRelated(title) && !ManualReleaseFiles.isNumberOnly(title))
                 throw rejected("发布标题与目标作品身份冲突");
         }
-        var submission = resolveSubmission(hash, magnet, release, titles);
+        return titles;
+    }
+
+    /** 手动任务先下载到独立目录，发布仍需按实收清单重新核验。 */
+    private String checkManual(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
+        String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
+        var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
+        var submission = resolveSubmission(hash, magnet, release, manualTitles(magnet, target, release));
         if (submission.table() == null) {
+            if (release.episodeMatches() != null) throw rejected("未取得文件清单，无法确认入库内容");
             requireLegacyExecution(submission.hash(), target);
             if (submission.titles().stream().noneMatch(target::matches)) return unknownRecord(submission);
             return "MANUAL; 发布标题与目标匹配，下载后核验实际文件; sourceTitles=" + submission.titles()
                     + "; preview=" + submission.titles().stream().anyMatch(ReleaseVersion::isPreview);
         }
         requireSafeTable(submission.hash(), target, submission.table());
+        if (release.episodeMatches() != null) {
+            var evidence = assessment.selected(target, submission.titles(), submission.table(), release.episodeMatches());
+            if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
+            return tableRecord(submission.titles(), submission.table(), submission.source(), "MANUAL", evidence, release.episodeMatches());
+        }
         var evidence = assessment.assessManual(target, submission.titles(), submission.table());
         if ("UNSUITABLE".equals(evidence.status())) {
             unsafeTargets.put("manual:" + submission.hash() + ":" + target, evidence.reason());
@@ -105,6 +128,12 @@ public class ReleaseSubmissionSafety {
         requireLegacyExecution(hash, target);
         var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
         var submission = resolveSubmission(hash, magnet, release, checkedSourceTitles(magnet, target, release));
+        if (release.episodeMatches() != null) {
+            if (!release.episodeMatches().isEmpty()) throw rejected("当前整理模式不支持手动匹配");
+            if (submission.table() == null) throw rejected("未取得文件清单，无法确认入库内容");
+            var evidence = assessment.selected(target, submission.titles(), submission.table(), release.episodeMatches());
+            if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
+        }
         if (submission.table() == null) return unknownRecord(submission);
         return assessTable(submission.hash(), target, submission.titles(), submission.table(), submission.source(), submission.release());
     }
@@ -179,13 +208,22 @@ public class ReleaseSubmissionSafety {
 
     private String tableRecord(List<String> titles, TorrentFileTable table, String tableSource, String permission,
                                ReleaseFileEvidence evidence) {
+        return tableRecord(titles, table, tableSource, permission, evidence, java.util.Map.of());
+    }
+
+    private String tableRecord(List<String> titles, TorrentFileTable table, String tableSource, String permission,
+                               ReleaseFileEvidence evidence, java.util.Map<String, Integer> matches) {
         StringBuilder record = new StringBuilder(permission).append("; reason=").append(evidence.reason())
                 .append("; preview=").append(evidence.preview()).append("; camera=").append(evidence.camera())
                 .append("; root=").append(table.rootName()).append("; sourceTitles=").append(titles);
         record.append("; file_table_source=").append(tableSource);
-        for (var file : table.files()) record.append("\noriginal_file=").append(file.path()).append("; bytes=")
-                .append(file.sizeBytes()).append("; preview=").append(ReleaseVersion.isPreview(file.path()))
-                .append("; camera=").append(ReleaseVersion.isCamera(file.path()));
+        for (var file : table.files()) {
+            record.append("\noriginal_file=").append(file.path()).append("; bytes=")
+                    .append(file.sizeBytes()).append("; preview=").append(ReleaseVersion.isPreview(file.path()))
+                    .append("; camera=").append(ReleaseVersion.isCamera(file.path()));
+            Integer assigned = matches.get(ManualReleaseFiles.fileKey(file.path(), file.sizeBytes()));
+            if (assigned != null) record.append("; assigned=").append(assigned);
+        }
         return record.toString();
     }
 

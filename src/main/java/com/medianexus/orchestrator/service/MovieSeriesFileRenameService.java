@@ -18,7 +18,7 @@ public class MovieSeriesFileRenameService {
     private static final Pattern STANDALONE_PROMOTION = Pattern.compile(
             "(?i)(?:\\s*(?:【" + PROMOTIONAL_NAME + "】|\\[" + PROMOTIONAL_NAME + "\\]|" + PROMOTIONAL_NAME + "))+\\s*");
     private static final long MAX_PROMOTIONAL_ATTACHMENT_BYTES = 50L * 1024L * 1024L;
-    private static final String SMALL_PROMOTIONAL_NAME = "更多(?:无水印)?(?:高清|高品质)资源请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+";
+    private static final String SMALL_PROMOTIONAL_NAME = "更多(?:(?:无水印)?(?:高清|高品质)资源|(?:电视|高清)?剧集(?:打包)?下载)请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+";
     private static final Pattern SMALL_STANDALONE_PROMOTION = Pattern.compile(
             "(?i)(?:\\s*(?:【" + SMALL_PROMOTIONAL_NAME + "】|\\[" + SMALL_PROMOTIONAL_NAME + "\\]|" + SMALL_PROMOTIONAL_NAME + "))+\\s*");
 
@@ -100,9 +100,13 @@ public class MovieSeriesFileRenameService {
         if (episode.isEmpty()) {
             return Optional.empty();
         }
+        return Optional.of(assignedVideo(sourceName, title, seasonNumber, episode.get()));
+    }
+
+    RenameResult assignedVideo(String sourceName, String title, int seasonNumber, int episode) {
         String quality = qualityFull(sourceName);
-        String baseName = seriesBaseName(title, seasonNumber, episode.get(), quality);
-        return Optional.of(new RenameResult(episode.get(), quality, baseName, baseName + "." + extension(sourceName)));
+        String baseName = seriesBaseName(title, seasonNumber, episode, quality);
+        return new RenameResult(episode, quality, baseName, baseName + "." + extension(sourceName));
     }
 
     public Optional<RenameResult> seriesSubtitle(

@@ -6,6 +6,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
@@ -13,7 +16,7 @@ import org.springframework.stereotype.Component;
 /** 文件组决定内容与执行能力；与落地共用集号/非正片契约，不凭标题体积或 TMDB 精确齐集硬阻塞。 */
 @Component
 public class ReleaseFileAssessment {
-    private static final Pattern AUXILIARY_DIRECTORY = Pattern.compile("(?i)(?:^|/)(?:extras?|specials?|sps?|bonus|ncop|nced|ost|特典|花絮)(?:/|$)");
+    static final Pattern AUXILIARY_DIRECTORY = Pattern.compile("(?i)(?:^|/)(?:extras?|specials?|sps?|bonus|ncop|nced|ost|特典|花絮)(?:/|$)");
     private final MovieSeriesFileRenameService rename;
     private final ReleaseTitleTagParser tags;
 
@@ -23,7 +26,14 @@ public class ReleaseFileAssessment {
     }
 
     ReleaseFileEvidence assessManual(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {
+        return review(target, sourceTitles, table, Map.of()).evidence();
+    }
+
+    private record Review(ReleaseFileEvidence evidence, ManualReleaseFiles inventory, ManualReleaseFiles.Result result) {}
+
+    private Review review(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table, Map<String, Integer> matches) {
         var inventory = new ManualReleaseFiles(rename, tags, target, target.season() == null ? "MOVIE" : "TV", target.titles().get(0));
+        matches.forEach(inventory::assign);
         sourceTitles.forEach(title -> inventory.declaration(title, "发布标题"));
         inventory.declaration(table.rootName(), "发布根目录");
         boolean preview = ReleaseVersion.isPreview(table.rootName()) || sourceTitles.stream().anyMatch(ReleaseVersion::isPreview);
@@ -40,9 +50,70 @@ public class ReleaseFileAssessment {
         var videos = result.entries().stream().filter(entry -> "VIDEO".equals(entry.kind())).toList();
         String reason = result.checks().stream().filter(check -> "CONFLICT".equals(check.result()))
                 .map(ManualIngestPlanner.Check::reason).findFirst().orElse(result.checks().get(0).reason());
-        return new ReleaseFileEvidence("STOP".equals(result.verdict()) ? "UNSUITABLE" : "CONFIRM".equals(result.verdict())
+        return new Review(new ReleaseFileEvidence("STOP".equals(result.verdict()) ? "UNSUITABLE" : "CONFIRM".equals(result.verdict())
                 ? "UNVERIFIED" : "RECOMMENDABLE", reason, table.totalBytes(), videos.stream().mapToLong(entry -> entry.bytes()).sum(),
-                videos.size(), preview, false);
+                videos.size(), preview, false), inventory, result);
+    }
+
+    ReleaseFileEvidence selected(ReleaseTarget target, List<String> titles, TorrentFileTable table, Map<String, Integer> matches) {
+        var review = review(target, titles, table, matches);
+        var inventory = inventory(target, review);
+        var pending = review.inventory().pending();
+        var evidence = review.evidence();
+        String reason = rejection(target, review, inventory);
+        String status = reason == null ? "RECOMMENDABLE" : "UNSUITABLE";
+        if (reason == null) reason = target.season() == null ? "正片已核验" : "已齐集";
+        if (!pending.isEmpty() && target.expectedEpisodes() != null
+                && pending.values().stream().distinct().count() == pending.size()) {
+            // 仅在补齐未知集号后其余检查均通过时允许匹配。试排结果不返回、不持久化。
+            var missing = missing(inventory);
+            if (missing.size() == pending.size()) {
+                var trial = new java.util.HashMap<>(matches);
+                var numbers = missing.iterator();
+                pending.values().forEach(key -> trial.put(key, numbers.next()));
+                var checked = review(target, titles, table, trial);
+                String remaining = rejection(target, checked, inventory(target, checked));
+                if (remaining == null) {
+                    status = "NEEDS_PROCESSING";
+                    reason = "待核对 " + pending.size() + " 个";
+                } else reason = remaining;
+            }
+        }
+        return new ReleaseFileEvidence(status, reason, evidence.totalBytes(), evidence.targetBytes(),
+                evidence.targetFiles(), evidence.preview(), evidence.camera(), inventory);
+    }
+
+    private ReleaseFileEvidence.Inventory inventory(ReleaseTarget target, Review review) {
+        var pending = review.inventory().pending();
+        var files = review.result().entries().stream().map(entry -> new ReleaseFileEvidence.File(entry.sourcePath(),
+                entry.bytes(), entry.kind(), entry.episode(), entry.reason(), pending.get(entry.sourcePath()))).toList();
+        return new ReleaseFileEvidence.Inventory(target.expectedEpisodes(), target.titles(), files);
+    }
+
+    private List<Integer> missing(ReleaseFileEvidence.Inventory inventory) {
+        var found = inventory.files().stream().filter(file -> "VIDEO".equals(file.kind()))
+                .map(ReleaseFileEvidence.File::episode).collect(Collectors.toSet());
+        return IntStream.rangeClosed(1, inventory.expected()).filter(n -> !found.contains(n)).boxed().toList();
+    }
+
+    private String rejection(ReleaseTarget target, Review review, ReleaseFileEvidence.Inventory inventory) {
+        var identity = review.result().checks().get(0);
+        if ("CONFLICT".equals(identity.result())) return identity.reason();
+        if (target.season() != null && !review.inventory().seasonDeclared()) return "未标明季度，无法确认目标季";
+        if (!"PASS".equals(identity.result())) return "无法确认作品名称";
+        if (target.season() != null) {
+            if (inventory.expected() == null) return "未取得 TMDB 本季集数";
+            if (inventory.files().stream().anyMatch(file -> file.episode() != null && file.episode() > inventory.expected()))
+                return "文件集号超出目标季范围";
+            int pending = review.inventory().pending().size();
+            if (pending > 0) return pending + " 个视频未识别集号，无法确认齐集";
+            if ("PASS".equals(review.result().verdict())) {
+                var missing = missing(inventory);
+                if (!missing.isEmpty()) return missing.size() > 4 ? "缺 " + missing.size() + " 集"
+                        : "缺第 " + missing.stream().map(String::valueOf).collect(Collectors.joining("、")) + " 集";
+            }
+        }
+        return "PASS".equals(review.result().verdict()) ? null : review.evidence().reason();
     }
 
     public Assessment assess(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {

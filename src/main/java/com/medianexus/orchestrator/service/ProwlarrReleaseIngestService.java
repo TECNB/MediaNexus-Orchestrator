@@ -200,7 +200,7 @@ public class ProwlarrReleaseIngestService {
                         request.downloadRef(),
                         request.resolutionTags(),
                         request.dynamicRangeTags()
-                ).withUnverifiedRisk(request.acceptUnverifiedRisk())
+                ).selectedRelease(null)
         );
     }
 
@@ -226,7 +226,7 @@ public class ProwlarrReleaseIngestService {
                 request.downloadRef(),
                 request.resolutionTags(),
                 request.dynamicRangeTags()
-        ).withUnverifiedRisk(request.acceptUnverifiedRisk());
+        ).selectedRelease(request.episodeMatches());
         if (requiresAnimeSeriesTask(request.taskProductType())) {
             return magnetIngestService.createAnimeSeasonSeriesTask(ingestRequest, releaseMetadata);
         }
@@ -356,7 +356,7 @@ public class ProwlarrReleaseIngestService {
                         request.downloadRef(),
                         request.resolutionTags(),
                         request.dynamicRangeTags()
-                ).withUnverifiedRisk(request.acceptUnverifiedRisk()),
+                ).selectedRelease(null),
                 retryReference
         );
     }
@@ -380,7 +380,7 @@ public class ProwlarrReleaseIngestService {
                         request.downloadRef(),
                         request.resolutionTags(),
                         request.dynamicRangeTags()
-                ).withUnverifiedRisk(request.acceptUnverifiedRisk()),
+                ).selectedRelease(request.episodeMatches()),
                 retryReference
         );
     }

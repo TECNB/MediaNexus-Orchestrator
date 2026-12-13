@@ -7,7 +7,11 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** 目录身份与既有画质允许范围；未知与明确冲突分离，不从集数或容量推导身份。 */
-public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality) {
+public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes) {
+    public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality) {
+        this(titles, year, season, quality, null);
+    }
+
     private static final Pattern YEAR = Pattern.compile("(?<!\\d)(?:18|19|20)\\d{2}(?!\\d)");
     private static final Pattern DIMENSIONS = Pattern.compile("(?i)(?<![a-z0-9])\\d{3,4}\\s*[x×*]\\s*\\d{3,4}p?(?![a-z0-9])");
     private static final ReleaseTitleTagParser TAGS = new ReleaseTitleTagParser();
