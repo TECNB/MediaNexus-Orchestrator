@@ -204,7 +204,8 @@ public class OrganizationRecoveryAcceptance {
     }
 
     private record VerificationPaths(IngestTargetRegistry.CategoryBinding binding, Path directory,
-                                     Set<String> localPaths, Set<String> cloudPaths) {}
+                                     Set<String> localPaths, Set<String> cloudPaths,
+                                     java.util.function.Function<String, String> toCloud) {}
 
     private VerificationPaths verifiedPaths(String type, OrganizationRecoveryJournal.Payload payload) {
         String category = category(type, payload.snapshot().plan().targetDirectory());
@@ -220,7 +221,10 @@ public class OrganizationRecoveryAcceptance {
                 expected.add(payload.snapshot().cloudPaths().get(file.finalPath()));
         }
         if (expected.size() != payload.videos() || expected.isEmpty()) throw new IllegalStateException("冻结视频文件表不完整");
-        var map = targets.cloudMediaPaths(properties.getMediaSourcePathPrefix(), properties.getCloudDrivePathPrefix());
+        // Staged snapshots are captured against the live CD2 source, which can differ from its registered alias.
+        java.util.function.Function<String, String> map = "CD2_STAGED".equals(payload.snapshot().provider())
+                ? targets.organizationPaths(directory, properties)::fromMedia
+                : targets.cloudMediaPaths(properties.getMediaSourcePathPrefix(), properties.getCloudDrivePathPrefix());
         Set<String> covered = new HashSet<>();
         Set<String> localPaths = new HashSet<>();
         for (String link : strm.strmFiles(local)) {
@@ -241,7 +245,7 @@ public class OrganizationRecoveryAcceptance {
                 throw new IllegalStateException("MEDIA_READ_PATH_OUTSIDE_TARGET");
             readability.requireReadable(source, expectedBytes.get(cloud));
         }
-        return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected));
+        return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected), map);
     }
 
     /** Read-only preparation; the journal must commit discovery intent before invoking the returned write. */
@@ -292,7 +296,7 @@ public class OrganizationRecoveryAcceptance {
 
     private void requireMediaPaths(EmbyMovieIdentitySnapshot movie, VerificationPaths paths) {
         Set<String> cloud = new HashSet<>();
-        var map = targets.cloudMediaPaths(properties.getMediaSourcePathPrefix(), properties.getCloudDrivePathPrefix());
+        var map = paths.toCloud();
         for (String source : movie.mediaPaths()) {
             if (paths.localPaths().contains(source)) source = strm.resolveOwnedMediaSourcePath(source);
             if (!targets.ownsMediaSourcePath(source, properties.getMediaSourcePathPrefix()) || !cloud.add(map.apply(source)))

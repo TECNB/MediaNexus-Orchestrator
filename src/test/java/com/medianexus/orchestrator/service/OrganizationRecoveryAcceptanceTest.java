@@ -202,4 +202,18 @@ class OrganizationRecoveryAcceptanceTest {
             acceptance.recordCompletion("movie", "id", provenance("ORGANIZING")); }).hasMessageContaining("STRM");
         verifyNoInteractions(tasks);
     }
+
+    @Test void verifiesStagedPublicationWithLiveMountInsteadOfRegisteredAlias() {
+        var original = payload.snapshot();
+        var staged = new Snapshot(original.plan(), "mapping", original.cloudPaths(), original.files(),
+                "CD2_STAGED", Map.of(), "account");
+        var current = new OrganizationRecoveryJournal.Payload(staged, Map.of(), "hash", payload.directory(),
+                1, 0, 1, 1171145, null, true, null);
+        when(targets.cloudMediaPaths(anyString(), anyString())).thenReturn(path -> "/registered/video.mkv");
+        when(targets.organizationPaths(eq("/ingest/Movie"), any())).thenReturn(
+                new IngestTargetRegistry.OrganizationPaths("/ingest/Movie", "/source", "/cloud"));
+        acceptance.verify("movie", current);
+        when(links.resolveOwnedMediaSourcePath("/strm/Movie/video.strm")).thenReturn("/source/wrong.mkv");
+        assertThatThrownBy(() -> acceptance.verify("movie", current)).hasMessageContaining("STRM");
+    }
 }

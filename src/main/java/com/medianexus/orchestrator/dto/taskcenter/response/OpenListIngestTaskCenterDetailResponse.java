@@ -99,6 +99,9 @@ public record OpenListIngestTaskCenterDetailResponse(
 ) {
     @JsonProperty("display")
     public IngestDisplay display() {
+        if ("review".equals(stage) && execution != null && execution.milestones() != null
+                && execution.milestones().containsKey("T4"))
+            return new IngestDisplay("ERROR", "DELIVER");
         return IngestDisplay.of(status, stage);
     }
 }

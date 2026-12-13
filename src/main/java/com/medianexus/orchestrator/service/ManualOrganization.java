@@ -162,6 +162,14 @@ class ManualOrganization {
                 return OpenListIngestExecution.safe(cd2.getMessage());
             return "云盘读取未确认 · " + cd2.getStatusCode();
         }
+        if (failure instanceof OrganizationVerificationException verification) {
+            return switch (verification.reason()) {
+                case "STRM_PENDING" -> "播放入口指向与发布清单尚未完全匹配";
+                case "EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", "EMBY_INDEX_PENDING" -> "Emby 尚未按目标路径完整收录";
+                case "EMBY_SERIES_IDENTITY_CONFLICT" -> "Emby 剧集或季度身份冲突";
+                default -> "交付核验未通过 · " + verification.reason();
+            };
+        }
         if (failure instanceof ManualReplacement.Conflict
                 || String.valueOf(failure.getMessage()).startsWith("暂存正片暂不可读"))
             return OpenListIngestExecution.safe(failure.getMessage());
