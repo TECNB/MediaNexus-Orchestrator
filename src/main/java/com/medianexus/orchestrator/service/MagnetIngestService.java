@@ -454,9 +454,11 @@ public class MagnetIngestService {
         if (!manualEnabled()) mediaLibraryPresenceService.requireMovieAbsent(plan.tmdbId());
         ReleaseIngestMetadata releaseMetadata = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
 
+        var replaceable = manualEnabled() ? offlineScheduler.replaceableIds("movie", plan.tmdbId(), null, plan.savePath()) : List.<String>of();
         MovieMagnetIngestTask activeTask = movieTaskMapper.selectOne(new LambdaQueryWrapper<MovieMagnetIngestTask>()
                 .eq(MovieMagnetIngestTask::getMagnetHash, plan.magnetHash())
                 .in(MovieMagnetIngestTask::getStatus, ACTIVE_STATUSES)
+                .notIn(!replaceable.isEmpty(), MovieMagnetIngestTask::getId, replaceable)
                 .last("LIMIT 1"));
         if (activeTask != null) {
             if (canAccessMovieTask(user, activeTask)) {
@@ -840,9 +842,11 @@ public class MagnetIngestService {
             ReleaseIngestMetadata releaseMetadata,
             String persistedProductType
     ) {
+        var replaceable = manualEnabled() ? offlineScheduler.replaceableIds("series", plan.tmdbId(), plan.seasonNumber(), plan.savePath()) : List.<String>of();
         SeriesMagnetIngestTask activeTask = seriesTaskMapper.selectOne(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
                 .eq(SeriesMagnetIngestTask::getMagnetHash, plan.magnetHash())
                 .in(SeriesMagnetIngestTask::getStatus, ACTIVE_STATUSES)
+                .notIn(!replaceable.isEmpty(), SeriesMagnetIngestTask::getId, replaceable)
                 .last("LIMIT 1"));
         if (activeTask != null) {
             if (canAccessSeriesTask(user, activeTask)) {
@@ -1204,6 +1208,10 @@ public class MagnetIngestService {
             offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(), task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
+                        public OfflineIngestScheduler.ReplacementTarget replacementTarget(OpenListClient.OfflineDirectory directory) {
+                            return staged ? new OfflineIngestScheduler.ReplacementTarget(task.getTmdbId(),
+                                    null, task.getSavePath(), directory) : null;
+                        }
                         public void prepare() {
                             if (staged) organizationJournal.prepareManual("movie", taskId, task.getTempPath(), task.getSavePath(), category);
                             else prepareMovieDownloadRoot(task);
@@ -1268,6 +1276,10 @@ public class MagnetIngestService {
             offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(), task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
+                        public OfflineIngestScheduler.ReplacementTarget replacementTarget(OpenListClient.OfflineDirectory directory) {
+                            return staged ? new OfflineIngestScheduler.ReplacementTarget(task.getTmdbId(),
+                                    task.getSeasonNumber(), task.getSavePath(), directory) : null;
+                        }
                         public void prepare() {
                             if (staged) organizationJournal.prepareManual("series", taskId, task.getTempPath(), task.getSavePath(), category);
                             else if (ANIME_PRODUCT_TYPE.equals(task.getTaskProductType())) prepareAnimeSeasonDownloadRoot(task);

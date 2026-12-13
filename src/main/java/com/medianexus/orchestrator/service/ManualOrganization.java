@@ -62,12 +62,23 @@ class ManualOrganization {
         public ManualIngestPlanner.Input input;
         public ManualIngestPlanner.Decision decision;
         public ManualReplacement.Existing existing;
+        public String predecessor;
+
+        OfflineIngestScheduler.ReplacementTarget replacementTarget() {
+            return new OfflineIngestScheduler.ReplacementTarget(input.tmdbId(), input.season(), target, directory);
+        }
         public Snapshot snapshot;
         public Step step = Step.PLAN;
         public String phase = "ORGANIZING";
         public String message = "正在核对暂存文件";
         public Map<String,ActionState> actions = new LinkedHashMap<>();
         public Map<String,Long> milestones = new LinkedHashMap<>();
+
+        boolean pausedAfterPublication() {
+            return existing == null && snapshot != null && !actions.containsValue(ActionState.SENT)
+                    && (step == Step.DELIVERY && "DELIVERY_FAILED".equals(phase)
+                    || step == Step.VERIFY && "REVIEW".equals(phase));
+        }
 
         List<Integer> missing() { return existing == null ? List.of() : existing.missingEpisodes(); }
         List<String> choices() {
@@ -119,6 +130,7 @@ class ManualOrganization {
         state.directory = openList.offlineDirectoryForPath(target);
         if (mapper.insertManual(type, id, encode(state), owner) != 1) throw new IllegalStateException("未取得整理权");
         scheduler.retainOrganizationRecovery(type + ":" + id, state.directory, hash);
+        scheduler.completeRestartClaim(type + ":" + id, hash);
         run(mapper.get(type, id));
     }
 
@@ -129,6 +141,23 @@ class ManualOrganization {
     }
 
     void decide(Row row, String action, long revision) {
+        State state = read(row);
+        if (!state.pausedAfterPublication()) {
+            applyDecision(row, action, revision);
+            return;
+        }
+        String owner = row.taskType() + ":" + row.taskId();
+        scheduler.reserveOriginalResume(owner);
+        try {
+            applyDecision(row, action, revision);
+        } catch (RuntimeException failure) {
+            if (row.equals(mapper.get(row.taskType(), row.taskId())))
+                scheduler.markRecoveryIsolated(owner, state.replacementTarget());
+            throw failure;
+        }
+    }
+
+    private void applyDecision(Row row, String action, long revision) {
         Session session = new Session(row);
         State s = session.s;
         if (row.version() != revision || !s.choices().contains(action))
@@ -190,6 +219,40 @@ class ManualOrganization {
         Row row;
         final State s;
         Session(Row row) { this.row = row; this.s = read(row); }
+        Row predecessor() {
+            String[] key = s.predecessor.split(":", 2);
+            Row previous = mapper.get(key[0], key[1]);
+            if (previous != null && "MANUAL".equals(previous.phase()) && "WAITING".equals(previous.status())
+                    && read(previous).pausedAfterPublication()) return previous;
+            if (previous == null || !"VERIFY".equals(previous.phase()) || !"ISOLATED".equals(previous.status()))
+                throw new ManualReplacement.Conflict("历史验收状态已变化，停止替换");
+            return previous;
+        }
+
+        ManualReplacement.Existing inspect(LibraryOrganizationPlan plan) {
+            if (!Objects.equals(s.predecessor, scheduler.isolatedPredecessor(s.replacementTarget())))
+                throw new ManualReplacement.Conflict("历史隔离记录已变化，停止替换");
+            var input = s.input;
+            if (s.predecessor == null) return replacement.inspect(input.category(), input.tmdbId(), input.season(), plan);
+            try {
+                Row previous = predecessor();
+                if ("MANUAL".equals(previous.phase())) {
+                    var prior = read(previous);
+                    if (!prior.replacementTarget().equals(s.replacementTarget()))
+                        throw new ManualReplacement.Conflict("旧版目录与当前目标不一致");
+                    return replacement.inspectIsolated(input, plan, prior.snapshot);
+                }
+                var old = json.readValue(previous.payload(), OrganizationRecoveryJournal.Payload.class);
+                if (!Objects.equals(input.tmdbId(), old.tmdbId()) || !Objects.equals(input.season(), old.season())
+                        || !s.directory.equals(old.directory()) || !s.target.equals(old.snapshot().plan().targetDirectory())
+                        || !s.target.equals(plan.targetDirectory()))
+                    throw new ManualReplacement.Conflict("历史隔离目录与当前发布目标不一致");
+                return replacement.inspectIsolated(input, plan, old.snapshot());
+            } catch (JsonProcessingException invalid) {
+                throw new ManualReplacement.Conflict("历史隔离快照无法核实");
+            }
+        }
+
         void mapping() {
             validate(row.taskType(), row.taskId(), s.temp, s.target, s.input.category());
             if (!s.directory.equals(openList.offlineDirectoryForPath(s.target)))
@@ -231,17 +294,19 @@ class ManualOrganization {
             }
             var plan = s.decision.plan();
             if (s.step == Step.INSPECT) {
-                s.existing = replacement.inspect(input.category(), input.tmdbId(), input.season(), plan);
+                s.predecessor = scheduler.isolatedPredecessor(s.replacementTarget());
+                s.existing = inspect(plan);
                 s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
                 if (s.existing != null) {
-                    transition("REPLACE_CONFIRM", "已找到同盘旧版，请确认是否替换" +
+                    transition("REPLACE_CONFIRM", (s.predecessor == null ? "已找到同盘旧版，" :
+                            "旧版媒体验收异常，已按历史记录和实际目录核对文件。") + "请确认是否替换" +
                             ("MOVIE".equals(input.category()) ? "整部电影" : "第 " + input.season() + " 季"));
                     return;
                 }
                 save(0);
             }
             if (s.step == Step.BACKUP) {
-                if (!ManualReplacementArchive.moveStarted(s.actions) && !s.existing.equals(replacement.inspect(input.category(), input.tmdbId(), input.season(), plan)))
+                if (!ManualReplacementArchive.moveStarted(s.actions) && !s.existing.equals(inspect(plan)))
                     throw new ManualReplacement.Conflict("原版清单已变化，已停止替换");
                 replacement.backup(s.existing, s.actions, this::checkpoint);
                 s.step = Step.PUBLISH;
@@ -282,6 +347,7 @@ class ManualOrganization {
                 }
                 if (!"COMPLETE".equals(status)) return;
                 s.step = Step.VERIFY;
+                save(0);
             }
             int tmdb = input.tmdbId() == null ? 0 : input.tmdbId();
             var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(input.title(), input.originalTitle(),
@@ -298,12 +364,27 @@ class ManualOrganization {
                 transition("EMBY", "收录验收通过，正在完成原任务");
             }
             tx.executeWithoutResult(ignored -> {
+                if (s.predecessor != null) retirePredecessor();
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 s.phase = "COMPLETE";
                 s.message = "整理与交付验收完成";
                 save(Long.MAX_VALUE);
             });
+            if (s.predecessor != null) scheduler.releaseSuperseded(s.predecessor);
             release();
+        }
+
+        void retirePredecessor() {
+            Row previous = predecessor();
+            if ("MANUAL".equals(previous.phase())) {
+                Session old = new Session(previous);
+                old.s.phase = "STOPPED";
+                old.s.message = "已由确认的新版本替换，原交付未通过";
+                old.save(Long.MAX_VALUE);
+                if (mapper.manualStage(previous.taskType(), previous.taskId(), "stopped", "FAILED", old.s.message) != 1)
+                    throw new IllegalStateException("旧版任务状态已变化");
+            } else if (mapper.supersedeIsolated(previous) != 1)
+                throw new IllegalStateException("原隔离记录已变化，暂未释放认领");
         }
 
         void checkpoint(String key, ActionState state) {
@@ -334,6 +415,8 @@ class ManualOrganization {
                         failed || "DELIVERY_FAILED".equals(phase) ? message : null) != 1)
                     throw new IllegalStateException("原任务状态已变化");
             });
+            if (s.pausedAfterPublication())
+                scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId(), s.replacementTarget());
             log(stage, message);
             if (failed) release();
         }

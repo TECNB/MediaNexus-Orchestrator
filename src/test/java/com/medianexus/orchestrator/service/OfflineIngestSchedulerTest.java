@@ -12,6 +12,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class OfflineIngestSchedulerTest {
+    @Test void completedStagedDownloadResumesOnlyOrganizationAcrossIsolatedClaim() throws Exception {
+        var client = mappedClient();
+        var directory = client.offlineDirectoryForPath("/library");
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            scheduler.retainOrganizationRecovery("series:old", directory, "hash");
+            var target = new OfflineIngestScheduler.ReplacementTarget(42, 1, "/library", directory);
+            scheduler.markRecoveryIsolated("series:old", target);
+            var download = mock(OfflineIngestScheduler.Download.class);
+            when(download.replacementTarget(directory)).thenReturn(target);
+            scheduler.scheduleTask("ORGANIZING", "receipt", "/library", "hash",
+                    Duration.ofMinutes(1), Duration.ofSeconds(1), download);
+            verify(download, timeout(2000)).organize("receipt");
+            verify(download, never()).submit();
+            verify(download, never()).prepare();
+            assertThat(scheduler.alternativeReleaseAvailable("/library", "hash")).isFalse();
+        }
+    }
+
     @Test void prewriteRefusalCannotReleaseOldOrDurableOwners() throws Exception {
         var client = mappedClient();
         try (var scheduler = new OfflineIngestScheduler(client)) {

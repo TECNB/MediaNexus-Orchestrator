@@ -241,9 +241,14 @@ public class AnimeMagnetIngestTaskService {
         String magnet = request.magnet().trim();
         String magnetHash = extractMagnetHash(magnet);
 
+        String title = preferredTitle(request);
+        String folderTitle = animeFolderTitle(request, title);
+        String savePath = renderAnimePath(folderTitle, season);
+        var replaceable = manualEnabled() ? offlineScheduler.replaceableIds("anime", tmdbId, season, savePath) : List.<String>of();
         AnimeMagnetIngestTask activeTask = taskMapper.selectOne(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .eq(AnimeMagnetIngestTask::getMagnetHash, magnetHash)
                 .in(AnimeMagnetIngestTask::getStatus, ACTIVE_STATUSES)
+                .notIn(!replaceable.isEmpty(), AnimeMagnetIngestTask::getId, replaceable)
                 .last("LIMIT 1"));
         if (activeTask != null) {
             if (canAccessTask(user, activeTask)) {
@@ -265,9 +270,6 @@ public class AnimeMagnetIngestTaskService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "相同 magnet 正在处理中，请稍后再试");
         }
 
-        String title = preferredTitle(request);
-        String folderTitle = animeFolderTitle(request, title);
-        String savePath = renderAnimePath(folderTitle, season);
         AnimeMagnetIngestTaskResponse response = insertTask(
                 user,
                 new AnimeTaskSeed(
@@ -706,6 +708,10 @@ public class AnimeMagnetIngestTaskService {
                     "AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
+                        public OfflineIngestScheduler.ReplacementTarget replacementTarget(OpenListClient.OfflineDirectory directory) {
+                            return staged ? new OfflineIngestScheduler.ReplacementTarget(task.getTmdbId(),
+                                    task.getSeasonNumber(), task.getSavePath(), directory) : null;
+                        }
                         public void prepare() {
                             if (staged) organizationJournal.prepareManual("anime", taskId, task.getTempPath(), task.getSavePath(), "ANIME");
                             else prepareDownloadRoot(task);

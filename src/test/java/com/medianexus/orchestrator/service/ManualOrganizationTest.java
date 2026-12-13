@@ -79,6 +79,33 @@ class ManualOrganizationTest {
         manual.run(row);
     }
 
+    @Test void isolatedMovieRetiresOnlyAfterConfirmedDelivery() throws Exception {
+        var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
+        var previous = new OrganizationRecoveryJournal.Payload(snapshot, Map.of(), "oldHash",
+                client.offlineDirectoryForPath(target), 1, 0, 1, 42, null, true, null);
+        var prior = new Row("movie", "old", json.writeValueAsString(previous), "VERIFY", "ISOLATED", 3, "old", 0, 1, "identity");
+        when(mapper.get("movie", "old")).thenReturn(prior);
+        when(mapper.supersedeIsolated(prior)).thenReturn(1);
+        when(scheduler.isolatedPredecessor(any())).thenReturn("movie:old");
+        var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
+        when(replacement.inspectIsolated(input, plan, snapshot)).thenReturn(old);
+        when(cd2.capture(plan)).thenReturn(snapshot);
+        when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
+        start("PASS");
+        assertThat(manual.status(row).message()).contains("验收异常");
+        assertThat(manual.status(row).actions()).containsExactly("CONFIRM_REPLACE", "REJECT");
+        verify(mapper, never()).supersedeIsolated(any());
+        verify(replacement, never()).backup(any(), anyMap(), any());
+        continueWith("CONFIRM_REPLACE");
+        verify(replacement, times(2)).inspectIsolated(input, plan, snapshot);
+        var order = inOrder(replacement, acceptance, mapper, scheduler);
+        order.verify(replacement).backup(eq(old), anyMap(), any());
+        order.verify(acceptance).verify(eq("movie"), any());
+        order.verify(replacement).cleanup(eq(old), anyMap(), any());
+        order.verify(mapper).supersedeIsolated(prior);
+        order.verify(scheduler).releaseSuperseded("movie:old");
+    }
+
     @Test void movieRequiresOneExplicitChoiceBeforeBackup() {
         var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
         when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);
@@ -205,12 +232,57 @@ class ManualOrganizationTest {
         journal.startupGuardInstalled();
         journal.dispatch();
         var work = org.mockito.ArgumentCaptor.forClass(Runnable.class);
-        verify(scheduler).enqueueOrganizationRecovery(eq("movie:task"), eq("task"), eq(target), eq("hash"), work.capture());
+        verify(scheduler).enqueueManualRecovery(eq("movie:task"), argThat(s -> target.equals(s.target) && "hash".equals(s.hash)), work.capture());
         work.getValue().run();
         verify(cd2).readStaging(temp);
         verify(cd2).resume(any(), anyMap(), any());
         verify(delivery).enqueue(any(), any(), any(), any());
         verify(acceptance).recordCompletion(eq("movie"), eq("task"), any());
+        assertThat(row.status()).isEqualTo("COMPLETE");
+    }
+
+    @Test void pausedManualPredecessorIsClosedOnlyAfterVerifiedSuccess() throws Exception {
+        var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
+        var previous = new ManualOrganization.State();
+        previous.input = input;
+        previous.target = target;
+        previous.directory = client.offlineDirectoryForPath(target);
+        previous.snapshot = snapshot;
+        previous.phase = "DELIVERY_FAILED";
+        previous.step = ManualOrganization.Step.DELIVERY;
+        var prior = new Row("movie", "old", json.writeValueAsString(previous), "MANUAL", "WAITING", 5,
+                "RETIRED:old", Long.MAX_VALUE, 0, null);
+        when(mapper.get("movie", "old")).thenReturn(prior);
+        when(mapper.manualStage(eq("movie"), eq("old"), eq("stopped"), eq("FAILED"), anyString())).thenReturn(1);
+        when(mapper.checkpoint(eq(prior), contains("STOPPED"), eq("MANUAL"), eq("COMPLETE"), eq(Long.MAX_VALUE),
+                eq(0), isNull())).thenReturn(1);
+        when(scheduler.isolatedPredecessor(any())).thenReturn("movie:old");
+        var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
+        when(replacement.inspectIsolated(input, plan, snapshot)).thenReturn(old);
+        when(cd2.capture(plan)).thenReturn(snapshot);
+        when(delivery.status("manual_movie", "task")).thenReturn("MOUNT", "COMPLETE");
+        start("PASS");
+        continueWith("CONFIRM_REPLACE");
+        verify(scheduler, never()).releaseSuperseded(anyString());
+        manual.run(row);
+        verify(scheduler).releaseSuperseded("movie:old");
+        verify(mapper).manualStage(eq("movie"), eq("old"), eq("stopped"), eq("FAILED"), anyString());
+        assertThat(row.status()).isEqualTo("COMPLETE");
+    }
+
+    @Test void pausedVerificationCanBeReplacedOrRecheckedButNotRepublished() {
+        var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
+        when(cd2.capture(plan)).thenReturn(snapshot);
+        when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
+        doThrow(new OrganizationVerificationException("EMBY_IDENTITY_MISMATCH", true)).doNothing()
+                .when(acceptance).verify(eq("movie"), any());
+        start("PASS");
+        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        assertThat(manual.read(row).pausedAfterPublication()).isTrue();
+        verify(scheduler).markRecoveryIsolated("movie:task", manual.read(row).replacementTarget());
+        continueWith("RECHECK");
+        verify(scheduler).reserveOriginalResume("movie:task");
+        verify(cd2).resume(any(), anyMap(), any());
         assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
@@ -223,6 +295,7 @@ class ManualOrganizationTest {
         continueWith("RECHECK");
         assertThat(manual.status(row).actions()).containsExactly("RESUME");
         verify(delivery, never()).resumeSaved(any(), any());
+        verify(scheduler).markRecoveryIsolated("movie:task", manual.read(row).replacementTarget());
         when(delivery.status("manual_movie", "task")).thenReturn("FAILED", "COMPLETE");
         continueWith("RESUME");
         verify(delivery).resumeSaved("manual_movie", "task");

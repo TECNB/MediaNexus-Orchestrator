@@ -288,6 +288,43 @@ class OrganizationRecoveryJournalTest {
         verify(lane, never()).completeOrganizationRecovery(anyString(), anyCollection(), anyString());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"hash", "other"})
+    void publishedIsolationAllowsOnlyExactStagedTarget(String hash) throws Exception {
+        var directory = openList.offlineDirectoryForPath("/library");
+        var old = new OrganizationRecoveryJournal.Payload(snapshot, Map.of(), "hash", directory, 1, 0, 1, 42, 1, true, evidence);
+        when(db.unfinished()).thenReturn(List.of(new Row("series", "old", json.writeValueAsString(old),
+                "VERIFY", "ISOLATED", 1, "retired", 0, 1, "EMBY_SERIES_IDENTITY_CONFLICT")));
+        try (var scheduler = new OfflineIngestScheduler(openList)) {
+            new OrganizationRecoveryJournal(db, json, scheduler, openList, files, acceptance).startupGuardInstalled();
+            var state = new ManualOrganization.State();
+            state.input = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
+            state.directory = directory;
+            state.target = "/library";
+            state.hash = hash;
+            assertThat(scheduler.isolatedPredecessor(state.replacementTarget())).isEqualTo("series:old");
+            assertThat(scheduler.replaceableIds("series", 42, 1, "/library")).containsExactly("old");
+            assertThat(scheduler.replaceableIds("series", 42, 2, "/library")).isEmpty();
+            var download = mock(OfflineIngestScheduler.Download.class);
+            when(download.replacementTarget(directory)).thenReturn(
+                    new OfflineIngestScheduler.ReplacementTarget(43, 1, "/library", directory), state.replacementTarget());
+            var denied = scheduler.enqueue("/library", hash, Duration.ofMinutes(1), Duration.ofSeconds(1), download);
+            assertThatThrownBy(() -> denied.get(2, java.util.concurrent.TimeUnit.SECONDS)).hasMessageContaining("已隔离");
+            verify(download, never()).prepare();
+            doThrow(new IllegalStateException("staging reached")).when(download).prepare();
+            var staged = scheduler.enqueue("/library", hash, Duration.ofMinutes(1), Duration.ofSeconds(1), download);
+            assertThatThrownBy(() -> staged.get(2, java.util.concurrent.TimeUnit.SECONDS)).hasMessageContaining("staging reached");
+            var resumed = new java.util.concurrent.CountDownLatch(1);
+            scheduler.enqueueManualRecovery("series:new", state, resumed::countDown);
+            assertThat(resumed.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> scheduler.reserveOriginalResume("series:old")).hasMessageContaining("替换任务");
+            scheduler.completeOrganizationRecovery("series:new", directory, hash);
+            assertThat(scheduler.alternativeReleaseAvailable("/library", "other")).isFalse();
+            scheduler.reserveOriginalResume("series:old");
+            assertThat(scheduler.isolatedPredecessor(state.replacementTarget())).isNull();
+        }
+    }
+
     @Test void isolatedSeriesRefusesDuplicateBeforeSubmission() throws Exception {
         journal.organize("series", "old", plan, 1, 0, 1, 1, 1, "hash", evidence);
         when(db.unfinished()).thenReturn(List.of(new Row("series", "old", row.get().payload(),

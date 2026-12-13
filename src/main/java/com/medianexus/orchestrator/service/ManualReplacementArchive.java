@@ -71,23 +71,37 @@ class ManualReplacementArchive {
         return true;
     }
 
+    int recordedEpisode(String name, int season) {
+        return names.episodeNumber(name, season).orElseThrow(() -> new Conflict("历史正片集号不明，停止替换"));
+    }
+
     Map<String, Long> inventory(Path root, Path directory, Set<String> videos) {
         if (!present(root, directory)) throw new IllegalStateException("CD2 暂未看到旧版目录");
         Map<String, Long> manifest = manifest(directory);
         Set<String> remaining = new HashSet<>(manifest.keySet());
         if (!remaining.containsAll(videos)) throw new IllegalStateException("旧版指针对应的 CD2 正片清单不完整");
         remaining.removeAll(videos);
-        if (!remaining.stream().allMatch(names::isSubtitle)) throw new Conflict("旧目录含未匹配的文件，无法隔离替换范围");
+        if (!remaining.stream().allMatch(name -> names.isSubtitle(name) || name.endsWith("/"))) throw new Conflict("旧目录含未匹配的文件，无法隔离替换范围");
         return manifest;
     }
 
     private Map<String, Long> manifest(Path directory) {
         String folder = cloud(directory);
         var manifest = new TreeMap<String, Long>(String.CASE_INSENSITIVE_ORDER);
+        var seen = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         for (var f : files.list(folder, true)) {
-            if (f.directory() || f.name() == null || f.name().isBlank() || f.name().contains("/") || f.name().contains("\\")
-                    || !(folder + "/" + f.name()).equals(f.fullPath()) || f.size() <= 0 || manifest.put(f.name(), f.size()) != null)
-                throw new Conflict("旧版目录存在子目录、重名或文件信息不明，无法确认整目录范围");
+            if (f.name() == null || f.name().isBlank() || !seen.add(f.name()) || f.name().contains("/") || f.name().contains("\\")
+                    || f.name().equals(".") || f.name().equals("..") || !(folder + "/" + f.name()).equals(f.fullPath()))
+                throw new Conflict("旧版目录路径异常，无法确认整目录范围");
+            // Legacy downloads may leave an empty release folder. Freeze it and recheck it before cleanup.
+            if (f.directory()) {
+                if (!files.list(f.fullPath(), true).isEmpty())
+                    throw new Conflict("旧版目录包含非空子目录，停止替换");
+                manifest.put(f.name() + "/", 0L);
+            } else {
+                if (f.size() <= 0) throw new Conflict("旧版文件大小不明，无法确认整目录范围");
+                manifest.put(f.name(), f.size());
+            }
         }
         return Map.copyOf(manifest);
     }

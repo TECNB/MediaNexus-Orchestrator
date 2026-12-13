@@ -86,6 +86,14 @@ public interface OrganizationJournalMapper {
         """)
     int confirmObservedFiles(@Param("row") Row row,@Param("owner") String owner);
 
+    /** Preserve the original failure and snapshot. Only a verified successor can retire its exclusion. */
+    @Update("""
+        UPDATE library_organization_journal SET phase='SUPERSEDED', version=version+1
+        WHERE task_type=#{row.taskType} AND task_id=#{row.taskId} AND version=#{row.version}
+          AND phase='VERIFY' AND status='ISOLATED' AND owner_token=#{row.ownerToken}
+        """)
+    int supersedeIsolated(@Param("row") Row row);
+
     @Update("""
         UPDATE library_organization_journal SET owner_token=CONCAT('RETIRED:',#{owner}),version=version+1
         WHERE owner_token=#{owner} AND status <> 'COMPLETE'

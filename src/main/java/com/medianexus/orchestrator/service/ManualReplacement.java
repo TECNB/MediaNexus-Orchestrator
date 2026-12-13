@@ -8,6 +8,7 @@ import com.medianexus.orchestrator.integration.emby.EmbyClient.ReplacementItem;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.CategoryBinding;
 import java.nio.file.Path;
@@ -58,6 +59,14 @@ public class ManualReplacement {
     }
 
     public Existing inspect(String category, Integer tmdbId, Integer season, LibraryOrganizationPlan plan) {
+        return inspect(category, tmdbId, season, plan, null);
+    }
+
+    Existing inspectIsolated(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan, Snapshot previous) {
+        return inspect(input.category(), input.tmdbId(), input.season(), plan, previous);
+    }
+
+    private Existing inspect(String category, Integer tmdbId, Integer season, LibraryOrganizationPlan plan, Snapshot previous) {
         boolean movie = "MOVIE".equals(category);
         if ((tmdbId == null ? !"ANIME".equals(category) : tmdbId <= 0) || (!movie && (season == null || season < 0)))
             throw new Conflict("缺少准确的 TMDB 身份或季度，无法判断旧版范围");
@@ -93,6 +102,11 @@ public class ManualReplacement {
         if (videos == 0) throw new Conflict("新资源没有可核验的正片");
 
         Scope old = locate(binding, tmdbId, season);
+        if (previous != null) {
+            if (!target.toString().equals(previous.plan().targetDirectory()) || old != null && !old.directory().equals(target))
+                throw new Conflict("在库目录与历史隔离目标不一致，无法唯一定位旧版");
+            if (old == null) old = isolatedScope(binding, target, season, movie);
+        }
         if (old == null) {
             archive.requireVacant(root, target, output);
             return null;
@@ -107,10 +121,49 @@ public class ManualReplacement {
         Path backup = stage.getParent().getParent().resolve("MediaNexus-Backup").resolve(stage.getFileName())
                 .resolve(directory.getFileName());
         var files = archive.inventory(root, directory, old.names());
+        if (previous != null) {
+            var expected = new java.util.HashMap<String, Long>();
+            for (var file : previous.files()) {
+                Path prior = path(file.finalPath());
+                if (!directory.equals(prior.getParent()) || file.bytes() <= 0
+                        || expected.put(prior.getFileName().toString(), file.bytes()) != null
+                        || !Long.valueOf(file.bytes()).equals(files.get(prior.getFileName().toString())))
+                    throw new Conflict("旧版文件路径或大小与历史隔离快照不符");
+            }
+            if (!expected.keySet().containsAll(old.names()))
+                throw new Conflict("目录含历史快照以外的正片，停止替换");
+        }
         Existing existing = new Existing(old.id(), directory.toString(), backup.toString(), proof, files, old.pointers(),
                 List.copyOf(missing));
         archive.requireOriginal(existing);
         return existing;
+    }
+
+    // An incorrect Emby identity cannot establish ownership. Require every pointer to resolve
+    // directly into the exact recorded directory, and compare the inventory to the frozen files.
+    private Scope isolatedScope(CategoryBinding binding, Path directory, Integer season, boolean movie) {
+        Path relative = path(binding.rootPath()).relativize(directory);
+        Path folder = path(binding.strmRootPath()).resolve(relative);
+        Path sourceFolder = mediaRoot(binding).resolve(relative);
+        var pointers = new ArrayList<Pointer>();
+        var episodes = new TreeSet<Integer>();
+        var names = new HashSet<String>();
+        for (String link : strm.strmFiles(folder)) {
+            String source = strm.resolveOwnedMediaSourcePath(link);
+            Path file = path(source);
+            String name = file.getFileName().toString();
+            if (!folder.equals(path(link).getParent()) || !sourceFolder.equals(file.getParent())
+                    || !VideoFileExtensions.isVideo(name) || !names.add(name)
+                    || !cloudSource(file).equals(archive.cloud(directory.resolve(name))))
+                throw new Conflict("历史 STRM 指针重复或不在原目录内");
+            Integer episode = movie ? null : archive.recordedEpisode(name, season);
+            if (!movie && !episodes.add(episode)) throw new Conflict("历史目录集号重复，停止替换");
+            pointers.add(new Pointer(link, link, source, episode, null));
+        }
+        if (pointers.isEmpty() || movie && pointers.size() != 1)
+            throw new Conflict("历史目录无法唯一核实旧版正片，停止替换");
+        pointers.sort(Comparator.comparing(Pointer::path));
+        return new Scope("isolated:" + directory, directory, pointers, names, episodes);
     }
 
     private record Scope(String id, Path directory, List<Pointer> pointers, Set<String> names, Set<Integer> episodes) {}

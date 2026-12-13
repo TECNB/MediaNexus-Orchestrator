@@ -259,17 +259,29 @@ public class OrganizationRecoveryJournal {
     public void startupGuardInstalled() {
         // Install every exclusion, including permanently isolated rows, before enabling the dispatcher.
         for (Row row : mapper.unfinished()) {
-            if ("ISOLATED".equals(row.status())) scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId());
+            if ("SUPERSEDED".equals(row.phase())) continue;
             if ("MANUAL".equals(row.phase())) {
                 var state = manual.read(row);
                 scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), state.directory, state.hash);
+                if ("WAITING".equals(row.status()) && state.pausedAfterPublication()
+                        && (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken())))
+                    scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId(), state.replacementTarget());
                 continue;
             }
             Payload payload = decode(row.payload());
+            if ("ISOLATED".equals(row.status())) isolate(row, payload);
             if (finalFileRecovery(row, payload)) narrowRecovery(row, payload);
             else scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
         }
         ready = true;
+    }
+
+    private void isolate(Row row, Payload payload) {
+        boolean published = "VERIFY".equals(row.phase()) && payload.refreshSent()
+                && !payload.actions().containsValue(ActionState.SENT) && payload.identityRepair() == null;
+        scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId(), published
+                ? new OfflineIngestScheduler.ReplacementTarget(payload.tmdbId(), payload.season(),
+                        payload.snapshot().plan().targetDirectory(), payload.directory()) : null);
     }
 
     @Scheduled(fixedDelay = 2000, initialDelay = 2000)
@@ -292,7 +304,7 @@ public class OrganizationRecoveryJournal {
                 try {
                     if ("MANUAL".equals(row.phase())) {
                         var state = manual.read(row);
-                        scheduler.enqueueOrganizationRecovery(owner, row.taskId(), state.target, state.hash,
+                        scheduler.enqueueManualRecovery(owner, state,
                                 () -> recover(row.taskType(), row.taskId()));
                         continue;
                     }
@@ -563,7 +575,7 @@ public class OrganizationRecoveryJournal {
             if (shortObservation) persistAt(row.phase(), status, attempt, error, System.currentTimeMillis()
                     + (identityPending ? Math.min(3000, EMBY_IDENTITY_WAIT_MILLIS - elapsed) : 3000));
             else persist(row.phase(), status, attempt, error);
-            if ("ISOLATED".equals(status)) scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId());
+            if ("ISOLATED".equals(status)) isolate(row, payload);
         }
         void save(String phase, String status, String error) { persist(phase, status, row.attempt(), error); }
         void persist(String phase, String status, int attempt, String error) {

@@ -24,6 +24,8 @@ import com.medianexus.orchestrator.integration.emby.EmbyClient.ReplacementItem;
 import com.medianexus.orchestrator.service.ManualReplacement.Conflict;
 import com.medianexus.orchestrator.service.ManualReplacement.Existing;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.FileEvidence;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.CategoryBinding;
@@ -142,6 +144,27 @@ class ManualReplacementTest {
         assertThatThrownBy(() -> replacement.preview("MOVIE", 42, null)).hasMessageContaining("跨盘");
         assertThatThrownBy(() -> replacement.existingAt("MOVIE", 42, null, "/new/Movies/Film")).hasMessageContaining("多个");
         verifyNoInteractions(cd2, organizer, reads);
+    }
+
+    @Test void isolatedDirectoryRequiresFrozenFilesAndTracksMissingEpisodes() throws Exception {
+        Files.createDirectories(folder);
+        episode("Show.S01E02", 2);
+        String name = "Show.S01E02.mkv";
+        String path = TARGET + "/" + name;
+        var input = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
+        var previous = new Snapshot(plan, "mapping", Map.of(), List.of(new FileEvidence(path, path, path, "id", "", 222)));
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
+        var video = new Listed(name, SOURCE + "/" + name, 222, false);
+        directories.put(SOURCE, List.of(video, directory(SOURCE + "/release")));
+        directories.put(SOURCE + "/release", List.of());
+        Existing existing = replacement.inspectIsolated(input, plan, previous);
+        assertThat(existing.missingEpisodes()).containsExactly(2);
+        assertThat(existing.directory()).isEqualTo(TARGET);
+        directories.put(SOURCE + "/release", files(SOURCE + "/release"));
+        assertThatThrownBy(() -> replacement.inspectIsolated(input, plan, previous)).isInstanceOf(Conflict.class);
+        directories.put(SOURCE, List.of(new Listed(name, SOURCE + "/" + name, 333, false)));
+        assertThatThrownBy(() -> replacement.inspectIsolated(input, plan, previous)).hasMessageContaining("快照");
+        verify(cd2, never()).move(anyString(), anyString());
     }
 
     @Test

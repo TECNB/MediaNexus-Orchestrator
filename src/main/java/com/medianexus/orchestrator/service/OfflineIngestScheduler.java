@@ -53,11 +53,15 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private final java.util.Set<String> recoveryWorkers = new java.util.HashSet<>();
     private final java.util.Set<RecoveryClaim> newRecoveryAdmissions = new java.util.HashSet<>();
     private final java.util.Set<String> isolatedOwners = new java.util.HashSet<>();
+    record ReplacementTarget(Integer tmdbId, Integer season, String path, OpenListClient.OfflineDirectory directory) {}
+    private final java.util.Map<String, ReplacementTarget> isolatedTargets = new java.util.HashMap<>();
     private int activeDownloads;
     private volatile boolean closed;
 
     /** Media-specific persistence and organization stay with the entrypoint that owns them. */
     public interface Download {
+        /** Only independent manual staging may request inspection of an isolated, fully published target. */
+        default ReplacementTarget replacementTarget(OpenListClient.OfflineDirectory directory) { return null; }
         void prepare();
         String submit();
         void submitted(String upstreamId);
@@ -95,7 +99,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     void scheduleTask(String status, String upstream, String path, String hash, Duration timeout, Duration interval, Download download) {
         if ("ORGANIZING".equals(status)) {
-            enqueueBatch(List.of(DownloadRequest.finished(path, hash, () -> download.organize(upstream))));
+            // Keep the staging identity across a restart between download completion and journal insertion.
+            enqueueBatch(List.of(new DownloadRequest(path, hash, timeout, interval, download, upstream,
+                    () -> download.organize(upstream))));
         } else if ("DOWNLOADING".equals(status)) {
             if (upstream == null || upstream.isBlank()) throw new IllegalStateException("缺少原任务回执，禁止重新提交");
             enqueueBatch(List.of(new DownloadRequest(path, hash, timeout, interval, download, upstream)));
@@ -284,6 +290,13 @@ public class OfflineIngestScheduler implements AutoCloseable {
         enqueueRecovery(owner, List.of(directory.withIngestPath(logicalPath)), List.of(directory), hash, recovery);
     }
 
+    void enqueueManualRecovery(String owner, ManualOrganization.State state, Runnable recovery) {
+        var directory = client.offlineDirectoryForPath(state.target);
+        if (!directory.equals(state.directory)) throw new RejectedExecutionException("原账号映射已变化");
+        enqueueRecovery(owner, List.of(directory.withIngestPath(state.target)), List.of(directory), state.hash,
+                recovery, state.replacementTarget());
+    }
+
     /** Refresh/verification uses the same single lane with durable final-file exclusions. */
     public void enqueueOrganizationVerification(String owner, String task,
             Collection<OpenListClient.OfflineDirectory> files, String hash, Runnable recovery) {
@@ -302,6 +315,11 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private void enqueueRecovery(String owner,List<OpenListClient.OfflineDirectory> directories,
             List<OpenListClient.OfflineDirectory> retained,String hash,Runnable recovery) {
+        enqueueRecovery(owner, directories, retained, hash, recovery, null);
+    }
+
+    private void enqueueRecovery(String owner, List<OpenListClient.OfflineDirectory> directories,
+            List<OpenListClient.OfflineDirectory> retained, String hash, Runnable recovery, ReplacementTarget target) {
         String normalizedHash = downloadKey(hash);
         synchronized (this) {
             if (closed) throw new RejectedExecutionException("整理恢复已关闭");
@@ -319,6 +337,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                             && (job.directory == null || !normalizedHash.isBlank() && normalizedHash.equals(job.hash)
                             || directories.stream().anyMatch(directory -> jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(directory, scope)))))
                     || organizationRecoveryClaims.stream().anyMatch(claim -> !claim.owner().equals(owner)
+                    && !canInspect(target, claim)
                     && (!normalizedHash.isBlank() && normalizedHash.equals(claim.hash())
                             || directories.stream().anyMatch(directory -> directoriesConflict(directory, claim.directory())))))
                 throw new RejectedExecutionException("整理恢复与活动或等待任务认领冲突");
@@ -368,6 +387,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     public void completeOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
         synchronized (this) {
             isolatedOwners.remove(owner);
+            isolatedTargets.remove(owner);
             for (var directory : directories) organizationRecoveryClaims.remove(new RecoveryClaim(owner,
                     downloadKey(hash), directory));
             restartClaims.removeIf(claim -> claim.owner().equals(owner) && downloadKey(hash).equals(claim.hash()));
@@ -383,12 +403,54 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
 
-    synchronized void markRecoveryIsolated(String owner) {
+    synchronized void markRecoveryIsolated(String owner, ReplacementTarget target) {
+        if (target != null && target.tmdbId() != null && target.tmdbId() > 0 && knownDirectory(target.directory()))
+            isolatedTargets.put(owner, target);
         isolatedOwners.add(owner);
         drain();
     }
 
+    private boolean canInspect(ReplacementTarget target, RecoveryClaim claim) {
+        return target != null && target.equals(isolatedTargets.get(claim.owner()));
+    }
+
+    synchronized List<String> replaceableIds(String type, Integer tmdb, Integer season, String path) {
+        String prefix = type + ":";
+        return isolatedTargets.entrySet().stream().filter(e -> e.getKey().startsWith(prefix)
+                && e.getValue().tmdbId().equals(tmdb) && java.util.Objects.equals(e.getValue().season(), season)
+                && e.getValue().path().equals(path)).map(e -> e.getKey().substring(prefix.length())).toList();
+    }
+
+    /** Withdrawing the exception and admitting a replacement must serialize on the same lock. */
+    synchronized void reserveOriginalResume(String owner) {
+        var target = isolatedTargets.get(owner);
+        if (target == null) return;
+        if (claimed.stream().anyMatch(job -> !jobOwner(job).equals(owner)
+                && (job.directory == null || directoriesConflict(job.directory, target.directory())))
+                || organizationRecoveryClaims.stream().anyMatch(c -> !owner.equals(c.owner())
+                && directoriesConflict(c.directory(), target.directory())))
+            throw new IllegalStateException("替换任务已占用目录，暂不能同时恢复旧版");
+        isolatedTargets.remove(owner);
+        isolatedOwners.remove(owner);
+    }
+
+    synchronized String isolatedPredecessor(ReplacementTarget target) {
+        var owners = isolatedTargets.entrySet().stream().filter(e -> e.getValue().equals(target))
+                .map(java.util.Map.Entry::getKey).toList();
+        if (owners.size() > 1) throw new ManualReplacement.Conflict("同一目录有多条隔离记录，无法唯一确认旧版");
+        return owners.isEmpty() ? null : owners.get(0);
+    }
+
+    synchronized void releaseSuperseded(String owner) {
+        if (isolatedTargets.remove(owner) == null) return;
+        isolatedOwners.remove(owner);
+        organizationRecoveryClaims.removeIf(c -> c.owner().equals(owner));
+        drain();
+    }
+
     private boolean blocks(Job job, RecoveryClaim claim) {
+        if (isolatedTargets.containsKey(claim.owner()) && job.download != null
+                && canInspect(job.download.replacementTarget(job.directory), claim)) return false;
         return !job.hash.isBlank() && job.hash.equals(claim.hash())
                 || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(scope, claim.directory()));
     }
@@ -747,7 +809,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     private void recordStage(Job job, String message) {
-        if (job.download == null) return;
+        if (job.download == null || job.finishedOrganization != null) return;
         try {
             job.download.stage(message);
         } catch (RuntimeException exception) {
