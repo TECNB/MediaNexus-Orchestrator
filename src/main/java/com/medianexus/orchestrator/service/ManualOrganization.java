@@ -10,6 +10,8 @@ import com.medianexus.orchestrator.service.OrganizationRecoveryJournal.ManualSta
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
+import com.medianexus.orchestrator.service.OrganizationRecoveryJournal.PublicationBatch;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import java.util.*;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -72,6 +74,7 @@ class ManualOrganization {
         public Step step = Step.PLAN;
         public String phase = "ORGANIZING";
         public String message = "正在核对暂存文件";
+        public Map<String, PublicationBatch> batches = new LinkedHashMap<>();
         public Map<String,ActionState> actions = new LinkedHashMap<>();
         public Map<String,Long> milestones = new LinkedHashMap<>();
 
@@ -135,11 +138,20 @@ class ManualOrganization {
         run(mapper.get(type, id));
     }
 
+    // 回执和 DONE 之间可能跨越多轮查询。临时观察只覆盖同一次登记，进程退出后退回持久证据。
+    private record Attempt(String type, String id) {}
+    private final Map<Attempt, PublicationBatch> receipts = new java.util.concurrent.ConcurrentHashMap<>();
+
     ManualStatus status(Row row) {
         State s = read(row);
         String phase = "DELIVERY_FAILED".equals(s.phase) ? "REVIEW" : s.phase;
+        var live = receipts.get(new Attempt(row.taskType(), row.taskId()));
+        var saved = live == null ? null : s.batches.get(live.key());
+        if (saved != null && saved.registered() == live.registered() && saved.confirmed() == null) {
+            s.batches.put(live.key(), live);
+        }
         return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones,
-                s.existing == null ? null : s.existing.pointers().size());
+                s.existing == null ? null : s.existing.pointers().size(), List.copyOf(s.batches.values()));
     }
 
     String inspectPublication(Row row) {
@@ -250,6 +262,11 @@ class ManualOrganization {
             if (!saved.ownerToken().equals(row.ownerToken()) || !"RUNNING".equals(saved.status())
                     || saved.version() > session.row.version()) return;
             Session paused = new Session(saved);
+            // 只补充已持久登记的回执或写前阻止证据，绝不从未提交状态复制 DONE。
+            paused.s.batches.replaceAll((key, prior) -> {
+                var observed = s.batches.get(key);
+                return observed == null ? prior : prior.observed(observed.returned(), prior.confirmed(), observed.blocked());
+            });
             paused.s.milestones.put("CHECKED", System.currentTimeMillis());
             String detail = diagnostic(failure);
             org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
@@ -259,7 +276,7 @@ class ManualOrganization {
         }
     }
 
-    private final class Session {
+    private final class Session implements Checkpoint {
         Row row;
         final State s;
         Session(Row row) { this.row = row; this.s = read(row); }
@@ -379,7 +396,11 @@ class ManualOrganization {
                             : cd2.captureSupplement(plan, s.supplement.files());
                     save(0);
                 }
-                cd2.resume(s.snapshot, s.actions, this::checkpoint);
+                try {
+                    cd2.resume(s.snapshot, s.actions, this);
+                } finally {
+                    receipts.remove(new Attempt(row.taskType(), row.taskId()));
+                }
                 cd2.verifyFiles(s.snapshot);
                 s.milestones.put("T4", System.currentTimeMillis());
                 s.step = Step.ENQUEUE;
@@ -445,6 +466,27 @@ class ManualOrganization {
                     throw new IllegalStateException("旧版任务状态已变化");
             } else if (mapper.supersedeIsolated(previous) != 1)
                 throw new IllegalStateException("原隔离记录已变化，暂未释放认领");
+        }
+
+        @Override public void scope(String key, String operation, List<String> sources, List<String> targets) {
+            s.batches.put(key, new PublicationBatch(key, operation, sources, targets, System.currentTimeMillis(),
+                    null, null, false));
+        }
+
+        @Override public void returned(String key) {
+            var batch = s.batches.computeIfPresent(key, (ignored, prior) ->
+                    prior.observed(System.currentTimeMillis(), null, false));
+            if (batch != null) receipts.put(new Attempt(row.taskType(), row.taskId()), batch);
+        }
+
+        @Override public void blockedBeforeWrite(String key) {
+            s.batches.computeIfPresent(key, (ignored, prior) -> prior.observed(null, null, true));
+        }
+
+        @Override public void save(String key, ActionState state) {
+            if (state == ActionState.DONE) s.batches.computeIfPresent(key, (ignored, prior) ->
+                    prior.observed(prior.returned(), System.currentTimeMillis(), prior.blocked()));
+            checkpoint(key, state);
         }
 
         void checkpoint(String key, ActionState state) {

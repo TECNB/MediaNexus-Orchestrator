@@ -176,11 +176,17 @@ final class CloudDrive2Publication implements AutoCloseable {
             // 建目录、改名或上一波移动后，强刷可能短暂落后于普通列表。首波已在循环前取证。
             if (i > next && (step.operation().equals("publish") || FILE_PUBLICATIONS.contains(step.operation())))
                 awaitManifest(layout, expected, step.operation() + "Gate");
+            checkpoint.scope(step.key(), step.operation(), step.sources(), step.targets());
             checkpoint.save(step.key(), ActionState.SENT);
             // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
-            if (step.affectsTree() && !safeToWrite(layout, step, expected, after, touched))
+            if (step.affectsTree() && !safeToWrite(layout, step, expected, after, touched)) {
+                checkpoint.blockedBeforeWrite(step.key());
                 throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
-            writeAndConfirm(step.operation(), step.write(), view -> {
+            }
+            writeAndConfirm(step.operation(), () -> {
+                step.write().run();
+                checkpoint.returned(step.key());
+            }, view -> {
                 if (!step.affectsTree() && view.ordinary()) return matchesDirectories(touched, after, view);
                 return matches(layout.roots(), after, view);
             });
@@ -238,7 +244,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             step = pending.operation();
             if (actions.get(pending.key()) == ActionState.SENT) {
                 pending.apply(expected);
-                step += "（已发送，只核实结果）";
+                step += "（已登记，只核实结果）";
             }
         }
         String delta = verified(() -> difference(layout.roots(), expected, fresh("inspect")));

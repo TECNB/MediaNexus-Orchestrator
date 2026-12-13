@@ -106,6 +106,26 @@ class ManualOrganizationTest {
         order.verify(scheduler).releaseSuperseded("movie:old");
     }
 
+    @Test void publicationObservationsNeverPromoteReceiptToDone() {
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of()));
+        doAnswer(call -> {
+            var checkpoint = call.<com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint>getArgument(2);
+            String key = "CD2_STAGED:0:rename";
+            checkpoint.scope(key, "rename", List.of("film.mkv"), List.of("Arrival.mkv"));
+            checkpoint.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
+            assertThat(manual.status(row).batches().get(0).returned()).isNull();
+            checkpoint.returned(key);
+            assertThat(manual.status(row).batches().get(0).returned()).isNotNull();
+            assertThat(manual.status(row).batches().get(0).confirmed()).isNull();
+            checkpoint.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.DONE);
+            return null;
+        }).when(cd2).resume(any(), anyMap(), any());
+        start("PASS");
+        var batch = manual.status(row).batches().get(0);
+        assertThat(batch.confirmed()).isGreaterThanOrEqualTo(batch.returned());
+        assertThat(batch.sources()).containsExactly("film.mkv");
+    }
+
     @Test void movieRequiresOneExplicitChoiceBeforeBackup() {
         var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
         when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);

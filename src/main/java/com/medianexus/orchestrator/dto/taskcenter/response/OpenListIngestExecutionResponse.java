@@ -25,8 +25,20 @@ public record OpenListIngestExecutionResponse(
         @JsonProperty("previous_video_count") Integer previousVideoCount,
         List<Check> checks,
         List<File> files,
-        @Schema(description = "已记录的 T0 至 T8 时间点，Unix 毫秒，未观测的时间点省略") Map<String, Long> milestones
+        @Schema(description = "已记录的 T0 至 T8 时间点，Unix 毫秒，未观测的时间点省略") Map<String, Long> milestones,
+        @Schema(description = "本次尝试按登记顺序排列的整理批次，历史未采集时为空") List<Batch> batches,
+        @Schema(description = "最近扫描尝试 scan、核验 mount、strm、emby，通知受理 notified，预查通过 existing、indexed 的 Unix 毫秒时间，未记录则省略")
+        Map<String, Long> observations,
+        @Schema(description = "最近的交付核查代码，没有记录时为 null", nullable = true)
+        @JsonProperty("delivery_error") String deliveryError
 ) {
+    @Schema(description = "整理批次，来源与目标按下标对应，目录操作只记目录。时间为 Unix 毫秒")
+    public record Batch(String key, String operation, List<String> sources, List<String> targets,
+                        long registered,
+                        @Schema(description = "收到调用回执时间，未观测时为 null", nullable = true) Long returned,
+                        @Schema(description = "清单匹配时间，未确认时为 null", nullable = true) Long confirmed,
+                        @Schema(description = "写入前核对未通过，未执行本次写入") boolean blocked) {}
+
     @Schema(description = "作品、季集及文件取舍的核验依据")
     public record Check(String key, String label, @Schema(description = "PASS、WARN 或 CONFLICT") String result, String reason) {}
 
@@ -43,6 +55,8 @@ public record OpenListIngestExecutionResponse(
             @Schema(description = "文件取舍原因，历史无计划时为 null", nullable = true) String reason,
             @Schema(description = "CD2 挂载核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String mount,
             @Schema(description = "STRM 指针核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String strm,
-            @Schema(description = "Emby 精确收录，PENDING、UNKNOWN、FAILED 或 VERIFIED") String emby
+            @Schema(description = "Emby 精确收录，PENDING、UNKNOWN、FAILED 或 VERIFIED") String emby,
+            @Schema(description = "挂载差异，无记录时为 null", nullable = true) @JsonProperty("mount_issue") String mountIssue,
+            @Schema(description = "指针文件名或冲突入口，无记录时为 null", nullable = true) @JsonProperty("pointer_name") String pointerName
     ) {}
 }

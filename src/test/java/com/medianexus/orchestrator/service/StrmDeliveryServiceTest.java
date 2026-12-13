@@ -268,6 +268,20 @@ class StrmDeliveryServiceTest {
         verify(mapper, never()).insert(anyString(), anyString(), anyString(), anyLong());
     }
 
+    @Test void conflictingPointersKeepOtherEvidence() throws Exception {
+        pointer("one.strm", "one.mkv");
+        pointer("other.strm", "one.mkv");
+        pointer("two.strm", "two.mp4");
+        enqueue(); tick(1);
+        var proof = evidence();
+        assertEquals("DELIVERY_OUTPUT_AMBIGUOUS", proof.error());
+        assertTrue(proof.observations().containsKey("strm"));
+        assertEquals("FAILED", proof.files().get(0).strm());
+        assertTrue(proof.files().get(0).pointerName().contains("other.strm"));
+        assertEquals("VERIFIED", proof.files().get(1).strm());
+        verifyNoInteractions(emby);
+    }
+
     @Test void rejectsMissingTemporaryAndWrongContent() throws Exception {
         assertThrows(IllegalStateException.class, () -> delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
         pointer("one.strm", "one.mkv");

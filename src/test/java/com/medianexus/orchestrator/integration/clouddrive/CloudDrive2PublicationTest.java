@@ -23,6 +23,7 @@ import com.medianexus.orchestrator.service.ReleaseTitleTagParser;
 import com.medianexus.orchestrator.service.SeriesReleaseAliases;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.Entry;
 import com.medianexus.orchestrator.support.IngestTargetFixtures;
@@ -279,6 +280,28 @@ class CloudDrive2PublicationTest {
         assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).isInstanceOf(CloudDrive2ClientException.class);
         assertThat(states).isEmpty();
         assertThat(drive.writes()).isZero();
+    }
+
+    @Test void cleanupReportsLateObjectWithoutDeletingStage() {
+        var snapshot = organizer.capture(plan(source(1, "Box/main.mkv", "main.mkv", "VIDEO", 77)));
+        var blocked = new ArrayList<String>();
+        var moves = new ArrayList<String>();
+        Checkpoint checkpoint = new Checkpoint() {
+            @Override public void save(String key, ActionState state) {
+                states.put(key, state);
+                if (key.endsWith(":cleanup") && state == SENT) drive.put(CLOUD + "/extra.mkv", 100);
+            }
+            @Override public void scope(String key, String operation, List<String> sources, List<String> targets) {
+                if (operation.equals("publish")) moves.addAll(targets);
+            }
+            @Override public void blockedBeforeWrite(String key) { blocked.add(key); }
+        };
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, checkpoint)).hasMessageContaining("extra.mkv");
+        assertThat(blocked).hasSize(1);
+        assertThat(states.get(blocked.get(0))).isEqualTo(SENT);
+        assertThat(moves).containsExactly(TARGET);
+        assertThat(drive.tree).containsEntry(CLOUD + "/extra.mkv", 100L);
+        assertThat(drive.deleted).doesNotContain(CLOUD);
     }
 
     @Test void lateArrivalDuringIntentCommitCannotBeDeletedWithDiscardedSubtree() {

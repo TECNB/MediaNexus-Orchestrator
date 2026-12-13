@@ -22,7 +22,7 @@ import java.util.function.Consumer;
 
 /** 由快照确定每一波写操作和清单变化。重启时不根据残余文件重新分组或重排步骤。 */
 final class CloudDrive2PublicationSteps {
-    record Step(int index, String operation, Consumer<Map<String, Long>> change, Runnable write) {
+    record Step(int index, String operation, List<String> sources, List<String> targets, Consumer<Map<String, Long>> change, Runnable write) {
         String key() { return PROVIDER + ":" + index + ":" + operation; }
 
         boolean affectsTree() {
@@ -109,7 +109,7 @@ final class CloudDrive2PublicationSteps {
         if (snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()) {
             existingTarget(snapshot);
         } else {
-            add("createTarget", manifest -> manifest.put(target, DIRECTORY),
+            add("createTarget", List.of(), List.of(target), manifest -> manifest.put(target, DIRECTORY),
                     () -> files.createFolder(parentPath(targetCloud), fileName(targetCloud)));
         }
         renameFiles(snapshot.files());
@@ -120,7 +120,8 @@ final class CloudDrive2PublicationSteps {
             for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
                 var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
                 var sources = wave.stream().map(this::cloud).toList();
-                add("publishFiles", manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
+                add("publishFiles", List.copyOf(wave), wave.stream().map(path -> join(target, fileName(path))).toList(),
+                        manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
                         () -> files.move(sources, targetCloud));
             }
         }
@@ -147,10 +148,12 @@ final class CloudDrive2PublicationSteps {
         for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
             var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
             var sources = wave.stream().map(this::cloud).toList();
-            add("supplement", manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
+            add("supplement", List.copyOf(wave), wave.stream().map(path -> join(target, fileName(path))).toList(),
+                    manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
                     () -> files.move(sources, targetCloud));
         }
-        add("cleanup", manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
+        add("cleanup", List.of(stage), List.of(),
+                manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
                 () -> files.delete(List.of(sourceCloud)));
     }
 
@@ -167,7 +170,7 @@ final class CloudDrive2PublicationSteps {
             for (int i = 0; i < candidates.size(); i += MAX_MUTATION_ITEMS) {
                 var paths = candidates.subList(i, Math.min(i + MAX_MUTATION_ITEMS, candidates.size()));
                 var cloudPaths = paths.stream().map(this::cloud).toList();
-                add("discard", manifest -> manifest.keySet().removeIf(path -> paths.stream()
+                add("discard", List.copyOf(paths), List.of(), manifest -> manifest.keySet().removeIf(path -> paths.stream()
                         .anyMatch(root -> root.equals(path) || path.startsWith(root + "/"))),
                         () -> files.delete(cloudPaths));
             }
@@ -184,7 +187,8 @@ final class CloudDrive2PublicationSteps {
             var wave = changes.subList(i, Math.min(i + MUTATION_WAVE_SIZE, changes.size()));
             var operations = wave.stream().map(file -> new CloudDrive2RenameOperation(cloud(file.originalPath()),
                     fileName(file.renamedPath()))).toList();
-            add("rename", manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
+            add("rename", wave.stream().map(FileEvidence::originalPath).toList(), wave.stream().map(FileEvidence::renamedPath).toList(),
+                    manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
                     () -> files.renameStaged(operations));
         }
     }
@@ -199,7 +203,8 @@ final class CloudDrive2PublicationSteps {
             for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
                 var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
                 var sources = wave.stream().map(this::cloud).toList();
-                add("gather", manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
+                add("gather", List.copyOf(wave), wave.stream().map(path -> join(directory, fileName(path))).toList(),
+                        manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
                         () -> files.move(sources, cloud(directory)));
             }
         }
@@ -216,9 +221,11 @@ final class CloudDrive2PublicationSteps {
         roots.add(parked);
         String named = prepareDirectory(common);
         var rename = new CloudDrive2RenameOperation(targetCloud, name);
-        add("vacate", manifest -> relocate(manifest, target, parked), () -> files.rename(List.of(rename)));
+        add("vacate", List.of(target), List.of(parked),
+                manifest -> relocate(manifest, target, parked), () -> files.rename(List.of(rename)));
         publish(named);
-        add("cleanupEmpty", manifest -> manifest.remove(parked), () -> files.delete(List.of(parkedCloud)));
+        add("cleanupEmpty", List.of(parked), List.of(),
+                manifest -> manifest.remove(parked), () -> files.delete(List.of(parkedCloud)));
     }
 
     private String prepareDirectory(String directory) {
@@ -226,16 +233,18 @@ final class CloudDrive2PublicationSteps {
         if (!directory.equals(named)) {
             if (directory.equals(stage) && !directory.equalsIgnoreCase(named)) roots.add(named);
             var rename = new CloudDrive2RenameOperation(cloud(directory), fileName(target));
-            add("directory", manifest -> relocateTree(manifest, directory, named), () -> files.rename(List.of(rename)));
+            add("directory", List.of(directory), List.of(named),
+                    manifest -> relocateTree(manifest, directory, named), () -> files.rename(List.of(rename)));
         }
         return named;
     }
 
     private void publish(String named) {
-        add("publish", manifest -> relocateTree(manifest, named, target),
+        add("publish", List.of(named), List.of(target), manifest -> relocateTree(manifest, named, target),
                 () -> files.move(List.of(cloud(named)), parentPath(targetCloud)));
         if (named.startsWith(stage + "/")) {
-            add("cleanup", manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
+            add("cleanup", List.of(stage), List.of(),
+                    manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
                     () -> files.delete(List.of(sourceCloud)));
         }
     }
@@ -250,9 +259,9 @@ final class CloudDrive2PublicationSteps {
         if (bytes == null || manifest.putIfAbsent(destination, bytes) != null) throw blocked("暂存区路径冲突");
     }
 
-    private void add(String operation, Consumer<Map<String, Long>> change, Runnable write) {
+    private void add(String operation, List<String> sources, List<String> targets, Consumer<Map<String, Long>> change, Runnable write) {
         change.accept(current);
-        steps.add(new Step(steps.size(), operation, change, write));
+        steps.add(new Step(steps.size(), operation, sources, targets, change, write));
     }
 
     private String cloud(String path) {

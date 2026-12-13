@@ -2,6 +2,7 @@ package com.medianexus.orchestrator.service;
 
 import com.medianexus.orchestrator.config.TmdbProperties;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestExecutionResponse;
+import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestExecutionResponse.Batch;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestExecutionResponse.Check;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestExecutionResponse.File;
 import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestTaskCenterLogResponse;
@@ -124,7 +125,14 @@ class OpenListIngestExecution {
         return new OpenListIngestExecutionResponse(poster(task), task.season(), hint(task.hashes()), safe(task.target()),
                 phase, message(task, manual, phase), ops.actions(), ops.revision(),
                 manual == null ? List.of() : manual.missingEpisodes(),
-                manual == null ? null : manual.previousVideoCount(), checks, files(plans, evidence), milestones);
+                manual == null ? null : manual.previousVideoCount(), checks, files(plans, evidence), milestones,
+                manual == null ? List.of() : manual.batches().stream().map(batch -> new Batch(batch.key(),
+                        batch.operation(), batch.sources().stream().map(OpenListIngestExecution::safe).toList(),
+                        batch.targets().stream().map(OpenListIngestExecution::safe).toList(), batch.registered(),
+                        batch.returned(), batch.confirmed(), batch.blocked())).toList(),
+                evidence == null ? Map.of() : evidence.observations(),
+                evidence != null && evidence.error() != null && evidence.error().matches("DELIVERY_[A-Z_]+")
+                        ? evidence.error() : null);
     }
 
     private String phase(Task task, ManualStatus manual, Evidence evidence) {
@@ -171,13 +179,15 @@ class OpenListIngestExecution {
                         ? byPath.remove(LibraryOrganizationPlan.join(plan.targetDirectory(), entry.targetName())) : null;
                 files.add(new File(entry.ordinal(), safe(entry.sourcePath()), safe(entry.targetName()), entry.bytes(),
                         entry.episode(), entry.kind(), safe(entry.reason()), state == null ? "UNKNOWN" : state.mount(),
-                        state == null ? "UNKNOWN" : state.strm(), state == null ? "UNKNOWN" : state.emby()));
+                        state == null ? "UNKNOWN" : state.strm(), state == null ? "UNKNOWN" : state.emby(), state == null ? null : safe(state.mountIssue()),
+                        state == null ? null : safe(state.pointerName())));
             }
         }
         // 历史和试点只有交付清单。不能把目标路径当作下载源，也不能按同名文件猜集号。
         for (var state : byPath.values()) {
             files.add(new File(null, null, safe(LibraryOrganizationPlan.fileName(state.path())), null, null,
-                    "VIDEO", null, state.mount(), state.strm(), state.emby()));
+                    "VIDEO", null, state.mount(), state.strm(), state.emby(),
+                    safe(state.mountIssue()), safe(state.pointerName())));
         }
         return files;
     }
@@ -194,7 +204,6 @@ class OpenListIngestExecution {
             if ("created".equals(log.stage()) && log.message().startsWith("已创建")) times.putIfAbsent("T0", time);
             if (("organizing".equals(log.stage()) && "文件整理完成".equals(log.message())) ||
                     Set.of("delivery", "strm_delivery").contains(log.stage())) times.putIfAbsent("T4", time);
-            if ("succeeded".equals(log.stage())) times.putIfAbsent("T8", time);
             if ("submitted".equals(log.stage())) times.putIfAbsent("T1", time);
             if (("downloading".equals(log.stage()) || "scheduling".equals(log.stage())) && log.message().startsWith("确认下载成功")
                     || "organizing".equals(log.stage()) && "离线下载完成，开始整理文件".equals(log.message()))

@@ -15,7 +15,8 @@ class MountedVideoMetadataTest {
         Path file = Files.write(root.resolve("sample ' name.mkv"), new byte[4]);
         Files.setPosixFilePermissions(file, Set.of());
         videos.requireRegularFile(file.toString(), 4);
-        assertThatThrownBy(() -> videos.requireRegularFile(file.toString(), 5)).hasMessage("MEDIA_METADATA_NOT_READY");
+        assertThatThrownBy(() -> videos.requireRegularFile(file.toString(), 5))
+                .isInstanceOf(MountedVideoMetadata.SizeMismatch.class).hasMessage("MEDIA_METADATA_NOT_READY");
     }
 
     @Test void rejectsMissingFilesLinksDirectoriesAndInvalidEvidence() throws Exception {

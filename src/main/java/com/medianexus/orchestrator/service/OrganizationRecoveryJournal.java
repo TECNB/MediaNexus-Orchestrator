@@ -42,7 +42,21 @@ public class OrganizationRecoveryJournal {
 
     public record ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
                                List<String> actions, long revision, List<Integer> missingEpisodes,
-                               Map<String, Long> milestones, Integer previousVideoCount) {}
+                               Map<String, Long> milestones, Integer previousVideoCount,
+                               List<PublicationBatch> batches) {
+        public ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
+                List<String> actions, long revision, List<Integer> missingEpisodes,
+                Map<String, Long> milestones, Integer previousVideoCount) {
+            this(decision, phase, message, actions, revision, missingEpisodes, milestones, previousVideoCount, List.of());
+        }
+    }
+
+    public record PublicationBatch(String key, String operation, List<String> sources, List<String> targets,
+                                   long registered, Long returned, Long confirmed, boolean blocked) {
+        PublicationBatch observed(Long receipt, Long done, boolean stopped) {
+            return new PublicationBatch(key, operation, sources, targets, registered, receipt, done, stopped);
+        }
+    }
 
     public String inspectPublication(String type, String id) {
         Row row = mapper.get(type, id);
@@ -57,7 +71,7 @@ public class OrganizationRecoveryJournal {
         if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()
                 || parkedInspection(row)) return result;
         return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
-                result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount());
+                result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount(), result.batches());
     }
 
     public void prepareManual(String type, String id, String temp, String target, String category) {

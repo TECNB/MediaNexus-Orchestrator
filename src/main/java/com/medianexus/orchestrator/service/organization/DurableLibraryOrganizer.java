@@ -46,5 +46,10 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
     @FunctionalInterface
     interface Checkpoint {
         void save(String action, ActionState state);
+
+        // 观察信息不参与断点判定。返回只证明调用返回，清单核验仍以 DONE 为准。
+        default void scope(String key, String operation, List<String> sources, List<String> targets) {}
+        default void returned(String key) {}
+        default void blockedBeforeWrite(String key) {}
     }
 }

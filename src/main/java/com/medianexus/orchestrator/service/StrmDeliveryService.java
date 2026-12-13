@@ -36,8 +36,17 @@ public class StrmDeliveryService {
     record Manifest(String category, String directory, List<Video> videos, Completion completion,
                     String targetId, String ingestRoot, String sourceRoot, String outputRoot, String libraryId,
                     AdultRclonePilot.Route pilot) {}
-    public record FileStatus(String path, String mount, String strm, String emby) {}
-    public record Evidence(String phase, String error, List<FileStatus> files, Map<String, Long> milestones) {}
+    public record FileStatus(String path, String mount, String strm, String emby, String mountIssue, String pointerName) {
+        public FileStatus(String path, String mount, String strm, String emby) {
+            this(path, mount, strm, emby, null, null);
+        }
+    }
+    public record Evidence(String phase, String error, List<FileStatus> files, Map<String, Long> milestones,
+                           Map<String, Long> observations) {
+        public Evidence(String phase, String error, List<FileStatus> files, Map<String, Long> milestones) {
+            this(phase, error, files, milestones, Map.of());
+        }
+    }
 
     record Payload(Manifest manifest, List<String> paths, int notified, int unknownEnd, Progress progress) {
         Payload withPaths(List<String> outputs) { return new Payload(manifest, outputs, 0, 0, progress); }
@@ -53,6 +62,8 @@ public class StrmDeliveryService {
         public List<String> pointers;
         public Map<String, Long> milestones = new LinkedHashMap<>();
 
+        public Map<String, Long> observations = new LinkedHashMap<>();
+
         public Progress() {}
         Progress(Manifest manifest, String phase, String initial) {
             this.phase = phase;
@@ -60,17 +71,18 @@ public class StrmDeliveryService {
             for (Video video : manifest.videos()) files.add(new FileStatus(video.path(), initial, initial, initial));
         }
         void mark(String key) { milestones.putIfAbsent(key, System.currentTimeMillis()); }
-        void mount(int index, String status) {
+        void mount(int index, String status, String issue) {
             FileStatus f = files.get(index);
-            files.set(index, new FileStatus(f.path(), status, f.strm(), f.emby()));
+            files.set(index, new FileStatus(f.path(), status, f.strm(), f.emby(), issue, f.pointerName()));
         }
-        void pointer(int index, String status) {
+        void pointer(int index, String status) { pointer(index, status, null); }
+        void pointer(int index, String status, String name) {
             FileStatus f = files.get(index);
-            files.set(index, new FileStatus(f.path(), f.mount(), status, f.emby()));
+            files.set(index, new FileStatus(f.path(), f.mount(), status, f.emby(), f.mountIssue(), name));
         }
         void indexed(int index, String status) {
             FileStatus f = files.get(index);
-            files.set(index, new FileStatus(f.path(), f.mount(), f.strm(), status));
+            files.set(index, new FileStatus(f.path(), f.mount(), f.strm(), status, f.mountIssue(), f.pointerName()));
         }
     }
     private record Expected(String source, long bytes, Path parent) {}
@@ -257,7 +269,7 @@ public class StrmDeliveryService {
                 ? progress.failure : row.lastError();
         String phase = "DELIVERY_ADMIN_RESUMED".equals(error) ? displayPhase(row.phase()) : progress.phase;
         return new Evidence(phase, "DELIVERY_ADMIN_RESUMED".equals(error) ? null : error,
-                List.copyOf(progress.files), Map.copyOf(progress.milestones));
+                List.copyOf(progress.files), Map.copyOf(progress.milestones), Map.copyOf(progress.observations));
     }
 
     public long pendingCount() { return mapper.pendingCount(); }
@@ -338,6 +350,7 @@ public class StrmDeliveryService {
                 if (m.pilot() != null) { return checkpoint(row, payload, "PILOT_NEXT", null); }
                 try {
                     List<String> existing = verifyOutputs(m, progress);
+                    progress.observations.put("existing", System.currentTimeMillis());
                     return checkpoint(row, payload.withPaths(existing), "NOTIFY", null);
                 } catch (IllegalStateException notReady) {
                     if (!Set.of("DELIVERY_OUTPUT_PENDING", "DELIVERY_OUTPUT_INCOMPLETE").contains(notReady.getMessage())) throw notReady;
@@ -436,13 +449,17 @@ public class StrmDeliveryService {
 
     private Row notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
-        if (exact(payload, payload.paths())) { return checkpoint(row, payload, "VERIFY", null); }
+        if (exact(payload, payload.paths())) {
+            if (payload.notified() == 0) payload.progress().observations.put("indexed", System.currentTimeMillis());
+            return checkpoint(row, payload, "VERIFY", null);
+        }
         verifyMount(payload.manifest(), payload.progress());
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = payload.range(payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
         if (saved == null) return null;
         emby.notifyMediaCreated(payload.paths().subList(payload.notified(), end));
+        payload.progress().observations.put("notified", System.currentTimeMillis());
         Payload notified = payload.range(end, end);
         return checkpoint(saved, notified, end == payload.paths().size() ? "VERIFY" : "NOTIFY", null);
     }
@@ -475,6 +492,7 @@ public class StrmDeliveryService {
             if (duplicate != null) progress.indexed(duplicate, "FAILED");
             progress.indexed(index, duplicate == null ? "VERIFIED" : "FAILED");
         }
+        progress.observations.put("emby", System.currentTimeMillis());
         if (unavailable) throw new IllegalStateException("DELIVERY_EMBY_UNAVAILABLE");
         if (paths.isEmpty() || ids.size() != paths.size()) return false;
         if (paths.size() == payload.paths().size()) progress.mark("T8");
@@ -539,10 +557,11 @@ public class StrmDeliveryService {
         progress.phase = "MOUNT";
         try {
             mountedVideos.requireRegularFile(file.source(), file.bytes());
-            progress.mount(index, "VERIFIED");
+            progress.mount(index, "VERIFIED", null);
             return true;
         } catch (RuntimeException unavailable) {
-            progress.mount(index, "FAILED");
+            progress.mount(index, "FAILED", unavailable instanceof MountedVideoMetadata.SizeMismatch
+                    ? "挂载文件大小与发布清单不符" : "挂载文件类型、大小或可用性未通过核验");
             return false;
         }
     }
@@ -554,6 +573,7 @@ public class StrmDeliveryService {
             if (!verifyMountedFile(files.get(i), i, progress)) complete = false;
             if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("DELIVERY_MOUNT_INTERRUPTED");
         }
+        progress.observations.put("mount", System.currentTimeMillis());
         if (!complete) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
         progress.mark("T5");
     }
@@ -577,11 +597,12 @@ public class StrmDeliveryService {
         for (int i = 0; i < files.size(); i++) {
             indices.put(files.get(i).source(), i);
             parents.add(files.get(i).parent());
-            progress.pointer(i, "PENDING");
         }
         List<String> covered = new ArrayList<>(Collections.nCopies(files.size(), null));
         int entries = 0;
         String conflict = null;
+        Map<Integer, String> conflicts = new HashMap<>();
+        progress.observations.put("scan", System.currentTimeMillis());
         try {
             Path root = Path.of(m.outputRoot());
             if (!Files.isDirectory(root)) throw new IllegalStateException("DELIVERY_OUTPUT_PENDING");
@@ -600,17 +621,25 @@ public class StrmDeliveryService {
                         safePath(child.toRealPath().toString());
                         Integer index = indices.get(strm.resolveOwnedMediaSourcePath(child.toString()));
                         if (index == null || !files.get(index).parent().equals(parent)) continue;
-                        if (covered.set(index, child.toString()) != null) {
-                            progress.pointer(index, "FAILED");
+                        String previous = covered.set(index, child.toString());
+                        if (previous != null) {
+                            conflicts.put(index, Path.of(previous).getFileName() + " · " + child.getFileName());
                             conflict = "DELIVERY_OUTPUT_AMBIGUOUS";
                         } else if (progress.pointers != null && !child.toString().equals(progress.pointers.get(index))) {
-                            progress.pointer(index, "FAILED");
+                            conflicts.put(index, child.getFileName().toString());
                             conflict = "DELIVERY_OUTPUT_CHANGED";
-                        } else progress.pointer(index, "VERIFIED");
+                        }
                     }
                 }
             }
         } catch (IOException unavailable) { throw new IllegalStateException("DELIVERY_OUTPUT_PENDING"); }
+        // 扫描中断时不能用先遇到的入口证明唯一性。
+        for (int i = 0; i < covered.size(); i++) {
+            if (conflicts.containsKey(i)) progress.pointer(i, "FAILED", conflicts.get(i));
+            else if (covered.get(i) == null) progress.pointer(i, "PENDING");
+            else progress.pointer(i, "VERIFIED", Path.of(covered.get(i)).getFileName().toString());
+        }
+        progress.observations.put("strm", System.currentTimeMillis());
         if (conflict != null) throw new IllegalStateException(conflict);
         if (covered.contains(null)) throw new IllegalStateException("DELIVERY_OUTPUT_INCOMPLETE");
         progress.pointers = covered;
