@@ -82,6 +82,58 @@ public class EmbyJavMetadataWriter {
     }
 
 
+    /** The automatic path fills gaps only. Never replace a poster or remove existing backdrops. */
+    public synchronized boolean fillMissing(String id, String path, JavdbMetadataSnapshot source,
+                                             boolean subtitles, boolean cracked, Artwork artwork) {
+        ObjectNode item = checkedItem(id, path);
+        String provider = item.path("ProviderIds").path("JavDB").asText("");
+        if (!provider.isBlank() && !provider.equals(source.sourceId())) throw failure("JAVDB identity conflict");
+        if (provider.isBlank() && item.path("LockData").asBoolean()) throw failure("Locked item");
+        ObjectNode patch = item.deepCopy();
+        if (provider.isBlank()) {
+            if (!patch.path("ProviderIds").isObject()) patch.putObject("ProviderIds");
+            ((ObjectNode) patch.path("ProviderIds")).put("JavDB", source.sourceId());
+            ObjectNode defaults = metadata(item.deepCopy(), source, subtitles, cracked);
+            for (String key : List.of("Name", "OriginalTitle", "People", "Genres", "GenreItems", "Studios",
+                    "PremiereDate", "ProductionYear", "Tags", "TagItems")) {
+                JsonNode original = item.path(key);
+                if (original.isMissingNode() || original.isNull() || original.isEmpty() && original.isArray()
+                        || original.isTextual() && original.asText().isBlank()) patch.set(key, defaults.get(key));
+            }
+            patch.put("LockData", true);
+        }
+        if (!item.hasNonNull("CommunityRating") && source.communityRating() != null)
+            patch.put("CommunityRating", source.communityRating());
+        boolean changed = !patch.equals(item);
+        if (changed) {
+            patch.remove("UserData");
+            embyRequest("POST", "/Items/" + encode(id), json(patch), "application/json");
+            ObjectNode actual = checkedItem(id, path);
+            if (!source.sourceId().equals(actual.path("ProviderIds").path("JavDB").asText())
+                    || (patch.hasNonNull("CommunityRating") && (!actual.hasNonNull("CommunityRating")
+                    || Math.abs(actual.path("CommunityRating").asDouble() - patch.path("CommunityRating").asDouble()) > 0.001)))
+                throw failure("Metadata readback mismatch");
+        }
+        if (artwork == null) return changed;
+        JsonNode images = readJson(embyRequest("GET", "/Items/" + encode(id) + "/Images", null, null));
+        if (!images.isArray()) throw failure("Invalid Emby image inventory");
+        java.util.Set<String> present = new java.util.HashSet<>();
+        images.forEach(image -> present.add(image.path("ImageType").asText()));
+        for (String role : List.of("Primary", "Thumb", "Backdrop")) {
+            if (present.contains(role)) continue;
+            byte[] bytes = switch (role) {
+                case "Primary" -> artwork.primary();
+                case "Thumb" -> artwork.thumb();
+                default -> artwork.backdrop();
+            };
+            validateImage(bytes);
+            writeImage(id, path, role, bytes);
+            verifyImage(id, role.equals("Backdrop") ? "Backdrop/0" : role, bytes);
+            changed = true;
+        }
+        return changed;
+    }
+
     public void writeMetadataAndVerify(String itemId, String expectedStrmPath, JavdbMetadataSnapshot source,
                                        boolean chineseSubtitles, boolean cracked) {
         ObjectNode expected = metadata(checkedItem(itemId, expectedStrmPath), source, chineseSubtitles, cracked);

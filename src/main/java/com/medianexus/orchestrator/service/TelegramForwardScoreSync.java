@@ -6,7 +6,6 @@ import com.medianexus.orchestrator.config.EmbyProperties;
 import com.medianexus.orchestrator.dto.telegram.TelegramAutomationContract.ChannelRunResponse;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.emby.EmbyCollection;
-import com.medianexus.orchestrator.integration.emby.EmbyItem;
 import com.medianexus.orchestrator.integration.emby.EmbyItemState;
 import com.medianexus.orchestrator.integration.emby.EmbyLibrary;
 import com.medianexus.orchestrator.mapper.TelegramForwardScoreMapper;
@@ -25,7 +24,10 @@ import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
+import java.util.Set;
+import java.util.ArrayList;
+import java.util.stream.Collectors;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -39,28 +41,32 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
     private final EmbyProperties embyProperties;
     private final TelegramForwardBadge badge;
     private volatile boolean tableReady;
+    private final LocalStrmDeletion pointers;
+    private final CloudDrive2Properties cloud;
 
     public TelegramForwardScoreSync(
             TelegramForwardScoreMapper scores,
             EmbyClient embyClient,
             EmbyProperties embyProperties,
-            TelegramForwardBadge badge
+            TelegramForwardBadge badge, LocalStrmDeletion pointers, CloudDrive2Properties cloud
     ) {
         this.scores = scores;
         this.embyClient = embyClient;
         this.embyProperties = embyProperties;
         this.badge = badge;
+        this.pointers = pointers;
+        this.cloud = cloud;
     }
 
-    public void recordScheduledFollow(TelegramAutomationRun run, List<ChannelRunResponse> channels) {
-        if (run == null || !"SCHEDULED".equals(run.getTriggerType()) || !"FOLLOW".equals(run.getExecutionMode())) {
+    public synchronized void recordRun(TelegramAutomationRun run, List<ChannelRunResponse> channels) {
+        if (run == null || run.getExecutionMode() == null || !Set.of("FOLLOW", "BACKFILL", "BACKFILL_FORCE").contains(run.getExecutionMode())) {
             return;
         }
         ensureTable();
         LocalDate day = run.getStartedAt() == null
                 ? LocalDate.now(ZONE)
                 : run.getStartedAt().toLocalDate();
-        for (ScoredForward scored : TelegramForwardRanking.scoreRun(channels, pathsByFileKey(run.getMediaDelivery()), day)) {
+        for (ScoredForward scored : TelegramForwardRanking.scoreRun(channels, pathsByFileKey(run.getMediaDelivery()), day, "FOLLOW".equals(run.getExecutionMode()))) {
             if (scores.selectById(scored.id()) != null) {
                 continue;
             }
@@ -78,7 +84,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
         }
     }
 
-    public void attachPaths(JsonNode mediaDelivery) {
+    public synchronized void attachPaths(JsonNode mediaDelivery) {
         ensureTable();
         Map<String, String> paths = pathsByFileKey(mediaDelivery);
         if (paths.isEmpty()) {
@@ -91,79 +97,81 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
                 continue;
             }
             row.setMainLibraryPath(path);
-            row.setFolderName(TelegramForwardRanking.folderName(path));
+            if (row.getFileCount() > 0) row.setFolderName(TelegramForwardRanking.folderName(path));
             scores.updateById(row);
         }
     }
 
-    @Scheduled(fixedDelay = 900_000, initialDelay = 120_000)
-    public void recheckPending() {
-        recheckScheduled();
-    }
-
-    @Scheduled(cron = "0 0 4 * * *", zone = "Asia/Shanghai")
-    public void recheckDaily() {
-        recheckScheduled();
-    }
-
-    public void recheckScheduled() {
-        try {
-            recheck();
-        } catch (RuntimeException exception) {
-            log.warn("Telegram 转发评分复检失败", exception);
-        }
-    }
-
-    public synchronized void recheck() {
+    synchronized List<MetadataResult> inspect(Set<String> ids) {
         ensureTable();
-        List<TelegramForwardScore> pending = scores.selectList(new LambdaQueryWrapper<TelegramForwardScore>()
-                .isNotNull(TelegramForwardScore::getMainLibraryPath)
-                .and(open -> open.isNull(TelegramForwardScore::getScoreWrittenAt)
-                        .or(badgeRow -> badgeRow.eq(TelegramForwardScore::getBadge, true)
-                                .isNull(TelegramForwardScore::getBadgeWrittenAt))));
-        if (pending.isEmpty()) {
-            return;
-        }
-        String libraryName = StringUtils.hasText(embyProperties.getAdultOtherLibraryName())
-                ? embyProperties.getAdultOtherLibraryName().trim()
-                : "Adult - Other";
-        EmbyLibrary library = embyClient.listLibraries().stream()
-                .filter(item -> libraryName.equalsIgnoreCase(item.name()))
-                .findFirst()
-                .orElse(null);
-        if (library == null) {
-            log.warn("Telegram 转发评分复检未找到媒体库 {}", libraryName);
-            return;
-        }
-        String ownerId = embyClient.listUsers().stream()
-                .filter(user -> user.administrator() && !user.disabled())
-                .map(user -> user.id())
-                .findFirst()
-                .orElse(null);
-        if (ownerId == null) {
-            log.warn("Telegram 转发评分复检未找到 Emby 管理员");
-            return;
-        }
-        Map<String, EmbyItem> moviesByKey = new HashMap<>();
-        for (EmbyItem item : embyClient.listLibraryVideoItems(library.id())) {
-            String key = TelegramForwardRanking.embyKey(item.path());
-            if (key != null) {
-                moviesByKey.putIfAbsent(key, item);
-            }
-        }
-        Map<String, EmbyCollection> collectionsByName = new HashMap<>();
-        for (EmbyCollection collection : embyClient.listCollections(library.id())) {
-            if (StringUtils.hasText(collection.name())) {
-                collectionsByName.putIfAbsent(collection.name(), collection);
-            }
-        }
-        for (TelegramForwardScore row : pending) {
+        String name = StringUtils.hasText(embyProperties.getAdultOtherLibraryName())
+                ? embyProperties.getAdultOtherLibraryName().trim() : "Adult - Other";
+        List<EmbyLibrary> libraries = embyClient.listLibraries().stream()
+                .filter(l -> name.equalsIgnoreCase(l.name())).toList();
+        if (libraries.size() != 1) throw new IllegalStateException("电报媒体库不唯一");
+        String library = libraries.get(0).id();
+        String owner = embyClient.listUsers().stream().filter(u -> u.administrator() && !u.disabled())
+                .findFirst().orElseThrow().id();
+        var videos = embyClient.metadataInventory(library, ids).stream()
+                .filter(item -> TelegramForwardRanking.embyKey(item.path("Path").asText()) != null).toList();
+        if (videos.isEmpty()) return List.of();
+        var counts = videos.stream().collect(Collectors.groupingBy(
+                i -> TelegramForwardRanking.embyKey(i.path("Path").asText()), Collectors.counting()));
+        var byPath = scores.selectList(new LambdaQueryWrapper<TelegramForwardScore>()
+                .isNotNull(TelegramForwardScore::getMainLibraryPath)).stream()
+                .filter(r -> TelegramForwardRanking.embyKey(r.getMainLibraryPath()) != null)
+                .collect(Collectors.groupingBy(r -> TelegramForwardRanking.embyKey(r.getMainLibraryPath())));
+        var collections = embyClient.listCollections(library).stream().filter(c -> StringUtils.hasText(c.name()))
+                .collect(Collectors.groupingBy(EmbyCollection::name));
+        List<MetadataResult> report = new ArrayList<>();
+        for (var video : videos) {
+            String id = video.path("Id").asText();
+            if (ids != null && !ids.contains(id)) continue;
+            String title = video.path("Name").asText(id);
+            String path = video.path("Path").asText();
+            String key = TelegramForwardRanking.embyKey(path);
+            var rows = byPath.getOrDefault(key, List.of());
             try {
-                applyRow(row, moviesByKey, collectionsByName, ownerId);
-            } catch (RuntimeException | IOException exception) {
-                log.warn("Telegram 转发评分未写入 id={}", row.getId(), exception);
+                String pointer = pointers.resolveOwnedMediaSourcePath(path);
+                if (counts.get(key) != 1 || rows.size() > 1 || !matches(pointer, path, rows)) {
+                    report.add(MetadataResult.telegram(id, title, "SYSTEM", "STRM 指向或文件归属异常，等待整理系统修复"));
+                    continue;
+                }
+                if (!video.path("ImageTags").hasNonNull("Primary") && !hasPrimary(id)) {
+                    embyClient.refreshMissingImage(id);
+                    if (!hasPrimary(id)) {
+                        report.add(MetadataResult.telegram(id, title, "WAIT", "已请求抽图，封面就绪后再补分"));
+                        continue;
+                    }
+                }
+                if (rows.isEmpty()) {
+                    boolean empty = !video.hasNonNull("CommunityRating");
+                    report.add(MetadataResult.telegram(id, title, empty ? "MISSING" : "OK",
+                            empty ? "没有可核实的评分依据，保留空分" : "已保留原评分及封面"));
+                    continue;
+                }
+                report.add(applyRow(rows.get(0), id, title, path, collections, owner));
+            } catch (RuntimeException | IOException error) {
+                log.warn("电报资料核验失败 item={} type={}", id, error.getClass().getSimpleName());
+                report.add(MetadataResult.telegram(id, title, "WAIT", "封面或评分读回未通过，请重查"));
             }
         }
+        return report;
+    }
+
+    private boolean matches(String pointer, String path, List<TelegramForwardScore> rows) {
+        String marker = "/Adult/Other/电报/";
+        if (pointer == null || !pointer.contains(marker) || !path.contains("/电报/")
+                || !TelegramForwardRanking.embyKey(path).equals(TelegramForwardRanking.embyKey(pointer))) return false;
+        if (!java.nio.file.Path.of(pointer).normalize().equals(java.nio.file.Path.of(pointer))) return false;
+        if (!pointer.startsWith(cloud.getMediaSourcePathPrefix() + "/")) return false;
+        String relative = pointer.substring(pointer.indexOf("/电报/"));
+        int dot = relative.lastIndexOf('.');
+        if (dot <= relative.lastIndexOf('/') || !VideoFileExtensions.isVideo(relative)
+                || !path.substring(path.indexOf("/电报/")).equals(relative.substring(0, dot) + ".strm")) return false;
+        if (rows.isEmpty()) return true;
+        String saved = rows.get(0).getMainLibraryPath();
+        return saved.contains(marker) && pointer.substring(pointer.indexOf(marker)).equals(saved.substring(saved.indexOf(marker)));
     }
 
     @Override
@@ -183,82 +191,67 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
         return frozen != null && frozen > 0;
     }
 
-    private void applyRow(
-            TelegramForwardScore row,
-            Map<String, EmbyItem> moviesByKey,
-            Map<String, EmbyCollection> collectionsByName,
-            String ownerId
-    ) throws IOException {
-        EmbyItem movie = moviesByKey.get(TelegramForwardRanking.embyKey(row.getMainLibraryPath()));
-        if (movie == null) {
-            return;
-        }
-        row.setMovieId(movie.id());
-        EmbyCollection boxset = row.getFolderName() == null ? null : collectionsByName.get(row.getFolderName());
-        if (boxset != null) {
-            row.setBoxsetId(boxset.id());
-        }
-        boolean expectsCollection = row.getFolderName() != null
-                && row.getFileCount() != null
-                && row.getFileCount() > 1;
-        if (row.getScoreWrittenAt() == null) {
-            writeScore(movie.id(), ownerId, row.getScore(), movie.communityRating());
-            if (boxset != null) {
-                writeScore(boxset.id(), ownerId, row.getScore(), null);
+    private MetadataResult applyRow(TelegramForwardScore row, String id, String title, String path,
+                                    Map<String, List<EmbyCollection>> collections, String owner) throws IOException {
+        row.setMovieId(id);
+        boolean changed = embyClient.fillRating(id, owner, path, row.getScore());
+        boolean champion = Boolean.TRUE.equals(row.getBadge());
+        boolean needsBox = row.getFolderName() != null && row.getFileCount() > 1;
+        if (champion) changed |= stampMovie(id, row);
+        if (needsBox) {
+            var boxes = collections.getOrDefault(row.getFolderName(), List.of());
+            if (boxes.size() != 1 || embyClient.listCollectionVideoItems(boxes.get(0).id()).stream()
+                    .noneMatch(member -> id.equals(member.id()))) {
+                scores.updateById(row);
+                return MetadataResult.telegram(id, title, "WAIT", "主片已处理，等待核实合集成员");
             }
-            if (!(expectsCollection && boxset == null)) {
-                row.setScoreWrittenAt(LocalDateTime.now());
+            String boxId = boxes.get(0).id();
+            row.setBoxsetId(boxId);
+            if (!hasPrimary(boxId)) {
+                scores.updateById(row);
+                return MetadataResult.telegram(id, title, "WAIT", "主片已处理，等待合集封面");
             }
-            scores.updateById(row);
+            changed |= embyClient.fillRating(boxId, owner, null, row.getScore());
+            if (champion) {
+                row.setPosterFrozen(true);
+                changed |= stampBoxset(boxId, row);
+            }
         }
-        if (!Boolean.TRUE.equals(row.getBadge()) || row.getBadgeWrittenAt() != null) {
-            return;
-        }
-        if (expectsCollection && boxset == null) {
-            return;
-        }
-        if (!hasPrimary(movie.id()) || (expectsCollection && !hasPrimary(boxset.id()))) {
-            return;
-        }
-        if (boxset != null && hasPrimary(boxset.id())) {
-            row.setPosterFrozen(true);
-            scores.updateById(row);
-        }
-        boolean movieDone = stampMovie(movie.id(), row);
-        boolean boxsetDone = boxset == null || !hasPrimary(boxset.id()) || stampBoxset(boxset.id(), row);
-        if (movieDone && boxsetDone) {
-            row.setBadgeWrittenAt(LocalDateTime.now());
-        }
+        if (row.getScoreWrittenAt() == null || changed) row.setScoreWrittenAt(LocalDateTime.now());
+        if (champion && (row.getBadgeWrittenAt() == null || changed)) row.setBadgeWrittenAt(LocalDateTime.now());
         scores.updateById(row);
-    }
-
-    private void writeScore(String itemId, String ownerId, double score, Double current) {
-        if (current != null && Math.abs(current - score) < 0.05) {
-            return;
-        }
-        embyClient.updateCommunityRating(itemId, ownerId, score);
+        return MetadataResult.telegram(id, title, changed ? "FIXED" : "OK",
+                (changed ? "已补齐并读回" : "保留已有资料") + (champion ? " · 冠军封面已检查" : ""));
     }
 
     private boolean stampMovie(String itemId, TelegramForwardScore row) throws IOException {
         byte[] current = embyClient.getPrimaryImage(itemId);
         if (leaveUnchanged(sha256(current), row.getBadgedSha(), row.getOriginalSha())) {
-            return true;
+            return false;
         }
         byte[] burned = badge.apply(current);
-        embyClient.uploadPrimaryImage(itemId, burned);
         row.setOriginalSha(sha256(current));
         row.setBadgedSha(sha256(burned));
+        scores.updateById(row);
+        embyClient.uploadPrimaryImage(itemId, burned);
+        if (!sha256(burned).equals(sha256(embyClient.getPrimaryImage(itemId))))
+            throw new IOException("角标读回失败");
         return true;
     }
 
     private boolean stampBoxset(String itemId, TelegramForwardScore row) throws IOException {
         byte[] current = embyClient.getPrimaryImage(itemId);
-        if (leaveUnchanged(sha256(current), row.getBoxsetBadgedSha(), null)) {
-            return true;
+        String original = scores.collectionOriginal(row.getId(), itemId);
+        if (leaveUnchanged(sha256(current), row.getBoxsetBadgedSha(), original)) {
+            return false;
         }
         byte[] burned = badge.apply(current);
-        embyClient.uploadPrimaryImage(itemId, burned);
+        scores.saveCollectionOriginal(row.getId(), itemId, sha256(current));
         row.setBoxsetBadgedSha(sha256(burned));
+        scores.updateById(row);
+        embyClient.uploadPrimaryImage(itemId, burned);
+        if (!sha256(burned).equals(sha256(embyClient.getPrimaryImage(itemId))))
+            throw new IOException("角标读回失败");
         return true;
     }
 
@@ -286,7 +279,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
             String key = file.path("key").asText("");
             String path = file.path("libraryPath").asText("");
             if (StringUtils.hasText(key) && StringUtils.hasText(path)) {
-                paths.put(key, path);
+                paths.merge(key, path, (a,b) -> a.equals(b) ? a : "");
             }
         }
         return paths;
@@ -295,6 +288,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
     private void ensureTable() {
         if (!tableReady) {
             scores.createTableIfNotExists();
+            scores.createCollectionOriginals();
             tableReady = true;
         }
     }

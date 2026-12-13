@@ -181,7 +181,8 @@ public class JavMetadataCompletion {
         }
     }
 
-    void completeDue() {
+    synchronized void completeDue() {
+        if ("false".equals(settings.selectSettingValue("metadata_on_ingest"))) return;
         for (TargetRow target : queue.dueTargets()) {
             SourceRow row = queue.source(target.sourceId());
             LocalDateTime now = LocalDateTime.now();
@@ -205,8 +206,8 @@ public class JavMetadataCompletion {
                 JavdbMetadataSnapshot snapshot = json.readValue(row.snapshotJson(), JavdbMetadataSnapshot.class);
                 if (!"READY".equals(row.state())) {
                     if (!"METADATA_WRITTEN".equals(target.state())) {
-                        writer.writeMetadataAndVerify(exact.get(0).id(), target.strmPath(), snapshot,
-                                row.chineseSubtitles(), row.cracked());
+                        writer.fillMissing(exact.get(0).id(), target.strmPath(), snapshot,
+                                row.chineseSubtitles(), row.cracked(), null);
                         queue.targetState(target.id(), "METADATA_WRITTEN", target.attempts(), exact.get(0).id(), null,
                                 now.plus(properties.getPollInterval()), null);
                         event(row.taskId(), "INFO", "Emby 元数据已补全，图片仍待准备", row.code());
@@ -217,13 +218,8 @@ public class JavMetadataCompletion {
                 }
                 var artwork = new EmbyJavMetadataWriter.Artwork(row.primaryImage(), row.thumbImage(), row.backdropImage());
                 boolean finalPass = "VERIFYING".equals(target.state());
-                if (finalPass) {
-                    writer.verify(exact.get(0).id(), target.strmPath(), snapshot,
-                            row.chineseSubtitles(), row.cracked(), artwork);
-                } else {
-                    writer.writeAndVerify(exact.get(0).id(), target.strmPath(), snapshot,
-                            row.chineseSubtitles(), row.cracked(), artwork);
-                }
+                writer.fillMissing(exact.get(0).id(), target.strmPath(), snapshot,
+                        row.chineseSubtitles(), row.cracked(), artwork);
                 queue.targetState(target.id(), finalPass ? "COMPLETE" : "VERIFYING", target.attempts(), exact.get(0).id(), null,
                         now.plusSeconds(30), finalPass ? now : null);
                 event(row.taskId(), "INFO", finalPass ? "Emby 元数据及三类图片复核完成" : "Emby 已收录，元数据及图片已写入，等待复核",

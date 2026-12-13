@@ -208,6 +208,20 @@ class EmbyJavMetadataWriterTest {
     }
 
     @Test
+    void fillsOnlyMissingFieldsAndPreservesPersonalArtworkOnReplay() {
+        var artwork = writer.prepareImages(source, false);
+        item.put("CommunityRating", 8.1);
+        images.put("Primary", image);
+        assertThat(writer.fillMissing("42", "/adult/ABC-123.strm", source, false, false, artwork)).isTrue();
+        assertThat(writer.fillMissing("42", "/adult/ABC-123.strm", source, false, false, artwork)).isFalse();
+        assertThat(item.path("CommunityRating").asDouble()).isEqualTo(8.1);
+        assertThat(item.path("Overview").asText()).isEqualTo("Wrong plot");
+        assertThat(images.get("Primary")).isSameAs(image);
+        assertThat(backdrops).hasSize(3);
+        assertThat(writes).isEqualTo(2);
+    }
+
+    @Test
     void pathIsRecheckedBeforeImages() {
         var artwork = writer.prepareImages(source, false);
         moveAfterMetadata = true;
@@ -294,6 +308,7 @@ class EmbyJavMetadataWriterTest {
             reply(exchange, 204, null);
         } else if (path.equals("/Items/42/Images")) {
             var inventory = mapper.createArrayNode();
+            images.keySet().forEach(key -> inventory.addObject().put("ImageType", key));
             for (int index = 0; index < backdrops.size(); index++)
                 inventory.addObject().put("ImageType", "Backdrop").put("ImageIndex", index);
             reply(exchange, 200, mapper.writeValueAsBytes(inventory));

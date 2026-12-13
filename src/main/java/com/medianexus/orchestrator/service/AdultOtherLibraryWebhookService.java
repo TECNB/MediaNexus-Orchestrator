@@ -30,6 +30,7 @@ public class AdultOtherLibraryWebhookService {
     private static final String EVENT_NEW = "library.new";
     private static final String EVENT_DELETED = "library.deleted";
 
+    @Autowired private MetadataCompletionService metadata;
     private final EmbyProperties properties;
     private final ObjectMapper objectMapper;
     private final AdultOtherLibraryAutomationRunner automationRunner;
@@ -80,7 +81,7 @@ public class AdultOtherLibraryWebhookService {
         if (event == null) {
             return;
         }
-        if (EVENT_NEW.equals(event.event()) && "movie".equals(event.itemType())) {
+        if (EVENT_NEW.equals(event.event()) && ("movie".equals(event.itemType()) || "video".equals(event.itemType()))) {
             enqueueNewItem(event.itemId());
             return;
         }
@@ -136,6 +137,7 @@ public class AdultOtherLibraryWebhookService {
         }
         try {
             automationRunner.processNewItems(itemIds);
+            if (metadata != null) metadata.onIngest(Set.copyOf(itemIds));
         } catch (RuntimeException exception) {
             log.error("Adult Other new-item automation failed batchSize={}", itemIds.size(), exception);
         }

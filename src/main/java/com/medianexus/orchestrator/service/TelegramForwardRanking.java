@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** Turns one scheduled FOLLOW run into frozen scores. Backfill and later runs do not compete. */
+/** Freeze one run at a time. Only FOLLOW resources compete for the badge. */
 final class TelegramForwardRanking {
     private static final double[][] ANCHORS = {
             {1.00, 7.0}, {1.26, 8.0}, {1.84, 9.2}, {3.50, 10.0}
@@ -54,16 +54,30 @@ final class TelegramForwardRanking {
     }
 
     static List<ScoredForward> scoreRun(List<ChannelRunResponse> channels, Map<String, String> pathsByFileKey, LocalDate day) {
+        return scoreRun(channels, pathsByFileKey, day, true);
+    }
+
+    static List<ScoredForward> scoreRun(List<ChannelRunResponse> channels, Map<String, String> pathsByFileKey,
+                                         LocalDate day, boolean follow) {
+        List<ScoredForward> companions = new ArrayList<>();
         List<Pending> pending = new ArrayList<>();
         for (ChannelRunResponse channel : channels) {
             JsonNode worker = channel.workerResponse();
-            if (worker == null || worker.has("nextBackfillBeforeMessageId")) {
+            if (worker == null || (follow && worker.has("nextBackfillBeforeMessageId"))) {
                 continue;
             }
             for (JsonNode resource : worker.path("selectedResources")) {
                 Pending row = pending(channel.sourceId(), resource, pathsByFileKey, day);
                 if (row != null) {
                     pending.add(row);
+                    for (JsonNode file : resource.path("mediaFiles")) {
+                        if (!file.path("messageId").canConvertToLong()) continue;
+                        String key = channel.sourceId() + ":" + file.path("messageId").asLong();
+                        if (!key.equals(row.fileKey())) {
+                            companions.add(new ScoredForward("part:" + key, day, score(row.ratio()), false,
+                                    key, pathsByFileKey.get(key), null, 0));
+                        }
+                    }
                 }
             }
         }
@@ -74,10 +88,11 @@ final class TelegramForwardRanking {
         List<ScoredForward> scored = new ArrayList<>();
         for (Pending row : pending) {
             scored.add(new ScoredForward(
-                    row.id, day, score(row.ratio), winner != null && winner.id.equals(row.id),
+                    row.id, day, score(row.ratio), follow && winner != null && winner.id.equals(row.id),
                     row.fileKey, row.libraryPath, row.folderName, row.fileCount
             ));
         }
+        scored.addAll(companions);
         return scored;
     }
 

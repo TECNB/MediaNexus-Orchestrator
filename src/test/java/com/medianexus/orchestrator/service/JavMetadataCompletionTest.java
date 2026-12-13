@@ -121,7 +121,7 @@ class JavMetadataCompletionTest {
         verifyNoInteractions(writer);
         when(emby.findVideoItemsByPath(PATH)).thenReturn(List.of(new EmbyItem("123", "wrong old title", "Movie", PATH, null, null)));
         worker.completeDue();
-        verify(writer).writeAndVerify(eq("123"), eq(PATH), eq(snapshot()), eq(true), eq(false), any());
+        verify(writer).fillMissing(eq("123"), eq(PATH), eq(snapshot()), eq(true), eq(false), any());
         verify(queue).targetState(eq("target"), eq("VERIFYING"), eq(0), eq("123"), isNull(), any(), isNull());
     }
 
@@ -133,7 +133,7 @@ class JavMetadataCompletionTest {
             resumed.worker.completeDue();
         }
         verify(queue).targetState(eq("target"), eq("COMPLETE"), eq(0), eq("123"), isNull(), any(), notNull());
-        verify(writer).verify(eq("123"), eq(PATH), eq(snapshot()), eq(true), eq(false), any());
+        verify(writer).fillMissing(eq("123"), eq(PATH), eq(snapshot()), eq(true), eq(false), any());
         verify(writer, never()).writeAndVerify(anyString(), anyString(), any(), anyBoolean(), anyBoolean(), any());
     }
 
@@ -175,9 +175,30 @@ class JavMetadataCompletionTest {
         when(queue.source("source")).thenReturn(sourceRow("NEW"));
         when(emby.findVideoItemsByPath(PATH)).thenReturn(List.of(new EmbyItem("123", "old", "Movie", PATH, null, null)));
         worker.completeDue();
-        verify(writer).writeMetadataAndVerify("123", PATH, snapshot(), true, false);
+        verify(writer).fillMissing("123", PATH, snapshot(), true, false, null);
         verify(queue).targetState(eq("target"), eq("METADATA_WRITTEN"), eq(0), eq("123"), isNull(), any(), isNull());
         verify(writer, never()).writeAndVerify(anyString(), anyString(), any(), anyBoolean(), anyBoolean(), any());
+    }
+
+    @Test void lateItemUsesCacheAndCompletesOnlyItsOwnTarget() {
+        var pointers = mock(LocalStrmDeletion.class);
+        var delivery = mock(StrmDeliveryService.class);
+        var cloud = new com.medianexus.orchestrator.config.CloudDrive2Properties();
+        var inspect = new JavLibraryInspection(emby,queue,source,writer,settings,json,delivery,pointers,targets,cloud,props);
+        var item = json.createObjectNode().put("Id","123").put("Path",PATH);
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("library","Adult - JAV",List.of())));
+        when(emby.metadataInventory("library",null)).thenReturn(List.of(item));
+        when(queue.allTargets()).thenReturn(List.of(target("WAITING_DELIVERY")));
+        when(queue.source("source")).thenReturn(sourceRow("READY"));
+        when(pointers.resolveOwnedMediaSourcePath(PATH)).thenReturn("/mounted/JUQ-986-C.mp4");
+        when(targets.ownsMediaSourcePath(anyString(),anyString())).thenReturn(true);
+        when(delivery.acceptsMetadata("task",PATH,"library")).thenReturn(false,true);
+        assertThat(inspect.inspect(null,null).get(0).status()).isEqualTo("SYSTEM");
+        verifyNoInteractions(writer);
+        when(writer.fillMissing(eq("123"),eq(PATH),eq(snapshot()),eq(true),eq(false),any())).thenReturn(true);
+        assertThat(inspect.inspect(null,null).get(0).status()).isEqualTo("FIXED");
+        verify(queue).targetState(eq("target"),eq("COMPLETE"),eq(0),eq("123"),isNull(),any(),notNull());
+        verifyNoInteractions(source);
     }
 
     private SourceRow sourceRow(String state) {

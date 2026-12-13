@@ -171,6 +171,25 @@ public class StrmDeliveryService {
         return outputs;
     }
 
+    /** Reuse immutable delivery evidence without resuming or rewriting the parent task. */
+    boolean acceptsMetadata(String taskId, String output, String libraryId) {
+        Row row = mapper.get("adult", taskId);
+        if (row == null) return false;
+        Manifest manifest = decode(row).manifest();
+        if (!"ADULT".equals(manifest.category()) || !libraryId.equals(manifest.libraryId())) return false;
+        String source = strm.resolveOwnedMediaSourcePath(output);
+        if (source == null) return false;
+        String file = Path.of(source).getFileName().toString();
+        int dot = file.lastIndexOf('.');
+        if (dot <= 0 || !Path.of(output).getFileName().toString().equals(file.substring(0, dot) + ".strm"))
+            return false;
+        List<Expected> matches = expected(manifest).stream()
+                .filter(e -> e.source().equals(source) && e.parent().equals(Path.of(output).getParent())).toList();
+        if (matches.size() != 1) return false;
+        readability.requireReadable(source, matches.get(0).bytes());
+        return true;
+    }
+
     public Evidence evidence(String type, String taskId) {
         Row row = mapper.get(type, taskId);
         if (row == null) return null;

@@ -33,6 +33,34 @@ class EmbyClientTest {
         server.stop(0);
     }
 
+    @Test void verifiesActualScoreAfterAcceptedWriteAndPreservesExistingValues() {
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        var item = new ObjectMapper().createObjectNode().put("Id","1").put("Path","/a.strm");
+        server.createContext("/Users/u/Items/1", exchange -> {
+            byte[] response = item.toString().getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200,response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.createContext("/Items/1", exchange -> {
+            writes.incrementAndGet();
+            exchange.sendResponseHeaders(204,-1);
+            exchange.close();
+        });
+        server.start();
+        var properties = new EmbyProperties();
+        properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        properties.setApiKey("test");
+        properties.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(properties, new ObjectMapper());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.fillRating("1","u","/a.strm",8.3))
+                .isInstanceOf(EmbyClientException.class);
+        assertThat(writes.get()).isEqualTo(2);
+        item.put("CommunityRating",9.1);
+        assertThat(client.fillRating("1","u","/a.strm",8.3)).isFalse();
+        assertThat(writes.get()).isEqualTo(2);
+    }
+
     @Test void subtitleAcceptanceWaitsForExactExternalPathLanguageAndReadableContent() {
         var mode = new AtomicReference<>("missing");
         var reads = new java.util.concurrent.atomic.AtomicInteger();

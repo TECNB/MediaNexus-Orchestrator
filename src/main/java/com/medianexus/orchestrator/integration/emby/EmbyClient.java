@@ -526,6 +526,73 @@ public class EmbyClient {
         postJson("/Items/" + encodePath(playlistId), Map.of(), writeJson(item));
     }
 
+    /** Webhook and single-item actions must not enumerate both libraries. */
+    public List<JsonNode> metadataInventory(String libraryId, Set<String> ids) {
+        if (ids == null) return metadataInventory(libraryId);
+        var result = new ArrayList<JsonNode>();
+        for (String id : ids) {
+            var page = get("/Items", Map.of("Ids", id, "ParentId", libraryId, "Recursive", "true",
+                    "Fields", "Path,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false")).path("Items");
+            if (page.size() != 1 || !id.equals(page.get(0).path("Id").asText())) continue;
+            String path = page.get(0).path("Path").asText("");
+            if (path.isBlank()) continue;
+            var matches = findLibraryVideoItemsByPath(libraryId, path);
+            if (matches.size() == 1 && id.equals(matches.get(0).id()) && path.equals(matches.get(0).path()))
+                result.add(page.get(0));
+        }
+        return result;
+    }
+
+    public List<JsonNode> metadataInventory(String libraryId) {
+        List<JsonNode> result = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        while (true) {
+            JsonNode root = get("/Items", Map.of("ParentId", libraryId, "Recursive", "true",
+                    "Fields", "Path,ImageTags,ProviderIds,CommunityRating,LockData,BackdropImageTags",
+                    "IncludeItemTypes", "Movie,Video", "GroupItemsIntoCollections", "false",
+                    "StartIndex", String.valueOf(result.size()), "Limit", "250", "SortBy", "SortName"));
+            JsonNode page = root.path("Items");
+            if (!page.isArray()) throw new EmbyClientException("媒体库返回不完整");
+            for (JsonNode item : page) {
+                if (!item.hasNonNull("Id") || !seen.add(item.path("Id").asText()))
+                    throw new EmbyClientException("媒体库分页重复");
+                result.add(item);
+            }
+            if (result.size() >= root.path("TotalRecordCount").asInt(Integer.MAX_VALUE)
+                    || (!root.has("TotalRecordCount") && page.size() < 250)) return result;
+            if (page.isEmpty()) throw new EmbyClientException("媒体库分页不完整");
+        }
+    }
+
+    public boolean fillRating(String id, String user, String path, double score) {
+        String url = "/Users/" + encodePath(user) + "/Items/" + encodePath(id);
+        boolean submitted = false;
+        for (int attempt = 0; attempt <= 2; attempt++) {
+            JsonNode value = get(url, Map.of("Fields", "Path,CommunityRating"));
+            if (!(value instanceof com.fasterxml.jackson.databind.node.ObjectNode item)
+                    || !id.equals(item.path("Id").asText())
+                    || (path != null ? !path.equals(item.path("Path").asText()) : !"BoxSet".equals(item.path("Type").asText())))
+                throw new EmbyClientException("评分目标不匹配");
+            if (item.hasNonNull("CommunityRating")) {
+                if (submitted && Math.abs(item.path("CommunityRating").asDouble() - score) >= 0.05)
+                    throw new EmbyClientException("评分读回不符");
+                return submitted;
+            }
+            if (attempt == 2 || item.path("LockData").asBoolean()) break;
+            item.put("CommunityRating", score);
+            postJson("/Items/" + encodePath(id), Map.of(), writeJson(item));
+            submitted = true;
+        }
+        throw new EmbyClientException("评分锁定或读回为空");
+    }
+
+    public void refreshMissingImage(String id) {
+        if (!hasPrimaryImage(id)) postJson("/Items/" + encodePath(id) + "/Refresh", Map.of(
+                "Recursive", "false", "ImageRefreshMode", "Default", "MetadataRefreshMode", "None",
+                "ReplaceAllImages", "false", "ReplaceAllMetadata", "false"), "{}");
+    }
+
     public void updateCommunityRating(String itemId, String userId, double communityRating) {
         JsonNode item = get("/Users/" + encodePath(userId) + "/Items/" + encodePath(itemId), Map.of());
         if (!item.isObject()) {

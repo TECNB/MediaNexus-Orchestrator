@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.medianexus.orchestrator.model.TelegramForwardScore;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Update;
+import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Insert;
 
 @Mapper
 public interface TelegramForwardScoreMapper extends BaseMapper<TelegramForwardScore> {
@@ -30,4 +32,18 @@ public interface TelegramForwardScoreMapper extends BaseMapper<TelegramForwardSc
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
             """)
     void createTableIfNotExists();
+
+    @Update("""
+        CREATE TABLE IF NOT EXISTS telegram_collection_originals (
+            score_id VARCHAR(160) NOT NULL, box_id VARCHAR(64) NOT NULL, sha CHAR(64) NOT NULL,
+            PRIMARY KEY(score_id, box_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+    void createCollectionOriginals();
+
+    @Select("SELECT sha FROM telegram_collection_originals WHERE score_id=#{id} AND box_id=#{box}")
+    String collectionOriginal(String id, String box);
+
+    @Insert("INSERT IGNORE INTO telegram_collection_originals VALUES (#{id},#{box},#{sha})")
+    void saveCollectionOriginal(String id, String box, String sha);
 }

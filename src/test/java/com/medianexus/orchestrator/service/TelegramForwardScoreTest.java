@@ -60,7 +60,9 @@ class TelegramForwardScoreTest {
         ), LocalDate.of(2026, 11, 29));
 
         assertThat(scored).extracting(TelegramForwardRanking.ScoredForward::id)
-                .containsExactly("10:leader", "11:raw-higher");
+                .containsExactly("10:leader", "11:raw-higher", "part:10:2");
+        assertThat(scored.get(2).badge()).isFalse();
+        assertThat(scored.get(2).score()).isEqualTo(scored.get(0).score());
         TelegramForwardRanking.ScoredForward leader = scored.get(0);
         assertThat(leader.badge()).isTrue();
         assertThat(leader.score()).isEqualTo(9.6);
@@ -107,7 +109,7 @@ class TelegramForwardScoreTest {
     }
 
     @Test
-    void recordsAScheduledFollowOnceAndSkipsManualOrBackfillRuns() throws Exception {
+    void recordsEachResourceOnceAcrossManualAndBackfillRuns() throws Exception {
         TelegramForwardScoreMapper scores = mock(TelegramForwardScoreMapper.class);
         TelegramForwardScoreSync sync = sync(scores, mock(EmbyClient.class));
         TelegramAutomationRun run = scheduledRun();
@@ -116,9 +118,9 @@ class TelegramForwardScoreTest {
         );
         when(scores.selectById("10:once")).thenReturn(null);
 
-        sync.recordScheduledFollow(run, channels);
+        sync.recordRun(run, channels);
         when(scores.selectById("10:once")).thenReturn(new TelegramForwardScore());
-        sync.recordScheduledFollow(run, channels);
+        sync.recordRun(run, channels);
 
         ArgumentCaptor<TelegramForwardScore> inserted = ArgumentCaptor.forClass(TelegramForwardScore.class);
         verify(scores, times(1)).insert(inserted.capture());
@@ -128,10 +130,10 @@ class TelegramForwardScoreTest {
         assertThat(inserted.getValue().getMainLibraryPath()).isEqualTo("/Media/Adult/Other/电报/作者/main.mp4");
 
         run.setTriggerType("MANUAL");
-        sync.recordScheduledFollow(run, channels);
+        sync.recordRun(run, channels);
         run.setTriggerType("SCHEDULED");
         run.setExecutionMode("BACKFILL");
-        sync.recordScheduledFollow(run, channels);
+        sync.recordRun(run, channels);
         verify(scores, times(1)).insert(org.mockito.ArgumentMatchers.any(TelegramForwardScore.class));
     }
 
@@ -151,10 +153,10 @@ class TelegramForwardScoreTest {
             return null;
         }).when(emby).uploadPrimaryImage(eq("movie"), any());
 
-        sync.recheck();
-        sync.recheck();
+        sync.inspect(null);
+        sync.inspect(null);
 
-        verify(emby, times(1)).updateCommunityRating("movie", "admin", 9.2);
+        verify(emby, times(2)).fillRating("movie", "admin", "/srv/media/STRM/Adult/Other/电报/loose.strm", 9.2);
         verify(emby, times(1)).uploadPrimaryImage(eq("movie"), any());
         assertThat(row.getBadgeWrittenAt()).isNotNull();
         assertThat(row.getOriginalSha()).isNotNull();
@@ -165,33 +167,38 @@ class TelegramForwardScoreTest {
         row.setOriginalSha("original");
         row.setBadgedSha("badged");
         when(emby.getPrimaryImage("movie")).thenReturn(solid(Color.GREEN));
-        sync.recheck();
+        sync.inspect(null);
 
         verify(emby, times(1)).uploadPrimaryImage(eq("movie"), any());
         assertThat(row.getBadgeWrittenAt()).isNotNull();
     }
 
     @Test
-    void multiFileBadgeWaitsForTheCollectionThenFreezesIt() throws Exception {
+    void mainBadgeDoesNotWaitForCollection() throws Exception {
         TelegramForwardScoreMapper scores = mock(TelegramForwardScoreMapper.class);
         EmbyClient emby = mock(EmbyClient.class);
         TelegramForwardScoreSync sync = sync(scores, emby);
         TelegramForwardScore row = openRow(2, "作者");
         when(scores.selectList(any())).thenReturn(List.of(row));
         stubLibrary(emby, "movie", "/srv/media/STRM/Adult/Other/电报/作者/main.strm", null);
-        when(emby.getPrimaryImage(any())).thenReturn(solid(Color.BLUE));
+        byte[] original = solid(Color.BLUE);
+        var images = new java.util.HashMap<String, byte[]>();
+        when(emby.getPrimaryImage(any())).thenAnswer(i -> images.getOrDefault(i.getArgument(0), original));
+        doAnswer(i -> { images.put(i.getArgument(0), i.getArgument(1)); return null; })
+                .when(emby).uploadPrimaryImage(any(), any());
 
-        sync.recheck();
+        sync.inspect(null);
 
-        verify(emby).updateCommunityRating("movie", "admin", 9.2);
-        verify(emby, never()).uploadPrimaryImage(any(), any());
+        verify(emby).fillRating("movie", "admin", "/srv/media/STRM/Adult/Other/电报/作者/main.strm", 9.2);
+        verify(emby).uploadPrimaryImage(eq("movie"), any());
         assertThat(row.getScoreWrittenAt()).isNull();
         assertThat(row.getBadgeWrittenAt()).isNull();
 
+        when(emby.listCollectionVideoItems("box")).thenReturn(List.of(new EmbyItem("movie","m","Movie",null,null,null)));
         when(emby.listCollections("lib")).thenReturn(List.of(new EmbyCollection("box", "作者")));
-        sync.recheck();
+        sync.inspect(null);
 
-        verify(emby).updateCommunityRating("box", "admin", 9.2);
+        verify(emby).fillRating("box", "admin", null, 9.2);
         verify(emby).uploadPrimaryImage(eq("movie"), any());
         verify(emby).uploadPrimaryImage(eq("box"), any());
         assertThat(row.getPosterFrozen()).isTrue();
@@ -201,16 +208,43 @@ class TelegramForwardScoreTest {
         assertThat(row.getPosterFrozen()).isTrue();
     }
 
+    @Test
+    void sharedStemPointingToSmallMovNeverReceivesMainMp4Score() throws Exception {
+        var scores = mock(TelegramForwardScoreMapper.class);
+        var emby = mock(EmbyClient.class);
+        var service = sync(scores, emby);
+        String path = "/srv/media/STRM/Adult/Other/电报/loose.strm";
+        stubLibrary(emby, "movie", path, null);
+        when(scores.selectList(any())).thenReturn(List.of(openRow(1, null)));
+        when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn("/srv/media/CloudNAS/PikPak/Media/Adult/Other/电报/loose.mov");
+        assertThat(service.inspect(null)).singleElement().satisfies(r -> assertThat(r.status()).isEqualTo("SYSTEM"));
+        verify(emby, never()).fillRating(any(), any(), any(), org.mockito.ArgumentMatchers.anyDouble());
+        verify(emby, never()).uploadPrimaryImage(any(), any());
+    }
+
+    private final LocalStrmDeletion pointers = mock(LocalStrmDeletion.class);
+
+    @Test
+    void backfillScoresButDoesNotCompete() {
+        var rows = TelegramForwardRanking.scoreRun(List.of(backfill(10, resource("best", 3, 1, file(9,100)))),
+                java.util.Map.of(), LocalDate.now(), false);
+        assertThat(rows).singleElement().satisfies(r -> {
+            assertThat(r.score()).isGreaterThan(9.0);
+            assertThat(r.badge()).isFalse();
+        });
+    }
+
     private TelegramForwardScoreSync sync(TelegramForwardScoreMapper scores, EmbyClient emby) throws IOException {
-        return new TelegramForwardScoreSync(scores, emby, new EmbyProperties(), new TelegramForwardBadge());
+        return new TelegramForwardScoreSync(scores, emby, new EmbyProperties(), new TelegramForwardBadge(), pointers, new com.medianexus.orchestrator.config.CloudDrive2Properties());
     }
 
     private void stubLibrary(EmbyClient emby, String movieId, String path, EmbyCollection collection) {
         when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("lib", "Adult - Other", List.of())));
         when(emby.listUsers()).thenReturn(List.of(new EmbyUserAccount("admin", "admin", true, false)));
-        when(emby.listLibraryVideoItems("lib")).thenReturn(List.of(
-                new EmbyItem(movieId, movieId, "Movie", path, null, null)
-        ));
+        when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn(path.replace("/srv/media/STRM", "/srv/media/CloudNAS/PikPak/Media").replace(".strm", ".mp4"));
+        var item = json.createObjectNode().put("Id", movieId).put("Path", path);
+        item.putObject("ImageTags").put("Primary", "tag");
+        when(emby.metadataInventory("lib", null)).thenReturn(List.of(item));
         when(emby.listCollections("lib")).thenReturn(collection == null ? List.of() : List.of(collection));
         when(emby.listItemStates(any())).thenAnswer(invocation -> {
             List<String> ids = invocation.getArgument(0);

@@ -37,6 +37,15 @@ public interface JavMetadataQueueMapper {
         """)
     void createTargets();
 
+    @Select("SELECT id,source_id,strm_path,state,attempts,emby_item_id,deadline FROM jav_metadata_targets")
+    List<TargetRow> allTargets();
+
+    @Select("SELECT EXISTS(SELECT 1 FROM adult_magnet_ingest_task_logs WHERE stage='jav_metadata' AND detail=#{code} AND message='实际视频番号与磁力不符，未写入元数据')")
+    boolean hasConflict(String code);
+
+    @Select("SELECT id FROM jav_metadata_sources WHERE code=#{code} AND chinese_subtitles=#{subs} AND cracked=#{cracked} AND state='READY' ORDER BY created_at DESC LIMIT 1")
+    String cachedSource(String code, boolean subs, boolean cracked);
+
     @Insert("""
         INSERT IGNORE INTO jav_metadata_sources
           (id,task_id,magnet_hash,code,detail_url,chinese_subtitles,cracked,state)
@@ -68,7 +77,7 @@ public interface JavMetadataQueueMapper {
 
     @Select("""
         SELECT detail_url FROM javdb_automation_run_items WHERE run_id=#{runId}
-          AND LOWER(selected_infohash)=LOWER(#{hash}) LIMIT 1
+          AND LOWER(selected_infohash)=LOWER(#{hash}) AND UPPER(code)=UPPER(#{code}) LIMIT 1
         """)
     String automationDetail(String runId, String hash, String code);
 

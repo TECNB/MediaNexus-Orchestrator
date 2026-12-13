@@ -346,8 +346,12 @@ public class TelegramAutomationService {
                         callWorker(run, channel, requestId, () -> workerClient.forwardUnread(body))));
                 persist(run, results);
             }
-            completeMediaDelivery(run, results);
             recordForwardScores(run, results);
+            try {
+                completeMediaDelivery(run, results);
+            } finally {
+                attachScorePaths(run);
+            }
             finish(run, results);
         } catch (RuntimeException exception) {
             failMediaDelivery(run, results, exception);
@@ -390,7 +394,12 @@ public class TelegramAutomationService {
             results.add(channelResult(channel,
                     callWorker(run, channel, requestId, () -> workerClient.backfill(body))));
             persist(run, results);
-            completeMediaDelivery(run, results);
+            recordForwardScores(run, results);
+            try {
+                completeMediaDelivery(run, results);
+            } finally {
+                attachScorePaths(run);
+            }
             finish(run, results);
         } catch (RuntimeException exception) {
             failMediaDelivery(run, results, exception);
@@ -491,9 +500,15 @@ public class TelegramAutomationService {
 
     private void recordForwardScores(TelegramAutomationRun run, List<ChannelRunResponse> results) {
         try {
-            forwardScores.recordScheduledFollow(run, results);
+            forwardScores.recordRun(run, results);
+        } catch (RuntimeException exception) {
+            log.warn("Telegram 转发评分未入账", exception);
+        }
+    }
+
+    private void attachScorePaths(TelegramAutomationRun run) {
+        try {
             forwardScores.attachPaths(run.getMediaDelivery());
-            forwardScores.recheck();
         } catch (RuntimeException exception) {
             log.warn("Telegram 转发评分未入账", exception);
         }

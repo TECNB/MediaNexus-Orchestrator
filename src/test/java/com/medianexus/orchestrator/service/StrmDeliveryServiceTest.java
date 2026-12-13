@@ -88,6 +88,23 @@ class StrmDeliveryServiceTest {
         when(emby.findVideoItemsByPath(path.toString())).thenReturn(List.of(new EmbyItem("id-" + path.getFileName(), "", "Movie", path.toString(), null, null)));
     }
 
+    @Test void failedParentDoesNotBlockOneVerifiedFileOrAuthorizeSiblingPointer() throws Exception {
+        var done = new StrmDeliveryService.Completion("adult","task","PARTIAL_SUCCESS",2,1);
+        var manifest = new StrmDeliveryService.Manifest("ADULT", "/ingest/Movie", videos, done,
+                "target", "/ingest", mounted.toString(), root.toString(), "library", null);
+        var payload = new StrmDeliveryService.Payload(manifest, List.of(), 0, 0, null);
+        stored.set(new StrmDeliveryMapper.Row("adult","task",new ObjectMapper().writeValueAsString(payload),
+                "FAILED",0,0,0,"DELIVERY_DEADLINE_EXCEEDED"));
+        Path one = pointer("one.strm","one.mkv");
+        Path bad = pointer("two.strm","one.mkv");
+        assertTrue(delivery.acceptsMetadata("task", one.toString(), "library"));
+        assertFalse(delivery.acceptsMetadata("task", bad.toString(), "library"));
+        assertFalse(delivery.acceptsMetadata("task", one.toString(), "other"));
+        verify(readability).requireReadable(mounted + "/Movie/one.mkv",32);
+        assertEquals("FAILED",stored.get().phase());
+        verifyNoInteractions(refresh,events);
+    }
+
     private StrmDeliveryService.Evidence evidence() {
         return delivery.evidence(completion.type(), completion.taskId());
     }
