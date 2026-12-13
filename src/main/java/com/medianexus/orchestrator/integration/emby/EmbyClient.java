@@ -873,6 +873,67 @@ public class EmbyClient {
         ));
     }
 
+    /** 每页复核返回总数和条目身份，防止上游忽略分页参数或扫描期间目录变化。 */
+    public List<Integer> seasonInventory(int tmdbId, int season) {
+        Set<Integer> numbers = new java.util.TreeSet<>();
+        for (JsonNode series : inventoryItems("Series", Map.of("AnyProviderIdEquals", "tmdb." + tmdbId))) {
+            if (!Integer.toString(tmdbId).equals(organizationTmdbId(series.path("ProviderIds"))))
+                throw new AmbiguousInventory();
+            String seriesId = series.path("Id").asText();
+            for (JsonNode episode : inventoryItems("Episode", Map.of("ParentId", seriesId))) {
+                if (episode.path("IsMissing").asBoolean() || episode.path("IsVirtualItem").asBoolean()
+                        || "Virtual".equalsIgnoreCase(episode.path("LocationType").asText())) continue;
+                if (!episode.path("SeriesId").asText(seriesId).equals(seriesId)
+                        || !episode.path("ParentIndexNumber").isIntegralNumber()) throw new AmbiguousInventory();
+                if (episode.path("ParentIndexNumber").asInt() != season) continue;
+                if (episode.path("Path").asText("").isBlank()) throw new AmbiguousInventory();
+                int first = inventoryNumber(episode.path("IndexNumber"));
+                int last = episode.hasNonNull("IndexNumberEnd") ? inventoryNumber(episode.path("IndexNumberEnd")) : first;
+                if (last < first || last > 10000) throw new AmbiguousInventory();
+                for (int number = first; number <= last; number++) numbers.add(number);
+            }
+        }
+        return List.copyOf(numbers);
+    }
+
+    private int inventoryNumber(JsonNode value) {
+        if (!value.isIntegralNumber() || !value.canConvertToInt() || value.asInt() < 1)
+            throw new AmbiguousInventory();
+        return value.asInt();
+    }
+
+    public static final class AmbiguousInventory extends EmbyClientException {
+        private AmbiguousInventory() { super("Emby season identity is ambiguous"); }
+    }
+
+    private List<JsonNode> inventoryItems(String type, Map<String, String> scope) {
+        Map<String, String> params = new HashMap<>(scope);
+        params.put("IncludeItemTypes", type);
+        params.put("Recursive", "true");
+        params.put("GroupItemsIntoCollections", "false");
+        params.put("Fields", "ProviderIds,Path");
+        params.put("Limit", "500");
+        Map<String, JsonNode> collected = new LinkedHashMap<>();
+        int total = -1;
+        for (int page = 0; page < 40; page++) {
+            params.put("StartIndex", Integer.toString(collected.size()));
+            JsonNode response = get("/Items", params);
+            JsonNode items = response.path("Items");
+            JsonNode count = response.path("TotalRecordCount");
+            if (!items.isArray() || !count.isIntegralNumber() || !count.canConvertToInt() || count.asInt() < 0
+                    || total >= 0 && total != count.asInt()) throw new EmbyClientException("Incomplete inventory page");
+            total = count.asInt();
+            for (JsonNode item : items) {
+                String id = item.path("Id").asText("");
+                if (id.isBlank() || !type.equals(item.path("Type").asText()) || collected.put(id, item) != null)
+                    throw new AmbiguousInventory();
+            }
+            if (collected.size() == total) return List.copyOf(collected.values());
+            if (items.isEmpty() || collected.size() > total) break;
+        }
+        throw new EmbyClientException("Incomplete inventory");
+    }
+
     public List<EmbyCatalogItem> findSeriesByTmdbId(int tmdbId) {
         return catalogItems(Map.of(
                 "Recursive", "true",

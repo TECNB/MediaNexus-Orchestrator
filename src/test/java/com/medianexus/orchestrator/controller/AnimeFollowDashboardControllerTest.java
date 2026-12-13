@@ -33,7 +33,7 @@ class AnimeFollowDashboardControllerTest {
         var auth=mock(AuthService.class);
         when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN,"仅管理员可操作"));
         var dashboard=new AnimeFollowDashboardService(null,auth,null,mock(TmdbClient.class),
-                mock(TmdbProperties.class),new ObjectMapper());
+                mock(TmdbProperties.class),new ObjectMapper(),null);
         assertThatThrownBy(() -> new AnimeFollowDashboardController(dashboard).overview())
                 .isInstanceOf(BusinessException.class).hasMessage("仅管理员可操作");
     }

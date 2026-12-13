@@ -22,9 +22,11 @@ class AnimeFollowDashboardServiceTest {
     private final TmdbProperties tmdbProperties = mock(TmdbProperties.class);
     private final AnimeFollowReadMapper reads = mock(AnimeFollowReadMapper.class);
     private final Clock clock = Clock.fixed(Instant.parse("2026-12-08T02:05:00Z"), ZoneId.of("Asia/Shanghai"));
-    private final AnimeFollowDashboardService service = new AnimeFollowDashboardService(ab, auth, reads, tmdb, tmdbProperties, json, clock);
+    private final AnimeSeasonInventory inventory = mock(AnimeSeasonInventory.class);
+    private final AnimeFollowDashboardService service = new AnimeFollowDashboardService(ab, auth, reads, tmdb, tmdbProperties, json, inventory, clock);
 
     @BeforeEach void setup() throws Exception {
+        when(inventory.check(42, 2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED", List.of(), "2026-12-08T10:05:00+08:00"));
         when(ab.rules()).thenReturn(json.readTree("""
                 [{"id":109,"title_raw":"Old Show","official_title":"Old Show","season":1,
                   "deleted":true,"archived":true,"needs_review":true,"downloader_id":"migration-disabled"},
@@ -42,7 +44,7 @@ class AnimeFollowDashboardServiceTest {
         when(tmdbProperties.getImageBaseUrl()).thenReturn("https://images.example/t/w500/");
         when(reads.bindings()).thenReturn(List.of(new AnimeFollowReadMapper.BindingRow(110,"""
                 {"rssUrl":"https://rss.example/new.xml","tmdbId":42,"season":2,"sourceSeason":2,"episodeOffset":0}
-                """)));
+                """, null)));
         when(reads.episodes()).thenReturn(List.of(episode("receipt-1","task-1",1,"SUCCEEDED","2026-12-01T10:05:00"),
                 new EpisodeRow("110","receipt-2",2,LocalDateTime.parse("2026-12-08T09:00:00"),"task-2","ORGANIZING","strm_delivery",
                         "Show - 02","old error",LocalDateTime.parse("2026-12-08T09:00:00"),LocalDateTime.parse("2026-12-08T09:30:00"))));
@@ -103,7 +105,7 @@ class AnimeFollowDashboardServiceTest {
         when(ab.read("rss")).thenReturn(json.readTree("[{\"url\":\"https://rss.example/new.xml\",\"enabled\":true}]"));
         when(reads.episodes()).thenReturn(List.of(episode("r1","t1",1,"SUCCEEDED","2026-12-01T10:05:00"),
                 episode("r2","t2",2,"SUCCEEDED","2026-12-01T10:05:00"), episode("r3","t3",3,"SUCCEEDED","2026-12-01T10:05:00")));
-        assertThat(service.overview().subscriptions().get(1).status()).isEqualTo("COMPLETE");
+        assertThat(service.overview().subscriptions().get(1).status()).isEqualTo("STALE");
     }
 
     @Test void retryUsesLatestAttemptButRetainsFirstReceiptTimeAndUpstreamFailureDoesNotBecomeEmpty() {
@@ -127,7 +129,7 @@ class AnimeFollowDashboardServiceTest {
         when(ab.read("plugins/medianexus-bridge/legacy")).thenReturn(json.readTree("[]"));
         when(reads.bindings()).thenReturn(List.of(new AnimeFollowReadMapper.BindingRow(110,"""
                 {"rssUrl":"https://rss.example/new.xml","tmdbId":42,"season":2,"sourceSeason":2,"episodeOffset":0}
-                """)));
+                """, null)));
         when(reads.episodes()).thenReturn(List.of());
         when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
                 {"season_number":2,"episodes":[]}
@@ -157,6 +159,75 @@ class AnimeFollowDashboardServiceTest {
         ((com.fasterxml.jackson.databind.node.ObjectNode)rules.get(1)).put("poster_link","/images/poster.jpg");
         when(ab.rules()).thenReturn(rules);
         assertThat(service.overview().subscriptions().get(1).cover()).isNull();
+    }
+
+    @Test void oneCardPerSeasonKeepsTaskCountsSeparateFromEmbyAndUsesTheLastReceiptPair() throws Exception {
+        when(ab.rules()).thenReturn(json.readTree("""
+                [{"id":111,"season":2,"archived":true,"rss_link":"other"},
+                 {"id":110,"season":2,"official_title":"青之芦苇","rss_link":"https://rss.example/new.xml"}]
+                """));
+        var firstBinding = reads.bindings().get(0);
+        when(reads.bindings()).thenReturn(List.of(firstBinding,
+                new AnimeFollowReadMapper.BindingRow(111, "{\"rssUrl\":\"other\",\"tmdbId\":42,\"season\":2}", null)));
+        when(reads.episodes()).thenReturn(List.of(episode("r10","t10",10,"SUCCEEDED","2026-12-01T10:05:00"),
+                episode("r1","t1",1,"FAILED","2026-12-08T10:05:00")));
+        when(inventory.check(42,2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",
+                List.of(1,2,3,4,5,6,7,8,9,11), "2026-12-08T10:05:00+08:00"));
+        var catalog = json.createObjectNode().put("season_number", 2);
+        var entries = catalog.putArray("episodes");
+        for (int i=1; i<=24; i++) entries.addObject().put("episode_number",i)
+                .put("air_date", i<=12 ? "2026-12-01" : "2026-12-09");
+        when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(catalog);
+        var overview = service.overview();
+        assertThat(overview.subscriptions()).hasSize(1);
+        var item = overview.subscriptions().get(0);
+        assertThat(item.ruleId()).isEqualTo(110);
+        assertThat(item.sources()).hasSize(2);
+        assertThat(item.deliveredCount()).isEqualTo(1);
+        assertThat(item.inventory().episodes()).hasSize(10);
+        assertThat(item.totalEpisodes()).isEqualTo(24);
+        assertThat(item.totalBasis()).isEqualTo("CATALOG");
+        assertThat(item.missingEpisodes()).containsExactly(10);
+        assertThat(item.possibleMissingEpisodes()).containsExactly(12);
+        assertThat(item.receivedEpisode()).isEqualTo(1);
+        assertThat(item.lastReceivedAt()).isEqualTo("2026-12-08T10:05:00+08:00");
+        assertThat(item.lastProgressAt()).isEqualTo("2026-12-01T10:05:00+08:00");
+        assertThat(item.airWeekday()).isEqualTo(3);
+        assertThat(item.weekdayBasis()).isEqualTo("SCHEDULE");
+        assertThat(item.suspectedStale()).isFalse();
+        verify(inventory).check(42,2);
+    }
+
+    @Test void confirmedEndRequiresVerifiedCoverageAndPausedStillWins() throws Exception {
+        when(tmdb.getTvDetails(42,"zh-CN")).thenReturn(json.readTree("""
+                {"id":42,"status":"Ended","last_episode_to_air":{"season_number":2,"episode_number":3}}
+                """));
+        when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
+                {"season_number":2,"episodes":[{"episode_number":1},{"episode_number":2},{"episode_number":3}]}
+                """));
+        when(inventory.check(42,2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(1,3),"2026-12-08T10:05:00+08:00"),
+                new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(1,2,3),"2026-12-08T10:05:00+08:00"),
+                AnimeSeasonInventory.Snapshot.unknown("UNAVAILABLE"));
+        var incomplete = service.overview().subscriptions().get(1);
+        assertThat(incomplete.category()).isEqualTo("NEEDS_FILL");
+        assertThat(incomplete.missingEpisodes()).containsExactly(2);
+        assertThat(service.overview().subscriptions().get(1).category()).isEqualTo("COMPLETE");
+        var unknown = service.overview().subscriptions().get(1);
+        assertThat(unknown.category()).isEqualTo("UNVERIFIED");
+        assertThat(unknown.inventory().episodes()).isNull();
+        when(ab.read("rss")).thenReturn(json.readTree("[]"));
+        assertThat(service.overview().subscriptions().get(1).category()).isEqualTo("PAUSED");
+    }
+
+    @Test void olderEpisodeDoesNotResetProgressAndFirstWaitStartsAtKnownBinding() {
+        when(reads.episodes()).thenReturn(List.of(episode("a","a",2,"FAILED","2026-12-01T10:05:00"),
+                episode("b","b",1,"FAILED","2026-12-08T10:05:00")));
+        assertThat(service.overview().subscriptions().get(1).suspectedStale()).isTrue();
+        String intent = reads.bindings().get(0).intentJson();
+        when(reads.bindings()).thenReturn(List.of(new AnimeFollowReadMapper.BindingRow(110,intent,
+                LocalDateTime.parse("2026-11-28T10:05:00"))));
+        when(reads.episodes()).thenReturn(List.of());
+        assertThat(service.overview().subscriptions().get(1).waitingSince()).isEqualTo("2026-11-28T10:05:00+08:00");
     }
 
     private EpisodeRow episode(String receipt,String task,int ep,String status,String received) {

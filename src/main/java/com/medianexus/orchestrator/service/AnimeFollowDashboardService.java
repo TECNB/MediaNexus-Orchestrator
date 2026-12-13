@@ -12,9 +12,10 @@ import com.medianexus.orchestrator.mapper.AnimeFollowReadMapper.EpisodeRow;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.net.URI;
 import java.time.*;
-import java.time.format.DateTimeParseException;
+import jakarta.annotation.PreDestroy;
 import java.util.*;
-import java.util.stream.IntStream;
+import java.util.concurrent.*;
+import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -28,15 +29,25 @@ public class AnimeFollowDashboardService {
     private final TmdbProperties tmdbProperties;
     private final ObjectMapper json;
     private final Clock clock;
+    private final AnimeSeasonInventory inventory;
+    private final ExecutorService queries = new ThreadPoolExecutor(6, 6, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(512), task -> {
+                Thread thread = new Thread(task, "anime-follow-read");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    @PreDestroy
+    void close() { queries.shutdownNow(); }
 
     @Autowired
     public AnimeFollowDashboardService(AutoBangumiClient ab, AuthService auth, AnimeFollowReadMapper reads,
-                                       TmdbClient tmdb, TmdbProperties tmdbProperties, ObjectMapper json) {
-        this(ab, auth, reads, tmdb, tmdbProperties, json, Clock.systemDefaultZone());
+                                       TmdbClient tmdb, TmdbProperties tmdbProperties, ObjectMapper json, AnimeSeasonInventory inventory) {
+        this(ab, auth, reads, tmdb, tmdbProperties, json, inventory, Clock.systemDefaultZone());
     }
 
     AnimeFollowDashboardService(AutoBangumiClient ab, AuthService auth, AnimeFollowReadMapper reads,
-                                TmdbClient tmdb, TmdbProperties tmdbProperties, ObjectMapper json, Clock clock) {
+                                TmdbClient tmdb, TmdbProperties tmdbProperties, ObjectMapper json, AnimeSeasonInventory inventory, Clock clock) {
         this.ab = ab;
         this.auth = auth;
         this.reads = reads;
@@ -44,6 +55,7 @@ public class AnimeFollowDashboardService {
         this.tmdbProperties = tmdbProperties;
         this.json = json;
         this.clock = clock;
+        this.inventory = inventory;
     }
 
     public Overview overview() {
@@ -53,14 +65,18 @@ public class AnimeFollowDashboardService {
         JsonNode legacy = ab.read("plugins/medianexus-bridge/legacy");
         if (!feeds.isArray() || !legacy.isArray()) throw new AutoBangumiClient.ApiFailure("INVALID_FOLLOW_METADATA");
 
+        Map<Integer, LocalDateTime> boundAt = new HashMap<>();
         Map<Integer, JsonNode> bindings = new HashMap<>();
         Map<String, JsonNode> rssBindings = new HashMap<>();
         for (var row : reads.bindings()) {
             try {
                 JsonNode intent = json.readTree(row.intentJson());
                 if (!intent.isObject()) throw new IllegalArgumentException();
-                if (row.ruleId() != null) bindings.put(row.ruleId(), intent);
-                rssBindings.put(intent.path("rssUrl").asText(), intent);
+                if (row.ruleId() != null) {
+                    bindings.put(row.ruleId(), intent);
+                    boundAt.put(row.ruleId(), row.createdAt());
+                }
+                else rssBindings.put(intent.path("rssUrl").asText(), intent);
             } catch (Exception corrupt) {
                 throw new IllegalStateException("追更绑定记录不可读");
             }
@@ -79,93 +95,93 @@ public class AnimeFollowDashboardService {
         Map<String, List<EpisodeRow>> byRule = new HashMap<>();
         currentAttempts.values().forEach(row -> byRule.computeIfAbsent(row.ruleId(), ignored -> new ArrayList<>()).add(row));
 
-        Map<String, JsonNode> metadataByIdentity = new HashMap<>();
-        Map<String, JsonNode> seriesByIdentity = new HashMap<>();
-        List<Subscription> subscriptions = new ArrayList<>();
-        LocalDateTime now = LocalDateTime.now(clock);
+        Map<String, List<Rule>> groups = new LinkedHashMap<>();
         for (JsonNode rule : rules) {
             if (!"episode".equals(rule.path("episode_type").asText("episode"))) continue;
             if (!rule.path("id").isIntegralNumber() || rule.path("id").asInt() <= 0)
                 throw new AutoBangumiClient.ApiFailure("INVALID_RULE_ID");
             int id = rule.path("id").asInt();
-            JsonNode binding = bindings.get(id);
-            if (binding == null) binding = rssBindings.get(rule.path("rss_link").asText(""));
-            subscriptions.add(subscription(rule, binding, migrations.getOrDefault(id, json.missingNode()),
-                    byRule.getOrDefault(String.valueOf(id), List.of()), feeds, metadataByIdentity, seriesByIdentity, now));
+            int season = rule.path("season").asInt(1) + rule.path("season_offset").asInt();
+            JsonNode binding = bindings.getOrDefault(id, rssBindings.get(rule.path("rss_link").asText("")));
+            boolean ambiguous = binding != null && (binding.path("season").asInt() != season || season <= 0
+                    || binding.path("tmdbId").asInt() <= 0
+                    || !binding.path("rssUrl").asText().equals(rule.path("rss_link").asText()));
+            int tmdbId = binding == null || ambiguous ? 0 : binding.path("tmdbId").asInt();
+            String identity = tmdbId == 0 ? "rule:" + id : tmdbId + ":" + season;
+            Set<String> urls = new HashSet<>(Arrays.asList(rule.path("rss_link").asText("").split(",")));
+            boolean feedEnabled = false;
+            for (JsonNode feed : feeds) if (urls.stream().map(String::strip).anyMatch(feed.path("url").asText()::equals)
+                    && feed.path("enabled").asBoolean()) feedEnabled = true;
+            boolean enabled = !rule.path("deleted").asBoolean() && !rule.path("archived").asBoolean() && feedEnabled;
+            groups.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(new Rule(rule, binding,
+                    migrations.getOrDefault(id, json.missingNode()), season, tmdbId, ambiguous, boundAt.get(id),
+                    new Source(id, text(rule, "group_name", null), text(rule, "dpi", null), text(rule, "subtitle", null), enabled)));
         }
-        return new Overview(List.copyOf(subscriptions), timestamp(now), null);
+
+        Map<Integer, CompletableFuture<JsonNode>> seriesById = new HashMap<>();
+        List<Supplier<Subscription>> pending = new ArrayList<>();
+        LocalDateTime now = LocalDateTime.now(clock);
+        for (List<Rule> group : groups.values()) {
+            Rule primary = group.stream().filter(r -> r.source.currentEnabled()).findFirst().orElse(group.get(0));
+            int id = primary.tmdbId;
+            var series = seriesById.computeIfAbsent(id, key -> key == 0 ? CompletableFuture.completedFuture(null)
+                    : query(() -> tmdb.getTvDetails(key, "zh-CN"), null));
+            CompletableFuture<JsonNode> catalog = id == 0 ? CompletableFuture.completedFuture(null)
+                    : query(() -> tmdb.getTvSeasonDetails(id, primary.season, "zh-CN"), null);
+            var stock = id == 0 ? CompletableFuture.completedFuture(AnimeSeasonInventory.Snapshot.unknown(
+                    primary.ambiguous ? "AMBIGUOUS" : "UNBOUND"))
+                    : query(() -> inventory.check(id, primary.season), AnimeSeasonInventory.Snapshot.unknown("UNAVAILABLE"));
+            List<EpisodeRow> rows = group.stream().flatMap(r -> byRule.getOrDefault(
+                    String.valueOf(r.source.ruleId), List.of()).stream()).toList();
+            pending.add(() -> subscription(primary, group.stream().map(Rule::source).toList(), rows,
+                    catalog.join(), series.join(), stock.join(), now));
+        }
+        return new Overview(pending.stream().map(Supplier::get).toList(), timestamp(now), null);
     }
 
-    private Subscription subscription(JsonNode rule, JsonNode binding, JsonNode migration, List<EpisodeRow> rows,
-                                      JsonNode feeds, Map<String, JsonNode> metadataByIdentity,
-                                      Map<String, JsonNode> seriesByIdentity, LocalDateTime now) {
-        int season = binding == null ? rule.path("season").asInt(1) + rule.path("season_offset").asInt(0)
-                : binding.path("season").asInt();
-        int tmdbId = binding == null ? 0 : binding.path("tmdbId").asInt();
-        JsonNode metadata = null;
-        String coverFallback = null;
-        if (tmdbId > 0) {
-            String identity = tmdbId + ":" + season;
-            if (!metadataByIdentity.containsKey(identity)) {
-                try {
-                    JsonNode details = tmdb.getTvSeasonDetails(tmdbId, season, "zh-CN");
-                    if (details == null || details.path("season_number").asInt(-1) != season
-                            || !details.path("episodes").isArray()) throw new IllegalStateException();
-                    metadataByIdentity.put(identity, details);
-                } catch (RuntimeException unavailable) {
-                    try {
-                        JsonNode details = tmdb.getTvDetails(tmdbId, "zh-CN");
-                        JsonNode valid = details != null && details.path("id").asInt(-1) == tmdbId ? details : null;
-                        metadataByIdentity.put(identity, valid);
-                        seriesByIdentity.put(tmdbId + ":series", valid);
-                    } catch (RuntimeException ignored) {
-                        metadataByIdentity.put(identity, null);
-                        seriesByIdentity.put(tmdbId + ":series", null);
-                    }
-                }
-            }
-            metadata = metadataByIdentity.get(identity);
-            coverFallback = tmdbCover(metadata);
-            if (coverFallback == null) {
-                String seriesIdentity = tmdbId + ":series";
-                if (!seriesByIdentity.containsKey(seriesIdentity)) {
-                    try {
-                        JsonNode details = tmdb.getTvDetails(tmdbId, "zh-CN");
-                        seriesByIdentity.put(seriesIdentity, details != null && details.path("id").asInt(-1) == tmdbId ? details : null);
-                    } catch (RuntimeException unavailable) { seriesByIdentity.put(seriesIdentity, null); }
-                }
-                coverFallback = tmdbCover(seriesByIdentity.get(seriesIdentity));
-            }
+    private <T> CompletableFuture<T> query(Supplier<T> read, T fallback) {
+        try {
+            return CompletableFuture.supplyAsync(read, queries).completeOnTimeout(fallback, 20, TimeUnit.SECONDS)
+                    .exceptionally(failure -> fallback);
+        } catch (RejectedExecutionException saturated) {
+            return CompletableFuture.completedFuture(fallback);
         }
+    }
 
-        Map<Integer, String> dates = new HashMap<>();
-        int airedEpisode = 0;
-        JsonNode episodes = metadata == null ? null : metadata.path("episodes");
-        if (episodes != null && episodes.isArray()) for (JsonNode episode : episodes) {
-            int number = episode.path("episode_number").asInt(-1);
-            String date = validDate(episode.path("air_date").asText(""));
-            if (number > 0 && date != null) {
-                dates.put(number, date);
-                if (LocalDate.parse(date).isBefore(now.toLocalDate())) airedEpisode = Math.max(airedEpisode, number);
-            }
-        }
+    private record Rule(JsonNode rule, JsonNode binding, JsonNode migration, int season,
+                        int tmdbId, boolean ambiguous, LocalDateTime boundAt, Source source) {}
 
+    private Subscription subscription(Rule primary, List<Source> sources, List<EpisodeRow> rows, JsonNode metadata,
+                                      JsonNode series, AnimeSeasonInventory.Snapshot stock, LocalDateTime now) {
+        JsonNode rule = primary.rule, binding = primary.binding, migration = primary.migration;
+        int season = primary.season;
+        if (metadata != null && metadata.path("season_number").asInt(-1) != season) metadata = null;
+        if (series != null && series.path("id").asInt(-1) != primary.tmdbId) series = null;
+        String coverFallback = tmdbCover(metadata);
+        if (coverFallback == null) coverFallback = tmdbCover(series);
+        LocalDate today = now.atZone(clock.getZone()).withZoneSameInstant(ZoneId.of("Asia/Shanghai")).toLocalDate();
+        var schedule = AnimeSeasonSchedule.from(metadata, series, season, today);
+        Map<Integer, String> dates = schedule.dates();
+        Integer airedEpisode = schedule.airedEpisodes().stream().max(Integer::compareTo).orElse(null);
         Integer migrationTotal = migration.path("season").asInt(-1) == season
                 ? validCount(migration.path("total_episodes")) : null;
-        Integer total = episodes != null && episodes.isArray() && !episodes.isEmpty()
-                ? Integer.valueOf(episodes.size()) : migrationTotal;
+        Integer total = schedule.fullCatalog() ? Integer.valueOf(schedule.expectedEpisodes().size()) : migrationTotal;
+        String totalBasis = schedule.fullCatalog() ? (schedule.ended() ? "CONFIRMED" : "CATALOG")
+                : migrationTotal != null ? "MIGRATION" : "UNKNOWN";
         Set<Integer> delivered = new HashSet<>();
         rows.stream().filter(row -> "SUCCEEDED".equals(row.status())).forEach(row -> delivered.add(row.episode()));
-        boolean complete = total != null && IntStream.rangeClosed(1, total).allMatch(delivered::contains);
-        Set<String> urls = new HashSet<>(Arrays.asList(rule.path("rss_link").asText("").split(",")));
-        boolean feedEnabled = false;
-        for (JsonNode feed : feeds) if (urls.stream().map(String::strip).anyMatch(feed.path("url").asText()::equals)
-                && feed.path("enabled").asBoolean()) feedEnabled = true;
-        boolean enabled = !rule.path("deleted").asBoolean() && !rule.path("archived").asBoolean() && feedEnabled;
+        boolean enabled = primary.source.currentEnabled;
+        String category = schedule.category(enabled, stock.episodes());
         EpisodeRow latest = rows.stream().max(Comparator.comparing(EpisodeRow::firstReceivedAt)).orElse(null);
         LocalDateTime lastReceived = latest == null ? null : latest.firstReceivedAt();
-        boolean stale = enabled && !complete && lastReceived != null && !lastReceived.plusDays(7).isAfter(now);
-        String status = complete ? "COMPLETE" : !enabled ? "PAUSED" : latest == null ? "WAITING_FIRST" : stale ? "STALE" : "TRACKING";
+        int highest = rows.stream().mapToInt(EpisodeRow::episode).max().orElse(0);
+        LocalDateTime progress = rows.stream().filter(r -> r.episode() == highest).map(EpisodeRow::firstReceivedAt)
+                .min(LocalDateTime::compareTo).orElse(null);
+        boolean ahead = stock.episodes() != null && stock.episodes().stream().anyMatch(n -> n > highest);
+        boolean stale = "TRACKING".equals(category) && !schedule.onBreak() && !ahead && progress != null
+                && (schedule.nextAirDate() == null || !schedule.nextAirDate().isAfter(today))
+                && !progress.plusDays(7).isAfter(now);
+        String status = !enabled ? "PAUSED" : schedule.ended() ? "COMPLETE" : latest == null ? "WAITING_FIRST" : stale ? "STALE" : "TRACKING";
         List<Episode> history = rows.stream().sorted(Comparator.comparing(EpisodeRow::firstReceivedAt).reversed())
                 .map(row -> new Episode(row.taskId(), row.episode(), timestamp(row.firstReceivedAt()), dates.get(row.episode()),
                         null, null, row.status() == null ? "UNKNOWN" : row.status(), row.stage(), row.releaseTitle(),
@@ -174,6 +190,13 @@ public class AnimeFollowDashboardService {
                         row.taskId() == null ? null : "/tasks/anime/" + row.taskId())).toList();
         Integer weekday = rule.path("air_weekday").isIntegralNumber() && rule.path("air_weekday").asInt() >= 0
                 && rule.path("air_weekday").asInt() <= 6 ? rule.path("air_weekday").asInt() + 1 : null;
+        String weekdayBasis = weekday != null ? "RULE" : schedule.nextAirDate() == null ? "UNKNOWN" : "SCHEDULE";
+        if (weekday == null && schedule.nextAirDate() != null) weekday = schedule.nextAirDate().getDayOfWeek().getValue();
+        List<String> missingReasons = new ArrayList<>();
+        if (stock.episodes() == null) missingReasons.add("INVENTORY");
+        if (weekday == null) missingReasons.add("WEEKDAY");
+        if (total == null) missingReasons.add("TOTAL");
+        if (primary.tmdbId == 0) missingReasons.add("BINDING");
         Integer sourceEpisode = migration.path("download_new").asBoolean(false)
                 ? validCount(migration.path("current_episode")) : null;
         Integer sourceCollectedCount = !migration.isMissingNode() && !migration.path("download_new").asBoolean(true)
@@ -182,14 +205,19 @@ public class AnimeFollowDashboardService {
                 rule.path("id").asInt(), text(rule, "official_title", rule.path("title_raw").asText("未命名番剧")),
                 season, cover(rule), migrationCover(migration), coverFallback,
                 text(rule, "group_name", null), text(rule, "dpi", null), text(rule, "subtitle", null),
-                status, enabled, binding == null ? "UNBOUND" : "BOUND",
+                status, enabled, primary.tmdbId == 0 ? "UNBOUND" : "BOUND",
                 migration.path("originally_enabled").isBoolean() ? migration.path("originally_enabled").asBoolean() : null,
-                total, sourceEpisode, sourceCollectedCount, airedEpisode == 0 ? null : airedEpisode,
+                total, sourceEpisode, sourceCollectedCount, airedEpisode,
                 rows.isEmpty() ? null : delivered.size(),
                 rows.isEmpty() ? null : delivered.stream().max(Integer::compareTo).orElse(0),
-                rows.stream().map(EpisodeRow::episode).max(Integer::compareTo).orElse(null),
+                latest == null ? null : latest.episode(),
                 timestamp(lastReceived), latest == null ? null : dates.get(latest.episode()),
-                null, weekday, null, stale, diagnostic(rule, binding, migration, metadata, rows), history);
+                null, weekday, null, stale, diagnostic(rule, binding, migration, metadata, rows), history,
+                primary.tmdbId > 0 ? primary.tmdbId : null, stock, category, totalBasis, weekdayBasis, missingReasons,
+                schedule.expectedEpisodes(), schedule.airedEpisodes(), schedule.missingEpisodes(stock.episodes()),
+                schedule.possibleMissingEpisodes(stock.episodes()), schedule.upcomingEpisodes(),
+                Objects.toString(schedule.nextAirDate(), null), timestamp(progress), sources,
+                "WAITING_FIRST".equals(status) && primary.tmdbId > 0 ? timestamp(primary.boundAt) : null);
     }
 
     private String diagnostic(JsonNode rule, JsonNode binding, JsonNode migration, JsonNode metadata, List<EpisodeRow> rows) {
@@ -240,11 +268,6 @@ public class AnimeFollowDashboardService {
         return isHttpUrl(value) ? value : null;
     }
 
-    private String validDate(String value) {
-        try { return LocalDate.parse(value).toString(); }
-        catch (DateTimeParseException invalid) { return null; }
-    }
-
     private String text(JsonNode node, String name, String fallback) {
         String value = node.path(name).asText("").strip();
         return value.isEmpty() ? fallback : value;
@@ -255,7 +278,7 @@ public class AnimeFollowDashboardService {
     }
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
-    @Schema(description = "只读追更总览；首次收种来自持久接单，已入库来自成功任务")
+    @Schema(description = "只读追更总览；首次收种来自持久接单，季度库存来自 Emby")
     public record Overview(List<Subscription> subscriptions, String generatedAt,
                            @Schema(description = "平均收种延迟；缺精确播出时刻时为 null", nullable = true) Long averageDelayMinutes) {}
 
@@ -266,7 +289,24 @@ public class AnimeFollowDashboardService {
                                Integer sourceCollectedCount, Integer catalogAiredEpisode, Integer deliveredCount,
                                Integer deliveredEpisode, Integer receivedEpisode, String lastReceivedAt, String lastAirDate,
                                String lastAiredAt, Integer airWeekday, Long delayMinutes, boolean suspectedStale,
-                               String diagnostic, List<Episode> history) {}
+                               String diagnostic, List<Episode> history,
+                               @Schema(description = "作品身份未核实时为 null", nullable = true) Integer tmdbId,
+                               AnimeSeasonInventory.Snapshot inventory,
+                               @Schema(description = "TRACKING、PAUSED、NEEDS_FILL、COMPLETE 或 UNVERIFIED") String category,
+                               @Schema(description = "CONFIRMED、CATALOG、MIGRATION 或 UNKNOWN") String totalBasis,
+                               @Schema(description = "RULE、SCHEDULE 或 UNKNOWN") String weekdayBasis,
+                               List<String> missingReasons, List<Integer> expectedEpisodes, List<Integer> airedEpisodes,
+                               List<Integer> missingEpisodes, List<Integer> possibleMissingEpisodes,
+                               List<Integer> upcomingEpisodes,
+                               @Schema(description = "本季下一集日期，无可靠排期时为 null", nullable = true) String nextAirDate,
+                               @Schema(description = "最近新集推进时间，无收种记录时为 null", nullable = true) String lastProgressAt,
+                               List<Source> sources,
+                               @Schema(description = "等待首次收种的本站绑定时间，非等待或起点未知为 null", nullable = true)
+                               String waitingSince) {}
+
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    @Schema(description = "合并展示的原订阅，不含私有 RSS")
+    public record Source(int ruleId, String group, String resolution, String subtitle, boolean currentEnabled) {}
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record Episode(String taskId, int episode, String firstReceivedAt, String airDate, String airedAt,

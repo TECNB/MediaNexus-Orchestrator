@@ -7,7 +7,7 @@ import org.apache.ibatis.annotations.Select;
 
 @Mapper
 public interface AnimeFollowReadMapper {
-    @Select("SELECT rule_id AS ruleId,intent_json AS intentJson FROM autobangumi_bindings")
+    @Select("SELECT rule_id AS ruleId,intent_json AS intentJson,created_at AS createdAt FROM autobangumi_bindings")
     List<BindingRow> bindings();
 
     @Select("""
@@ -22,7 +22,7 @@ public interface AnimeFollowReadMapper {
             """)
     List<EpisodeRow> episodes();
 
-    record BindingRow(Integer ruleId, String intentJson) {}
+    record BindingRow(Integer ruleId, String intentJson, LocalDateTime createdAt) {}
     record EpisodeRow(String ruleId, String receiptTaskId, int episode, LocalDateTime firstReceivedAt,
                       String taskId, String status, String stage, String releaseTitle, String errorMessage,
                       LocalDateTime taskCreatedAt, LocalDateTime finishedAt) {}
