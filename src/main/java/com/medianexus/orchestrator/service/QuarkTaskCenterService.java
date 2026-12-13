@@ -127,14 +127,7 @@ public class QuarkTaskCenterService {
         int normalizedPage = page == null ? DEFAULT_PAGE : Math.max(DEFAULT_PAGE, page);
         int normalizedPageSize = normalizePageSize(pageSize);
 
-        LambdaQueryWrapper<QuarkIngestTask> query = new LambdaQueryWrapper<QuarkIngestTask>()
-                .orderByDesc(QuarkIngestTask::getUpdatedAt)
-                .orderByDesc(QuarkIngestTask::getCreatedAt);
-        if (!isAdmin(user)) {
-            query.eq(QuarkIngestTask::getCreatedByUserId, user.getId());
-        }
-        List<QuarkTaskCenterItemResponse> filteredItems = taskMapper.selectList(query).stream()
-                .map(task -> toItem(task, user))
+        List<QuarkTaskCenterItemResponse> filteredItems = accessibleItems(user)
                 .filter(item -> matches(item, ALL, normalizedProduct, normalizedSource,
                         normalizedSubscription, normalizedKeyword))
                 .toList();
@@ -160,6 +153,23 @@ public class QuarkTaskCenterService {
                 succeededCount,
                 subscribedCount
         );
+    }
+
+    List<QuarkTaskCenterItemResponse> attentionItems() {
+        return accessibleItems(authService.requireCurrentUser())
+                .filter(item -> viewMatches(item.status(), NEEDS_ATTENTION))
+                .toList();
+    }
+
+    private java.util.stream.Stream<QuarkTaskCenterItemResponse> accessibleItems(User user) {
+        LambdaQueryWrapper<QuarkIngestTask> query = new LambdaQueryWrapper<QuarkIngestTask>()
+                .orderByDesc(QuarkIngestTask::getUpdatedAt)
+                .orderByDesc(QuarkIngestTask::getCreatedAt);
+        if (!isAdmin(user)) {
+            query.eq(QuarkIngestTask::getCreatedByUserId, user.getId());
+        }
+        return taskMapper.selectList(query).stream()
+                .map(task -> toItem(task, user));
     }
 
     public QuarkTaskCenterDetailResponse getTaskDetail(String taskId, Integer logLimit) {
