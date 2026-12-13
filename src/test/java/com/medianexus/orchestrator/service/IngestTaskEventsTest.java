@@ -11,6 +11,20 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class IngestTaskEventsTest {
+    @Test void writesAnimeOrganizationBoundaryOnlyOnce() {
+        var events = new IngestTaskEvents(mock(MovieMagnetIngestTaskLogMapper.class),
+                mock(SeriesMagnetIngestTaskLogMapper.class), new ObjectMapper());
+        var anime = mock(com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskLogMapper.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(events, "anime", anime);
+        when(anime.selectCount(any())).thenReturn(0L, 1L);
+        events.milestone("anime", "task", "organizing", "文件整理完成", null);
+        events.milestone("anime", "task", "organizing", "文件整理完成", null);
+        var captured = ArgumentCaptor.forClass(com.medianexus.orchestrator.model.AnimeMagnetIngestTaskLog.class);
+        verify(anime).insert(captured.capture());
+        assertThat(captured.getValue().getTaskId()).isEqualTo("task");
+        assertThat(captured.getValue().getMessage()).isEqualTo("文件整理完成");
+        assertThat(captured.getValue().getCreatedAt()).isNotNull();
+    }
     @Test void alwaysCollectsDebugWithOnlyAllowedFieldsAndRestoresRecoveryContext() throws Exception {
         var movies = mock(MovieMagnetIngestTaskLogMapper.class);
         var series = mock(SeriesMagnetIngestTaskLogMapper.class);

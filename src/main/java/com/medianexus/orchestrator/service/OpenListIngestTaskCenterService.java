@@ -925,6 +925,8 @@ public class OpenListIngestTaskCenterService {
         TaskLogWindow logs = animeLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
         var times = downloadTimes(current);
+        if (task.getCreatedAt() != null)
+            times.put("T0", task.getCreatedAt().atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli());
         return new OpenListIngestTaskCenterDetailResponse(
                 ANIME_TASK_TYPE,
                 task.getId(),

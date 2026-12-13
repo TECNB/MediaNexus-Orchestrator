@@ -2,6 +2,8 @@ package com.medianexus.orchestrator.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskLogMapper;
+import com.medianexus.orchestrator.model.AnimeMagnetIngestTaskLog;
 import com.medianexus.orchestrator.mapper.MovieMagnetIngestTaskLogMapper;
 import com.medianexus.orchestrator.mapper.SeriesMagnetIngestTaskLogMapper;
 import com.medianexus.orchestrator.model.MovieMagnetIngestTaskLog;
@@ -19,6 +21,8 @@ public class IngestTaskEvents {
     private final MovieMagnetIngestTaskLogMapper movies;
     private final SeriesMagnetIngestTaskLogMapper series;
     private final ObjectMapper json;
+    @org.springframework.beans.factory.annotation.Autowired
+    private AnimeMagnetIngestTaskLogMapper anime;
     public IngestTaskEvents(MovieMagnetIngestTaskLogMapper movies, SeriesMagnetIngestTaskLogMapper series, ObjectMapper json) {
         this.movies = movies; this.series = series; this.json = json;
     }
@@ -65,6 +69,9 @@ public class IngestTaskEvents {
             } else if (type.equals("series")) {
                 if (series.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>().eq(SeriesMagnetIngestTaskLog::getTaskId, id)
                         .eq(SeriesMagnetIngestTaskLog::getStage, stage).eq(SeriesMagnetIngestTaskLog::getMessage, message)) > 0) return;
+            } else if (type.equals("anime")) {
+                if (anime.selectCount(new LambdaQueryWrapper<AnimeMagnetIngestTaskLog>().eq(AnimeMagnetIngestTaskLog::getTaskId, id)
+                        .eq(AnimeMagnetIngestTaskLog::getStage, stage).eq(AnimeMagnetIngestTaskLog::getMessage, message)) > 0) return;
             } else return;
             insert(type, id, "INFO", stage, message, detail);
         } catch (RuntimeException unavailable) { reportUnavailable(); }
@@ -76,6 +83,9 @@ public class IngestTaskEvents {
         } else if (type.equals("series")) {
             var row = new SeriesMagnetIngestTaskLog(); row.setTaskId(id); row.setLevel(level); row.setStage(stage);
             row.setMessage(message); row.setDetail(detail); row.setCreatedAt(LocalDateTime.now()); series.insert(row);
+        } else if (type.equals("anime") && "INFO".equals(level)) {
+            var row = new AnimeMagnetIngestTaskLog(); row.setTaskId(id); row.setLevel(level); row.setStage(stage);
+            row.setMessage(message); row.setDetail(detail); row.setCreatedAt(LocalDateTime.now()); anime.insert(row);
         }
     }
     private void reportUnavailable() { org.slf4j.LoggerFactory.getLogger(getClass()).warn("任务日志采集暂不可用；不重放外部写入"); }
