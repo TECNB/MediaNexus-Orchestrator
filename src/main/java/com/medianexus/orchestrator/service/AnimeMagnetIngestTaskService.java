@@ -585,7 +585,7 @@ public class AnimeMagnetIngestTaskService {
                 task.getTmdbId(), task.getSeasonNumber(), task.getReleaseTitle(),
                 "original_file=" + video.name() + ", original_stage=" + task.getStage()
                         + ", original_error=" + task.getErrorMessage(), task.getStatus());
-        updateTask(task.getId(), "ORGANIZING", "strm_delivery", null, null, null);
+        updateTask(task.getId(), "ORGANIZING", "organization_recovery", null, null, null);
         organizationJournal.organize("anime", task.getId(), plan, expected.size(), files.size() - expected.size(),
                 1, task.getTmdbId(), task.getSeasonNumber(), task.getMagnetHash(),
                 evidence);
@@ -790,10 +790,11 @@ public class AnimeMagnetIngestTaskService {
                                 markNoOrganizedFiles(taskId, id, result);
                                 return;
                             }
+                            if ("AUTOBANGUMI".equals(task.getSourceType())) return; // 单集由整理日志负责刷新与终验
                             if (openListClient.usesPat(task.getSavePath())) {
                                 updateTask(taskId, "ORGANIZING", "organization_recovery", id, result, null);
                                 organizationJournal.refreshAfterOrganization("anime", taskId);
-                            } else if (!"AUTOBANGUMI".equals(task.getSourceType())) enqueueDelivery(task, id, result);
+                            } else enqueueDelivery(task, id, result);
                         }
                         public void failed(RuntimeException failure) { markFailed(taskId, safeMessage(failure)); }
                         public void stage(String message) { writeLog(taskId, "INFO", OfflineIngestScheduler.logStage(message), message, null); }

@@ -68,6 +68,10 @@ public class OrganizationRecoveryAcceptance {
     @org.springframework.beans.factory.annotation.Autowired
     private OrganizationMediaReadability readability;
 
+    void startEpisodeDelivery(String id) {
+        animeTasks.startEpisodeDelivery(id);
+    }
+
     /** Original success commits before journal COMPLETE/claim release. Re-entry is idempotent after a lost journal checkpoint. */
     @org.springframework.transaction.annotation.Transactional
     public void recordCompletion(String type, String id, OrganizationRecoveryJournal.Payload payload) {

@@ -10,6 +10,13 @@ import org.apache.ibatis.annotations.Update;
 public interface AnimeMagnetIngestTaskMapper extends BaseMapper<AnimeMagnetIngestTask> {
 
     @Update("""
+            UPDATE anime_magnet_ingest_tasks SET stage='strm_delivery'
+             WHERE id=#{id} AND status='ORGANIZING' AND stage='organization_recovery'
+               AND source_type='AUTOBANGUMI'
+            """)
+    int startEpisodeDelivery(String id);
+
+    @Update("""
             CREATE TABLE IF NOT EXISTS anime_magnet_ingest_tasks (
                 id VARCHAR(36) NOT NULL,
                 status VARCHAR(32) NOT NULL,

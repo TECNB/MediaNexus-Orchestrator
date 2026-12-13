@@ -22,11 +22,22 @@ public interface AnimeFollowReadMapper {
                    CASE WHEN t.release_guid LIKE 'anime-backfill:%' THEN 'BACKFILL' ELSE 'AUTO' END AS source,
                    CASE WHEN t.release_guid LIKE 'anime-backfill:%' THEN t.release_indexer END AS sourceGroup,
                    CASE WHEN t.release_guid LIKE 'anime-backfill:%' THEN SUBSTRING_INDEX(t.release_guid,':',-1) END AS batchId,
-                   EXISTS (SELECT 1 FROM autobangumi_episode_attempts a WHERE a.parent_id=t.id) AS superseded
+                   EXISTS (SELECT 1 FROM autobangumi_episode_attempts a WHERE a.parent_id=t.id) AS superseded,
+                   m.submitted,m.organizing,m.delivery,m.resumed
             FROM autobangumi_release_receipts r
             LEFT JOIN anime_magnet_ingest_tasks t
               ON t.id=r.task_id OR t.attempt_group_id=r.task_id
             LEFT JOIN library_organization_journal j ON j.task_type='anime' AND j.task_id=t.id
+            LEFT JOIN (
+                SELECT task_id, MIN(CASE WHEN stage='submitted' THEN created_at END) AS submitted,
+                    MIN(CASE WHEN stage='organizing' AND message='离线下载完成，开始整理文件'
+                             OR message LIKE '确认下载成功%' THEN created_at END) AS organizing,
+                    MIN(CASE WHEN stage IN ('delivery','strm_delivery') OR message='文件整理完成' THEN created_at END) AS delivery,
+                    MAX(CASE WHEN stage IN ('organization_recovery','download_recovery') THEN created_at END) AS resumed
+                FROM anime_magnet_ingest_task_logs WHERE level='INFO'
+                  AND (stage IN ('submitted','organizing','delivery','strm_delivery','organization_recovery','download_recovery')
+                       OR message LIKE '确认下载成功%') GROUP BY task_id
+            ) m ON m.task_id=t.id
             WHERE r.instance_id='oracle-ab'
             ORDER BY r.created_at DESC,t.created_at DESC,t.id DESC
             """)
@@ -63,5 +74,6 @@ public interface AnimeFollowReadMapper {
     record BindingRow(Integer ruleId, String intentJson, LocalDateTime createdAt) {}
     record EpisodeRow(String ruleId, String receiptTaskId, int episode, LocalDateTime firstReceivedAt,
                       String taskId, String status, String stage, String releaseTitle, String errorMessage,
-                      LocalDateTime taskCreatedAt, LocalDateTime finishedAt, String source, String sourceGroup, String batchId, boolean superseded) {}
+                      LocalDateTime taskCreatedAt, LocalDateTime finishedAt, String source, String sourceGroup, String batchId, boolean superseded,
+                      LocalDateTime submitted, LocalDateTime organizing, LocalDateTime delivery, LocalDateTime resumed) {}
 }

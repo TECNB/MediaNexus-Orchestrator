@@ -198,7 +198,8 @@ public class AnimeFollowDashboardService {
                         isFinal(row.status()) ? safeText(row.errorMessage()) : null,
                         row.taskId() == null ? null : "/tasks/anime/" + row.taskId(),
                         row.ruleId(), timestamp(row.taskCreatedAt()), row.equals(currentAttempts.get(row.receiptTaskId())),
-                        row.source(), sourceGroup(row), row.batchId())).toList();
+                        row.source(), sourceGroup(row), row.batchId(), timestamp(row.submitted()), timestamp(row.organizing()),
+                        timestamp(row.delivery()), timestamp(row.resumed()))).toList();
         Integer weekday = rule.path("air_weekday").isIntegralNumber() && rule.path("air_weekday").asInt() >= 0
                 && rule.path("air_weekday").asInt() <= 6 ? rule.path("air_weekday").asInt() + 1 : null;
         String weekdayBasis = weekday != null ? "RULE" : schedule.nextAirDate() == null ? "UNKNOWN" : "SCHEDULE";
@@ -370,5 +371,6 @@ public class AnimeFollowDashboardService {
                           boolean currentAttempt,
                           @Schema(description = "AUTO 自动追更或 BACKFILL 补集") String source,
                           @Schema(description = "实际字幕组，无来源证据时为 null", nullable = true) String sourceGroup,
-                          @Schema(description = "补集批次，自动追更时为 null", nullable = true) String batchId) {}
+                          @Schema(description = "补集批次，自动追更时为 null", nullable = true) String batchId,
+                          String submittedAt, String organizingAt, String deliveryAt, String resumedAt) {}
 }

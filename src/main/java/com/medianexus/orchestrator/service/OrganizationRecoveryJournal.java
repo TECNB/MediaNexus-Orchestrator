@@ -507,6 +507,7 @@ public class OrganizationRecoveryJournal {
                 throw new IllegalStateException("目标账号映射已变化");
             // Pending rounds inspect delivery only. Final cloud identity is always read afresh before success.
             if (row.phase().equals("REFRESH")) {
+                if ("anime".equals(row.taskType())) acceptance.startEpisodeDelivery(row.taskId());
                 if (!payload.refreshSent()) {
                     payload = payload.observing();
                     payload = payload.withRefreshSent(true);
