@@ -156,6 +156,42 @@ class CloudDrive2PublicationTest {
         assertThat(drive.writes()).isEqualTo(before);
     }
 
+    @Test void retainedTreeSurvivesRestartAndLostReceiptWithoutRepublishing() throws Exception {
+        var snapshot = organizer.capture(plan(
+                source(1, "Pack/main.mkv", "Show.mkv", "VIDEO", 800),
+                source(2, "Pack/Subs/english.srt", "Show.en.srt", "SUBTITLE", 8),
+                source(3, "Pack/readme.txt", null, "RETAIN", 42),
+                source(4, "Art/cover.jpg", null, "RETAIN", 20)));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":publishFiles") && state == DONE) throw new IllegalStateException("shutdown");
+            states.put(key, state);
+        })).hasMessage("shutdown");
+        assertThat(drive.moves).hasSize(1);
+        var json = new ObjectMapper();
+        var saved = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
+        drive.loseReceipt = true;
+        organizer().resume(saved, states, states::put);
+        organizer().resume(saved, states, states::put);
+        organizer.verifyFiles(saved);
+        assertThat(drive.deleted).isEmpty();
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Pack/Show.mkv"), List.of(CLOUD + "/Pack/Subs/Show.en.srt"));
+        assertThat(drive.tree).containsEntry(CLOUD + "/Pack/readme.txt", 42L).containsEntry(CLOUD + "/Art/cover.jpg", 20L)
+                .containsEntry(FINAL + "/Show.mkv", 800L).containsEntry(FINAL + "/Show.en.srt", 8L);
+        drive.put(FINAL + "/readme.txt", 42);
+        assertThatThrownBy(() -> organizer.verifyFiles(saved)).hasMessageContaining("清单不符");
+        drive.tree.remove(FINAL + "/readme.txt");
+        drive.tree.remove(CLOUD + "/Art/cover.jpg");
+        assertThatThrownBy(() -> organizer.verifyFiles(saved)).hasMessageContaining("清单不符");
+    }
+
+    @Test void lateAttachmentBlocksBeforeAnyWrite() {
+        var snapshot = organizer.capture(plan(source(1, "a.mkv", "main.mkv", "VIDEO", 42),
+                source(2, "notes.doc", null, "RETAIN", 20)));
+        drive.put(CLOUD + "/late.txt", 21);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).isInstanceOf(CloudDrive2ClientException.class);
+        assertThat(drive.writes()).isZero();
+    }
+
     @Test void reusesNestedDirectoryAndOnlyDropsFullyDiscardedSubtrees() {
         var snapshot = organizer.capture(plan(
                 source(1, "Box/Pack/episode.mkv", "Show.mkv", "VIDEO", 800),

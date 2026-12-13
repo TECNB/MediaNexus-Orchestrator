@@ -39,7 +39,7 @@ public record OpenListIngestExecutionResponse(
             @JsonProperty("target_name") String targetName,
             @Schema(description = "精确字节数，历史交付未记录时为 null", nullable = true) Long bytes,
             @Schema(description = "集号，非分集或未识别时为 null", nullable = true) Integer episode,
-            @Schema(description = "VIDEO、SUBTITLE、DISCARD 或 UNKNOWN") String kind,
+            @Schema(description = "VIDEO、SUBTITLE、RETAIN（暂存原件）、DISCARD 或 UNKNOWN") String kind,
             @Schema(description = "文件取舍原因，历史无计划时为 null", nullable = true) String reason,
             @Schema(description = "CD2 挂载核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String mount,
             @Schema(description = "STRM 指针核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String strm,

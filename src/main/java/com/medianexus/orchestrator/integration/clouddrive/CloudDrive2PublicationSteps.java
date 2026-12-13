@@ -66,6 +66,10 @@ final class CloudDrive2PublicationSteps {
             if (!path.equals(stage) && !Long.valueOf(DIRECTORY).equals(initial.get(parentPath(path))))
                 throw blocked("源目录链不完整");
         }
+        if (publication.entries().stream().anyMatch(entry -> "RETAIN".equals(entry.kind()))) {
+            publishSelected(snapshot);
+            return;
+        }
         // 散落文件先在暂存区内归拢。自带目录直接复用，单文件在根时直接使用专属根。
         Set<String> retained = new LinkedHashSet<>();
         String common = parentPath(snapshot.files().get(0).originalPath());
@@ -100,7 +104,29 @@ final class CloudDrive2PublicationSteps {
         }
     }
 
-    private void supplement(Snapshot snapshot, String common) {
+    // 保留区参与每次双端核验。只移动冻结的视频和字幕，不删除文件、空目录或暂存根。
+    private void publishSelected(Snapshot snapshot) {
+        if (snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()) {
+            existingTarget(snapshot);
+        } else {
+            add("createTarget", manifest -> manifest.put(target, DIRECTORY),
+                    () -> files.createFolder(parentPath(targetCloud), fileName(targetCloud)));
+        }
+        renameFiles(snapshot.files());
+        var groups = new LinkedHashMap<String, List<String>>();
+        for (var file : snapshot.files())
+            groups.computeIfAbsent(parentPath(file.renamedPath()), ignored -> new ArrayList<>()).add(file.renamedPath());
+        for (var paths : groups.values()) {
+            for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
+                var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
+                var sources = wave.stream().map(this::cloud).toList();
+                add("publishFiles", manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
+                        () -> files.move(sources, targetCloud));
+            }
+        }
+    }
+
+    private void existingTarget(Snapshot snapshot) {
         // 旧文件仅作为每一步都必须吻合的只读证据，永不进入删除、改名或移动源。
         initial.put(target, DIRECTORY);
         current.put(target, DIRECTORY);
@@ -113,6 +139,10 @@ final class CloudDrive2PublicationSteps {
                 throw blocked("补集目标目录不明确");
             initial.put(path, folder ? DIRECTORY : size);
         });
+    }
+
+    private void supplement(Snapshot snapshot, String common) {
+        existingTarget(snapshot);
         var paths = snapshot.files().stream().map(file -> join(common, fileName(file.finalPath()))).toList();
         for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
             var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));

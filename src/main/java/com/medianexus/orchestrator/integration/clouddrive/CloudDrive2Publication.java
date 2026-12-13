@@ -248,7 +248,7 @@ final class CloudDrive2Publication {
             requirePath(path);
             if (!path.startsWith(stage + "/") || !ordinals.add(entry.ordinal()) || !sources.add(path)
                     || entry.bytes() < 0) throw blocked("源文件越界、重复或大小未知");
-            if ("DISCARD".equals(entry.kind()) && entry.targetName() == null) continue;
+            if (("DISCARD".equals(entry.kind()) || "RETAIN".equals(entry.kind())) && entry.targetName() == null) continue;
             if (!("VIDEO".equals(entry.kind()) || "SUBTITLE".equals(entry.kind())) || entry.bytes() == 0)
                 throw blocked("有未判明或不完整的文件");
             String name = entry.targetName();
