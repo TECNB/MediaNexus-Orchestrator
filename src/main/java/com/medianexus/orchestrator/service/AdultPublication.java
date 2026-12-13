@@ -191,7 +191,7 @@ public class AdultPublication {
                     return;
                 }
                 if (!"PASS".equals(decision.verdict())) return;
-                cd2.prepareParent(decision.plan().targetDirectory());
+                cd2.prepareParent(decision.plan().targetDirectory(), staging);
                 var snapshot = cd2.capture(decision.plan());
                 save("FILES", new Evidence(key, staging, evidence.account(), upstreamId(), decision, snapshot, Map.of()));
                 destinations.add(decision.plan().targetDirectory());

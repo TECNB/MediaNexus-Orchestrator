@@ -45,29 +45,48 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         this.properties = properties;
     }
 
-    private CloudDrive2Publication publication(String path) {
+    private CloudDrive2Publication publication(String path, String staging, String phase) {
         return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList,
-                targetRegistry.organizationPaths(path, properties));
+                targetRegistry.organizationPaths(path, properties), new CloudDrive2PublicationTiming(staging, phase));
+    }
+
+    private CloudDrive2Publication publication(LibraryOrganizationPlan plan, String phase) {
+        String staging = plan.publication() == null ? null : plan.publication().stagingDirectory();
+        return publication(plan.targetDirectory(), staging, phase);
     }
 
     public void prepareStaging(String stagingDirectory) {
-        publication(stagingDirectory).prepareStaging(stagingDirectory);
+        try (var publication = publication(stagingDirectory, stagingDirectory, "prepareStaging")) {
+            publication.prepareStaging(stagingDirectory);
+        }
     }
 
     public List<OpenListFileInfo> readStaging(String stagingDirectory) {
-        return publication(stagingDirectory).readStaging(stagingDirectory);
+        try (var publication = publication(stagingDirectory, stagingDirectory, "readStaging")) {
+            return publication.readStaging(stagingDirectory);
+        }
     }
 
     public Snapshot captureSupplement(LibraryOrganizationPlan plan, Map<String, Long> retained) {
-        return publication(plan.targetDirectory()).capture(plan, retained);
+        try (var publication = publication(plan, "captureSupplement")) {
+            return publication.capture(plan, retained);
+        }
     }
 
     public void prepareParent(String targetDirectory) {
-        publication(targetDirectory).prepareParent(targetDirectory);
+        prepareParent(targetDirectory, null);
+    }
+
+    public void prepareParent(String targetDirectory, String staging) {
+        try (var publication = publication(targetDirectory, staging, "prepareParent")) {
+            publication.prepareParent(targetDirectory);
+        }
     }
 
     public String inspectPublication(Snapshot snapshot, Map<String, ActionState> actions) {
-        return publication(snapshot.plan().targetDirectory()).inspect(snapshot, actions);
+        try (var publication = publication(snapshot.plan(), "inspect")) {
+            return publication.inspect(snapshot, actions);
+        }
     }
 
     public boolean published(Snapshot snapshot) {
@@ -170,7 +189,11 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     @Override
     public Snapshot capture(LibraryOrganizationPlan plan) {
-        if (plan.publication() != null) return publication(plan.targetDirectory()).capture(plan);
+        if (plan.publication() != null) {
+            try (var publication = publication(plan, "capture")) {
+                return publication.capture(plan);
+            }
+        }
         validatePlanMapping(plan);
         fileOperations.requireWritersQuiet();
         var account = openList.offlineDirectoryForPath(plan.targetDirectory());
@@ -232,7 +255,9 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     @Override
     public void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
         if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
-            publication(snapshot.plan().targetDirectory()).resume(snapshot, actions, checkpoint);
+            try (var publication = publication(snapshot.plan(), "resume")) {
+                publication.resume(snapshot, actions, checkpoint);
+            }
             return;
         }
         validateDurableMapping(snapshot);
@@ -287,7 +312,9 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     @Override
     public void verifyFiles(Snapshot snapshot) {
         if (snapshot.plan().publication() != null || CloudDrive2Publication.PROVIDER.equals(snapshot.provider())) {
-            publication(snapshot.plan().targetDirectory()).verifyFiles(snapshot);
+            try (var publication = publication(snapshot.plan(), "verify")) {
+                publication.verifyFiles(snapshot);
+            }
             return;
         }
         validateDurableMapping(snapshot);

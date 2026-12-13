@@ -369,7 +369,7 @@ class ManualOrganization {
             }
             if (s.step == Step.PUBLISH) {
                 if (s.snapshot == null) {
-                    cd2.prepareParent(s.target);
+                    cd2.prepareParent(s.target, s.temp);
                     if (s.supplement != null && !s.supplement.equals(inspect(plan)))
                         throw new ManualReplacement.Conflict("原版清单已变化，已停止补集");
                     s.snapshot = s.supplement == null ? cd2.capture(plan)

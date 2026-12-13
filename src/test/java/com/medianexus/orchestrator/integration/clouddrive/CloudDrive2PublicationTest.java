@@ -341,12 +341,121 @@ class CloudDrive2PublicationTest {
         assertThat(states.values()).containsExactly(SENT);
     }
 
+    @Test void onlyMismatchedDirectoryEscalatesAfterTwoOrdinaryReads() {
+        var snapshot = organizer.capture(plan(source(1, "raw.mkv", "movie.mkv", "VIDEO", 42)));
+        organizer.resume(snapshot, states, states::put);
+        drive.reads.clear();
+        drive.staleTargetReads = 1;
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.reads).containsExactly("N " + parentPath(CLOUD), "N " + parentPath(FINAL),
+                "N " + FINAL, "N " + FINAL);
+        drive.reads.clear();
+        drive.staleTargetReads = 2;
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.reads).containsExactly("N " + parentPath(CLOUD), "N " + parentPath(FINAL),
+                "N " + FINAL, "N " + FINAL, "F " + FINAL);
+    }
+
+    @Test void privateDirectoryRenameUsesOrdinaryReadsUntilPublishGate() {
+        var snapshot = organizer.capture(plan(source(1, "pack/raw.mkv", "main.mkv", "VIDEO", 42)));
+        organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":directory") && state == SENT) drive.reads.clear();
+            if (key.endsWith(":directory") && state == DONE) {
+                assertThat(drive.reads).startsWith("N " + CLOUD, "N " + CLOUD + "/pack")
+                        .allMatch(read -> read.startsWith("N "));
+                drive.reads.clear();
+            }
+            if (key.endsWith(":publish") && state == SENT)
+                assertThat(drive.reads).contains("F " + CLOUD + "/Season 01", "F " + parentPath(FINAL));
+            states.put(key, state);
+        });
+        assertThat(drive.renames).hasSize(2);
+        assertThat(drive.moves).hasSize(1);
+    }
+
+    @Test void sharedSiblingIsForceCheckedBeforeRenamingStagingRoot() {
+        var snapshot = organizer.capture(plan(source(1, "main.mkv", "main.mkv", "VIDEO", 42)));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":directory") && state == SENT) {
+                drive.reads.clear();
+                drive.put(parentPath(CLOUD) + "/Season 01", -1);
+            }
+            states.put(key, state);
+        })).hasMessageContaining("清单已改变");
+        assertThat(drive.reads).contains("F " + parentPath(CLOUD));
+        assertThat(drive.writes()).isZero();
+    }
+
+    @Test void waitsForRenamedDirectoryBeforePublishIntentAndOnlyRefreshesCleanupSource() {
+        var snapshot = organizer.capture(plan(source(1, "pack/main.mkv", "main.mkv", "VIDEO", 42)));
+        organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":directory") && state == DONE) drive.staleRenameRefreshes = 1;
+            if (key.endsWith(":publish") && state == SENT) assertThat(drive.staleRenameRefreshes).isZero();
+            if (key.endsWith(":publish") && state == DONE) drive.reads.clear();
+            states.put(key, state);
+        });
+        assertThat(drive.reads).filteredOn(read -> read.startsWith("F "))
+                .containsExactly("F " + parentPath(CLOUD), "F " + CLOUD);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).containsExactly(CLOUD);
+    }
+
+    @Test void cachedSupplementNeverAuthorizesCleanupOrResend() {
+        drive.put(FINAL + "/old.mkv", 20);
+        var snapshot = organizer.captureSupplement(plan(source(1, "new.mkv", "new.mkv", "VIDEO", 42)),
+                Map.of("old.mkv", 20L));
+        drive.cachedSupplement = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThat(states.values()).containsExactly(SENT);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void patHandoffAndRenameUseSeparateReadScopes() {
+        var plan = plan(source(1, "raw.mkv", "movie.mkv", "VIDEO", 42));
+        organizer.readStaging(STAGE);
+        assertThat(drive.reads).containsExactly("F " + CLOUD, "F " + CLOUD);
+        var snapshot = organizer.capture(plan);
+        organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":rename")) {
+                if (state == SENT) drive.reads.clear();
+                else assertThat(drive.reads).containsExactly("N " + CLOUD);
+            }
+            states.put(key, state);
+        });
+    }
+
+    @Test void timingIncludesTaskAndPhaseWithoutPathsOrFileNames() {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(CloudDrive2PublicationTiming.class);
+        var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            var snapshot = organizer.capture(plan(source(1, "raw.mkv", "movie.mkv", "VIDEO", 42)));
+            organizer.resume(snapshot, states, states::put);
+            organizer.verifyFiles(snapshot);
+            assertThat(logs.list).hasSize(3);
+            assertThat(logs.list.get(1).getFormattedMessage()).contains("taskId=" + fileName(STAGE), "phase=resume",
+                    "ordinaryMs=", "forcedMs=", "verifyMs=", "writeCount=3", "writeMs=", "before_publish=")
+                    .doesNotContain("/Cloud", "raw.mkv", "movie.mkv", "Season 01", "account");
+            assertThat(logs.list.get(2).getFormattedMessage()).contains("phase=verify", "forcedCount=0", "writeCount=0");
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+        }
+    }
+
     private static final class Drive implements CloudDrive2FileOperations {
         final Map<String, Long> tree = new LinkedHashMap<>();
         final List<List<String>> moves = new ArrayList<>();
         final List<List<CloudDrive2RenameOperation>> renames = new ArrayList<>();
         final List<String> deleted = new ArrayList<>();
         final List<String> created = new ArrayList<>();
+        final List<String> reads = new ArrayList<>();
+        int staleTargetReads;
+        int staleRenameRefreshes;
+        boolean cachedSupplement;
         String delayed;
         boolean stale;
         boolean partial;
@@ -363,7 +472,17 @@ class CloudDrive2PublicationTest {
         @Override public void requireWritersQuiet() {}
 
         @Override public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
-            assertThat(forceRefresh).isTrue();
+            reads.add((forceRefresh ? "F " : "N ") + path);
+            if (forceRefresh && path.equals(CLOUD) && staleRenameRefreshes > 0) {
+                staleRenameRefreshes--;
+                return List.of();
+            }
+            if (path.equals(FINAL) && !forceRefresh && staleTargetReads > 0) {
+                staleTargetReads--;
+                return List.of();
+            }
+            if (path.equals(FINAL) && forceRefresh && cachedSupplement && !moves.isEmpty())
+                return List.of();
             if (path.equals("/Cloud/TV")) stale = false;
             if (stale && path.equals(parentPath(FINAL)))
                 throw new CloudDrive2ClientException("list", Status.Code.INTERNAL, null);

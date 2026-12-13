@@ -20,14 +20,18 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** 仅操作同盘专属暂存区。CD2 的 ID 随路径改变，恢复依据是已冻结的完整清单和已提交的写入意图。 */
-final class CloudDrive2Publication {
+final class CloudDrive2Publication implements AutoCloseable {
+    private final CloudDrive2PublicationTiming timing;
     static final String PROVIDER = "CD2_STAGED";
     private static final int MAX_TREE_ENTRIES = 20_000;
     private static final int MAX_TREE_DEPTH = 64;
@@ -41,7 +45,8 @@ final class CloudDrive2Publication {
 
     CloudDrive2Publication(CloudDrive2FileOperations files, CloudDrive2Properties properties,
                            IngestTargetRegistry registry, OpenListClient accounts,
-                           IngestTargetRegistry.OrganizationPaths paths) {
+                           IngestTargetRegistry.OrganizationPaths paths, CloudDrive2PublicationTiming timing) {
+        this.timing = timing;
         this.files = files;
         this.properties = properties;
         this.registry = registry;
@@ -49,10 +54,14 @@ final class CloudDrive2Publication {
         this.paths = paths;
     }
 
+    @Override public void close() {
+        timing.report();
+    }
+
     void prepareStaging(String staging) {
         requireStaging(staging);
         ensureDirectory(staging);
-        if (!list(staging).isEmpty()) throw blocked("任务暂存目录非空");
+        if (!list(staging, fresh("stagingEmpty")).isEmpty()) throw blocked("任务暂存目录非空");
     }
 
     void prepareParent(String target) {
@@ -69,13 +78,19 @@ final class CloudDrive2Publication {
             if (name.isEmpty()) continue;
             String parent = current;
             current = join(parent, name);
-            if (directoryPresent(parent, name)) continue;
+            try {
+                if (present(read(parent, false, "mkdirLookup"), parent, name)) continue;
+            } catch (CloudDrive2ClientException failure) {
+                if (!stalePath(failure)) throw failure;
+            }
             await(() -> {
                 files.requireWritersQuiet();
                 return Boolean.TRUE;
             }, "创建目录前传输队列繁忙，未发起下载");
-            if (directoryPresent(parent, name)) continue;
-            writeAndConfirm(() -> files.createFolder(parent, name), () -> directoryPresent(parent, name));
+            if (fresh("mkdirGuard").directoryPresent(parent, name)) continue;
+            writeAndConfirm("mkdir", () -> files.createFolder(parent, name),
+                    view -> verified(() -> view.check(parent,
+                            entries -> present(entries, parent, name) ? null : "缺少新建目录") == null));
         }
     }
 
@@ -84,7 +99,7 @@ final class CloudDrive2Publication {
         // 下载刚完成时可能只能看到部分子目录。连续两次定向强刷一致后才交给识别器。
         var previous = new LinkedHashMap<String, Long>();
         return await(() -> {
-            Tree tree = readTree(staging);
+            Tree tree = verified(() -> readTree(staging, fresh("patHandoff")));
             if (!tree.manifest().equals(previous)) {
                 previous.clear();
                 previous.putAll(tree.manifest());
@@ -111,7 +126,7 @@ final class CloudDrive2Publication {
         var expected = new LinkedHashMap<String, Long>();
         plan.publication().entries().forEach(entry -> expected.put(entry.sourcePath(), entry.bytes()));
         Tree source = await(() -> {
-            Tree tree = readTree(stage);
+            Tree tree = verified(() -> readTree(stage, fresh("sourceCapture")));
             for (var item : tree.manifest().entrySet()) {
                 if (item.getValue() != DIRECTORY && !expected.containsKey(item.getKey()))
                     throw blocked("暂存区有计划外文件");
@@ -119,14 +134,17 @@ final class CloudDrive2Publication {
             return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
         }, "CD2 暂存源文件或大小与计划不符");
         String destination = paths.fromIngest(plan.targetDirectory());
-        // Only an already empty season may reuse the directory. matches() checks the entire tree before each wave.
+        var baseline = fresh("targetCapture");
         boolean emptySeason = retained.isEmpty() && plan.publication().entries().stream()
                 .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
-                && directoryPresent(parentPath(destination), fileName(destination));
+                && baseline.directoryPresent(parentPath(destination), fileName(destination));
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
                 source.directoryIds(), account, retained, emptySeason, emptySeason);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
-        if (!layout.initial().entrySet().containsAll(source.manifest().entrySet()) || !matches(layout, layout.initial()))
+        // 同一轮捕获只枚举一次暂存树，额外核验根的归属和正式目标。
+        if (!layout.initial().entrySet().containsAll(source.manifest().entrySet())
+                || !baseline.directoryPresent(parentPath(paths.fromIngest(stage)), fileName(stage))
+                || !matches(layout.roots().stream().filter(path -> !path.equals(stage)).toList(), layout.initial(), baseline))
             throw blocked("源清单变化或发布目标已存在");
         return snapshot;
     }
@@ -139,10 +157,10 @@ final class CloudDrive2Publication {
         if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
             var pending = layout.steps().get(next++);
             pending.apply(expected);
-            awaitManifest(layout, expected);
+            awaitManifest(layout, expected, "sentRecovery");
             checkpoint.save(pending.key(), ActionState.DONE);
         } else {
-            awaitManifest(layout, expected);
+            awaitManifest(layout, expected, next == 0 ? "sourceGate" : "resume");
         }
         for (int i = next; i < layout.steps().size(); i++) {
             var step = layout.steps().get(i);
@@ -151,14 +169,43 @@ final class CloudDrive2Publication {
                 files.requireWritersQuiet();
                 return Boolean.TRUE;
             }, "传输队列尚未结清，稍后可从原断点继续");
-            if (step.affectsTree()) awaitManifest(layout, expected);
+            var after = new LinkedHashMap<>(expected);
+            step.apply(after);
+            var touched = changedParents(expected, after);
+            // 目录刚改名或腾空时，强刷可能短暂落后于普通列表。先等双端稳定再提交发布意图。
+            if (step.operation().equals("publish") && i > next)
+                awaitManifest(layout, expected, "publishGate");
             checkpoint.save(step.key(), ActionState.SENT);
-            // 落库期间可能有迟到文件。整棵目录写入前必须重新确认归属，不能把它们一并删除或发布。
-            if (step.affectsTree() && !matches(layout, expected)) throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
-            step.apply(expected);
-            writeAndConfirm(step.write(), () -> matches(layout, expected));
+            // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
+            if (step.affectsTree() && !safeToWrite(layout, step, expected, after, touched))
+                throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
+            writeAndConfirm(step.operation(), step.write(), view -> {
+                if (!step.affectsTree() && view.ordinary()) return matchesDirectories(touched, after, view);
+                return matches(layout.roots(), after, view);
+            });
+            expected = after;
             checkpoint.save(step.key(), ActionState.DONE);
         }
+    }
+
+    private boolean safeToWrite(CloudDrive2PublicationSteps layout, CloudDrive2PublicationSteps.Step step,
+                                Map<String, Long> before, Map<String, Long> after, Set<String> touched) {
+        View view = fresh("before_" + step.operation());
+        return switch (step.operation()) {
+            case "cleanup", "cleanupEmpty" -> matches(layout.roots().stream()
+                    .filter(root -> before.containsKey(root) && !after.containsKey(root)).toList(), before, view);
+            case "discard" -> matchesDirectories(touched, before, view);
+            case "directory" -> {
+                // 只有改名暂存根会占用共享父目录的名称。私有目录后续整树移入前另有独立强核。
+                boolean renamesRoot = layout.roots().stream()
+                        .anyMatch(root -> before.containsKey(root) && !after.containsKey(root));
+                if (renamesRoot) yield matches(layout.roots(), before, view);
+                var privateDirectories = new LinkedHashSet<>(touched);
+                privateDirectories.retainAll(before.keySet());
+                yield matchesDirectories(privateDirectories, before, new View());
+            }
+            default -> matches(layout.roots(), before, view);
+        };
     }
 
     private int replay(CloudDrive2PublicationSteps layout, Map<String, ActionState> actions, Map<String, Long> expected) {
@@ -193,7 +240,7 @@ final class CloudDrive2Publication {
                 step += "（已发送，只核实结果）";
             }
         }
-        String delta = difference(layout, expected);
+        String delta = verified(() -> difference(layout.roots(), expected, fresh("inspect")));
         if (delta != null) return step + " · " + delta;
         files.requireWritersQuiet();
         return step + " · 源与目标清单吻合，已核对 " + snapshot.files().size() + " 个文件，未执行写入";
@@ -201,23 +248,69 @@ final class CloudDrive2Publication {
 
     void verifyFiles(Snapshot snapshot) {
         var layout = validated(snapshot);
-        if (!matches(layout, layout.complete())) throw blocked("CD2 最终清单不符 · " + lastDifference);
+        if (!matches(layout.roots(), layout.complete(), new View())) throw blocked("CD2 最终清单不符 · " + lastDifference);
     }
 
-    /** DAV 新建或更名后可能持有过期的父目录视图。仅重读已登记根下的祖先，不重放写操作。 */
-    private List<CloudDrive2FileEntry> refreshedList(String mapped) {
+    private List<CloudDrive2FileEntry> read(String path, boolean force, String reason) {
+        long start = System.nanoTime();
         try {
-            return files.list(mapped, true);
+            return files.list(path, force);
+        } finally {
+            timing.read(force, reason, start);
+        }
+    }
+
+    /** 强刷本级仍报旧路径时，只沿已登记挂载根修复祖先视图。 */
+    private List<CloudDrive2FileEntry> refreshedList(String mapped, String reason) {
+        try {
+            return read(mapped, true, reason);
         } catch (CloudDrive2ClientException stale) {
             String root = paths.root();
-            if (!Set.of(Status.Code.INTERNAL, Status.Code.NOT_FOUND, Status.Code.UNKNOWN).contains(stale.getStatusCode())
-                    || !mapped.startsWith(root + "/")) throw stale;
+            if (!stalePath(stale) || !mapped.startsWith(root + "/")) throw stale;
             String parent = root;
             for (String name : mapped.substring(root.length() + 1).split("/")) {
-                if (!present(files.list(parent, true), parent, name)) throw stale;
+                if (!present(read(parent, true, "staleAncestor"), parent, name)) throw stale;
                 parent = join(parent, name);
             }
-            return files.list(mapped, true);
+            return read(mapped, true, "stalePath");
+        }
+    }
+
+    private boolean stalePath(CloudDrive2ClientException failure) {
+        return Set.of(Status.Code.INTERNAL, Status.Code.NOT_FOUND, Status.Code.UNKNOWN).contains(failure.getStatusCode());
+    }
+
+    private View fresh(String reason) {
+        return new View(reason);
+    }
+
+    /** 只在一次核验内复用同父目录的列表。重试、写入、断点及跨阶段均创建新视图。 */
+    private final class View {
+        private final String forceReason;
+        private final Map<String, List<CloudDrive2FileEntry>> parents = new LinkedHashMap<>();
+
+        View() { this(null); }
+        View(String forceReason) { this.forceReason = forceReason; }
+        boolean ordinary() { return forceReason == null; }
+
+        boolean directoryPresent(String parent, String name) {
+            return present(parents.computeIfAbsent(parent, path -> refreshedList(path, forceReason)), parent, name);
+        }
+
+        String check(String path, Function<List<CloudDrive2FileEntry>, String> compare) {
+            if (!ordinary()) {
+                return compare.apply(parents.computeIfAbsent(path, key -> refreshedList(key, forceReason)));
+            }
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (attempt > 0) pause();
+                try {
+                    var entries = read(path, false, attempt == 0 ? "normal" : "retry");
+                    if (compare.apply(entries) == null) return null;
+                } catch (CloudDrive2ClientException failure) {
+                    if (!stalePath(failure)) throw failure;
+                }
+            }
+            return compare.apply(refreshedList(path, "mismatch"));
         }
     }
 
@@ -294,42 +387,98 @@ final class CloudDrive2Publication {
         return mapped;
     }
 
-    private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
-        await(() -> matches(layout, expected) ? Boolean.TRUE : null, "CD2 写入结果未结清或清单不符，禁止重发");
+    private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected, String reason) {
+        await(() -> matches(layout.roots(), expected, fresh(reason)) ? Boolean.TRUE : null,
+                "CD2 写入结果未结清或清单不符，禁止重发");
     }
 
-    private boolean matches(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
-        lastDifference = difference(layout, expected);
+    private boolean matches(Iterable<String> roots, Map<String, Long> expected, View view) {
+        lastDifference = verified(() -> difference(roots, expected, view));
         return lastDifference == null;
     }
 
-    private String difference(CloudDrive2PublicationSteps layout, Map<String, Long> expected) {
-        for (String path : layout.roots()) {
-            String mapped = paths.fromIngest(path);
-            if (directoryPresent(parentPath(mapped), fileName(mapped)) != expected.containsKey(path))
-                return (expected.containsKey(path) ? "缺少目录 " : "目录已占用 ") + leaf(path);
-            if (!expected.containsKey(path)) continue;
-            var actual = readTree(path).manifest();
-            for (var entry : actual.entrySet()) {
-                Long planned = expected.get(entry.getKey());
-                if (planned == null) return "计划外的文件或目录 " + leaf(entry.getKey());
-                if (!planned.equals(entry.getValue())) return leaf(entry.getKey()) + " 大小或类型不符，计划 "
-                        + planned + "，实际 " + entry.getValue();
-            }
-            for (String name : expected.keySet()) {
-                if (name.startsWith(path + "/") && !actual.containsKey(name)) return "缺少 " + leaf(name);
-            }
+    private boolean matchesDirectories(Set<String> directories, Map<String, Long> expected, View view) {
+        lastDifference = verified(() -> checkDirectories(directories, expected, view));
+        return lastDifference == null;
+    }
+
+    private <T> T verified(Supplier<T> check) {
+        long start = System.nanoTime();
+        try {
+            return check.get();
+        } finally {
+            timing.verified(start);
+        }
+    }
+
+    private String difference(Iterable<String> roots, Map<String, Long> expected, View view) {
+        var byParent = new LinkedHashMap<String, List<String>>();
+        var directories = new LinkedHashSet<String>();
+        for (String root : roots) {
+            String parent = parentPath(paths.fromIngest(root));
+            byParent.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(root);
+            if (!expected.containsKey(root)) continue;
+            expected.forEach((path, size) -> {
+                if (size == DIRECTORY && (path.equals(root) || path.startsWith(root + "/"))) directories.add(path);
+            });
+        }
+        for (var group : byParent.entrySet()) {
+            String delta = view.check(group.getKey(), entries -> {
+                for (String root : group.getValue()) {
+                    if (present(entries, group.getKey(), fileName(root)) != expected.containsKey(root))
+                        return (expected.containsKey(root) ? "缺少目录 " : "目录已占用 ") + leaf(root);
+                }
+                return null;
+            });
+            if (delta != null) return delta;
+        }
+        return checkDirectories(directories, expected, view);
+    }
+
+    private Set<String> changedParents(Map<String, Long> before, Map<String, Long> after) {
+        var parents = new LinkedHashSet<String>();
+        for (String path : before.keySet()) {
+            if (after.containsKey(path)) continue;
+            parents.add(parentPath(path));
+            // 删除空目录前也要枚举其内容，不能只核对父级目录项。
+            if (before.get(path) == DIRECTORY) parents.add(path);
+        }
+        for (String path : after.keySet()) if (!before.containsKey(path)) parents.add(parentPath(path));
+        return parents;
+    }
+
+    // 逐目录比对直接子项。任一未计划子树在其父级即被拒绝，不能跟随未知路径。
+    private String checkDirectories(Set<String> directories, Map<String, Long> expected, View view) {
+        var children = new LinkedHashMap<String, Map<String, Long>>();
+        for (String path : directories) children.put(path, new LinkedHashMap<>());
+        expected.forEach((path, size) -> {
+            var siblings = children.get(parentPath(path));
+            if (siblings != null) siblings.put(fileName(path), size);
+        });
+        for (var group : children.entrySet()) {
+            String mapped = paths.fromIngest(group.getKey());
+            String delta = view.check(mapped, entries -> compareChildren(mapped, entries, group.getValue()));
+            if (delta != null) return delta;
         }
         return null;
+    }
+
+    private String compareChildren(String mapped, List<CloudDrive2FileEntry> entries, Map<String, Long> planned) {
+        validateChildren(mapped, entries);
+        var missing = new HashSet<>(planned.keySet());
+        for (var entry : entries) {
+            Long size = planned.get(entry.name());
+            if (size == null) return "计划外的文件或目录 " + leaf(entry.name());
+            long actual = entry.directory() ? DIRECTORY : entry.size();
+            if (size != actual) return leaf(entry.name()) + " 大小或类型不符，计划 " + size + "，实际 " + actual;
+            missing.remove(entry.name());
+        }
+        return missing.isEmpty() ? null : "缺少 " + leaf(missing.iterator().next());
     }
 
     private static String leaf(String path) {
         String name = fileName(path).replaceAll("[\\p{Cntrl}]", " ");
         return name.substring(0, Math.min(120, name.length()));
-    }
-
-    private boolean directoryPresent(String parent, String name) {
-        return present(refreshedList(parent), parent, name);
     }
 
     private boolean present(List<CloudDrive2FileEntry> children, String parent, String name) {
@@ -345,7 +494,7 @@ final class CloudDrive2Publication {
 
     private record Tree(Map<String, Long> manifest, Map<String, String> directoryIds) {}
 
-    private Tree readTree(String path) {
+    private Tree readTree(String path, View view) {
         var manifest = new LinkedHashMap<String, Long>();
         var directories = new LinkedHashMap<String, String>();
         var queue = new ArrayDeque<String>();
@@ -353,7 +502,7 @@ final class CloudDrive2Publication {
         manifest.put(path, DIRECTORY);
         while (!queue.isEmpty()) {
             String parent = queue.removeFirst();
-            var children = list(parent);
+            var children = list(parent, view);
             if (children.size() > MAX_TREE_ENTRIES - (manifest.size() - 1))
                 throw blocked("CD2 目录清单超过读取上限，禁止使用部分清单");
             for (var entry : children) {
@@ -365,7 +514,6 @@ final class CloudDrive2Publication {
                     directories.put(child, entry.id() == null ? "" : entry.id());
                     manifest.put(child, DIRECTORY);
                 } else {
-                    if (entry.size() < 0) throw blocked("CD2 文件大小未知");
                     manifest.put(child, entry.size());
                 }
             }
@@ -373,27 +521,41 @@ final class CloudDrive2Publication {
         return new Tree(manifest, directories);
     }
 
-    private List<CloudDrive2FileEntry> list(String parent) {
+    private List<CloudDrive2FileEntry> list(String parent, View view) {
         String mapped = paths.fromIngest(parent);
-        var entries = refreshedList(mapped);
-        var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
-        for (var entry : entries) {
-            requireName(entry.name());
-            if (!names.add(entry.name()) || !join(mapped, entry.name()).equals(entry.fullPath()))
-                throw blocked("CD2 子项重名或路径不符");
-        }
+        var entries = refreshedList(mapped, view.forceReason);
+        validateChildren(mapped, entries);
         return entries;
     }
 
-    private void writeAndConfirm(Runnable write, Supplier<Boolean> confirmed) {
+    private void validateChildren(String mapped, List<CloudDrive2FileEntry> entries) {
+        var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for (var entry : entries) {
+            requireName(entry.name());
+            if (!entry.directory() && entry.size() < 0) throw blocked("CD2 文件大小未知");
+            if (!names.add(entry.name()) || !join(mapped, entry.name()).equals(entry.fullPath()))
+                throw blocked("CD2 子项重名或路径不符");
+        }
+    }
+
+    private void writeAndConfirm(String operation, Runnable write, Predicate<View> confirmed) {
         CloudDrive2ClientException uncertain = null;
+        long start = System.nanoTime();
         try {
             write.run();
         } catch (CloudDrive2ClientException failure) {
             uncertain = failure;
+        } finally {
+            timing.write(operation, start);
         }
         try {
-            await(() -> confirmed.get() ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+            if (uncertain == null) {
+                await(() -> confirmed.test(new View()) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+                // 批量补集即使回执成功也可能只在缓存中可见，清理前要有独立双端证据。
+                if (!operation.equals("supplement")) return;
+            }
+            String reason = uncertain == null ? "supplementProof" : "uncertain";
+            await(() -> confirmed.test(fresh(reason)) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
         } catch (CloudDrive2ClientException failure) {
             if (uncertain != null) failure.addSuppressed(uncertain);
             throw failure;
@@ -411,14 +573,18 @@ final class CloudDrive2Publication {
                 if (!Set.of(Status.Code.NOT_FOUND, Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED,
                         Status.Code.INTERNAL, Status.Code.UNKNOWN).contains(failure.getStatusCode())) throw failure;
             }
-            try {
-                Thread.sleep(properties.getVisibilityPollInterval().toMillis());
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw blocked("等待读取 CD2 清单时被中断");
-            }
+            pause();
         } while (Instant.now().isBefore(deadline));
         throw blocked(message + (lastDifference == null ? "" : " · " + lastDifference));
+    }
+
+    private void pause() {
+        try {
+            Thread.sleep(properties.getVisibilityPollInterval().toMillis());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw blocked("等待读取 CD2 清单时被中断");
+        }
     }
 
     private void requireStaging(String path) {
