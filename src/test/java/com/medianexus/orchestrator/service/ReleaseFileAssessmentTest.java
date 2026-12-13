@@ -10,6 +10,15 @@ class ReleaseFileAssessmentTest {
     private final ReleaseFileAssessment assessment = new ReleaseFileAssessment(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser());
     private final ReleaseTarget target = ReleaseTarget.of("切尔诺贝利", "Chernobyl", null, null, 1, "1080p");
 
+    @Test void seasonConflictShowsFieldAndActualToken() {
+        var second = new ReleaseTarget(List.of("Chernobyl"), null, 2, "1080p", 1);
+        String video = "Chernobyl.S01E01.mkv";
+        var conflict = assessment.seriesPreview(second, List.of(video), table("Chernobyl", video));
+        assertThat(conflict.reason()).contains("文件名", "S01", "第 2 季").doesNotContain("发布标题");
+        var title = assessment.seriesPreview(second, List.of("Chernobyl S01"), table("Chernobyl", "Chernobyl.S02E01.mkv"));
+        assertThat(title.reason()).contains("发布标题", "S01");
+    }
+
     @Test void ignoresOnlyStandalonePromotionalVideosRegardlessOfPaddedSize() {
         String advertisement = "【更多无水印高品质资源请访问 www.Butailing.com】.MKV";
         var safe = sizedTable("Chernobyl S01 1080p", new TorrentFileTable.Entry("Chernobyl.S01E01.mkv", 200000000),

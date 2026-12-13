@@ -39,8 +39,10 @@ public class ReleaseFileAssessment {
     private Review inspect(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table,
                            Map<String, Integer> matches, ManualReleaseFiles inventory) {
         matches.forEach(inventory::assign);
-        sourceTitles.forEach(title -> inventory.declaration(title, "发布标题"));
-        inventory.declaration(table.rootName(), "发布根目录");
+        var filenames = table.files().stream().map(file -> file.path().substring(file.path().lastIndexOf('/') + 1))
+                .collect(Collectors.toSet());
+        sourceTitles.forEach(title -> inventory.declaration(title, filenames.contains(title) ? "来源文件名" : "发布标题"));
+        inventory.declaration(table.rootName(), filenames.contains(table.rootName()) ? "文件表根文件名" : "发布根目录");
         boolean preview = ReleaseVersion.isPreview(table.rootName()) || sourceTitles.stream().anyMatch(ReleaseVersion::isPreview);
         for (var file : table.files()) {
             inventory.add(file.path(), file.path(), file.sizeBytes());

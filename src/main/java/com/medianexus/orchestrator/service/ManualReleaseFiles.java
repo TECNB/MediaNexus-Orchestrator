@@ -116,6 +116,16 @@ final class ManualReleaseFiles {
         conflicts.add(reason);
     }
 
+    private String seasonEvidence(String text, String normalized) {
+        var matches = Pattern.compile("(?i)(?:s(?:eason)?[ ._-]*[0-9]{1,3}|第[ 一二三四五六七八九十百0-9]+季|[0-9]{1,2}x[0-9]{1,3})").matcher(text);
+        while (matches.find()) {
+            String token = matches.group();
+            if (tags.explicitSeasonTags(token).contains(normalized) || token.equalsIgnoreCase(normalized))
+                return "「" + token + "」";
+        }
+        return "（识别为 " + normalized + "）";
+    }
+
     void declaration(String text, String source) {
         if (text == null || text.isBlank()) return;
         if (adult) {
@@ -132,13 +142,13 @@ final class ManualReleaseFiles {
         for (String season : tags.explicitSeasonTags(text)) {
             if (!series) conflict(source + "明确为季度内容，与目标电影冲突");
             else if (!Integer.valueOf(season.substring(1)).equals(target.season()))
-                identityConflict(source + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
+                identityConflict(source + seasonEvidence(text, season) + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
             else seasonDeclared = true;
         }
         if (series) {
             var cross = CROSS.matcher(text);
             while (cross.find()) {
-                if (!Integer.valueOf(cross.group(1)).equals(target.season())) identityConflict(source + "季度与目标季冲突");
+                if (!Integer.valueOf(cross.group(1)).equals(target.season())) identityConflict(source + "「" + cross.group() + "」与目标第 " + target.season() + " 季冲突");
                 else seasonDeclared = true;
             }
         }
