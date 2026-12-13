@@ -126,7 +126,10 @@ async def check_backfill(routes):
     responses = {rule.rss_link: source, 'https://mikanani.me/Home/Bangumi/4059': groups,
                  rule.rss_link[:-1] + '2': other, rule.rss_link[:-1] + '3': best}
     with patch.object(routes, 'fetch_feed_bytes', side_effect=responses.__getitem__) as fetch:
-        results = await routes.backfill_choices(rule, [], [10, 12])
+        catalog = []
+        results = await routes.backfill_choices(rule, [], [10, 12], catalog)
+        assert len(catalog) == 10 and catalog[0]['episode'] == 1 and catalog[0]['eligible']
+        assert results[0]['resolution'] and results[0]['subtitle']
         assert fetch.call_count == 4
         assert results[0]['group'] == 'LoliHouse' and results[0]['btih'] == 'f' * 40, results
         assert results[1] == {'episode': 12, 'status': 'NOT_FOUND'}
@@ -224,6 +227,9 @@ async def check():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://isolated') as client:
                 with patch('ab_plugin_medianexus_bridge.subscription_routes.fetch_feed_bytes',
                            return_value=b'<rss><channel/></rss>'):
+                    with patch('socket.getaddrinfo', return_value=[(None, None, None, None, ('8.8.8.8', 443))]):
+                        preview = await client.post(PREFIX + '/rules/831/resources', json=body['replacement'])
+                        assert preview.status_code == 200 and preview.json()['resources'] == []
                     response = await client.get(PREFIX + '/rules/831/backfill?episodes=1,2')
                     assert response.status_code == 200
                     assert response.json()['choices'] == [{'episode': 1, 'status': 'NOT_FOUND'},

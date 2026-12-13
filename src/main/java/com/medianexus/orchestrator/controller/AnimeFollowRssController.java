@@ -54,4 +54,11 @@ public class AnimeFollowRssController {
             @Pattern(regexp="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") String operationId) {
         return ApiResponse.success(rss.confirm(operationId));
     }
+
+    @PostMapping("/rss-changes/{operationId}/save-and-fill")
+    @Operation(summary="确认换源后仅补预览中的资源，同一操作编号不重复接单")
+    public ApiResponse<AnimeFollowRssService.Preview> saveAndFill(@PathVariable UUID operationId,
+            @RequestParam(name="include_exceptions", defaultValue="true") boolean includeExceptions) {
+        return ApiResponse.success(rss.saveAndFill(operationId.toString(), includeExceptions));
+    }
 }

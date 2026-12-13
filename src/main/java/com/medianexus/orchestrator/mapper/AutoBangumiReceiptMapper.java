@@ -21,6 +21,34 @@ public interface AutoBangumiReceiptMapper {
         """)
     void createTableIfNotExists();
 
+    // 原表保留每集唯一占位。后续尝试有自己的 hash 和偏移，不能借用原资源凭据。
+    @Update("""
+        CREATE TABLE IF NOT EXISTS autobangumi_episode_attempts (
+          task_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+          parent_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+          instance_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+          rule_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+          btih CHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+          raw_episode INT NOT NULL, episode_offset INT NOT NULL, expected_episode INT NOT NULL,
+          tmdb_id INT NOT NULL, season_number INT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+    void createAttempts();
+
+    @Insert("""
+        INSERT INTO autobangumi_episode_attempts
+        (task_id,parent_id,instance_id,rule_id,btih,raw_episode,episode_offset,expected_episode,tmdb_id,season_number)
+        VALUES (#{r.taskId},#{parent},#{r.instanceId},#{r.ruleId},#{r.btih},#{r.rawEpisode},#{r.episodeOffset},
+                #{r.expectedEpisode},#{r.tmdbId},#{r.seasonNumber})
+        """)
+    int insertAttempt(@Param("r") Receipt receipt, @Param("parent") String parent);
+
+    @Update("""
+        UPDATE anime_magnet_ingest_tasks SET attempt_group_id=#{root}, retry_of_task_type='ANIME', retry_of_task_id=#{parent}
+        WHERE id=#{id}
+        """)
+    int linkAttempt(@Param("id") String id, @Param("root") String root, @Param("parent") String parent);
+
     @Insert("""
         INSERT INTO autobangumi_release_receipts
         (task_id,instance_id,rule_id,btih,raw_episode,episode_offset,expected_episode,tmdb_id,season_number)
@@ -33,6 +61,8 @@ public interface AutoBangumiReceiptMapper {
                raw_episode AS rawEpisode, episode_offset AS episodeOffset, expected_episode AS expectedEpisode,
                tmdb_id AS tmdbId, season_number AS seasonNumber
         FROM autobangumi_release_receipts WHERE task_id=#{id}
+        UNION ALL SELECT task_id,instance_id,rule_id,btih,raw_episode,episode_offset,expected_episode,tmdb_id,season_number
+        FROM autobangumi_episode_attempts WHERE task_id=#{id}
         """)
     Receipt find(@Param("id") String id);
     @Update("""
@@ -48,8 +78,12 @@ public interface AutoBangumiReceiptMapper {
     String episodeTask(@Param("tmdbId") int tmdbId, @Param("season") int season, @Param("episode") int episode);
 
     @Select("""
-        SELECT id,status,stage,openlist_task_id AS openlistTaskId FROM anime_magnet_ingest_tasks
-        WHERE id=#{id} OR attempt_group_id=#{id} ORDER BY created_at DESC,id DESC
+        SELECT id, CASE WHEN EXISTS (SELECT 1 FROM library_organization_journal j
+                WHERE j.task_type='anime' AND j.task_id=t.id AND j.status NOT IN ('COMPLETE','ISOLATED'))
+                THEN 'ORGANIZING' ELSE status END AS status,
+                stage,error_message AS errorMessage,openlist_task_id AS openlistTaskId FROM anime_magnet_ingest_tasks t
+        WHERE id=#{id} OR attempt_group_id=#{id}
+        ORDER BY created_at DESC, EXISTS (SELECT 1 FROM autobangumi_episode_attempts a WHERE a.parent_id=t.id), id DESC FOR UPDATE
         """)
     List<AnimeMagnetIngestTask> attempts(@Param("id") String id);
 

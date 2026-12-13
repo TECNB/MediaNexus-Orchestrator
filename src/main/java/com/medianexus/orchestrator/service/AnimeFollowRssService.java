@@ -21,8 +21,13 @@ public class AnimeFollowRssService {
     private final AutoBangumiBindingRegistry bindings;
     private final AnimeFollowRssChanges changes;
     private final ObjectMapper json;
+    private final AnimeBackfillPreview preview;
+    private final AnimeFollowBackfill backfill;
     public AnimeFollowRssService(AuthService auth,AutoBangumiClient ab,AnimeFollowService follow,
-                                 AutoBangumiBindingRegistry bindings,AnimeFollowRssChanges changes,ObjectMapper json) {
+                                 AutoBangumiBindingRegistry bindings,AnimeFollowRssChanges changes,ObjectMapper json,
+                                 AnimeBackfillPreview preview, AnimeFollowBackfill backfill) {
+        this.preview = preview;
+        this.backfill = backfill;
         this.auth=auth;this.ab=ab;this.follow=follow;this.bindings=bindings;this.changes=changes;this.json=json;
     }
 
@@ -55,7 +60,7 @@ public class AnimeFollowRssService {
         var identity=bindings.verify(candidate,owner.getId());
         if (identity.tmdbId()!=previous.tmdbId() || identity.season()!=previous.season()
                 || identity.episodeOffset()!=previous.episodeOffset())
-            throw bad("候选作品、季度或集号偏移与原订阅不同，未修改原规则");
+            throw bad("新源与当前作品、季度或集号偏移不符，未换源");
         String url=identity.rssUrl();
         for(String field:List.of("group_name","title_raw","dpi","subtitle","source"))
             replacement.set(field,candidate.has(field)?candidate.get(field):json.nullNode());
@@ -74,8 +79,14 @@ public class AnimeFollowRssService {
         ObjectNode payload=json.createObjectNode();payload.put("operation_id",operation);
         payload.set("expected",json.createObjectNode().set("rule",rule));
         ((ObjectNode)payload.get("expected")).set("rss",matched.get(0));payload.set("replacement",replacement);
+        AnimeBackfillPreview.Plan plan;
+        try {
+            plan = preview.inspect(ruleId, next, payload);
+        } catch (RuntimeException unavailable) {
+            throw bad("未能读取完整的 RSS 资源或库存，请重试");
+        }
         changes.reserve(new AnimeFollowRssChanges.Change(operation,ruleId,owner.getId(),payload,previous,next,"PREVIEW"));
-        return new Preview(operation,ruleId,"PREVIEW",URI.create(url).getHost(),next.groupName(),"预览已生成；确认后只更新来源，保留当前启用状态、作品季度和历史");
+        return new Preview(operation,ruleId,"PREVIEW",URI.create(url).getHost(),next.groupName(),"保留季度、集号偏移、启停状态和历史", plan, null);
     }
 
     private JsonNode manualCandidate(String title, String url, String parser) {
@@ -85,6 +96,19 @@ public class AnimeFollowRssService {
                 if (url.equals(candidate.path("rss_link").asText())) return candidate;
         }
         throw bad("未能从站点候选核实手动 RSS 的作品与季度，请选择搜索候选");
+    }
+
+    public Preview saveAndFill(String operationId, boolean includeExceptions) {
+        Preview saved = confirm(operationId);
+        if (!"CONFIRMED".equals(saved.status())) return saved;
+        var change = changes.get(operationId);
+        var approved = change.payload().path("approved");
+        if (approved.isEmpty() || !bindings.matches(change.newIntent(), bindings.inspectRule(change.ruleId())))
+            return response(change, "CONFIRMED", "RSS 已保存，当前没有可确认的补集资源");
+        var batch = backfill.submit(saved.ruleId(), UUID.fromString(operationId), includeExceptions, approved);
+        long count = batch.results().stream().filter(item -> "SUBMITTED".equals(item.status())).count();
+        return new Preview(operationId, saved.ruleId(), saved.status(), saved.rssUrl(), saved.group(),
+                "RSS 已保存，已提交 " + count + " 集。" + batch.message(), null, batch);
     }
 
     public Preview confirm(String operationId) {
@@ -148,13 +172,13 @@ public class AnimeFollowRssService {
             bindings.finishRssChange(change);changes.confirmed(operationId);
             return response(change,"CONFIRMED","RSS 已保存；原规则、启用状态和历史保留，后续按原轮询处理");
         } catch(AutoBangumiClient.ApiFailure failure) {
-            throw conflict("换源结果待核实；请使用当前操作继续确认，不会新建订阅");
+            throw conflict("正在核实换源结果，暂不提交补集");
         } catch(org.springframework.dao.DuplicateKeyException occupied) {
             throw conflict("该规则或 RSS 已有操作，请核实原操作");
         }
     }
     private Preview response(AnimeFollowRssChanges.Change c,String status,String message) {
-        return new Preview(c.operationId(),c.ruleId(),status,URI.create(c.newIntent().rssUrl()).getHost(),c.newIntent().groupName(),message);
+        return new Preview(c.operationId(),c.ruleId(),status,URI.create(c.newIntent().rssUrl()).getHost(),c.newIntent().groupName(),message,null,null);
     }
     static String validateUrl(String value) {
         try {
@@ -170,5 +194,7 @@ public class AnimeFollowRssService {
     @Schema(description="换源选择：搜索候选引用或手动 RSS 二选一")
     public record Selection(@JsonProperty("candidate_ref") String candidateRef,@JsonProperty("rss_url") String rssUrl,String parser) {}
     public record Preview(@JsonProperty("operation_id") String operationId,@JsonProperty("rule_id") int ruleId,
-                          String status,@JsonProperty("rss_url") String rssUrl,String group,String message) {}
+                          String status,@JsonProperty("rss_url") String rssUrl,String group,String message,
+                          @Schema(nullable=true,description="仅预览返回实际资源") AnimeBackfillPreview.Plan plan,
+                          @Schema(nullable=true,description="仅保存并补集返回提交结果") AnimeFollowBackfill.Batch batch) {}
 }

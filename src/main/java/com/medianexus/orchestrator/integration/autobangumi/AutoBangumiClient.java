@@ -89,8 +89,18 @@ public class AutoBangumiClient {
                 StandardCharsets.UTF_8));
     }
 
+    public JsonNode previewResources(int ruleId, JsonNode replacement, java.util.List<Integer> episodes) {
+        String query = episodes.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+        String route = "plugins/medianexus-bridge/rules/" + ruleId + "/resources?episodes=" + query;
+        return parse(new String(exchange("POST", route, replacement).body(), StandardCharsets.UTF_8));
+    }
+
     public JsonNode applyRssChange(int ruleId,JsonNode payload) {
-        return parse(new String(exchange("POST","plugins/medianexus-bridge/rules/"+ruleId+"/rss",payload).body(),StandardCharsets.UTF_8));
+        // 预览选择仅用于本站再次核对资源，宿主只接收原子换源契约。
+        var request = (com.fasterxml.jackson.databind.node.ObjectNode) payload.deepCopy();
+        request.remove("approved");
+        return parse(new String(exchange("POST", "plugins/medianexus-bridge/rules/" + ruleId + "/rss", request).body(),
+                StandardCharsets.UTF_8));
     }
     public JsonNode rssOperation(String operationId) {
         try { return read("plugins/medianexus-bridge/operations/"+java.util.UUID.fromString(operationId)); }

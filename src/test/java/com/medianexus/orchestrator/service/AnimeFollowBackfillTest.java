@@ -105,7 +105,7 @@ class AnimeFollowBackfillTest {
     @Test void unavailableStockNeverResumesOrDiscovers() throws Exception {
         aired();
         when(inventory.check(4059, 1)).thenReturn(AnimeSeasonInventory.Snapshot.unknown("UNAVAILABLE"));
-        assertThat(backfill.submit(65, id).message()).contains("库存待核实");
+        assertThat(backfill.submit(65, id).message()).contains("暂时无法确认库存");
         verifyNoInteractions(ab, releases);
     }
 
@@ -137,5 +137,55 @@ class AnimeFollowBackfillTest {
         assertThat(blocked).containsOnlyKeys(9);
         assertThat(blocked.get(9).status()).isEqualTo("VERIFY");
         assertThat(blocked.get(9).taskId()).isEqualTo("whole");
+    }
+
+    @Test void exceptionsRequireOptInAndOnlyRetryTheObservedParent() throws Exception {
+        aired();
+        when(inventory.check(4059,1)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(2,3),"now"));
+        when(releases.existingEpisode(4059,1,1)).thenReturn(
+                new AutoBangumiReleaseService.Result("RETRY","original","SUCCEEDED","done",null));
+        assertThat(backfill.submitSelected(65,id,false,java.util.Set.of(1)).results().get(0).status()).isEqualTo("SKIPPED");
+        verifyNoInteractions(ab);
+        var next = UUID.randomUUID();
+        when(batches.begin(next,65,7L)).thenReturn(true);
+        when(ab.read(anyString())).thenReturn(json.readTree("""
+            {"rule_id":65,"season":1,"episode_offset":0,"choices":[{"episode":1,"status":"FOUND",
+            "source":"OTHER","title":"[B] FX - 01","group":"B","btih":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+            """));
+        when(releases.retryBackfill(any(),eq(binding),eq("B"),eq(next.toString()),eq("original")))
+                .thenReturn(new AutoBangumiReleaseService.Result("ACCEPTED","new","PENDING","created",null));
+        assertThat(backfill.submit(65,next).results().get(0).taskId()).isEqualTo("new");
+        verify(releases,never()).acceptBackfill(any(),any(),any(),any());
+    }
+
+    @Test void previewIncludesFallbackAndStopsWhenSourceChanged() throws Exception {
+        aired();
+        var inspect = new AnimeBackfillPreview(ab, tmdb, inventory, batches, releases);
+        var intent = new AutoBangumiBindingRegistry.Intent("origin","url","raw","A",1,1,"",0,0,"ab","FX","FX",4059,7);
+        when(inventory.check(4059,1)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(1),"now"));
+        var payload = json.createObjectNode();
+        payload.putObject("expected").putObject("rss").put("enabled",true);
+        payload.putObject("replacement");
+        when(releases.existingEpisode(4059,1,2)).thenReturn(
+                new AutoBangumiReleaseService.Result("RETRY","old","FAILED","failed",null));
+        when(releases.existingEpisode(4059,1,3)).thenReturn(
+                new AutoBangumiReleaseService.Result("SKIPPED","busy","DOWNLOADING","downloading","处理中"));
+        var response = json.readTree("""
+            {"rule_id":65,"season":1,"episode_offset":0,
+             "resources":[{"episode":1,"title":"A - 01"},{"episode":3,"title":"A - 03","eligible":true}],
+             "choices":[{"episode":2,"status":"FOUND","source":"OTHER","group":"B","title":"B - 02",
+                         "btih":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resolution":"1080p","subtitle":"简中"}]}
+            """);
+        when(ab.previewResources(65,payload.path("replacement"),List.of(2))).thenReturn(response);
+        when(releases.matchesEpisode("B - 02",2,0)).thenReturn(true);
+        var plan = inspect.inspect(65,intent,payload);
+        assertThat(plan.count()).isEqualTo(2);
+        assertThat(plan.resources()).extracting(AnimeBackfillPreview.Resource::reason).containsExactly("已收录","处理中","将补集");
+        assertThat(plan.resources().get(2).exception()).isTrue();
+        assertThat(plan.resources().get(2).source()).isEqualTo("OTHER");
+        ((com.fasterxml.jackson.databind.node.ObjectNode)response.path("choices").get(0)).put("group","C");
+        when(ab.read(anyString())).thenReturn(response);
+        assertThat(backfill.submit(65,id,true,payload.path("approved")).results().get(0).reason()).contains("已变化");
+        verify(releases,never()).retryBackfill(any(),any(),any(),any(),any());
     }
 }

@@ -7,7 +7,7 @@ import com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper;
 import com.medianexus.orchestrator.mapper.UserMapper;
 import com.medianexus.orchestrator.model.AnimeMagnetIngestTask;
 import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig.Binding;
-import com.medianexus.orchestrator.common.exception.BusinessException;
+import java.util.Set;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -39,10 +39,14 @@ public class AutoBangumiReleaseService {
         this.users = users; this.ingest = ingest; this.transaction = new TransactionTemplate(transactions); this.episodes = episodes;
     }
 
-    private record Backfill(Binding verified, String group, String operationId) {}
+    private record Backfill(Binding verified, String group, String operationId, String parent) {}
 
     public Result acceptBackfill(Request request, Binding verified, String group, String operationId) {
-        return reserve(request, new Backfill(verified, group, operationId));
+        return reserve(request, new Backfill(verified, group, operationId, null));
+    }
+
+    Result retryBackfill(Request request, Binding verified, String group, String operationId, String parent) {
+        return reserve(request, new Backfill(verified, group, operationId, parent));
     }
 
     public Result accept(Request request) {
@@ -65,10 +69,14 @@ public class AutoBangumiReleaseService {
         catch (ArithmeticException overflow) { throw error(HttpStatus.BAD_REQUEST, "Episode overflow"); }
         if (expected <= 0) throw error(HttpStatus.BAD_REQUEST, "Mapped episode must be positive");
         String hash = normalizeHash(request.magnet());
-        String id = UUID.nameUUIDFromBytes((binding.instanceId() + "|" + binding.ruleId() + "|" + hash)
+        String resourceId = UUID.nameUUIDFromBytes((binding.instanceId() + "|" + binding.ruleId() + "|" + hash)
                 .getBytes(StandardCharsets.UTF_8)).toString();
-        Receipt existing = receipts.find(id);
-        if (existing != null) return duplicate(existing, request.episode());
+        String parent = backfill == null ? null : backfill.parent();
+        String id = parent == null ? resourceId : UUID.randomUUID().toString();
+        Receipt existing = receipts.find(resourceId);
+        if (parent != null && existing != null && existing.expectedEpisode() != expected)
+            throw error(HttpStatus.CONFLICT, "资源已绑定其他集号");
+        if (existing != null && parent == null) return duplicate(existing, request.episode());
         var user = users.selectById(binding.userId());
         // This baseline has no enabled column; only the two supported active roles are allowed.
         if (user == null || !("USER".equals(user.getRole()) || "ADMIN".equals(user.getRole())))
@@ -78,15 +86,29 @@ public class AutoBangumiReleaseService {
         AnimeMagnetIngestTask task;
         try {
             task = transaction.execute(status -> {
-                receipts.insert(receipt); // Both uniqueness constraints arbitrate concurrent acceptance.
+                String root = null;
+                if (parent == null) {
+                    receipts.insert(receipt);
+                } else {
+                    root = receipts.episodeTask(binding.tmdbId(), binding.season(), expected);
+                    if (root == null) throw error(HttpStatus.CONFLICT, "原任务占位缺失");
+                    var chain = receipts.attempts(root);
+                    if (chain.isEmpty() || !parent.equals(chain.get(0).getId())
+                            || chain.stream().anyMatch(t -> !TERMINAL.contains(t.getStatus())))
+                        throw error(HttpStatus.CONFLICT, "原任务已变化");
+                    if (uncertain(chain.get(0))) ingest.confirmStopped(chain.get(0));
+                    receipts.insertAttempt(receipt, parent);
+                }
                 var created = ingest.persistEpisodeTask(id, user, binding, request.magnet().trim(), hash, request.releaseTitle());
+                if (parent != null && receipts.linkAttempt(id, root, parent) != 1)
+                    throw error(HttpStatus.CONFLICT, "补集尝试未关联");
                 if (backfill != null && receipts.markBackfill(id, backfill.group(), backfill.operationId()) != 1)
                     throw error(HttpStatus.CONFLICT, "补集来源未保存");
                 return created;
             });
         } catch (DuplicateKeyException conflict) {
             existing = receipts.find(id); // Outside rolled-back transaction, see committed winner.
-            if (existing != null) return duplicate(existing, request.episode());
+            if (existing != null && parent == null) return duplicate(existing, request.episode());
             throw error(HttpStatus.CONFLICT, "Episode already reserved; replacement is disabled");
         }
         // Commit has completed. Never delete or re-submit a persisted receipt on any later error.
@@ -94,41 +116,39 @@ public class AutoBangumiReleaseService {
         return result("ACCEPTED", task);
     }
 
-    /** 只用于管理员主动补集。只有无占位时才允许调用方继续选源。 */
+    private static final Set<String> TERMINAL = Set.of("FAILED", "INTERRUPTED", "SUCCEEDED", "PARTIAL_SUCCESS");
+
+    boolean matchesEpisode(String title, int expected, int offset) {
+        return episodes.regularEpisode(title).filter(raw -> (long) raw + offset == expected).isPresent();
+    }
+
+    boolean verifiedStopped(int tmdb, int season, String taskId) {
+        var receipt = receipts.find(taskId);
+        if (receipt == null || receipt.tmdbId() != tmdb || receipt.seasonNumber() != season) return false;
+        var result = existingEpisode(tmdb, season, receipt.expectedEpisode());
+        return result != null && taskId.equals(result.taskId()) && "RETRY".equals(result.disposition());
+    }
+
+    private boolean uncertain(AnimeMagnetIngestTask task) {
+        return task.getErrorMessage() != null && task.getErrorMessage().contains("OFFLINE_UNRESOLVED")
+                || "INTERRUPTED".equals(task.getStatus()) && task.getOpenlistTaskId() != null;
+    }
+
+    /** 预览和提交共享只读判断。重新接单在事务内锁定并核对同一尝试。 */
     public Result existingEpisode(int tmdbId, int season, int episode) {
         requireReady();
         String id = receipts.episodeTask(tmdbId, season, episode);
         if (id == null) return null;
         var attempts = receipts.attempts(id);
         if (attempts.isEmpty()) return new Result("VERIFY", id, null, null, "已有占位，原任务缺失");
-        var task = attempts.get(0);
-        String status = task.getStatus();
-        String stage = task.getStage();
-        if (attempts.size() != 1 || !id.equals(task.getId()))
-            return new Result("VERIFY", task.getId(), status, stage, "已有其他尝试，请核查任务链");
-        return switch (status) {
-            case "PENDING", "SUBMITTED", "DOWNLOADING", "ORGANIZING" ->
-                new Result("SKIPPED", id, status, stage, "原任务处理中");
-            case "SUCCEEDED" -> new Result("VERIFY", id, status, stage, "原任务已成功，请核查交付与媒体库同步");
-            case "INTERRUPTED", "FAILED" -> resumeOriginal(task);
-            default -> new Result("VERIFY", id, status, stage, "原任务结果不明");
-        };
-    }
-
-    private Result resumeOriginal(AnimeMagnetIngestTask task) {
-        String id = task.getId();
-        try {
-            if (task.getOpenlistTaskId() == null) {
-                ingest.resumeQueuedEpisode(id);
-                return new Result("RESUMED", id, "PENDING", "created", "已续排原任务");
-            }
-            var recovery = ingest.recoverEpisodeOrganization(id);
-            if ("QUEUED".equals(recovery.status()))
-                return new Result("RESUMED", id, "ORGANIZING", recovery.phase(), "已续接原任务整理");
-        } catch (BusinessException insufficientEvidence) {
-            // 恢复入口核对下载提交记录、凭据和文件证据，拒绝时保留原占位。
+        for (var task : attempts) {
+            if (!TERMINAL.contains(task.getStatus()))
+                return new Result("SKIPPED", task.getId(), task.getStatus(), task.getStage(), "此集正在处理，已跳过");
         }
-        return new Result("VERIFY", id, task.getStatus(), task.getStage(), "请核查原任务的下载和整理记录");
+        var task = attempts.get(0);
+        if (uncertain(task) && !ingest.cloudStopped(task))
+            return new Result("VERIFY", task.getId(), task.getStatus(), task.getStage(), "云端结果待核实，请先查看原任务");
+        return result("RETRY", task);
     }
 
     public Result get(String taskId) {

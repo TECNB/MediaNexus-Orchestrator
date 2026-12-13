@@ -19,7 +19,8 @@ class AnimeFollowRssServiceTest {
     private final AnimeFollowService follow = mock(AnimeFollowService.class);
     private final AutoBangumiBindingRegistry bindings = mock(AutoBangumiBindingRegistry.class);
     private final AnimeFollowRssChanges changes = mock(AnimeFollowRssChanges.class);
-    private final AnimeFollowRssService service = new AnimeFollowRssService(auth, ab, follow, bindings, changes, json);
+    private final AnimeFollowBackfill backfill = mock(AnimeFollowBackfill.class);
+    private final AnimeFollowRssService service = new AnimeFollowRssService(auth, ab, follow, bindings, changes, json, mock(AnimeBackfillPreview.class), backfill);
     private final AutoBangumiBindingRegistry.Intent oldIntent = intent("https://old.invalid/feed");
     private ObjectNode rule;
 
@@ -86,7 +87,7 @@ class AnimeFollowRssServiceTest {
     @Test void lostResponseReusesOperationAndDoesNotResubmitAppliedWrite() throws Exception {
         var change = preview(); var result = applied(change);
         when(ab.applyRssChange(32, change.payload())).thenThrow(new AutoBangumiClient.ApiFailure("TRANSPORT"));
-        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("待核实");
+        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("正在核实换源结果");
         verify(changes, never()).cancelled(any());
         when(ab.rssOperation(change.operationId())).thenReturn(result);
         assertThat(service.confirm(change.operationId()).status()).isEqualTo("CONFIRMED");
@@ -139,7 +140,7 @@ class AnimeFollowRssServiceTest {
     @Test void lookupFailureBeforeSendLeavesPreviewRetryable() throws Exception {
         var change = preview();
         when(ab.rssOperation(change.operationId())).thenThrow(new AutoBangumiClient.ApiFailure("TRANSPORT")).thenReturn(null);
-        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("待核实");
+        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("正在核实换源结果");
         verify(changes, never()).sending(any());
         var result = applied(change);
         when(ab.applyRssChange(32, change.payload())).thenReturn(result);
@@ -153,5 +154,19 @@ class AnimeFollowRssServiceTest {
                 change.payload(), change.oldIntent(), change.newIntent(), "SENDING"));
         assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("未重放");
         verify(ab,never()).applyRssChange(anyInt(),any());
+    }
+
+    @Test void saveAndFillWaitsForConfirmedSourceAndReusesOriginalId() throws Exception {
+        var change = preview();
+        var approved = ((ObjectNode)change.payload()).putObject("approved");
+        approved.putObject("1").put("group","B");
+        var id = UUID.fromString(change.operationId());
+        var result = applied(change);
+        when(ab.applyRssChange(32, change.payload())).thenReturn(result);
+        when(backfill.submit(32,id,false,approved)).thenReturn(new AnimeFollowBackfill.Batch(id,true,"完成",java.util.List.of()));
+        assertThat(service.saveAndFill(change.operationId(),false).batch().operationId()).isEqualTo(id);
+        var order = inOrder(changes,backfill);
+        order.verify(changes).confirmed(change.operationId());
+        order.verify(backfill).submit(32,id,false,approved);
     }
 }

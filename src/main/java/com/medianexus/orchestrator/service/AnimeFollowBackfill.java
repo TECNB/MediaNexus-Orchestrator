@@ -48,17 +48,36 @@ public class AnimeFollowBackfill {
             @Schema(description = "CURRENT、HISTORY、OTHER，未选源或中断后来源不明时为空", nullable = true) String source,
             @Schema(description = "关联任务，无法关联时为空", nullable = true) String taskId) {}
 
+    public boolean verifyCloud(int ruleId, UUID taskId) {
+        long owner = auth.requireAdminUser().getId();
+        var rule = bindings.inspectRule(ruleId);
+        var intent = bindings.intentForRule(rule, owner);
+        return releases.verifiedStopped(intent.tmdbId(), intent.season(), taskId.toString());
+    }
+
     public Batch read(int ruleId, UUID operation) {
         return batches.read(operation, ruleId, auth.requireAdminUser().getId());
     }
 
     public Batch submit(int ruleId, UUID operation) {
+        return submit(ruleId, operation, true, null);
+    }
+
+    public Batch submitSelected(int ruleId, UUID operation, boolean includeExceptions, Set<Integer> selected) {
+        return runBatch(ruleId, operation, includeExceptions, null, selected);
+    }
+
+    Batch submit(int ruleId, UUID operation, boolean includeExceptions, JsonNode approved) {
+        return runBatch(ruleId, operation, includeExceptions, approved, null);
+    }
+
+    private Batch runBatch(int ruleId, UUID operation, boolean includeExceptions, JsonNode approved, Set<Integer> selected) {
         long owner = auth.requireAdminUser().getId();
         if (!batches.begin(operation, ruleId, owner)) return batches.read(operation, ruleId, owner);
         var results = new TreeMap<Integer, Item>();
         String message;
         try {
-            message = fill(ruleId, operation, results);
+            message = fill(ruleId, operation, results, includeExceptions, approved, selected);
         } catch (RuntimeException unavailable) {
             message = "绑定、排期或任务状态待核实，请先刷新追更记录。";
         }
@@ -67,17 +86,20 @@ public class AnimeFollowBackfill {
         return response;
     }
 
-    private String fill(int ruleId, UUID operation, Map<Integer, Item> results) {
+    private String fill(int ruleId, UUID operation, Map<Integer, Item> results, boolean includeExceptions, JsonNode approved, Set<Integer> selected) {
         var binding = bindings.resolve("oracle-ab", Integer.toString(ruleId));
         int id = binding.tmdbId(), season = binding.season();
         var schedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
                 LocalDate.now(ZoneId.of("Asia/Shanghai")));
         if (schedule.airedEpisodes().isEmpty()) return "未找到可核实的已播正片，未提交。";
         var stock = inventory.check(id, season);
-        if (!"VERIFIED".equals(stock.status())) return "媒体库库存待核实，未提交。";
-        var wanted = schedule.airedEpisodes().stream().filter(n -> !stock.episodes().contains(n)).toList();
-        if (wanted.isEmpty()) return "已确认播出的正片均已收录。";
+        if (!"VERIFIED".equals(stock.status())) return "暂时无法确认库存，未提交补集。";
+        var wanted = schedule.airedEpisodes().stream().filter(n -> !stock.episodes().contains(n))
+                .filter(n -> selected == null || selected.contains(n)).toList();
+        if (wanted.isEmpty()) return selected == null ? "已播剧集已收齐。" : "所选剧集已收录或尚未确认播出。";
 
+        if (approved != null) wanted = wanted.stream().filter(n -> approved.has(n.toString())).toList();
+        var parents = new HashMap<Integer,String>();
         results.putAll(batches.otherTasks(id, season, wanted));
         var candidates = new ArrayList<Integer>();
         for (int episode : wanted) {
@@ -85,6 +107,12 @@ public class AnimeFollowBackfill {
             try {
                 var previous = releases.existingEpisode(id, season, episode);
                 if (previous == null) candidates.add(episode);
+                else if ("RETRY".equals(previous.disposition())) {
+                    if (includeExceptions) {
+                        parents.put(episode, previous.taskId());
+                        candidates.add(episode);
+                    } else results.put(episode, new Item(episode, "SKIPPED", "本次未选择异常集", null, null, previous.taskId()));
+                }
                 else results.put(episode, new Item(episode, "RESUMED".equals(previous.disposition()) ? "SUBMITTED" : previous.disposition(),
                         previous.errorMessage(), null, null, previous.taskId()));
             } catch (RuntimeException unknown) {
@@ -101,12 +129,15 @@ public class AnimeFollowBackfill {
                 if (!"VERIFIED".equals(fresh.status())) outcome = verify(episode);
                 else if (fresh.episodes().contains(episode)) outcome = new Item(episode, "SKIPPED", "媒体库已收录", null, null, null);
                 else if (blocked.containsKey(episode)) outcome = blocked.get(episode);
-                else outcome = submitChoice(binding, operation, episode, choices.get(episode));
+                else if (approved != null && !matches(approved.path(String.valueOf(episode)), choices.get(episode),
+                        parents.getOrDefault(episode, "")))
+                    outcome = new Item(episode, "SKIPPED", "资源或任务已变化，请重新核对", null, null, null);
+                else outcome = submitChoice(binding, operation, episode, choices.get(episode), parents.get(episode));
                 results.put(episode, outcome);
                 batches.save(new Batch(operation, false, "正在提交补集任务", List.copyOf(results.values())));
             }
         }
-        return "已完成本次核查，已提交的任务仍需等待媒体库收录。";
+        return "本次补集核查完成。";
     }
 
     private Map<Integer, JsonNode> choices(Binding binding, List<Integer> candidates) {
@@ -126,11 +157,17 @@ public class AnimeFollowBackfill {
         }
     }
 
-    private Item submitChoice(Binding binding, UUID operation, int episode, JsonNode choice) {
+    private boolean matches(JsonNode approval, JsonNode row, String parent) {
+        return row != null && parent.equals(approval.path("parent").asText())
+                && approval.path("hash").equals(row.path("btih")) && approval.path("group").equals(row.path("group"))
+                && approval.path("source").equals(row.path("source"));
+    }
+
+    private Item submitChoice(Binding binding, UUID operation, int episode, JsonNode choice, String parent) {
         String status = choice == null ? "" : choice.path("status").asText();
-        if ("PROTECTED".equals(status)) return new Item(episode, "VERIFY", "原订阅保护规则阻止提交，请核查已有文件和排除项", null, null, null);
-        if ("NOT_FOUND".equals(status)) return new Item(episode, status, "未发现符合条件的中文单集", null, null, null);
-        if (!"FOUND".equals(status)) return new Item(episode, "FAILED", "来源读取不完整，请稍后重试", null, null, null);
+        if ("PROTECTED".equals(status)) return new Item(episode, "VERIFY", "已有文件或命中排除规则，暂未补集", null, null, null);
+        if ("NOT_FOUND".equals(status)) return new Item(episode, status, "当前没有匹配的中文单集", null, null, null);
+        if (!"FOUND".equals(status)) return new Item(episode, "FAILED", "未能读取完整的 RSS 资源，请重试", null, null, null);
         String group = choice.path("group").asText(""), source = choice.path("source").asText("");
         String hash = choice.path("btih").asText("");
         if (!Set.of("CURRENT", "OTHER", "HISTORY").contains(source) || group.isBlank() || group.length() > 128
@@ -138,9 +175,10 @@ public class AnimeFollowBackfill {
         try {
             var request = new AutoBangumiReleaseService.Request(binding.instanceId(), binding.ruleId(), "magnet:?xt=urn:btih:" + hash,
                     choice.path("title").asText(""), Math.subtractExact(episode, binding.episodeOffset()));
-            var result = releases.acceptBackfill(request, binding, group, operation.toString());
-            if ("DUPLICATE".equals(result.disposition())) return new Item(episode, "SKIPPED", "已接单，请查看原任务", null, null, result.taskId());
-            return new Item(episode, "SUBMITTED", "已接单，等待入库", group, source, result.taskId());
+            var result = parent == null ? releases.acceptBackfill(request, binding, group, operation.toString())
+                    : releases.retryBackfill(request, binding, group, operation.toString(), parent);
+            if ("DUPLICATE".equals(result.disposition())) return new Item(episode, "SKIPPED", "此集正在处理，已跳过", null, null, result.taskId());
+            return new Item(episode, "SUBMITTED", "已接单，等待调度", group, source, result.taskId());
         } catch (ResponseStatusException rejected) {
             if (rejected.getStatusCode().value() == 400) return new Item(episode, "FAILED", "资源未通过接单校验", group, source, null);
             return verify(episode);

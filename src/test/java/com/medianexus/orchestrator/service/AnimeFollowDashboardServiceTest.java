@@ -47,7 +47,7 @@ class AnimeFollowDashboardServiceTest {
                 """, null)));
         when(reads.episodes()).thenReturn(List.of(episode("receipt-1","task-1",1,"SUCCEEDED","2026-12-01T10:05:00"),
                 new EpisodeRow("110","receipt-2",2,LocalDateTime.parse("2026-12-08T09:00:00"),"task-2","ORGANIZING","strm_delivery",
-                        "Show - 02","old error",LocalDateTime.parse("2026-12-08T09:00:00"),LocalDateTime.parse("2026-12-08T09:30:00"),"AUTO",null)));
+                        "Show - 02","old error",LocalDateTime.parse("2026-12-08T09:00:00"),LocalDateTime.parse("2026-12-08T09:30:00"),"AUTO",null,null,false)));
         when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
                 {"season_number":2,"poster_path":"/season.jpg","episodes":[{"episode_number":1,"air_date":"2026-12-01"},
                 {"episode_number":2,"air_date":"2026-12-08"},{"episode_number":3,"air_date":null}]}
@@ -111,7 +111,7 @@ class AnimeFollowDashboardServiceTest {
     @Test void retryUsesLatestAttemptButRetainsFirstReceiptTimeAndUpstreamFailureDoesNotBecomeEmpty() {
         var original = episode("r1","t1",1,"FAILED","2026-12-01T10:05:00");
         var retry = new EpisodeRow("110","r1",1,original.firstReceivedAt(),"retry","SUCCEEDED","succeeded",
-                "Show - 01",null,LocalDateTime.parse("2026-12-02T10:00:00"),LocalDateTime.parse("2026-12-02T11:00:00"),"AUTO",null);
+                "Show - 01",null,LocalDateTime.parse("2026-12-02T10:00:00"),LocalDateTime.parse("2026-12-02T11:00:00"),"AUTO",null,null,false);
         when(reads.episodes()).thenReturn(List.of(original,retry));
         var current = service.overview().subscriptions().get(1);
         assertThat(current.history()).hasSize(2);
@@ -238,7 +238,7 @@ class AnimeFollowDashboardServiceTest {
     private EpisodeRow episode(String receipt,String task,int ep,String status,String received) {
         var time=LocalDateTime.parse(received);
         return new EpisodeRow("110",receipt,ep,time,task,status,status.toLowerCase(),"Show - "+ep,null,time,
-                "SUCCEEDED".equals(status)?time.plusMinutes(30):null,"AUTO",null);
+                "SUCCEEDED".equals(status)?time.plusMinutes(30):null,"AUTO",null,null,false);
     }
     @Test void onlyAttributesVerifiedVideosToCompletedManualPublications() throws Exception {
         when(inventory.check(42, 2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED", List.of(1, 2), "2026-12-08T10:05:00+08:00"));
@@ -263,7 +263,7 @@ class AnimeFollowDashboardServiceTest {
         var rule = (com.fasterxml.jackson.databind.node.ObjectNode) ab.rules().get(1);
         rule.put("rss_link", "https://rss.example/feed?token=hidden");
         when(reads.episodes()).thenReturn(List.of(new EpisodeRow("110","receipt",2,LocalDateTime.now(),
-                "task","SUCCEEDED","done","[青空字幕组] Show - 02",null,LocalDateTime.now(),null,"AUTO",null)));
+                "task","SUCCEEDED","done","[青空字幕组] Show - 02",null,LocalDateTime.now(),null,"AUTO",null,null,false)));
         var card = service.overview().subscriptions().get(1);
         assertThat(card.sources().get(0).site()).isEqualTo("rss.example");
         assertThat(card.history().get(0).sourceGroup()).isEqualTo("青空字幕组");

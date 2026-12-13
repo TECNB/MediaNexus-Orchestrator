@@ -59,6 +59,10 @@ public class AnimeFollowDashboardService {
     }
 
     public Overview overview() {
+        return overview(Set.of());
+    }
+
+    public Overview overview(Set<Integer> rulesToRefresh) {
         auth.requireAdminUser();
         JsonNode rules = ab.rules();
         JsonNode feeds = ab.read("rss");
@@ -119,6 +123,7 @@ public class AnimeFollowDashboardService {
         LocalDateTime now = LocalDateTime.now(clock);
         for (List<Rule> group : groups.values()) {
             Rule primary = group.stream().filter(r -> r.source.currentEnabled()).findFirst().orElse(group.get(0));
+            if (!rulesToRefresh.isEmpty() && group.stream().noneMatch(r -> rulesToRefresh.contains(r.source.ruleId))) continue;
             int id = primary.tmdbId;
             var series = seriesById.computeIfAbsent(id, key -> key == 0 ? CompletableFuture.completedFuture(null)
                     : query(() -> tmdb.getTvDetails(key, "zh-CN"), null));
@@ -167,7 +172,7 @@ public class AnimeFollowDashboardService {
         String totalBasis = schedule.fullCatalog() ? (schedule.ended() ? "CONFIRMED" : "CATALOG")
                 : migrationTotal != null ? "MIGRATION" : "UNKNOWN";
         Comparator<EpisodeRow> attemptOrder = Comparator.comparing(EpisodeRow::taskCreatedAt,
-                Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(EpisodeRow::taskId,
+                Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(row -> !row.superseded()).thenComparing(EpisodeRow::taskId,
                 Comparator.nullsFirst(Comparator.naturalOrder()));
         Map<String, EpisodeRow> currentAttempts = new HashMap<>();
         for (EpisodeRow row : rows) currentAttempts.merge(row.receiptTaskId(), row,
@@ -193,7 +198,7 @@ public class AnimeFollowDashboardService {
                         isFinal(row.status()) ? safeText(row.errorMessage()) : null,
                         row.taskId() == null ? null : "/tasks/anime/" + row.taskId(),
                         row.ruleId(), timestamp(row.taskCreatedAt()), row.equals(currentAttempts.get(row.receiptTaskId())),
-                        row.source(), sourceGroup(row))).toList();
+                        row.source(), sourceGroup(row), row.batchId())).toList();
         Integer weekday = rule.path("air_weekday").isIntegralNumber() && rule.path("air_weekday").asInt() >= 0
                 && rule.path("air_weekday").asInt() <= 6 ? rule.path("air_weekday").asInt() + 1 : null;
         String weekdayBasis = weekday != null ? "RULE" : schedule.nextAirDate() == null ? "UNKNOWN" : "SCHEDULE";
@@ -364,5 +369,6 @@ public class AnimeFollowDashboardService {
                           @Schema(description = "任务创建时间，无关联任务时为 null", nullable = true) String taskCreatedAt,
                           boolean currentAttempt,
                           @Schema(description = "AUTO 自动追更或 BACKFILL 补集") String source,
-                          @Schema(description = "实际字幕组，无来源证据时为 null", nullable = true) String sourceGroup) {}
+                          @Schema(description = "实际字幕组，无来源证据时为 null", nullable = true) String sourceGroup,
+                          @Schema(description = "补集批次，自动追更时为 null", nullable = true) String batchId) {}
 }

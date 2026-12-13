@@ -83,6 +83,22 @@ class AnimeMagnetIngestTaskServiceTest {
         });
     }
 
+    @Test void cloudRecheckRejectsMissingActiveAndCompletedDownloads() {
+        var client = mock(OpenListClient.class);
+        ReflectionTestUtils.setField(service, "openListClient", client);
+        var task = new AnimeMagnetIngestTask();
+        task.setOpenlistTaskId("remote");
+        when(client.offlineTaskInfo("remote")).thenReturn(
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo("remote",4,"missing",0,null,""),
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo("remote",1,"running",50,null,""),
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo("remote",2,"complete",100,null,""),
+                new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo("remote",7,"failed",0,null,""));
+        assertThat(service.cloudStopped(task)).isFalse();
+        assertThat(service.cloudStopped(task)).isFalse();
+        assertThat(service.cloudStopped(task)).isFalse();
+        assertThat(service.cloudStopped(task)).isTrue();
+    }
+
     @Test void startupLeavesJournalOwnedAnimeWithItsDurableRecoveryInsteadOfBlockingAllDownloads() {
         var scheduler = mock(OfflineIngestScheduler.class);
         ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);

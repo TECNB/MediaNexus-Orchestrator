@@ -14,7 +14,7 @@ public class AutoBangumiReceiptInitializer implements ApplicationRunner {
     private volatile boolean ready;
     private volatile boolean accepting;
     public AutoBangumiReceiptInitializer(AutoBangumiReceiptMapper receipts) { this.receipts = receipts; }
-    @Override public void run(ApplicationArguments arguments) { receipts.createTableIfNotExists(); ready = true; }
+    @Override public void run(ApplicationArguments arguments) { receipts.createTableIfNotExists(); receipts.createAttempts(); ready = true; }
     public boolean isReady() { return ready; }
     @org.springframework.core.annotation.Order(org.springframework.core.Ordered.LOWEST_PRECEDENCE)
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)

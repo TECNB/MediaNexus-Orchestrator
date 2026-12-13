@@ -290,11 +290,25 @@ def create_router(plugin):
 
     @router.get('/rules/{rule_id}/backfill')
     async def backfill(rule_id: int, episodes: str):
+        return await discover(rule_id, episodes, None)
+
+    @router.post('/rules/{rule_id}/resources')
+    async def resources(rule_id: int, request: Request, episodes: str = ''):
+        try:
+            replacement = Replacement.model_validate_json(await request.body())
+        except ValueError:
+            raise HTTPException(422, 'invalid candidate') from None
+        return await discover(rule_id, episodes, replacement)
+
+    async def discover(rule_id, episodes, replacement):
         from types import SimpleNamespace
         from module.models import Torrent
-        if not re.fullmatch(r'[1-9]\d{0,4}(,[1-9]\d{0,4})*', episodes):
+        if not episodes and replacement is not None:
+            wanted = []
+        elif not re.fullmatch(r'[1-9]\d{0,4}(,[1-9]\d{0,4})*', episodes):
             raise HTTPException(422, 'invalid episode list')
-        wanted = list(dict.fromkeys(map(int, episodes.split(','))))
+        else:
+            wanted = list(dict.fromkeys(map(int, episodes.split(','))))
         async with Database() as db:
             rule = await db.session.get(Bangumi, rule_id)
             if not rule or len(urls(rule.rss_link)) != 1:
@@ -309,14 +323,29 @@ def create_router(plugin):
             snapshot_rule = SimpleNamespace(**snapshot(rule))
             snapshot_rule.episode_offset = snapshot_rule.episode_offset or 0
             snapshot_rule.season_offset = snapshot_rule.season_offset or 0
-        choices = await backfill_choices(snapshot_rule, rows, wanted)
-        for i, item in enumerate(choices):
+        catalog = []
+        if replacement:
+            import asyncio
+            import ipaddress
+            import socket
+            target = urlsplit(replacement.rss_url)
+            try:
+                addresses = await asyncio.to_thread(socket.getaddrinfo, target.hostname, target.port or 443)
+                if not addresses or any(not ipaddress.ip_address(addr[4][0]).is_global for addr in addresses):
+                    raise ValueError
+            except (ValueError, OSError):
+                raise HTTPException(422, 'unavailable source') from None
+            snapshot_rule.rss_link = replacement.rss_url
+            for field in RULE_FIELDS:
+                setattr(snapshot_rule, field, getattr(replacement, field))
+        choices = await backfill_choices(snapshot_rule, rows, wanted, catalog if replacement else None)
+        for item in choices:
             if item['status'] == 'FOUND':
                 torrent = SimpleNamespace(rss_id=rss_id, name=item['title'])
                 if await plugin.migration_rejection(torrent, snapshot_rule):
-                    choices[i] = {'episode': item['episode'], 'status': 'PROTECTED'}
+                    item['status'] = 'PROTECTED'
         return {'rule_id': rule_id, 'season': snapshot_rule.season + snapshot_rule.season_offset,
-                'episode_offset': snapshot_rule.episode_offset, 'choices': choices}
+                'episode_offset': snapshot_rule.episode_offset, 'choices': choices, 'resources': catalog}
 
     return router
 
@@ -416,7 +445,7 @@ def parse_releases(rule, rows, source):
               and len(query.get('bangumiid', [])) == 1 and query['bangumiid'][0].isdigit())
     releases = []
     for title, reference in rows:
-        if not title or len(title) > 1024 or not reference or re.search(r'(?i)https?://|magnet:|合集|总集|總集|特典|特別篇|特别篇|\b(?:BATCH|COMPLETE)\b', title):
+        if not title or len(title) > 1024 or not reference or re.search(r'(?i)https?://|magnet:|(?:token|passkey|secret|cookie)\s*[:=]|合集|总集|總集|特典|特別篇|特别篇|\b(?:BATCH|COMPLETE)\b', title):
             continue
         try:
             parsed = parse_release_title(title)
@@ -460,7 +489,24 @@ def reference_hash(reference, origin):
     return source_torrent_hash(reference)
 
 
-async def backfill_choices(rule, history, episodes):
+def resource_details(rule, title, reference):
+    from module.parser.analyser.tokenizer.parser import parse_release_title
+    from .medianexus_bridge import release_episode
+    if not title or len(title) > 1024 or re.search(r'(?i)https?://|magnet:|(?:token|passkey|secret|cookie)\s*[:=]', title):
+        return {'title': '无法安全展示资源标题'}
+    row = {'title': title}
+    try:
+        parsed = parse_release_title(title)
+        if parsed:
+            row.update(group=parsed.group, resolution=parsed.resolution, subtitle=parsed.subtitle)
+        row['episode'] = release_episode(title) + rule.episode_offset
+    except (ValueError, TypeError, OverflowError):
+        pass
+    row['eligible'] = bool(parse_releases(rule, [(title, reference)], 'CURRENT'))
+    return row
+
+
+async def backfill_choices(rule, history, episodes, catalog=None):
     import asyncio
     origin = urlsplit(rule.rss_link)
     limited = asyncio.Semaphore(5)
@@ -491,12 +537,20 @@ async def backfill_choices(rule, history, episodes):
                 continue
             found[episode] = {'episode': episode, 'status': 'FOUND', 'title': title, 'source': source,
                               'group': group, 'btih': btih}
+            if catalog is not None:
+                details = resource_details(rule, title, reference)
+                found[episode].update(resolution=details.get('resolution'), subtitle=details.get('subtitle'))
             return
 
     found, failed = {}, set()
     try:
-        current = parse_releases(rule, await read(rule.rss_link), 'CURRENT')
+        entries = await read(rule.rss_link)
+        current = parse_releases(rule, entries, 'CURRENT')
+        if catalog is not None:
+            catalog.extend(resource_details(rule, *row) for row in entries)
     except Exception:
+        if catalog is not None:
+            raise HTTPException(503, 'feed unavailable') from None
         current = []
         failed.update(episodes)
     await asyncio.gather(*(choose(e, current, 'CURRENT') for e in episodes))

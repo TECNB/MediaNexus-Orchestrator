@@ -26,12 +26,22 @@ public class AnimeFollowBackfillController {
     }
 
     @Schema(description = "管理员补集操作，同一编号只接收一次")
-    public record Request(@NotNull @JsonProperty("operation_id") UUID operationId) {}
+    public record Request(@NotNull @JsonProperty("operation_id") UUID operationId,
+            @Schema(description = "同时补异常集，缺省开启", nullable = true, requiredMode = Schema.RequiredMode.NOT_REQUIRED)
+            @JsonProperty("include_exceptions") Boolean includeExceptions,
+            @Schema(description = "本次看板选择的集号上限，缺省核对全部已播集", nullable = true, requiredMode = Schema.RequiredMode.NOT_REQUIRED)
+            java.util.Set<@NotNull @Positive Integer> episodes) {}
 
     @PostMapping
     @Operation(summary = "核实本季缺集后匹配 RSS 并批量提交，不变更订阅")
     public ApiResponse<Batch> submit(@PathVariable @Positive int ruleId, @Valid @RequestBody Request request) {
-        return ApiResponse.success(backfill.submit(ruleId, request.operationId()));
+        return ApiResponse.success(backfill.submitSelected(ruleId, request.operationId(), !Boolean.FALSE.equals(request.includeExceptions()), request.episodes()));
+    }
+
+    @GetMapping("/cloud/{taskId}")
+    @Operation(summary = "只读核实原下载是否已终止，不触发续排或补集")
+    public ApiResponse<Boolean> verifyCloud(@PathVariable @Positive int ruleId, @PathVariable UUID taskId) {
+        return ApiResponse.success(backfill.verifyCloud(ruleId, taskId));
     }
 
     @GetMapping("/{operationId}")

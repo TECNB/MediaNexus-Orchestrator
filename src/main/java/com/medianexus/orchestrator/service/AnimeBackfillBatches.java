@@ -78,7 +78,7 @@ public class AnimeBackfillBatches implements ApplicationRunner {
         batch.results().forEach(item -> results.put(item.episode(), item));
         jdbc.query("""
             SELECT r.expected_episode,t.id,t.release_indexer FROM anime_magnet_ingest_tasks t
-            JOIN autobangumi_release_receipts r ON t.id=r.task_id WHERE t.release_guid=?
+            JOIN autobangumi_release_receipts r ON t.attempt_group_id=r.task_id WHERE t.release_guid=?
             """, (org.springframework.jdbc.core.RowCallbackHandler) rs -> {
             int episode = rs.getInt(1);
             results.putIfAbsent(episode, new Item(episode, "SUBMITTED", "已核实接单，请查看任务进度",

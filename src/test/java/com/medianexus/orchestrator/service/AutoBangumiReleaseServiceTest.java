@@ -101,29 +101,40 @@ class AutoBangumiReleaseServiceTest {
                 .isInstanceOf(ResponseStatusException.class);
         verify(receipts, times(1)).insert(any());
     }
-    @Test void backfillOnlyResumesTheOriginalAttemptAndNeverReplacesAReceipt() {
-        assertThat(service.existingEpisode(42,1,2)).isNull();
+    @Test void backfillChecksRemoteBeforeOfferingAnotherAttempt() {
         when(receipts.episodeTask(42,1,2)).thenReturn("original");
         var original = new AnimeMagnetIngestTask();
         original.setId("original"); original.setStatus("SUCCEEDED");
         when(receipts.attempts("original")).thenReturn(java.util.List.of(original));
-        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("VERIFY");
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RETRY");
         original.setStatus("DOWNLOADING");
         assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("SKIPPED");
-        original.setStatus("INTERRUPTED");
-        when(receipts.attempts("original")).thenReturn(java.util.List.of(original, original));
+        original.setStatus("INTERRUPTED"); original.setErrorMessage("[OFFLINE_UNRESOLVED]");
         assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("VERIFY");
-        verifyNoInteractions(ingest);
-        when(receipts.attempts("original")).thenReturn(java.util.List.of(original));
-        when(ingest.resumeQueuedEpisode("original")).thenReturn("original");
-        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RESUMED");
-        verify(ingest).resumeQueuedEpisode("original");
-        original.setOpenlistTaskId("remote");
-        when(ingest.recoverEpisodeOrganization("original")).thenReturn(new OrganizationRecoveryJournal.RecoveryStatus(
-                "anime","original","organization_recovery","QUEUED",0,0,null));
-        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RESUMED");
-        verify(ingest).recoverEpisodeOrganization("original");
-        verifyNoMoreInteractions(ingest);
-        verify(receipts, never()).insert(any());
+        when(ingest.cloudStopped(original)).thenReturn(true);
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RETRY");
+        verify(ingest,never()).scheduleEpisodeTask(any());
+    }
+
+    @Test void newAttemptKeepsRootAndRejectsStaleParentBeforeScheduling() {
+        var binding = new AutoBangumiBridgeConfig.Binding("oracle-ab","109","Show","Original",42,1,0,7L);
+        when(bindings.resolve("oracle-ab","109")).thenReturn(binding);
+        User user = new User(); user.setId(7L); user.setRole("ADMIN"); when(users.selectById(7L)).thenReturn(user);
+        when(transactions.getTransaction(any())).thenReturn(mock(TransactionStatus.class));
+        var parent = new AnimeMagnetIngestTask(); parent.setId("previous"); parent.setStatus("FAILED");
+        when(receipts.episodeTask(42,1,2)).thenReturn("root");
+        when(receipts.attempts("root")).thenReturn(java.util.List.of(parent));
+        when(receipts.markBackfill(anyString(),eq("Group"),eq("batch"))).thenReturn(1);
+        when(receipts.linkAttempt(anyString(),eq("root"),eq("previous"))).thenReturn(1);
+        when(ingest.persistEpisodeTask(anyString(),eq(user),eq(binding),anyString(),eq(hash),anyString()))
+                .thenAnswer(call -> { var task = new AnimeMagnetIngestTask(); task.setId(call.getArgument(0)); task.setStatus("PENDING"); return task; });
+        var result = service.retryBackfill(request(2,"Show - 02"),binding,"Group","batch","previous");
+        verify(receipts).insertAttempt(argThat(r -> r.taskId().equals(result.taskId()) && r.expectedEpisode()==2),eq("previous"));
+        verify(receipts).linkAttempt(result.taskId(),"root","previous");
+        verify(receipts,never()).insert(any());
+        parent.setStatus("DOWNLOADING");
+        assertThatThrownBy(() -> service.retryBackfill(request(2,"Show - 02"),binding,"Group","other","previous"))
+                .isInstanceOf(ResponseStatusException.class);
+        verify(ingest,times(1)).scheduleEpisodeTask(anyString());
     }
 }

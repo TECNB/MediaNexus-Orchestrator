@@ -18,6 +18,13 @@ public class AnimeFollowDashboardController {
     private final AnimeFollowDashboardService dashboard;
     public AnimeFollowDashboardController(AnimeFollowDashboardService dashboard) { this.dashboard = dashboard; }
 
+    @GetMapping("/progress")
+    @Operation(summary = "只刷新指定追更作品的任务和真实库存")
+    public ApiResponse<AnimeFollowDashboardService.Overview> progress(
+            @org.springframework.web.bind.annotation.RequestParam("rules") java.util.Set<Integer> rules) {
+        return ApiResponse.success(dashboard.overview(rules));
+    }
+
     @GetMapping("/overview")
     @Operation(summary = "读取动漫追更总览", description = "管理员查看规则、首次收种、已入库集数和更新记录；无精确播出时刻时不计算延迟。")
     public ApiResponse<AnimeFollowDashboardService.Overview> overview() {

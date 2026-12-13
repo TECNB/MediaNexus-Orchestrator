@@ -182,7 +182,9 @@ public class AnimeMagnetIngestTaskService {
              AND ((status='PENDING' AND stage='created' AND openlist_task_id IS NULL)
                OR (status IN ('DOWNLOADING','ORGANIZING') AND stage=LOWER(status)
                    AND COALESCE(openlist_task_id,'')<>''))
-             AND EXISTS (SELECT 1 FROM autobangumi_release_receipts r
+             AND EXISTS (SELECT 1 FROM (
+                         SELECT task_id,btih,tmdb_id,season_number FROM autobangumi_release_receipts
+                         UNION ALL SELECT task_id,btih,tmdb_id,season_number FROM autobangumi_episode_attempts) r
                          WHERE r.task_id=anime_magnet_ingest_tasks.id AND r.btih=anime_magnet_ingest_tasks.magnet_hash
                            AND r.tmdb_id=anime_magnet_ingest_tasks.tmdb_id AND r.season_number=anime_magnet_ingest_tasks.season_number))
             """;
@@ -202,6 +204,7 @@ public class AnimeMagnetIngestTaskService {
         for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .apply("NOT " + RESUMABLE_BACKFILL)
+                .apply("NOT EXISTS (SELECT 1 FROM autobangumi_episode_attempts a WHERE a.parent_id=anime_magnet_ingest_tasks.id)")
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .and(query -> query.in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
                         .or().like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")))) {
@@ -407,6 +410,25 @@ public class AnimeMagnetIngestTaskService {
     private ReleaseSubmissionSafety submissionSafety;
 
     private boolean manualEnabled() { return manualPaths != null && manualPaths.enabled(); }
+
+    /** 只读核实原下载。取消中、可重试、查无记录及缺少回执均不证明已停止。 */
+    boolean cloudStopped(AnimeMagnetIngestTask task) {
+        if (!StringUtils.hasText(task.getOpenlistTaskId())) return false;
+        var remote = openListClient.offlineTaskInfo(task.getOpenlistTaskId());
+        return remote != null && !"missing".equals(remote.status()) && task.getOpenlistTaskId().equals(remote.id())
+                && (Integer.valueOf(4).equals(remote.state()) || Integer.valueOf(7).equals(remote.state()));
+    }
+
+    void confirmStopped(AnimeMagnetIngestTask task) {
+        if (!cloudStopped(task)) throw new IllegalStateException("云端结果待核实");
+        String hash = getExistingTask(task.getId()).getMagnetHash();
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        offlineScheduler.completeRestartClaim("anime:" + task.getId(), hash);
+                    }
+                });
+    }
 
     /** Requeues only a proven never-submitted episode after restart or preparation failure, keeping its original identity. */
     public String resumeQueuedEpisode(String taskId) {
