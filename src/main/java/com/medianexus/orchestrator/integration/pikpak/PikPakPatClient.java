@@ -338,6 +338,14 @@ public class PikPakPatClient {
 
     public void releaseUploadReceipts() { uploadedFiles.remove(); }
 
+    public void trashMediaFiles(String path, List<String> ids) {
+        Account account = requiredAccount(path);
+        if (!"media-b".equals(account.key) || ids.isEmpty()) throw new OpenListClientException("媒体盘回收目标不正确");
+        ids.forEach(this::validateId);
+        if (readRound.get() != null) readRound.get().clear();
+        requireSuccess(send("POST", "/drive/v1/files:batchTrash", account.token, write(Map.of("ids", ids))));
+    }
+
     public void trashById(String path, String id) {
         validateId(id);
         trashUploadObject(requiredAccount(path), id);

@@ -22,6 +22,7 @@ public interface MediaDeletionTaskMapper extends BaseMapper<MediaDeletionTask> {
                 status VARCHAR(32) NOT NULL,
                 stage VARCHAR(32) NOT NULL,
                 source_paths LONGTEXT NOT NULL,
+                cloud_manifest LONGTEXT NULL,
                 strm_paths LONGTEXT NOT NULL,
                 emby_item_ids LONGTEXT NOT NULL,
                 bgm_target_key VARCHAR(64) NULL,
@@ -38,6 +39,15 @@ public interface MediaDeletionTaskMapper extends BaseMapper<MediaDeletionTask> {
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
             """)
     void createTableIfNotExists();
+
+    @Select("""
+            SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = 'media_deletion_tasks' AND column_name = 'cloud_manifest'
+            """)
+    int countCloudManifestColumn();
+
+    @Update("ALTER TABLE media_deletion_tasks ADD COLUMN cloud_manifest LONGTEXT NULL")
+    void addCloudManifestColumn();
 
     @Select("""
             SELECT COUNT(*) FROM information_schema.columns
@@ -84,10 +94,11 @@ public interface MediaDeletionTaskMapper extends BaseMapper<MediaDeletionTask> {
     int countActiveTarget(@Param("itemId") String itemId);
 
     @Select("""
-            SELECT COUNT(*) FROM media_deletion_tasks
-            WHERE (item_id = #{itemId} OR season_id = #{itemId})
-              AND status IN ('RUNNING', 'SUCCEEDED', 'FAILED')
-              AND stage IN ('NOTIFYING_EMBY', 'VERIFYING', 'COMPLETED')
+            SELECT COUNT(*) FROM (
+                SELECT status, stage, cloud_manifest FROM media_deletion_tasks
+                WHERE item_id = #{itemId} OR season_id = #{itemId}
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            ) latest WHERE status = 'SUCCEEDED' AND stage = 'COMPLETED' AND cloud_manifest IS NOT NULL
             """)
     int countReingestAllowedTarget(@Param("itemId") String itemId);
 }

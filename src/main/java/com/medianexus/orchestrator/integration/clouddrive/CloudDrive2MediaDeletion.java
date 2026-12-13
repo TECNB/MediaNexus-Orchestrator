@@ -5,7 +5,6 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
-import io.grpc.Status;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -78,9 +77,6 @@ public class CloudDrive2MediaDeletion {
                         .map(CloudDrive2FileEntry::name)
                         .collect(java.util.stream.Collectors.toSet());
             } catch (CloudDrive2ClientException exception) {
-                if (exception.getStatusCode() == Status.Code.NOT_FOUND) {
-                    continue;
-                }
                 cloudPaths.forEach((source, cloudPath) -> {
                     if (entry.getKey().equals(parentPath(cloudPath))) {
                         failed.add(source);
@@ -101,15 +97,9 @@ public class CloudDrive2MediaDeletion {
     }
 
     private boolean exists(String cloudPath) {
-        try {
-            return fileOperations.list(parentPath(cloudPath), true).stream()
-                    .anyMatch(entry -> fileName(cloudPath).equals(entry.name()));
-        } catch (CloudDrive2ClientException exception) {
-            if (exception.getStatusCode() == Status.Code.NOT_FOUND) {
-                return false;
-            }
-            throw exception;
-        }
+        // 父目录查询失败也可能是挂载别名失效，只有成功列举才可证明目标缺失。
+        return fileOperations.list(parentPath(cloudPath), true).stream()
+                .anyMatch(entry -> fileName(cloudPath).equals(entry.name()));
     }
 
     private String toCloudDrivePath(String mediaSourcePath) {

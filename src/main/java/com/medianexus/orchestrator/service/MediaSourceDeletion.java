@@ -20,6 +20,10 @@ public class MediaSourceDeletion {
         this.quarkDeletion = quarkDeletion;
     }
 
+    boolean usesQuark(List<String> sources) {
+        return !sources.isEmpty() && sources.stream().allMatch(quarkDeletion::supports);
+    }
+
     public void delete(List<String> mediaSourcePaths) {
         delete(mediaSourcePaths, null);
     }

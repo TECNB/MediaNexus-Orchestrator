@@ -2,7 +2,6 @@ package com.medianexus.orchestrator.service;
 
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MediaStorage;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MediaStorage.Entry;
-import com.medianexus.orchestrator.integration.emby.EmbyLibrary;
 import jakarta.annotation.PreDestroy;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -10,18 +9,16 @@ import java.time.Instant;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import org.springframework.stereotype.Component;
 
-/** Keeps Adult directory size scans off the list request and verifies whole-work deletion boundaries. */
+/** Keeps Adult directory size scans off the list request. */
 @Component
 public class MediaCapacityIndex {
     public record Capacity(Long bytes, String status) {
@@ -33,20 +30,15 @@ public class MediaCapacityIndex {
         }
     }
 
-    private static final Set<String> SIDECARS = Set.of(
-            "srt", "ass", "ssa", "vtt", "smi", "sup", "sub", "idx", "nfo", "jpg", "jpeg", "png", "webp");
-
     private final CloudDrive2MediaStorage storage;
-    private final LocalStrmDeletion strm;
     // ponytail: bounded in-memory cache; use a shared index if this service runs on multiple instances.
     private final Map<ScanKey, CachedCapacity> readings = new LinkedHashMap<>(16, 0.75f, true);
     private final Set<ScanKey> queued = new HashSet<>();
     private final ThreadPoolExecutor scanner = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(12_000), task -> new Thread(task, "media-capacity"));
 
-    public MediaCapacityIndex(CloudDrive2MediaStorage storage, LocalStrmDeletion strm) {
+    public MediaCapacityIndex(CloudDrive2MediaStorage storage) {
         this.storage = storage;
-        this.strm = strm;
     }
 
     Capacity entry(Entry entry) {
@@ -98,64 +90,6 @@ public class MediaCapacityIndex {
             }
         }
         return Capacity.PENDING;
-    }
-
-    /**
-     * Whole-work deletes may include sidecars only after verifying the live tree and checking
-     * that another STRM does not reference it. Shared or unverified folders fall back to exact files.
-     */
-    String confirmedWorkFolder(AdminMediaLibraryScope scope, EmbyLibrary library, String itemPath,
-            List<String> sources, List<String> cleanupPaths) {
-        if (itemPath == null || sources.isEmpty()) return null;
-        try {
-            Function<String, String> mapping = storage.sourcePathMapping();
-            List<String> cloudPaths = sources.stream().map(mapping).distinct().toList();
-            Path folder = workFolder(scope, library, Path.of(itemPath), cloudPaths);
-            if (folder == null || !coversWork(storage.liveFolderFiles(folder.toString()).keySet(), cloudPaths)) {
-                return null;
-            }
-            List<Path> cleanup = cleanupPaths.stream().map(Path::of).toList();
-            List<String> links = strm.allStrmFiles();
-            if (links.isEmpty()) return null;
-            for (String link : links) {
-                if (cleanup.stream().anyMatch(Path.of(link)::startsWith)) continue;
-                String mapped = mapping.apply(strm.resolveMediaSourcePath(link));
-                if (mapped != null && Path.of(mapped).startsWith(folder)) return null;
-            }
-            Path source = Path.of(sources.get(0));
-            int levels = Path.of(cloudPaths.get(0)).getNameCount() - folder.getNameCount();
-            for (int i = 0; i < levels; i++) source = source.getParent();
-            return source.toString();
-        } catch (RuntimeException unsafeFolder) {
-            return null;
-        }
-    }
-
-    private Path workFolder(AdminMediaLibraryScope scope, EmbyLibrary library, Path path, List<String> cloudPaths) {
-        if (cloudPaths.isEmpty() || cloudPaths.contains(null)) return null;
-        Path localFolder = scope.episodic() ? path : path.getParent();
-        if (localFolder == null || localFolder.getFileName() == null || library.locations().stream()
-                .map(Path::of).noneMatch(root -> !localFolder.equals(root) && localFolder.startsWith(root))) {
-            return null;
-        }
-        String name = localFolder.getFileName().toString();
-        List<Path> roots = storage.workRoots(scope.requestValue()).stream().map(Path::of).toList();
-        for (Path folder = Path.of(cloudPaths.get(0)).getParent(); folder != null; folder = folder.getParent()) {
-            Path candidate = folder;
-            if (candidate.getFileName() != null && candidate.getFileName().toString().equals(name)
-                    && roots.stream().anyMatch(root -> !candidate.equals(root) && candidate.startsWith(root))
-                    && cloudPaths.stream().map(Path::of).allMatch(file -> !file.equals(candidate) && file.startsWith(candidate))) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    private boolean coversWork(Set<String> files, List<String> sources) {
-        return files.containsAll(sources) && files.stream().allMatch(file -> {
-            int dot = file.lastIndexOf('.');
-            return sources.contains(file) || (dot >= 0 && SIDECARS.contains(file.substring(dot + 1).toLowerCase(Locale.ROOT)));
-        });
     }
 
     private long sum(Iterable<Long> sizes) {

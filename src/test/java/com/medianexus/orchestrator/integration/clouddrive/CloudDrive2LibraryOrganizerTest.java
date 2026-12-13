@@ -85,6 +85,19 @@ class CloudDrive2LibraryOrganizerTest {
     }
 
     @Test
+    void missingMountIsNeitherDeletionProofNorSyncCleanupPermission() {
+        var targets = new IngestTargetFixtures();
+        targets.useAliasSource("/ActualDrive");
+        var files = new FakeFileOperations();
+        files.failNotFound("/new/TV/Show", 2);
+        var deletion = new CloudDrive2MediaDeletion(files, properties(), targets.registry);
+        var sources = List.of("/mount/new/TV/Show/S01E01.mkv");
+        assertThat(deletion.checkMediaSourcePaths(sources).failed()).containsExactlyElementsOf(sources);
+        assertThatThrownBy(() -> deletion.deleteMediaSourcePaths(sources)).isInstanceOf(CloudDrive2ClientException.class);
+        assertThat(files.events).noneMatch(event -> event.startsWith("delete:"));
+    }
+
+    @Test
     void checksKnownParentDirectlyWithoutRefreshingItsAncestorChain() {
         FakeFileOperations fileOperations = new FakeFileOperations();
         String target = "/WebDAV/Media/Adult/JAV/7.15";

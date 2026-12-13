@@ -20,6 +20,7 @@ public class MediaDeletionTask {
     private String status;
     private String stage;
     private String sourcePaths;
+    private String cloudManifest;
     private String strmPaths;
     private String embyItemIds;
     private String bgmTargetKey;
@@ -51,6 +52,8 @@ public class MediaDeletionTask {
     public void setStage(String stage) { this.stage = stage; }
     public String getSourcePaths() { return sourcePaths; }
     public void setSourcePaths(String sourcePaths) { this.sourcePaths = sourcePaths; }
+    public String getCloudManifest() { return cloudManifest; }
+    public void setCloudManifest(String value) { cloudManifest = value; }
     public String getStrmPaths() { return strmPaths; }
     public void setStrmPaths(String strmPaths) { this.strmPaths = strmPaths; }
     public String getEmbyItemIds() { return embyItemIds; }

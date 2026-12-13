@@ -12,7 +12,6 @@ import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientExcep
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MediaStorage;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MediaStorage.Entry;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
-import com.medianexus.orchestrator.integration.emby.EmbyClientException;
 import com.medianexus.orchestrator.integration.emby.EmbyDeletionItem;
 import com.medianexus.orchestrator.integration.emby.EmbyLibrary;
 import com.medianexus.orchestrator.integration.emby.EmbyMediaLibraryItem;
@@ -60,6 +59,7 @@ public class MediaLibraryDeletionWorkflow {
     private final ObjectMapper objectMapper;
     private final CloudDrive2MediaStorage storage;
     private final MediaCapacityIndex capacities;
+    private final MediaCloudDeletion cloudDeletion;
     private final AtomicBoolean executing = new AtomicBoolean();
 
     public MediaLibraryDeletionWorkflow(
@@ -71,7 +71,8 @@ public class MediaLibraryDeletionWorkflow {
             MediaDeletionTaskMapper taskMapper,
             ObjectMapper objectMapper,
             CloudDrive2MediaStorage storage,
-            MediaCapacityIndex capacities
+            MediaCapacityIndex capacities,
+            MediaCloudDeletion cloudDeletion
     ) {
         this.authService = authService;
         this.catalogService = catalogService;
@@ -82,6 +83,7 @@ public class MediaLibraryDeletionWorkflow {
         this.objectMapper = objectMapper;
         this.storage = storage;
         this.capacities = capacities;
+        this.cloudDeletion = cloudDeletion;
     }
 
     public List<AdminMediaSeasonResponse> listSeasons(String itemId, String library) {
@@ -150,8 +152,8 @@ public class MediaLibraryDeletionWorkflow {
     private AdminMediaDeletionTaskResponse startDeletion(String itemId, AdminMediaLibraryScope scope,
             EmbyLibrary embyLibrary, String seasonId, BgmDeletionLink link) {
         EmbyMediaLibraryItem item = catalogService.requireDeletableItem(itemId, scope, embyLibrary);
-        if (taskMapper.countActiveTarget(StringUtils.hasText(seasonId) ? seasonId : itemId) > 0
-                || (link != null && StringUtils.hasText(seasonId) && taskMapper.countActiveTarget(itemId) > 0)) {
+        if (taskMapper.countActiveTarget(itemId) > 0
+                || (StringUtils.hasText(seasonId) && taskMapper.countActiveTarget(seasonId) > 0)) {
             throw new BusinessException(ErrorCode.CONFLICT, "该媒体已有删除任务正在执行", HttpStatus.CONFLICT);
         }
 
@@ -200,6 +202,20 @@ public class MediaLibraryDeletionWorkflow {
         task.setStatus("PENDING");
         task.setStage("DELETING_CLOUD");
         task.setSourcePaths(sourcePayload);
+        if (!isStorageTask(task)) {
+            var scope = AdminMediaLibraryScope.fromRequest(library);
+            if (requiresCloudManifest(scope, plan.sourcePaths())) {
+                try {
+                    var files = cloudDeletion.resolve(scope, plan.sourcePaths(), plan.strmPaths());
+                    var targets = cloudDeletion.inspect(files);
+                    task.setCloudManifest(json(new MediaCloudDeletion.Manifest(targets, false)));
+                } catch (IllegalStateException refusal) {
+                    throw conflict(refusal.getMessage());
+                } catch (RuntimeException unavailable) {
+                    throw conflict("无法核实云端账号和正式目录，未创建删除任务");
+                }
+            }
+        }
         task.setStrmPaths(json(plan.strmPaths()));
         task.setEmbyItemIds(json(plan.embyItemIds()));
         if (link != null) {
@@ -329,9 +345,47 @@ public class MediaLibraryDeletionWorkflow {
         }
     }
 
+    private boolean requiresCloudManifest(AdminMediaLibraryScope scope, List<String> sources) {
+        return scope != AdminMediaLibraryScope.ADULT_OTHER && scope != AdminMediaLibraryScope.ADULT_JAV
+                && !mediaSourceDeletion.usesQuark(sources);
+    }
+
+    private void removeCloudFiles(MediaDeletionTask task, AdminMediaLibraryScope scope,
+                                  List<String> sources, List<String> links) {
+        if (task.getCloudManifest() == null) throw new IllegalStateException("旧任务缺少云端文件清单，请重新确认删除");
+        try {
+            var manifest = objectMapper.readValue(task.getCloudManifest(), MediaCloudDeletion.Manifest.class);
+            var files = cloudDeletion.resolve(scope, sources, links);
+            requireUnchangedPointers(sources, links);
+            cloudDeletion.remove(files, manifest, () -> {
+                task.setCloudManifest(json(new MediaCloudDeletion.Manifest(manifest.targets(), true)));
+                if (taskMapper.updateById(task) != 1) throw new IllegalStateException("未保存回收记录，已停止删除");
+            });
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalStateException("无法读取云端文件清单");
+        } catch (com.medianexus.orchestrator.integration.openlist.OpenListClientException unavailable) {
+            throw new IllegalStateException("云端库存未核实，未清理播放入口，请核查原任务");
+        }
+    }
+
+    private void requireUnchangedPointers(List<String> sources, List<String> links) {
+        Set<String> expected = Set.copyOf(links);
+        for (String link : links) {
+            Path path = Path.of(link);
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) continue;
+            if (link.endsWith(".strm")) {
+                String source = localStrmDeletion.resolveOwnedMediaSourcePath(link);
+                if (source == null || !sources.contains(source))
+                    throw new IllegalStateException("播放入口已变化或无法读取，已停止删除");
+            } else if (!expected.containsAll(localStrmDeletion.strmFiles(path))) {
+                throw new IllegalStateException("存在清单外播放入口，已停止删除");
+            }
+        }
+    }
+
     private void executeEmbyTask(MediaDeletionTask task) {
         saveStage(task, "DELETING_CLOUD");
-        List<String> sourcePaths = resolveMediaSourcePaths(read(task.getSourcePaths()));
+        List<String> sourcePaths = read(task.getSourcePaths());
         List<String> strmPaths = read(task.getStrmPaths());
         List<String> sourceDeletionTargets = sourcePaths;
         List<String> strmDeletionTargets = strmPaths;
@@ -342,24 +396,22 @@ public class MediaLibraryDeletionWorkflow {
         AdminMediaLibraryScope scope = AdminMediaLibraryScope.fromRequest(task.getLibrary());
         boolean wholeWork = task.getSeasonId() == null
                 && scope != AdminMediaLibraryScope.ADULT_OTHER && scope != AdminMediaLibraryScope.ADULT_JAV;
-        if (wholeWork && !sourcePaths.isEmpty() && !strmPaths.isEmpty()) {
-            try {
-                EmbyLibrary library = catalogService.resolveLibrary(scope);
-                String folder = capacities.confirmedWorkFolder(scope, library, strmPaths.get(strmPaths.size() - 1),
-                        sourcePaths, strmPaths);
-                if (folder != null) sourceDeletionTargets = List.of(folder);
-            } catch (EmbyClientException ignored) {
-                // The stored exact files are still valid when the library cannot confirm a folder.
-            }
+        if (requiresCloudManifest(scope, sourcePaths)) {
+            removeCloudFiles(task, scope, sourcePaths, strmPaths);
+        } else {
+            mediaSourceDeletion.delete(sourceDeletionTargets, wholeWork ? null : sourceDirectoryName(task));
         }
-        mediaSourceDeletion.delete(sourceDeletionTargets, wholeWork ? null : sourceDirectoryName(task));
         if (scope == AdminMediaLibraryScope.ADULT_OTHER || scope == AdminMediaLibraryScope.ADULT_JAV) {
             Function<String, String> mapping = storage.sourcePathMapping();
             capacities.invalidate(sourceDeletionTargets.stream().map(mapping).filter(java.util.Objects::nonNull).toList());
         }
 
+        if (task.getCloudManifest() != null) requireUnchangedPointers(sourcePaths, strmPaths);
         saveStage(task, "CLEANING_STRM");
         localStrmDeletion.delete(strmDeletionTargets);
+        if (task.getCloudManifest() != null && strmDeletionTargets.stream()
+                .anyMatch(path -> !Files.notExists(Path.of(path), LinkOption.NOFOLLOW_LINKS)))
+            throw new IllegalStateException("播放入口清理结果未核实");
 
         saveStage(task, "NOTIFYING_EMBY");
         embyClient.notifyMediaDeleted(strmPaths);
@@ -471,11 +523,12 @@ public class MediaLibraryDeletionWorkflow {
             throw new BusinessException(ErrorCode.NOT_FOUND, "未找到可删除的媒体文件", HttpStatus.NOT_FOUND);
         }
         requireBelowLibraryRoot(deletionItem.path(), library);
-            List<String> sources = resolveMediaSourcePaths(deletionItem.mediaSourcePaths());
-            requirePaths(sources, List.of(deletionItem.path()));
-            return new DeletionPlan(
+        List<String> sources = scope == AdminMediaLibraryScope.MOVIES
+                ? requiredSources(deletionItem) : resolveMediaSourcePaths(deletionItem.mediaSourcePaths());
+        requirePaths(sources, List.of(deletionItem.path()));
+        return new DeletionPlan(
                 null, null, "整部作品",
-                    sources,
+                sources,
                 List.of(deletionItem.path()),
                 List.of(deletionItem.id())
         );
@@ -581,7 +634,7 @@ public class MediaLibraryDeletionWorkflow {
             embyIds.add(season.id());
             for (EmbyDeletionItem episode : episodes) {
                 requireBelow(episode.path(), seasonPath, "剧集 STRM 路径不在季度目录内");
-                sources.addAll(resolveMediaSourcePaths(episode.mediaSourcePaths()));
+                sources.addAll(requiredSources(episode));
                 strmPaths.add(episode.path());
                 embyIds.add(episode.id());
             }
@@ -590,7 +643,7 @@ public class MediaLibraryDeletionWorkflow {
             strmPaths.add(seriesItem.path());
             embyIds.add(series.id());
         }
-        List<String> resolvedSources = resolveMediaSourcePaths(List.copyOf(sources));
+        List<String> resolvedSources = List.copyOf(sources);
         requirePaths(resolvedSources, List.copyOf(strmPaths));
         EmbyDeletionItem selectedSeason = StringUtils.hasText(seasonId) ? targets.get(0) : null;
         return new DeletionPlan(
@@ -619,6 +672,16 @@ public class MediaLibraryDeletionWorkflow {
             }
             throw new BusinessException(ErrorCode.CONFLICT, "无法隔离目标季度文件，未创建删除任务", HttpStatus.CONFLICT);
         }
+    }
+
+    private List<String> requiredSources(EmbyDeletionItem item) {
+        var sources = item.mediaSourcePaths().isEmpty() ? List.of(item.path()) : item.mediaSourcePaths();
+        return sources.stream().map(path -> {
+            String resolved = path.endsWith(".strm") ? localStrmDeletion.resolveOwnedMediaSourcePath(path)
+                    : localStrmDeletion.resolveMediaSourcePath(path);
+            if (!StringUtils.hasText(resolved)) throw conflict("播放入口无法解析，未创建删除任务");
+            return resolved;
+        }).distinct().toList();
     }
 
     private List<String> resolveMediaSourcePaths(List<String> paths) {

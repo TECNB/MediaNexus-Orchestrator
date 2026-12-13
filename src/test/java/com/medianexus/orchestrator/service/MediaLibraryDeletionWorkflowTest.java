@@ -2,6 +2,10 @@ package com.medianexus.orchestrator.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.never;
@@ -39,6 +43,7 @@ class MediaLibraryDeletionWorkflowTest {
     private final LocalStrmDeletion localStrmDeletion = mock(LocalStrmDeletion.class);
     private final MediaDeletionTaskMapper taskMapper = mock(MediaDeletionTaskMapper.class);
     private final CloudDrive2MediaStorage storage = mock(CloudDrive2MediaStorage.class);
+    private final MediaCloudDeletion cloud = mock(MediaCloudDeletion.class);
     private final MediaLibraryDeletionWorkflow workflow = new MediaLibraryDeletionWorkflow(
             authService,
             catalogService,
@@ -48,7 +53,7 @@ class MediaLibraryDeletionWorkflowTest {
             taskMapper,
             new ObjectMapper(),
             storage,
-            mock(MediaCapacityIndex.class)
+            mock(MediaCapacityIndex.class), cloud
     );
 
     @Test
@@ -125,6 +130,8 @@ class MediaLibraryDeletionWorkflowTest {
                 deletionItem("movie-2", "two")
         ));
 
+        when(localStrmDeletion.resolveMediaSourcePath(anyString()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
         var response = workflow.start("collection-1", "adult-other", null);
 
         ArgumentCaptor<MediaDeletionTask> taskCaptor = ArgumentCaptor.forClass(MediaDeletionTask.class);
@@ -160,6 +167,42 @@ class MediaLibraryDeletionWorkflowTest {
                 "/srv/media/STRM/Adult/Other/Creator collection/one.strm",
                 "/srv/media/STRM/Adult/Other/Creator collection/two.strm"
         ));
+        assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void refusesToRemovePointersOrNotifyEmbyWhenCloudVerificationFails() {
+        var task = new MediaDeletionTask();
+        task.setLibrary("tv");
+        task.setSourcePaths("[\"/mount/new/TV/Show/Season 1/S01E01.mkv\"]");
+        task.setStrmPaths("[\"/strm/new/TV/Show/Season 1/S01E01.strm\"]");
+        task.setCloudManifest("{\"targets\":[],\"sent\":true}");
+        when(taskMapper.findNextActive()).thenReturn(task);
+        doThrow(new IllegalStateException("云端仍有正片")).when(cloud)
+                .remove(any(), any(), any());
+        workflow.executeNext();
+        assertThat(task.getStatus()).isEqualTo("FAILED");
+        assertThat(task.getStage()).isEqualTo("DELETING_CLOUD");
+        assertThat(task.getErrorMessage()).contains("仍有正片");
+        verify(localStrmDeletion, never()).delete(any());
+        verifyNoInteractions(embyClient);
+    }
+
+    @Test
+    void recoveredDeletionChecksCloudBeforeCleaningAndWaitsForEmby() {
+        var task = new MediaDeletionTask();
+        task.setLibrary("tv");
+        task.setSourcePaths("[\"/mount/new/TV/Show/Season 1/S01E01.mkv\"]");
+        task.setStrmPaths("[\"/strm/new/TV/Show/Season 1/S01E01.strm\"]");
+        task.setEmbyItemIds("[\"ep1\"]");
+        task.setCloudManifest("{\"targets\":[],\"sent\":true}");
+        when(taskMapper.findNextActive()).thenReturn(task);
+        workflow.executeNext();
+        var order = inOrder(cloud,localStrmDeletion,embyClient);
+        order.verify(cloud).remove(any(), any(), any());
+        order.verify(localStrmDeletion).delete(List.of("/strm/new/TV/Show/Season 1/S01E01.strm"));
+        order.verify(embyClient).notifyMediaDeleted(List.of("/strm/new/TV/Show/Season 1/S01E01.strm"));
+        order.verify(embyClient).itemExists("ep1");
         assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
     }
 
@@ -206,6 +249,8 @@ class MediaLibraryDeletionWorkflowTest {
                 ));
         when(embyClient.listSeriesSeasonsForDeletion("series-1")).thenReturn(List.of(season));
         when(embyClient.listSeasonEpisodesForDeletion("season-1")).thenReturn(List.of(episode));
+        String source = episode.mediaSourcePaths().get(0);
+        when(localStrmDeletion.resolveMediaSourcePath(source)).thenReturn(source);
         when(taskMapper.countActiveTarget("season-1")).thenReturn(0);
 
         var response = workflow.start("series-1", "tv", "season-1");

@@ -138,6 +138,23 @@ public class IngestTargetRegistry {
         return targetForPath(state, path, IngestTargetState.Target::ingestPrefix).cloudDrivePrefix();
     }
 
+    public record MediaFile(String category, String root, String path, String strmRoot) {}
+
+    /** 由播放路径反查原账号的入库目录，不跟随当前默认盘，也不使用 CD2 展示别名。 */
+    public MediaFile mediaFile(String category, String source) {
+        requireCategory(category);
+        if (!normalizePath(source).equals(source) || !source.equals(source.strip()) || source.contains("\\")
+                || source.chars().anyMatch(Character::isISOControl)) throw conflict("媒体文件路径不规范");
+        var state = readState();
+        if (!state.managed()) throw conflict("未登记媒体盘，无法核实云端文件");
+        var target = targetForPath(state, source, IngestTargetState.Target::mediaSourcePrefix);
+        var binding = categoryBinding(target, category);
+        String path = mappedPath(source, target.mediaSourcePrefix(), target.ingestPrefix());
+        requireWithin(path, binding.rootPath());
+        if (path.equals(binding.rootPath())) throw conflict("不能删除媒体库根目录");
+        return new MediaFile(category, binding.rootPath(), path, binding.strmRootPath());
+    }
+
     public String toCloudDriveMediaPath(String sourcePath, String legacySource, String legacyCloud) {
         String path = normalizePath(sourcePath);
         IngestTargetState state = readState();

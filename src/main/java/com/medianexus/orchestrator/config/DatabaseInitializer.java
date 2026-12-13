@@ -195,6 +195,9 @@ public class DatabaseInitializer implements ApplicationRunner {
         ensureMovieMagnetTaskAttemptChainColumns();
         movieMagnetIngestTaskLogMapper.createTableIfNotExists();
         mediaDeletionTaskMapper.createTableIfNotExists();
+        if (mediaDeletionTaskMapper.countCloudManifestColumn() == 0) {
+            mediaDeletionTaskMapper.addCloudManifestColumn();
+        }
         if (mediaDeletionTaskMapper.countBgmTargetColumn() == 0) {
             mediaDeletionTaskMapper.addBgmTargetColumns();
         }
