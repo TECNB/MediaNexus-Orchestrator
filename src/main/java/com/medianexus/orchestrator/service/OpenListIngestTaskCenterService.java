@@ -6,6 +6,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.medianexus.orchestrator.integration.openlist.OpenListClientException;
 import com.baomidou.mybatisplus.core.toolkit.support.SFunction;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
@@ -260,6 +262,9 @@ public class OpenListIngestTaskCenterService {
     @org.springframework.beans.factory.annotation.Autowired
     private SeasonDelivery seasonDelivery;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private OfflineIngestScheduler offlineScheduler;
+
     public SeasonDelivery.Stock taskStock(String taskType, String id) {
         User user = authService.requireCurrentUser();
         String type = normalizeTaskType(taskType);
@@ -339,8 +344,21 @@ public class OpenListIngestTaskCenterService {
         if (!task.owner(user.getId()) && !Set.of("RECHECK", "RESUME").contains(request.action())) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "仅原发起人可以确认或拒绝", HttpStatus.FORBIDDEN);
         }
+        if ("CANCEL_DOWNLOAD".equals(request.action()) && !ops.actions().contains(request.action())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "仅可取消有上游回执且仍在下载的任务，请刷新", HttpStatus.CONFLICT);
+        }
         if (!ops.actions().contains(request.action()) || !Objects.equals(ops.revision(), request.revision())) {
             throw new BusinessException(ErrorCode.CONFLICT, "任务状态已变化，请刷新后操作", HttpStatus.CONFLICT);
+        }
+        if ("CANCEL_DOWNLOAD".equals(request.action())) {
+            try {
+                offlineScheduler.cancelDownload(task.type() + ":" + task.id(), task.upstreamId(), () -> markCancelled(task));
+            } catch (OpenListClientException unavailable) {
+                throw new BusinessException(ErrorCode.CONFLICT, "上游未确认取消，请刷新任务后重试", HttpStatus.CONFLICT);
+            } catch (IllegalStateException refused) {
+                throw new BusinessException(ErrorCode.CONFLICT, "下载已结束、正在取消或状态已变化，请刷新后重试", HttpStatus.CONFLICT);
+            }
+            return getOpenListIngestTaskDetail(task.type(), task.id());
         }
         try {
             if ("REQUEUE".equals(request.action())) {
@@ -362,6 +380,25 @@ public class OpenListIngestTaskCenterService {
             throw new BusinessException(ErrorCode.CONFLICT, "原任务暂不可续接，请刷新并核对最新日志", HttpStatus.CONFLICT);
         }
         return getOpenListIngestTaskDetail(task.type(), task.id());
+    }
+
+    private void markCancelled(Task task) {
+        BaseMapper<?> mapper = switch (task.type()) {
+            case "movie" -> movieTaskMapper;
+            case "series" -> seriesTaskMapper;
+            case "anime" -> animeTaskMapper;
+            default -> throw new IllegalStateException();
+        };
+        markCancelled(mapper, task);
+    }
+
+    private <T> void markCancelled(BaseMapper<T> mapper, Task task) {
+        var now = LocalDateTime.now();
+        if (mapper.update(new UpdateWrapper<T>()
+                .eq("id", task.id()).eq("openlist_task_id", task.upstreamId())
+                .eq("status", "DOWNLOADING").eq("stage", "downloading")
+                .set("status", "CANCELLED").set("stage", "cancelled")
+                .set("finished_at", now).set("updated_at", now)) != 1) throw new IllegalStateException();
     }
 
     public OrganizationRecoveryJournal.RecoveryStatus recoverOrganization(String taskType, String taskId) {

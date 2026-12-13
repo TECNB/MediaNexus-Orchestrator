@@ -12,6 +12,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class OfflineIngestSchedulerTest {
+    @Test void manualCancelRetriesUpstreamFailureAndStopsScheduledPolls() throws Exception {
+        var client = mappedClient();
+        var download = mock(OfflineIngestScheduler.Download.class);
+        var checkpoint = mock(Runnable.class);
+        String id = "pat:media-b:one";
+        when(client.offlineTaskInfo(id)).thenReturn(snapshot(id, 1));
+        doThrow(new com.medianexus.orchestrator.integration.openlist.OpenListClientException("unavailable"))
+                .doNothing().when(client).cancelActiveDownload(id);
+        try (var scheduler = new OfflineIngestScheduler(client);
+             var binding = IngestStageTiming.task("MOVIE", "m")) {
+            scheduler.scheduleTask("DOWNLOADING", id, "/library", "hash",
+                    Duration.ofMinutes(1), Duration.ofMillis(30), download);
+            verify(download, timeout(2000).atLeastOnce()).progress(any());
+            assertThatThrownBy(() -> scheduler.cancelDownload("movie:m", id, checkpoint)).hasMessage("unavailable");
+            verifyNoInteractions(checkpoint);
+            scheduler.cancelDownload("movie:m", id, checkpoint);
+            assertThatThrownBy(() -> scheduler.cancelDownload("movie:m", id, checkpoint))
+                    .isInstanceOf(IllegalStateException.class);
+            verify(checkpoint).run();
+            verify(client, times(2)).cancelActiveDownload(id);
+            clearInvocations(client);
+            verify(client, after(120).never()).offlineTaskInfo(id);
+            verify(download, never()).organize(any());
+            verify(download, never()).failed(any());
+        }
+    }
+
     @Test void completedStagedDownloadResumesOnlyOrganizationAcrossIsolatedClaim() throws Exception {
         var client = mappedClient();
         var directory = client.offlineDirectoryForPath("/library");

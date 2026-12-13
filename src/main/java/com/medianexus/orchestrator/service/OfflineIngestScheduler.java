@@ -624,6 +624,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private synchronized void scheduleQuery(Job job) {
         if (!closed) {
+            job.polling = true;
             long now = System.nanoTime();
             long delay = job.interval.toNanos();
             if (job.patAcceptedAt != null) delay = nextPatPollDelay(now - job.patAcceptedAt, delay);
@@ -637,7 +638,40 @@ public class OfflineIngestScheduler implements AutoCloseable {
         if (!closed) queries.execute(() -> query(job));
     }
 
+    void cancelDownload(String owner, String upstreamId, Runnable checkpoint) {
+        Job job;
+        synchronized (this) {
+            job = claimed.stream().filter(candidate -> owner.equals(jobOwner(candidate))
+                    && upstreamId.equals(candidate.upstreamId)).findFirst().orElseThrow(IllegalStateException::new);
+        }
+        if (!job.cancelling.compareAndSet(false, true)) throw new IllegalStateException();
+        try {
+            // 与本任务的轮询、超时取消和转整理互斥，不占用全局调度锁。
+            synchronized (job) {
+                if (closed || !job.polling || !job.downloadSlot || job.cancelRequested || job.completion.isDone())
+                    throw new IllegalStateException();
+                if (!job.cancelAcknowledged) {
+                    client.cancelActiveDownload(upstreamId);
+                    job.cancelAcknowledged = true;
+                }
+                checkpoint.run();
+                completeRestartClaim(owner, job.hash);
+                job.downloadTiming.finish("CANCELLED", "用户取消离线下载");
+                job.completion.cancel(false);
+                release(job);
+            }
+        } finally {
+            job.cancelling.set(false);
+        }
+    }
+
     private void query(Job job) {
+        synchronized (job) {
+            if (!job.cancelAcknowledged) pollDownload(job);
+        }
+    }
+
+    private void pollDownload(Job job) {
         if (job.download instanceof DiscardableDownload && System.nanoTime() - job.startedAt >= job.timeout.toNanos()) {
             cancelTimedOut(job);
             return;
@@ -980,10 +1014,13 @@ public class OfflineIngestScheduler implements AutoCloseable {
         long startedAt;
         Long patAcceptedAt;
         long downloadCompletedAt;
-        String upstreamId;
+        volatile String upstreamId;
         boolean downloadSlot;
         boolean unresolved;
         boolean cancelRequested;
+        volatile boolean polling;
+        final java.util.concurrent.atomic.AtomicBoolean cancelling = new java.util.concurrent.atomic.AtomicBoolean();
+        boolean cancelAcknowledged;
         boolean recheckScheduled;
         volatile boolean failureCheckpointPending;
         boolean organizationStarted;

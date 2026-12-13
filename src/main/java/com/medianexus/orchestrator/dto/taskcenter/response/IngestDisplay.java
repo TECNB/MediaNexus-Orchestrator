@@ -12,7 +12,7 @@ public record IngestDisplay(
         String raw = status == null ? "" : status;
         String phase = stage == null ? "" : stage.toLowerCase(Locale.ROOT);
         String state = switch (phase) {
-            case "rejected" -> "STOPPED";
+            case "cancelled", "rejected" -> "STOPPED";
             case "review", "stopped", "delivery_failed", "organization_identity_isolated" -> "ERROR";
             default -> switch (raw) {
                 case "FAILED", "INTERRUPTED", "PARTIAL_SUCCESS" -> "ERROR";
@@ -28,7 +28,7 @@ public record IngestDisplay(
     private static String step(String status, String phase) {
         return switch (phase) {
             case "created", "submitted", "planning", "submission_safety", "ltx_ready", "ltx_submit_intent" -> "CREATE";
-            case "download", "downloading", "download_recovery", "download_unsettled", "scheduling", "ltx_downloading" -> "DOWNLOAD";
+            case "cancelled", "download", "downloading", "download_recovery", "download_unsettled", "scheduling", "ltx_downloading" -> "DOWNLOAD";
             case "identity_confirm", "replace_confirm", "missing_confirm", "review", "rejected", "stopped",
                     "organizing", "organize", "pilot_reconciliation", "organization_recovery", "organization_recovery_evidence", "organization_identity_isolated",
                     "ltx_downloaded", "ltx_verified", "ltx_backup_intent", "ltx_backed_up", "ltx_move_intent",

@@ -135,6 +135,65 @@ class OpenListIngestTaskCenterServiceTest {
     }
 
     @Test
+    void manualCancelReturnsInactiveDetailOnlyAfterCheckpoint() {
+        var scheduler = mock(OfflineIngestScheduler.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "offlineScheduler", scheduler);
+        var task = movieTask("m", "电影", "DOWNLOADING", "hash", LocalDateTime.now());
+        task.setStage("downloading");
+        task.setOpenlistTaskId("pat:media-b:one");
+        when(movieTaskMapper.selectById("m")).thenReturn(task);
+        authService.currentUser = user(1L, "USER");
+        var ops = service.getOpenListIngestTaskDetail("movie", "m").execution();
+        var request = new OpenListIngestDecisionRequest("CANCEL_DOWNLOAD", ops.revision());
+        org.mockito.Mockito.doAnswer(call -> {
+            call.getArgument(2, Runnable.class).run();
+            return null;
+        }).when(scheduler).cancelDownload(org.mockito.Mockito.eq("movie:m"), org.mockito.Mockito.eq("pat:media-b:one"), any());
+        when(movieTaskMapper.update(any(com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper.class)))
+                .thenAnswer(call -> {
+                    var update = call.getArgument(0, com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper.class);
+                    assertThat(update.getSqlSegment()).contains("id", "openlist_task_id", "status", "stage");
+                    assertThat(update.getParamNameValuePairs().values()).contains("CANCELLED", "cancelled", "pat:media-b:one");
+                    task.setStatus("CANCELLED");
+                    task.setStage("cancelled");
+                    return 1;
+                });
+        var result = service.decide("movie", "m", request);
+        assertThat(result.active()).isFalse();
+        assertThat(result.execution().actions()).isEmpty();
+        assertThat(result.status()).isEqualTo("CANCELLED");
+        assertThatThrownBy(() -> service.decide("movie", "m", request)).hasMessageContaining("仅可取消");
+    }
+
+    @Test
+    void manualCancelRequiresOwnerCurrentReceiptAndDownloadStage() {
+        var task = movieTask("m", "电影", "DOWNLOADING", "hash", LocalDateTime.now());
+        task.setStage("downloading");
+        when(movieTaskMapper.selectById("m")).thenReturn(task);
+        authService.currentUser = user(1L, "USER");
+        var request = new OpenListIngestDecisionRequest("CANCEL_DOWNLOAD", 1L);
+        assertThatThrownBy(() -> service.decide("movie", "m", request)).hasMessageContaining("上游回执");
+        task.setOpenlistTaskId("pat:media-b:one");
+        var ops = service.getOpenListIngestTaskDetail("movie", "m").execution();
+        assertThat(ops.actions()).containsExactly("CANCEL_DOWNLOAD");
+        var current = new OpenListIngestDecisionRequest("CANCEL_DOWNLOAD", ops.revision());
+        authService.currentUser = user(2L, "ADMIN");
+        assertThatThrownBy(() -> service.decide("movie", "m", current)).hasMessageContaining("原发起人");
+        authService.currentUser = user(1L, "USER");
+        task.setOpenlistTaskId("pat:media-b:two");
+        assertThatThrownBy(() -> service.decide("movie", "m", current)).hasMessageContaining("状态已变化");
+        task.setOpenlistTaskId("pat:media-b:one");
+        for (String status : List.of("SUCCEEDED", "ORGANIZING", "FAILED", "CANCELLED")) {
+            task.setStatus(status);
+            assertThatThrownBy(() -> service.decide("movie", "m", current)).hasMessageContaining("仅可取消");
+        }
+        task.setStage("cancelled");
+        var detail = service.getOpenListIngestTaskDetail("movie", "m");
+        assertThat(detail.display().state()).isEqualTo("STOPPED");
+        assertThat(detail.active()).isFalse();
+    }
+
+    @Test
     void ltxSourceListsRealAdultTaskAndRejectsOrdinaryBatchRetry() {
         authService.currentUser = user(1L, "ADMIN");
         AdultMagnetIngestTask task = new AdultMagnetIngestTask();

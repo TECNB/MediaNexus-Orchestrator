@@ -46,22 +46,22 @@ class OpenListIngestExecution {
     }
 
     record Task(String type, String id, Long owner, String status, String stage, LocalDateTime updatedAt,
-                Integer tmdbId, Integer season, String hashes, String target, boolean queueBlocked) {
+                Integer tmdbId, Integer season, String hashes, String target, boolean queueBlocked, String upstreamId) {
         Task(String type, String id, Long owner, String status, String stage, LocalDateTime updatedAt,
              Integer tmdbId, Integer season, String hashes, String target) {
-            this(type, id, owner, status, stage, updatedAt, tmdbId, season, hashes, target, false);
+            this(type, id, owner, status, stage, updatedAt, tmdbId, season, hashes, target, false, null);
         }
         Task(MovieMagnetIngestTask t) {
             this("movie", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
-                    t.getTmdbId(), null, t.getMagnetHash(), t.getSavePath());
+                    t.getTmdbId(), null, t.getMagnetHash(), t.getSavePath(), false, t.getOpenlistTaskId());
         }
         Task(SeriesMagnetIngestTask t) {
             this("series", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
-                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath(), MagnetIngestService.queueBlocked(t));
+                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath(), MagnetIngestService.queueBlocked(t), t.getOpenlistTaskId());
         }
         Task(AnimeMagnetIngestTask t) {
             this("anime", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
-                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath());
+                    t.getTmdbId(), t.getSeasonNumber(), t.getMagnetHash(), t.getSavePath(), false, t.getOpenlistTaskId());
         }
         Task(AdultMagnetIngestTask t) {
             this("adult", t.getId(), t.getCreatedByUserId(), t.getStatus(), t.getStage(), t.getUpdatedAt(),
@@ -81,6 +81,14 @@ class OpenListIngestExecution {
             var allowed = manual.actions().stream().filter(action -> task.owner(userId)
                     || "RECHECK".equals(action) || "RESUME".equals(action)).toList();
             return new Operations(manual, manual.revision(), allowed);
+        }
+        if (task.owner(userId) && "DOWNLOADING".equals(task.status()) && "downloading".equals(task.stage())
+                && task.upstreamId() != null && task.upstreamId().startsWith("pat:") && !times.containsKey("T2")
+                && journal.status(task.type(), task.id()) == null) {
+            // 心跳会更新 updatedAt，取消版本只绑定当前下载回执，限制在 JS 安全整数内。
+            long revision = java.util.UUID.nameUUIDFromBytes(task.upstreamId().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                    .getMostSignificantBits() >>> 12;
+            return new Operations(null, revision, List.of("CANCEL_DOWNLOAD"));
         }
         if (task.updatedAt() != null) {
             long revision = epoch(task.updatedAt());

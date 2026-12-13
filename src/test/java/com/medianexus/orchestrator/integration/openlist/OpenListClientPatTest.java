@@ -66,6 +66,26 @@ class OpenListClientPatTest {
     }
 
     @Test
+    void manualCancelRequiresActiveTaskAndPositiveDeleteReceipt() {
+        var client = client("media-b-token", "adult-token");
+        for (String phase : List.of("PHASE_TYPE_COMPLETE", "PHASE_TYPE_ERROR", "UNKNOWN")) {
+            phases.put("r", phase);
+            assertThatThrownBy(() -> client.cancelActiveDownload("pat:media-b:r"))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThatThrownBy(() -> client.cancelActiveDownload("pat:media-b:gone"))
+                .isInstanceOf(OpenListClientException.class);
+        assertThat(deleteQueries).isEmpty();
+        phases.put("r", "PHASE_TYPE_RUNNING");
+        client.cancelActiveDownload("pat:media-b:r");
+        assertThat(deleteQueries).containsExactly("task_ids=r&delete_files=false");
+        // Fixture returns 404 for the second DELETE, even though the read still reports running.
+        assertThatThrownBy(() -> client.cancelActiveDownload("pat:media-b:r"))
+                .isInstanceOf(OpenListClientException.class);
+        assertThat(fileWrites).isEmpty();
+    }
+
+    @Test
     void keepsOpenListWhenTokenOrPrefixDoesNotMatch() {
         OpenListClient client = client("", "");
 

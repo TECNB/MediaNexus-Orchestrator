@@ -338,6 +338,11 @@ public class OpenListClient {
         postForm("task/offline_download/retry", "tid=" + encode(taskId));
     }
 
+    public void cancelActiveDownload(String taskId) {
+        if (pikpakPat == null) throw new OpenListClientException("当前下载服务不可用");
+        pikpakPat.cancelActiveDownload(taskId);
+    }
+
     /**
      * Cancel the OpenList task and let the offline tool stop the upstream download.
      */

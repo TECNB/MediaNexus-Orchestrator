@@ -550,13 +550,30 @@ public class PikPakPatClient {
         return mapTask(taskId, taskBody(result.body));
     }
 
-    public void deleteTask(String taskId) {
+    public void cancelActiveDownload(String taskId) {
         Parsed parsed = parse(taskId);
-        HttpResult result = send(
+        HttpResult current = send("GET", "/drive/v1/tasks/" + enc(parsed.rawId), parsed.account.token, null);
+        if (current.status != 200 || current.body == null) throw new OpenListClientException("无法核实上游任务");
+        JsonNode task = taskBody(current.body);
+        if (!parsed.rawId.equals(task.path("id").asText(""))
+                || !Set.of("PHASE_TYPE_PENDING", "PHASE_TYPE_RUNNING").contains(task.path("phase").asText(""))) {
+            throw new IllegalStateException("上游任务已结束或状态不可取消，请刷新");
+        }
+        HttpResult result = deleteTaskOnly(parsed);
+        if (result.status != 200 && result.status != 204 || result.body != null && result.body.hasNonNull("error"))
+            throw new OpenListClientException("上游未确认取消");
+    }
+
+    private HttpResult deleteTaskOnly(Parsed parsed) {
+        return send(
                 "DELETE",
                 "/drive/v1/tasks?task_ids=" + enc(parsed.rawId) + "&delete_files=false",
                 parsed.account.token,
                 null);
+    }
+
+    public void deleteTask(String taskId) {
+        HttpResult result = deleteTaskOnly(parse(taskId));
         if (result.status == 404 || (result.status >= 200 && result.status < 300)) {
             return;
         }
