@@ -242,6 +242,8 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (series && target.conflictingStandaloneTitle(text))
+            conflict(source + "含未匹配的独立副标题或早于首播的重制年份，不能确认同一作品");
         if (series && target.conflictingSeriesTitle(text))
             conflict(source + "在目标剧名与季号之间含未匹配的扩展片名，不能确认同一作品");
         if (series && SeriesEpisodeEvidence.supplement(text, target))

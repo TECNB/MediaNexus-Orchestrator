@@ -67,7 +67,7 @@ public class ReleaseFileAssessment {
         var files = new ManualReleaseFiles(rename, tags, target, "TV", target.titles().get(0));
         files.previewSeries();
         var review = inspect(target, titles, table, Map.of(), files);
-        boolean confirm = !files.seasonDeclared() && !target.uniqueSeason();
+        boolean confirm = files.unsafeReason().isEmpty() && !files.seasonDeclared() && !target.uniqueSeason();
         var entries = inventory(target, review).files().stream().map(file -> "VIDEO".equals(file.kind())
                 ? new ReleaseFileEvidence.File(file.path(), file.bytes(), file.kind(), file.episode(), file.reason(),
                         ManualReleaseFiles.fileKey(file.path(), file.bytes())) : file).toList();

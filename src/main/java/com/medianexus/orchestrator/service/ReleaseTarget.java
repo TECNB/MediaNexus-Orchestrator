@@ -46,6 +46,31 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
         return false;
     }
 
+    // 无季号时，不能把冒号后的独立副标题或早于首播的重制版当成缺季证据。
+    boolean conflictingStandaloneTitle(String text) {
+        if (!TAGS.explicitSeasonTags(text).isEmpty()) return false;
+        String normalized = " " + comparable(text) + " ";
+        for (String title : titles) {
+            String alias = comparable(title);
+            if (alias.isBlank() || !normalized.contains(" " + alias + " ")) continue;
+            if (firstAirYear != null) {
+                var year = Pattern.compile(" " + Pattern.quote(alias) + " ((?:19|20)\\d{2}) remastered ").matcher(normalized);
+                if (year.find() && Integer.parseInt(year.group(1)) < firstAirYear) return true;
+            }
+            for (String part : text.split("\\s+/\\s+")) {
+                int colon = part.replace('：', ':').indexOf(':');
+                if (colon < 0 || !comparable(part.substring(0, colon)).equals(alias)) continue;
+                String suffix = comparable(part.substring(colon + 1));
+                if (!suffix.matches("(?:\\p{IsHan}{2,}|[a-z]+(?: [a-z]+)+)(?: (?:19|20)\\d{2}.*)?")
+                        || suffix.matches("(?:web dl|blu ray|complete series|all seasons|dual audio)")) continue;
+                if (titles.stream().map(ReleaseTarget::comparable).noneMatch(other ->
+                        other.startsWith(alias + " ") && (comparable(part) + " ").startsWith(other + " ")
+                                || other.equals(suffix))) return true;
+            }
+        }
+        return false;
+    }
+
     boolean matchesJoinedSeriesTitles(String text) {
         if (season == null) return false;
         var match = JOINED_TITLES.matcher(comparable(text));

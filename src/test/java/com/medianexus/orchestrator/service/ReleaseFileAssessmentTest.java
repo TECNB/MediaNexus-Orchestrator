@@ -383,4 +383,25 @@ class ReleaseFileAssessmentTest {
             assertThat(assessment.assess(movie, List.of(root), table(root, root + ".mkv", bad)).evidence().status())
                     .as(bad).isNotEqualTo("RECOMMENDABLE");
     }
+    @Test void standaloneTitlesCannotBeConfirmedAsMissingSeasons() {
+        var show = new ReleaseTarget(List.of("冰血暴", "Fargo", "Peaky Blinders", "浴血黑帮"), null, 1, null, 6, false, 0, 2014);
+        for (String title : List.of("冰血暴-Fargo.1996.REMASTERED.1080p.BluRay", "浴血黑帮：不朽传奇",
+                "Острые козырьки: Бессмертный человек / Peaky Blinders: The Immortal Man (2026) WEB-DL")) {
+            var pack = table("Fargo", "Fargo.mkv");
+            var preview = assessment.seriesPreview(show, List.of(title), pack);
+            assertThat(preview.status()).as(title).isEqualTo("UNSUITABLE");
+            assertThat(preview.inventory().confirmSeason()).isFalse();
+            assertThat(assessment.selectedSeries(show, List.of(title), pack,
+                    new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
+                            java.util.Map.of(ManualReleaseFiles.fileKey("Fargo.mkv", 104857600), 1), true, true)).status())
+                    .isEqualTo("UNSUITABLE");
+            assertThat(assessment.assess(show, List.of(title), pack).evidence().status()).isNotEqualTo("RECOMMENDABLE");
+        }
+        for (String title : List.of("Fargo", "Fargo.2017.REMASTERED", "Fargo.1996", "Fargo: Season 1"))
+            assertThat(show.conflictingStandaloneTitle(title)).as(title).isFalse();
+        assertThat(assessment.seriesPreview(show, List.of("Fargo"), table("Fargo", "Fargo.mkv"))
+                .inventory().confirmSeason()).isTrue();
+        var full = new ReleaseTarget(List.of("Show", "Show: Another Story"), null, 1, null, 6);
+        assertThat(full.conflictingStandaloneTitle("Show: Another Story (2020)")).isFalse();
+    }
 }
