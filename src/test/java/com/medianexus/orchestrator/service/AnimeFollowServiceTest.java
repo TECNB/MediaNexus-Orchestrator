@@ -29,6 +29,9 @@ class AnimeFollowServiceTest {
                  "rss_link":"https://mikanani.me/RSS/Search?searchstr=Item","episode_type":"episode"}
                 """)));
         when(ab.downloaderInstances()).thenReturn(json.readTree("{\"instances\":[{\"id\":\"media\",\"provider\":\"medianexus\"}]}"));
+        when(bindings.verify(any(),eq(1L))).thenReturn(new AutoBangumiBindingRegistry.Intent(
+                "http://ab", "https://mikanani.me/RSS/Search?searchstr=Item", "Item", "绿茶", 1, 1, "", 0, 0,
+                "media", "暗部", "Original", 321, 1L));
         return service.search("暗部", "mikan").items().get(0).candidateRef();
     }
     @Test void searchIssuesOwnerBoundReferenceWithoutWrites() throws Exception {
@@ -61,18 +64,22 @@ class AnimeFollowServiceTest {
         verify(ab,times(1)).subscribe(any(),any());verify(store).accepted(any(),eq(110));
     }
 
-    @Test void anotherGroupIsAllowedAndSuccessRequiresRuleReadback() throws Exception {
+    @Test void anotherGroupFindsEnabledSeasonBeforeSubmitting() throws Exception {
         String ref = candidate();
         var other = json.readTree("[{\"id\":20,\"official_title\":\"暗部\",\"title_raw\":\"Item\",\"group_name\":\"NEST\",\"season\":1}]");
-        var created = json.readTree("[{\"id\":110,\"official_title\":\"暗部\",\"title_raw\":\"Item\",\"group_name\":\"绿茶\",\"season\":1}]");
-        when(ab.rules()).thenReturn(other, created);
-        assertThat(service.subscribe(ref).ruleId()).isEqualTo(110);
-        var order = inOrder(bindings, ab);
-        order.verify(bindings).verify(any(), eq(1L));
-        order.verify(bindings).register(any());
-        order.verify(ab).subscribe(any(), eq("mikan"));
-        verify(ab).subscribe(any(), eq("mikan"));
-        verify(store).accepted(any(), eq(110));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) other.get(0)).put("rss_link","https://other.invalid/rss");
+        when(ab.read("rss")).thenReturn(json.readTree("""
+                [{"url":"https://other.invalid/rss","enabled":true}]
+                """));
+        when(ab.rules()).thenReturn(other);
+        when(bindings.intentForRule(other.get(0),1L)).thenReturn(new AutoBangumiBindingRegistry.Intent(
+                "http://ab", "https://other.invalid/rss", "Item", "NEST", 1, 1, "", 0, 0,
+                "media", "暗部", "Original", 321, 1L));
+        var conflict=service.subscribe(ref);
+        assertThat(conflict.status()).isEqualTo("exists");
+        assertThat(conflict.ruleId()).isEqualTo(20);
+        verify(ab,never()).subscribe(any(),any());
+        verifyNoInteractions(store);
     }
 
     @Test void migrationBlockPreventsNewSubscription() throws Exception {

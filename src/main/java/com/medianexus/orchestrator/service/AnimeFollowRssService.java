@@ -32,26 +32,25 @@ public class AnimeFollowRssService {
         JsonNode rule=bindings.inspectRule(ruleId);
         var previous=bindings.intentForRule(rule,owner.getId());
         ObjectNode replacement=json.createObjectNode();
-        String url,parser;
+        JsonNode candidate;
+        String parser;
         if (request.candidateRef()!=null && !request.candidateRef().isBlank()) {
             if (request.rssUrl()!=null && !request.rssUrl().isBlank()) throw bad("搜索候选与手动链接只能选择一种");
-            ObjectNode candidate=follow.replacementCandidate(request.candidateRef(),owner.getId());
-            String name=candidate.path("official_title").asText();
-            if (!(normalized(name).equals(normalized(previous.title())) || normalized(name).equals(normalized(previous.originalTitle()))
-                    || normalized(name).equals(normalized(rule.path("official_title").asText()))))
-                throw bad("候选与当前作品不同，请选择同一番剧的来源");
-            int mapped=candidate.path("season").asInt()+candidate.path("season_offset").asInt();
-            if (mapped!=previous.season() || candidate.path("episode_offset").asInt()!=previous.episodeOffset())
-                throw bad("候选季度或集号偏移与原订阅不同，未修改原规则");
-            url=candidate.path("rss_link").asText();
-            for(String field:List.of("group_name","title_raw","dpi","subtitle","source")) replacement.set(field,candidate.path(field).isMissingNode()?json.nullNode():candidate.get(field));
-            parser=url.contains("mikanani.me/") || url.contains("mikanime.tv/")?"mikan":"parser";
+            candidate=follow.replacementCandidate(request.candidateRef(),owner.getId());
+            String host=URI.create(validateUrl(candidate.path("rss_link").asText())).getHost();
+            parser=Set.of("mikanani.me","mikanime.tv").contains(host)?"mikan":"parser";
         } else {
-            url=request.rssUrl();parser=request.parser();
+            parser=request.parser();
             if (!Set.of("mikan","tmdb","parser").contains(parser==null?"":parser)) throw bad("请选择 RSS 解析方式");
-            for(String field:List.of("group_name","title_raw","dpi","subtitle","source")) replacement.set(field,rule.path(field).isMissingNode()?json.nullNode():rule.get(field));
+            candidate=manualCandidate(previous.title(),validateUrl(request.rssUrl()),parser);
         }
-        url=validateUrl(url);
+        var identity=bindings.verify(candidate,owner.getId());
+        if (identity.tmdbId()!=previous.tmdbId() || identity.season()!=previous.season()
+                || identity.episodeOffset()!=previous.episodeOffset())
+            throw bad("候选作品、季度或集号偏移与原订阅不同，未修改原规则");
+        String url=identity.rssUrl();
+        for(String field:List.of("group_name","title_raw","dpi","subtitle","source"))
+            replacement.set(field,candidate.has(field)?candidate.get(field):json.nullNode());
         String originalUrl=rule.path("rss_link").asText();
         if (originalUrl.contains(",")) throw bad("该规则包含多个 RSS，请先选择单一来源规则");
         JsonNode feeds=ab.read("rss");
@@ -68,19 +67,41 @@ public class AnimeFollowRssService {
         payload.set("expected",json.createObjectNode().set("rule",rule));
         ((ObjectNode)payload.get("expected")).set("rss",matched.get(0));payload.set("replacement",replacement);
         changes.reserve(new AnimeFollowRssChanges.Change(operation,ruleId,owner.getId(),payload,previous,next,"PREVIEW"));
-        return new Preview(operation,ruleId,"PREVIEW",url,next.groupName(),"预览已生成；确认后只更新来源，保留当前启用状态、作品季度和历史");
+        return new Preview(operation,ruleId,"PREVIEW",URI.create(url).getHost(),next.groupName(),"预览已生成；确认后只更新来源，保留当前启用状态、作品季度和历史");
     }
 
-    public synchronized Preview confirm(String operationId) {
+    private JsonNode manualCandidate(String title, String url, String parser) {
+        for (String site:ab.providers()) {
+            if ("mikan".equals(parser) && !"mikan".equals(site)) continue;
+            for (JsonNode candidate:ab.search(title,site))
+                if (url.equals(candidate.path("rss_link").asText())) return candidate;
+        }
+        throw bad("未能从站点候选核实手动 RSS 的作品与季度，请选择搜索候选");
+    }
+
+    public Preview confirm(String operationId) {
+        synchronized (follow) {
+            return confirmSelectedRule(operationId);
+        }
+    }
+
+    private Preview confirmSelectedRule(String operationId) {
         var user=auth.requireAdminUser();
         var change=changes.get(UUID.fromString(operationId).toString());
-        if(change==null || change.ownerId()!=user.getId()) throw bad("换源操作不存在");
+        if(change==null || change.ownerId()!=user.getId() || !change.payload().has("replacement")) throw bad("换源操作不存在");
         if("CONFIRMED".equals(change.status())) return response(change,"CONFIRMED","RSS 已保存，原规则与历史保留");
         if("CANCELLED".equals(change.status())) return response(change,"CANCELLED","原规则或 RSS 已变化，未覆盖；请刷新后重新预览");
         try {
+            JsonNode expected=change.payload().path("expected");
+            if ("PREVIEW".equals(change.status()) && !expected.path("rule").path("archived").asBoolean()
+                    && !expected.path("rule").path("deleted").asBoolean() && expected.path("rss").path("enabled").asBoolean()) {
+                Integer occupied=follow.enabledConflict(ab.rules(),change.oldIntent(),change.ruleId());
+                if (occupied!=null) return response(change,"CANCELLED","本季存在其他启用源，请先核对订阅 #"+occupied);
+            }
             changes.sending(operationId);
             JsonNode applied=ab.rssOperation(operationId);
             if(applied==null) {
+                if ("SENDING".equals(change.status())) throw conflict("原操作尚未查到结果，请稍后再核实，未重放换源");
                 try { bindings.requireRssAvailable(change.oldIntent(),change.newIntent(),change.ruleId()); }
                 catch(org.springframework.web.server.ResponseStatusException occupied) {
                     changes.cancelled(operationId);
@@ -100,9 +121,12 @@ public class AnimeFollowRssService {
             if (!"APPLIED".equals(applied.path("status").asText()) || !operationId.equals(applied.path("operation_id").asText())
                     || applied.path("rule_id").asInt()!=change.ruleId()) throw conflict("换源响应未核实，请查询原操作");
             JsonNode current=bindings.inspectRule(change.ruleId());
-            if(!bindings.matches(change.newIntent(),current)) throw conflict("AB 规则与换源结果不一致，请核实原操作");
+            if(!bindings.matches(change.newIntent(),current)
+                    || !current.path("archived").equals(expected.path("rule").path("archived"))
+                    || !current.path("deleted").equals(expected.path("rule").path("deleted"))) throw conflict("AB 规则与换源结果不一致，请核实原操作");
             boolean rssConfirmed=false;
             for(JsonNode feed:ab.read("rss")) if(feed.path("id").asInt()==applied.path("rss_id").asInt()
+                    && feed.path("enabled").asBoolean()==expected.path("rss").path("enabled").asBoolean()
                     && change.newIntent().rssUrl().equals(feed.path("url").asText())
                     && change.payload().path("replacement").path("parser").asText().equals(feed.path("parser").asText())) rssConfirmed=true;
             if(!rssConfirmed)throw conflict("RSS 条目尚未核实，请续接原操作");
@@ -115,7 +139,7 @@ public class AnimeFollowRssService {
         }
     }
     private Preview response(AnimeFollowRssChanges.Change c,String status,String message) {
-        return new Preview(c.operationId(),c.ruleId(),status,c.newIntent().rssUrl(),c.newIntent().groupName(),message);
+        return new Preview(c.operationId(),c.ruleId(),status,URI.create(c.newIntent().rssUrl()).getHost(),c.newIntent().groupName(),message);
     }
     static String validateUrl(String value) {
         try {
@@ -126,7 +150,6 @@ public class AnimeFollowRssService {
             return uri.toString();
         } catch(IllegalArgumentException invalid) {throw new BusinessException(ErrorCode.BAD_REQUEST,"RSS 地址必须是无账号信息的 HTTP / HTTPS 地址");}
     }
-    private String normalized(String value) { return java.text.Normalizer.normalize(value,java.text.Normalizer.Form.NFKC).replaceAll("[\\p{P}\\p{Z}\\s]","").toLowerCase(Locale.ROOT); }
     private BusinessException bad(String message) {return new BusinessException(ErrorCode.BAD_REQUEST,message);}
     private BusinessException conflict(String message) {return new BusinessException(ErrorCode.CONFLICT,message,HttpStatus.CONFLICT);}
     @Schema(description="换源选择：搜索候选引用或手动 RSS 二选一")

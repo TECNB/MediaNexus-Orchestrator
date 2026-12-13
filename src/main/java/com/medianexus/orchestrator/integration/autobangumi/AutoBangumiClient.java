@@ -84,6 +84,11 @@ public class AutoBangumiClient {
 
     public JsonNode read(String route) { return parse(new String(exchange("GET", route, null).body(), StandardCharsets.UTF_8)); }
 
+    public JsonNode applyRuleState(int ruleId, JsonNode payload) {
+        return parse(new String(exchange("POST", "plugins/medianexus-bridge/rules/" + ruleId + "/state", payload).body(),
+                StandardCharsets.UTF_8));
+    }
+
     public JsonNode applyRssChange(int ruleId,JsonNode payload) {
         return parse(new String(exchange("POST","plugins/medianexus-bridge/rules/"+ruleId+"/rss",payload).body(),StandardCharsets.UTF_8));
     }

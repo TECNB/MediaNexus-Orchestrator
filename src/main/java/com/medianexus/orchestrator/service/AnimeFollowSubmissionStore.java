@@ -31,11 +31,14 @@ public class AnimeFollowSubmissionStore implements ApplicationRunner {
     }
     @org.springframework.transaction.annotation.Transactional
     public void reserve(String key, com.medianexus.orchestrator.model.User user) {
+        claim(key, user.getId());
+        quota.consumeDailyContentCreate(user, com.medianexus.orchestrator.model.UserActionType.ANIME_SUBSCRIBE_CREATE);
+    }
+    void claim(String key, long ownerId) {
         if (!ready) throw new IllegalStateException("AutoBangumi submission store starting");
         // Called only after a fresh upstream read found no matching rule. Never clear SENDING.
         jdbc.update("DELETE FROM anime_follow_submissions WHERE submission_key=? AND status='ACCEPTED'", key);
-        jdbc.update("INSERT INTO anime_follow_submissions(submission_key,owner_user_id,status) VALUES (?,?,'SENDING')", key, user.getId());
-        quota.consumeDailyContentCreate(user, com.medianexus.orchestrator.model.UserActionType.ANIME_SUBSCRIBE_CREATE);
+        jdbc.update("INSERT INTO anime_follow_submissions(submission_key,owner_user_id,status) VALUES (?,?,'SENDING')", key, ownerId);
     }
     public void accepted(String key, Integer ruleId) {
         jdbc.update("UPDATE anime_follow_submissions SET status='ACCEPTED',rule_id=? WHERE submission_key=?", ruleId, key);

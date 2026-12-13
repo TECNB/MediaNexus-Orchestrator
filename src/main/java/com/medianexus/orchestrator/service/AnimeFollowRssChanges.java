@@ -16,7 +16,24 @@ import org.springframework.stereotype.Component;
 public class AnimeFollowRssChanges implements ApplicationRunner {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
-    public AnimeFollowRssChanges(JdbcTemplate jdbc,ObjectMapper json) { this.jdbc=jdbc;this.json=json; }
+    private final AnimeFollowSubmissionStore submissions;
+    public AnimeFollowRssChanges(JdbcTemplate jdbc,ObjectMapper json,AnimeFollowSubmissionStore submissions) {
+        this.jdbc=jdbc;this.json=json;this.submissions=submissions;
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public void beginState(Change change, String seasonKey) {
+        if (change.payload().path("enabled").asBoolean()) submissions.claim(seasonKey, change.ownerId());
+        reserve(change);
+        sending(change.operationId());
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public void finishState(Change change, String seasonKey, String outcome) {
+        int updated = jdbc.update("UPDATE anime_follow_rss_changes SET status=? WHERE operation_id=? AND status='SENDING'",
+                outcome, change.operationId());
+        if (updated == 1 && change.payload().path("enabled").asBoolean()) submissions.accepted(seasonKey,change.ruleId());
+    }
     @Override public void run(ApplicationArguments args) {
         jdbc.execute("""
                 CREATE TABLE IF NOT EXISTS anime_follow_rss_changes (

@@ -54,9 +54,10 @@ public class AnimeFollowService {
             String ref = UUID.randomUUID().toString();
             selections.put(ref, new Selection(owner.getId(), site, (ObjectNode) raw.deepCopy(), Instant.now().plusSeconds(1800)));
             while (selections.size() > 1000) selections.remove(selections.keySet().iterator().next());
+            JsonNode existing = findRule(rules, raw);
             items.add(new Candidate(ref, ref, title, original, text(raw, "poster_link"), raw.path("season").asInt(),
-                    text(raw, "group_name"), text(raw, "dpi"), text(raw, "subtitle"), text(raw, "source"), rss,
-                    findRule(rules, raw) != null));
+                    text(raw, "group_name"), text(raw, "dpi"), text(raw, "subtitle"), text(raw, "source"), url.getHost(),
+                    existing != null, existing == null ? null : ruleId(existing)));
         }
         return new Search(List.copyOf(items), items.size());
     }
@@ -66,7 +67,8 @@ public class AnimeFollowService {
         Selection selection = selections.get(reference);
         if (selection == null || selection.owner != user.getId().longValue() || selection.expiresAt.isBefore(Instant.now()))
             throw bad("搜索候选已失效，请重新搜索后选择");
-        JsonNode existing = findRule(ab.rules(), selection.rule);
+        JsonNode rules = ab.rules();
+        JsonNode existing = findRule(rules, selection.rule);
         if (existing != null) return new Subscription("exists", ruleId(existing), "订阅已存在；保留当前启用、归档和下载器设置");
         if (selection.submitted) throw new BusinessException(ErrorCode.CONFLICT, "上次订阅结果待核实，请先在 AutoBangumi 核对规则", HttpStatus.CONFLICT);
         String downloader = config.getDownloaderId();
@@ -79,9 +81,9 @@ public class AnimeFollowService {
         }
         if (!ready) throw bad("指定的追更下载器不可用，未创建订阅");
         var intent = bindings.verify(selection.rule, user.getId());
-        String identity = selection.rule.path("title_raw").asText() + "\n" + selection.rule.path("group_name").asText()
-                + "\n" + selection.rule.path("episode_type").asText("episode");
-        String submissionKey = submissions.key(config.getBaseUrl(), identity, selection.rule.path("season").asInt());
+        Integer occupied = enabledConflict(rules, intent, 0);
+        if (occupied != null) return new Subscription("exists", occupied, "该季已有启用的订阅，可查看原订阅或替换 RSS");
+        String submissionKey = seasonKey(intent);
         try { submissions.reserve(submissionKey, user); }
         catch (org.springframework.dao.DuplicateKeyException duplicate) {
             throw new BusinessException(ErrorCode.CONFLICT, "此作品已有提交记录，未重复投递；请在 AutoBangumi 核对规则", HttpStatus.CONFLICT);
@@ -113,6 +115,33 @@ public class AnimeFollowService {
                 "AutoBangumi 已保存订阅并尝试处理当前资源；下载和入库状态请查看任务中心");
     }
 
+    String seasonKey(AutoBangumiBindingRegistry.Intent intent) {
+        return submissions.key(intent.origin(), "tmdb:" + intent.tmdbId(), intent.season());
+    }
+
+    Integer enabledConflict(JsonNode rules, AutoBangumiBindingRegistry.Intent target, int exceptRule) {
+        Set<String> enabled = null;
+        for (JsonNode rule : rules) {
+            if (rule.path("id").asInt() == exceptRule || rule.path("deleted").asBoolean() || rule.path("archived").asBoolean()
+                    || !"episode".equals(rule.path("episode_type").asText("episode"))) continue;
+            if (!rule.path("season").isIntegralNumber()) throw bad("现有订阅季度待核实，请先检查规则");
+            if (rule.path("season").asLong() + rule.path("season_offset").asLong() != target.season()) continue;
+            if (enabled == null) {
+                enabled = new HashSet<>();
+                JsonNode feeds = ab.read("rss");
+                if (!feeds.isArray()) throw bad("RSS 启用状态待核实");
+                for (JsonNode feed : feeds) if (feed.path("enabled").asBoolean()) enabled.add(feed.path("url").asText());
+            }
+            if (Arrays.stream(rule.path("rss_link").asText().split(",")).map(String::trim).noneMatch(enabled::contains)) continue;
+            var identity = bindings.intentForRule(rule, target.owner());
+            if (identity.tmdbId() == target.tmdbId() && identity.season() == target.season()) {
+                if (ruleId(rule) == null || ruleId(rule) <= 0) throw bad("原订阅身份待核实");
+                return ruleId(rule);
+            }
+        }
+        return null;
+    }
+
     public Subscription bindExisting(int ruleId) {
         var user = auth.requireAdminUser();
         bindings.bindExisting(ruleId, user.getId());
@@ -130,7 +159,8 @@ public class AnimeFollowService {
         String rss = selected.path("rss_link").asText();
         for (JsonNode rule : rules) {
             boolean sameRss = Arrays.stream(rule.path("rss_link").asText().split(",")).map(String::trim).anyMatch(rss::equals);
-            boolean sameType = rule.path("season").asInt() == selected.path("season").asInt()
+            boolean sameType = rule.path("season").asLong() + rule.path("season_offset").asLong()
+                    == selected.path("season").asLong() + selected.path("season_offset").asLong()
                     && rule.path("episode_type").asText("episode").equals(selected.path("episode_type").asText("episode"));
             boolean exact = sameType && same(rule, selected, "title_raw") && same(rule, selected, "group_name");
             boolean semantic = sameType && !rule.path("deleted").asBoolean() && same(rule, selected, "official_title")
@@ -158,7 +188,8 @@ public class AnimeFollowService {
     public record Search(List<Candidate> items, int total) {}
     public record Candidate(String id, @JsonProperty("candidate_ref") String candidateRef, String title,
             @JsonProperty("original_title") String originalTitle, String cover, int season, String group,
-            String resolution, String subtitle, String source, @JsonProperty("rss_url") String rssUrl, boolean subscribed) {}
+            String resolution, String subtitle, String source, @JsonProperty("rss_url") String rssUrl, boolean subscribed,
+            @JsonProperty("rule_id") Integer ruleId) {}
     public record SubscribeRequest(@JsonProperty("candidate_ref") @jakarta.validation.constraints.NotBlank String candidateRef) {}
     public record BindExistingRequest(@JsonProperty("rule_id") @jakarta.validation.constraints.Positive int ruleId) {}
     public record Subscription(String status, @JsonProperty("rule_id") Integer ruleId, String message) {}

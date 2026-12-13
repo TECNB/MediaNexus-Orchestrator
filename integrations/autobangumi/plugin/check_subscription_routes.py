@@ -281,6 +281,34 @@ async def check():
                 shared['replacement']['rss_url'] = 'https://occupied.invalid/feed'
                 assert (await post(shared)).status_code == 409
                 assert await all_tables() == occupied_before
+                # A shared feed remains available to its other active rule through pause/resume.
+                async with Database() as db:
+                    await db.begin_write()
+                    db.session.add(Bangumi(id=833, official_title='Shared', season=1, archived=False,
+                                           deleted=False, needs_review=False, rss_link='https://occupied.invalid/feed',
+                                           downloader_id='medianexus-handoff'))
+                    shared_feed = await db.session.get(RSSItem, 942)
+                    shared_feed.enabled = True
+                    db.session.add(shared_feed)
+                    await db.session.commit()
+                async def state_payload(enabled):
+                    return {'operation_id': str(uuid4()), 'enabled': enabled, 'expected': {
+                        'rule': next(r for r in await rows(Bangumi) if r['id'] == 833),
+                        'rss': next(r for r in await rows(RSSItem) if r['id'] == 942)}}
+                state_path = PREFIX + '/rules/833/state'
+                feeds_before = await rows(RSSItem)
+                other_before = next(r for r in await rows(Bangumi) if r['id'] == 832)
+                pause = await state_payload(False)
+                paused = await client.post(state_path, json=pause)
+                assert paused.status_code == 200 and paused.json()['enabled'] is False
+                assert (await client.post(state_path, json=pause)).json() == paused.json()
+                assert (await client.get(PREFIX + '/operations/' + pause['operation_id'])).json() == paused.json()
+                resume = await state_payload(True)
+                assert resume['expected']['rule']['archived']
+                assert (await client.post(state_path, json=resume)).json()['enabled'] is True
+                assert not (await state_payload(False))['expected']['rule']['archived']
+                assert await rows(RSSItem) == feeds_before
+                assert next(r for r in await rows(Bangumi) if r['id'] == 832) == other_before
         await check_migration_guard()
         print(json.dumps({'actualSdkHostLoaded': True, 'apiRouterFactory': True,
                           'atomicCas': True, 'flagsOffsetsAndHistoryPreserved': True,

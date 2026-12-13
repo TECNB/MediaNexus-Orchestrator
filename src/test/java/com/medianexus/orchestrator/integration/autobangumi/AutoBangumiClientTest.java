@@ -24,6 +24,10 @@ class AutoBangumiClientTest {
                     assertThat(exchange.getRequestURI().getQuery()).contains("keywords=暗部");
                     exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
                     body = ": keepalive\r\n\r\ndata: {\"official_title\":\"暗部\",\"season\":1}\r\n\r\n";
+                } else if (path.endsWith("plugins/medianexus-bridge/rules/12/state")) {
+                    assertThat(exchange.getRequestMethod()).isEqualTo("POST");
+                    assertThat(json.readTree(exchange.getRequestBody()).get("enabled").booleanValue()).isFalse();
+                    body = "{\"status\":\"APPLIED\"}";
                 } else if (path.endsWith("rss/subscribe")) {
                     posts.incrementAndGet();
                     var request = json.readTree(exchange.getRequestBody());
@@ -44,6 +48,8 @@ class AutoBangumiClientTest {
             assertThat(client.search("暗部", "mikan")).hasSize(1);
             client.subscribe(json.readTree("{\"rss_link\":\"https://example.org/rss\",\"downloader_id\":\"media\"}"), "mikan");
             assertThat(posts.get()).isEqualTo(1);
+            assertThat(client.applyRuleState(12,json.createObjectNode().put("enabled",false)).path("status").asText())
+                    .isEqualTo("APPLIED");
             assertThatThrownBy(() -> client.read("redirect")).hasMessageContaining("HTTP_302");
         } finally { server.stop(0); }
     }

@@ -34,6 +34,10 @@ class AnimeFollowRssServiceTest {
              "rss_link":"https://old.invalid/feed","title_raw":"Raw","group_name":"Group",
              "deleted":true,"archived":true,"enabled":false}
             """);
+        ObjectNode candidate = rule.deepCopy().put("rss_link","https://new.invalid/feed").put("deleted",false).put("archived",false);
+        when(ab.providers()).thenReturn(java.util.List.of("mikan"));
+        when(ab.search("作品","mikan")).thenReturn(java.util.List.of(candidate));
+        when(bindings.verify(candidate,7L)).thenReturn(intent("https://new.invalid/feed"));
         when(bindings.inspectRule(32)).thenReturn(rule);
         when(bindings.intentForRule(rule, 7L)).thenReturn(oldIntent);
         when(ab.read("rss")).thenReturn(json.readTree("[{\"id\":9,\"url\":\"https://old.invalid/feed\",\"parser\":\"mikan\",\"enabled\":false}]"));
@@ -124,5 +128,19 @@ class AnimeFollowRssServiceTest {
         for (String url : new String[]{"file:///etc/passwd", "https://u:p@host/rss", "https://host/rss#fragment", "https://host:99999/rss"})
             assertThatThrownBy(() -> AnimeFollowRssService.validateUrl(url)).hasMessageContaining("RSS 地址");
         verify(ab, never()).applyRssChange(anyInt(), any());
+    }
+
+    @Test void unidentifiedManualSourceCannotBeApplied() {
+        assertThatThrownBy(() -> service.preview(32,new AnimeFollowRssService.Selection(null,"https://unverified.invalid/private","mikan")))
+                .hasMessageContaining("核实");
+        verify(changes,never()).reserve(any());
+    }
+
+    @Test void pendingWriteWithoutAnUpstreamReceiptIsNotReplayed() {
+        var change = preview();
+        when(changes.get(change.operationId())).thenReturn(new AnimeFollowRssChanges.Change(change.operationId(), 32, 7,
+                change.payload(), change.oldIntent(), change.newIntent(), "SENDING"));
+        assertThatThrownBy(() -> service.confirm(change.operationId())).hasMessageContaining("未重放");
+        verify(ab,never()).applyRssChange(anyInt(),any());
     }
 }
