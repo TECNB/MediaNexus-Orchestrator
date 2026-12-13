@@ -1,6 +1,8 @@
 package com.medianexus.orchestrator.mapper;
 
 import org.apache.ibatis.annotations.*;
+import com.medianexus.orchestrator.model.AnimeMagnetIngestTask;
+import java.util.List;
 
 @Mapper
 public interface AutoBangumiReceiptMapper {
@@ -33,6 +35,24 @@ public interface AutoBangumiReceiptMapper {
         FROM autobangumi_release_receipts WHERE task_id=#{id}
         """)
     Receipt find(@Param("id") String id);
+    @Update("""
+        UPDATE anime_magnet_ingest_tasks SET release_indexer=#{group}, release_guid=CONCAT('anime-backfill:',#{operationId})
+        WHERE id=#{id} AND source_type='AUTOBANGUMI'
+        """)
+    int markBackfill(@Param("id") String id, @Param("group") String group, @Param("operationId") String operationId);
+
+    @Select("""
+        SELECT task_id FROM autobangumi_release_receipts
+        WHERE tmdb_id=#{tmdbId} AND season_number=#{season} AND expected_episode=#{episode}
+        """)
+    String episodeTask(@Param("tmdbId") int tmdbId, @Param("season") int season, @Param("episode") int episode);
+
+    @Select("""
+        SELECT id,status,stage,openlist_task_id AS openlistTaskId FROM anime_magnet_ingest_tasks
+        WHERE id=#{id} OR attempt_group_id=#{id} ORDER BY created_at DESC,id DESC
+        """)
+    List<AnimeMagnetIngestTask> attempts(@Param("id") String id);
+
     record Receipt(String taskId, String instanceId, String ruleId, String btih, int rawEpisode,
                    int episodeOffset, int expectedEpisode, int tmdbId, int seasonNumber) {}
 }

@@ -6,6 +6,8 @@ import com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper.Receipt;
 import com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskMapper;
 import com.medianexus.orchestrator.mapper.UserMapper;
 import com.medianexus.orchestrator.model.AnimeMagnetIngestTask;
+import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig.Binding;
+import com.medianexus.orchestrator.common.exception.BusinessException;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -37,7 +39,17 @@ public class AutoBangumiReleaseService {
         this.users = users; this.ingest = ingest; this.transaction = new TransactionTemplate(transactions); this.episodes = episodes;
     }
 
+    private record Backfill(Binding verified, String group, String operationId) {}
+
+    public Result acceptBackfill(Request request, Binding verified, String group, String operationId) {
+        return reserve(request, new Backfill(verified, group, operationId));
+    }
+
     public Result accept(Request request) {
+        return reserve(request, null);
+    }
+
+    private Result reserve(Request request, Backfill backfill) {
         requireReady();
         if (request == null || request.episode() == null || request.episode() <= 0
                 || request.releaseTitle() == null || request.releaseTitle().isBlank() || request.releaseTitle().length() > 1024)
@@ -46,6 +58,8 @@ public class AutoBangumiReleaseService {
                 .orElseThrow(() -> error(HttpStatus.BAD_REQUEST, "Exactly one regular integer release episode required"));
         if (parsed != request.episode()) throw error(HttpStatus.BAD_REQUEST, "Release episode does not match payload");
         var binding = bindings.resolve(request.instanceId(), request.ruleId());
+        if (backfill != null && !binding.equals(backfill.verified()))
+            throw error(HttpStatus.CONFLICT, "订阅绑定已变化，请重新核查库存");
         int expected;
         try { expected = Math.addExact(request.episode(), binding.episodeOffset()); }
         catch (ArithmeticException overflow) { throw error(HttpStatus.BAD_REQUEST, "Episode overflow"); }
@@ -65,7 +79,10 @@ public class AutoBangumiReleaseService {
         try {
             task = transaction.execute(status -> {
                 receipts.insert(receipt); // Both uniqueness constraints arbitrate concurrent acceptance.
-                return ingest.persistEpisodeTask(id, user, binding, request.magnet().trim(), hash, request.releaseTitle());
+                var created = ingest.persistEpisodeTask(id, user, binding, request.magnet().trim(), hash, request.releaseTitle());
+                if (backfill != null && receipts.markBackfill(id, backfill.group(), backfill.operationId()) != 1)
+                    throw error(HttpStatus.CONFLICT, "补集来源未保存");
+                return created;
             });
         } catch (DuplicateKeyException conflict) {
             existing = receipts.find(id); // Outside rolled-back transaction, see committed winner.
@@ -75,6 +92,43 @@ public class AutoBangumiReleaseService {
         // Commit has completed. Never delete or re-submit a persisted receipt on any later error.
         ingest.scheduleEpisodeTask(id);
         return result("ACCEPTED", task);
+    }
+
+    /** 只用于管理员主动补集。只有无占位时才允许调用方继续选源。 */
+    public Result existingEpisode(int tmdbId, int season, int episode) {
+        requireReady();
+        String id = receipts.episodeTask(tmdbId, season, episode);
+        if (id == null) return null;
+        var attempts = receipts.attempts(id);
+        if (attempts.isEmpty()) return new Result("VERIFY", id, null, null, "已有占位，原任务缺失");
+        var task = attempts.get(0);
+        String status = task.getStatus();
+        String stage = task.getStage();
+        if (attempts.size() != 1 || !id.equals(task.getId()))
+            return new Result("VERIFY", task.getId(), status, stage, "已有其他尝试，请核查任务链");
+        return switch (status) {
+            case "PENDING", "SUBMITTED", "DOWNLOADING", "ORGANIZING" ->
+                new Result("SKIPPED", id, status, stage, "原任务处理中");
+            case "SUCCEEDED" -> new Result("VERIFY", id, status, stage, "原任务已成功，请核查交付与媒体库同步");
+            case "INTERRUPTED", "FAILED" -> resumeOriginal(task);
+            default -> new Result("VERIFY", id, status, stage, "原任务结果不明");
+        };
+    }
+
+    private Result resumeOriginal(AnimeMagnetIngestTask task) {
+        String id = task.getId();
+        try {
+            if (task.getOpenlistTaskId() == null) {
+                ingest.resumeQueuedEpisode(id);
+                return new Result("RESUMED", id, "PENDING", "created", "已续排原任务");
+            }
+            var recovery = ingest.recoverEpisodeOrganization(id);
+            if ("QUEUED".equals(recovery.status()))
+                return new Result("RESUMED", id, "ORGANIZING", recovery.phase(), "已续接原任务整理");
+        } catch (BusinessException insufficientEvidence) {
+            // 恢复入口核对下载提交记录、凭据和文件证据，拒绝时保留原占位。
+        }
+        return new Result("VERIFY", id, task.getStatus(), task.getStage(), "请核查原任务的下载和整理记录");
     }
 
     public Result get(String taskId) {

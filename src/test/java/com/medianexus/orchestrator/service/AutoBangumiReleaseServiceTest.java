@@ -81,4 +81,49 @@ class AutoBangumiReleaseServiceTest {
         assertThat(AutoBangumiReleaseService.normalizeHash("magnet:?xt=urn:btih:" + "AB".repeat(20))).isEqualTo("ab".repeat(20));
         assertThatThrownBy(() -> AutoBangumiReleaseService.normalizeHash("magnet:?xt=urn:btih:" + hash + "&xt=urn:btih:" + hash)).isInstanceOf(ResponseStatusException.class);
     }
+    @Test void backfillRetainsActualGroupAndBatchInsideReceiptTransaction() {
+        var binding = new AutoBangumiBridgeConfig.Binding("oracle-ab", "109", "Show", "Show", 42, 1, 0, 7L);
+        when(bindings.resolve("oracle-ab", "109")).thenReturn(binding);
+        User user = new User(); user.setId(7L); user.setRole("ADMIN"); when(users.selectById(7L)).thenReturn(user);
+        var status = mock(TransactionStatus.class); when(transactions.getTransaction(any())).thenReturn(status);
+        when(ingest.persistEpisodeTask(anyString(), eq(user), eq(binding), anyString(), eq(hash), anyString()))
+                .thenAnswer(call -> { var task = new AnimeMagnetIngestTask(); task.setId(call.getArgument(0)); task.setStatus("PENDING"); return task; });
+        when(receipts.markBackfill(anyString(),anyString(),anyString())).thenReturn(1);
+        var result = service.acceptBackfill(request(2, "[Group] Show - 02 [1080p]"), binding, "Group", "batch");
+        var order = inOrder(receipts, transactions, ingest);
+        order.verify(receipts).insert(any());
+        order.verify(receipts).markBackfill(result.taskId(), "Group", "batch");
+        order.verify(transactions).commit(status);
+        order.verify(ingest).scheduleEpisodeTask(result.taskId());
+        when(bindings.resolve(anyString(),anyString())).thenReturn(
+                new AutoBangumiBridgeConfig.Binding("oracle-ab","109","Show","Show",42,2,0,7L));
+        assertThatThrownBy(() -> service.acceptBackfill(request(2,"Show - 02"),binding,"Group","batch"))
+                .isInstanceOf(ResponseStatusException.class);
+        verify(receipts, times(1)).insert(any());
+    }
+    @Test void backfillOnlyResumesTheOriginalAttemptAndNeverReplacesAReceipt() {
+        assertThat(service.existingEpisode(42,1,2)).isNull();
+        when(receipts.episodeTask(42,1,2)).thenReturn("original");
+        var original = new AnimeMagnetIngestTask();
+        original.setId("original"); original.setStatus("SUCCEEDED");
+        when(receipts.attempts("original")).thenReturn(java.util.List.of(original));
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("VERIFY");
+        original.setStatus("DOWNLOADING");
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("SKIPPED");
+        original.setStatus("INTERRUPTED");
+        when(receipts.attempts("original")).thenReturn(java.util.List.of(original, original));
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("VERIFY");
+        verifyNoInteractions(ingest);
+        when(receipts.attempts("original")).thenReturn(java.util.List.of(original));
+        when(ingest.resumeQueuedEpisode("original")).thenReturn("original");
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RESUMED");
+        verify(ingest).resumeQueuedEpisode("original");
+        original.setOpenlistTaskId("remote");
+        when(ingest.recoverEpisodeOrganization("original")).thenReturn(new OrganizationRecoveryJournal.RecoveryStatus(
+                "anime","original","organization_recovery","QUEUED",0,0,null));
+        assertThat(service.existingEpisode(42,1,2).disposition()).isEqualTo("RESUMED");
+        verify(ingest).recoverEpisodeOrganization("original");
+        verifyNoMoreInteractions(ingest);
+        verify(receipts, never()).insert(any());
+    }
 }

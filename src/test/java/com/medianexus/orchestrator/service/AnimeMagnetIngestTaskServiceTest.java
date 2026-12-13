@@ -693,8 +693,13 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(taskExecutor.executions).isEqualTo(1);
         verify(taskMapper,never()).insert(any(AnimeMagnetIngestTask.class));
         verify(setup.receipts(),never()).insert(any());
+        var claim = ArgumentCaptor.forClass(com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper.class);
+        verify(taskMapper).update(claim.capture());
+        assertThat(claim.getValue().getSqlSegment()).contains("status", "openlist_task_id");
+        assertThat(claim.getValue().getParamNameValuePairs().values()).contains(status, setup.task().getId(), "PENDING");
+        setup.task().setStatus("PENDING"); // 模拟调度线程重新读取已认领的持久任务。
         ReflectionTestUtils.invokeMethod(setup.worker(),"runTask",setup.task().getId());
-        verify(scheduler).enqueue(eq(setup.task().getTempPath()),eq("hash"),any(),any(),any());
+        verify(scheduler).scheduleTask(eq("PENDING"),eq(null),eq(setup.task().getTempPath()),eq("hash"),any(),any(),any());
         verify(setup.client(),never()).addOfflineDownload(anyString(),anyString());
     }
 
