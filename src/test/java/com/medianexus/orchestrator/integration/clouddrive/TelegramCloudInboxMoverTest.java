@@ -14,6 +14,16 @@ class TelegramCloudInboxMoverTest {
     private static final String TARGET = "/WebDAV/Media/Adult/Other/电报";
 
     @Test
+    void reservesSmartStrmStemsForDifferentVideoExtensionsAndExistingTargets() {
+        var names = new java.util.HashSet<String>();
+        var a = new CloudDrive2FileEntry("clip.mp4", INBOX + "/clip.mp4", 100, false);
+        var b = new CloudDrive2FileEntry("clip.mov", INBOX + "/clip.mov", 20, false);
+        assertEquals("标题 - clip.mp4", TelegramCloudInboxMover.uniqueName("标题 - clip.mp4", a, names, List.of(a,b)));
+        assertEquals("标题 - clip-2.mov", TelegramCloudInboxMover.uniqueName("标题 - clip.mov", b, names, List.of(a,b)));
+        assertEquals("标题 - CLIP-3.mov", TelegramCloudInboxMover.uniqueName("标题 - CLIP.mov", b, names, List.of(b)));
+    }
+
+    @Test
     void movesAvailableAndManualFilesWithoutAMountOrExpectedCount() {
         CloudDrive2FileOperations api = mock(CloudDrive2FileOperations.class);
         CloudDrive2FileEntry file = new CloudDrive2FileEntry("manual.mp4", INBOX + "/manual.mp4", 123, false);
@@ -86,15 +96,15 @@ class TelegramCloudInboxMoverTest {
         CloudDrive2FileOperations api = mock(CloudDrive2FileOperations.class);
         var source = new CloudDrive2FileEntry("same.mp4", INBOX + "/same.mp4", 100, false);
         var old = new CloudDrive2FileEntry("same.mp4", TARGET + "/same.mp4", 100, false);
-        var added = new CloudDrive2FileEntry("same(1).mp4", TARGET + "/same(1).mp4", 100, false);
+        var added = new CloudDrive2FileEntry("same-2.mp4", TARGET + "/same-2.mp4", 100, false);
         when(api.list(INBOX, true)).thenReturn(List.of(source), List.of(source), List.of());
         when(api.list(TARGET, true)).thenReturn(List.of(old), List.of(old), List.of(old, added));
-        when(api.moveKeepingBoth(source.fullPath(), TARGET)).thenReturn(List.of());
+        when(api.moveKeepingBoth(INBOX + "/same-2.mp4", TARGET)).thenReturn(List.of());
         List<TelegramCloudInboxMover.FileDelivery> recorded = new ArrayList<>();
         var outcome = new TelegramCloudInboxMover(api, new CloudDrive2Properties()).drainInbox(List.of(), recorded::add);
         assertEquals(1, outcome.movedFileCount());
         assertEquals(added.fullPath(), recorded.get(0).libraryPath());
-        assertEquals("same(1).mp4", recorded.get(0).savedName());
+        assertEquals("same-2.mp4", recorded.get(0).savedName());
     }
 
     @Test

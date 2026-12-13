@@ -5,6 +5,10 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import io.grpc.Status;
+import com.medianexus.orchestrator.service.VideoFileExtensions;
+import java.util.HashSet;
+import java.util.Locale;
+import java.text.Normalizer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -37,12 +41,17 @@ public class TelegramCloudInboxMover {
         reconcileAcceptedVideos(videos, target, recordDelivery);
         int movedEntries = 0;
         int movedFiles = 0;
-        for (CloudDrive2FileEntry entry : list(inbox)) {
+        Set<String> reserved = new HashSet<>();
+        var incoming = list(inbox);
+        for (CloudDrive2FileEntry entry : incoming) {
             List<FileDelivery> prepared = new ArrayList<>();
             try {
-                prepareFiles(entry, videos, prepared);
+                var existing = listWithAncestorRecovery(target);
+                existing.stream().filter(e -> !e.directory() && VideoFileExtensions.isVideo(e.name()))
+                        .map(e -> stem(e.name())).forEach(reserved::add);
+                prepareFiles(entry, videos, prepared, reserved, incoming);
                 String source = entry.directory() ? entry.fullPath() : prepared.get(0).sourcePath();
-                Set<String> existingPaths = listWithAncestorRecovery(target).stream().map(CloudDrive2FileEntry::fullPath).collect(Collectors.toSet());
+                Set<String> existingPaths = existing.stream().map(CloudDrive2FileEntry::fullPath).collect(Collectors.toSet());
                 List<String> destinations = fileOperations.moveKeepingBoth(source, target);
                 String libraryRoot = destinations.isEmpty()
                         ? awaitMovedPath(source, target, entry.size(), entry.directory(), existingPaths) : destinations.get(0);
@@ -85,9 +94,11 @@ public class TelegramCloudInboxMover {
         return new MoveOutcome(movedEntries, movedFiles);
     }
 
-    private void prepareFiles(CloudDrive2FileEntry entry, List<ExpectedVideo> videos, List<FileDelivery> prepared) {
+    private void prepareFiles(CloudDrive2FileEntry entry, List<ExpectedVideo> videos, List<FileDelivery> prepared, Set<String> reserved, List<CloudDrive2FileEntry> siblings) {
         if (entry.directory()) {
-            for (CloudDrive2FileEntry child : list(entry.fullPath())) prepareFiles(child, videos, prepared);
+            var children = list(entry.fullPath());
+            Set<String> group = new HashSet<>();
+            for (CloudDrive2FileEntry child : children) prepareFiles(child, videos, prepared, group, children);
             return;
         }
         List<ExpectedVideo> matches = videos.stream().filter(video -> video.size() == entry.size()
@@ -99,10 +110,11 @@ public class TelegramCloudInboxMover {
         String renamed = original;
         String path = entry.fullPath();
         String note = video == null ? "历史、手动添加或无法明确关联的文件，保留原名" : null;
-        if (video != null) {
+        if (video != null || VideoFileExtensions.isVideo(original)) {
             // A prior interrupted run may already have renamed this object.
-            String desired = entry.name().equals(video.savedName()) || entry.name().equals(readableName(video.caption(), video.originalName()))
+            String requested = video == null || entry.name().equals(video.savedName()) || entry.name().equals(readableName(video.caption(), video.originalName()))
                     ? entry.name() : readableName(video.caption(), entry.name());
+            String desired = uniqueName(requested, entry, reserved, siblings);
             if (!desired.equals(entry.name())) {
                 try {
                     fileOperations.rename(List.of(new CloudDrive2RenameOperation(entry.fullPath(), desired)));
@@ -111,15 +123,45 @@ public class TelegramCloudInboxMover {
                 } catch (RuntimeException exception) {
                     note = "改名未完成，保留文件继续入库：" + exception.getMessage();
                     // A response can be lost after a successful rename; re-read before choosing a source path.
-                    List<CloudDrive2FileEntry> siblings = list(entry.fullPath().substring(0, entry.fullPath().lastIndexOf('/')));
-                    if (siblings.stream().anyMatch(file -> file.name().equals(desired) && file.size() == entry.size())) {
+                    List<CloudDrive2FileEntry> actual = list(entry.fullPath().substring(0, entry.fullPath().lastIndexOf('/')));
+                    if (actual.stream().noneMatch(file -> file.name().equals(original)) && actual.stream().anyMatch(file -> file.name().equals(desired) && file.size() == entry.size())) {
                         renamed = desired;
                         path = entry.fullPath().substring(0, entry.fullPath().lastIndexOf('/') + 1) + desired;
-                    }
+                    } else if (!desired.equals(requested) || reserved.contains(stem(original))) {
+                        throw new IllegalStateException("视频重名，改名未确认，保留收件箱文件");
+                    } else reserved.add(stem(original));
                 }
             }
         }
         prepared.add(new FileDelivery(video == null ? null : video.key(), original, renamed, path, null, "PREPARED", note));
+    }
+
+    // SmartStrm uses {name}.strm. Keep occupied stems even if the remote directory listing lags.
+    private static String stem(String name) {
+        int dot = name.lastIndexOf('.');
+        return Normalizer.normalize(dot > 0 ? name.substring(0, dot) : name, Normalizer.Form.NFKC)
+                .strip().toLowerCase(Locale.ROOT);
+    }
+
+    static String uniqueName(String requested, CloudDrive2FileEntry self, Set<String> reserved,
+                             List<CloudDrive2FileEntry> siblings) {
+        if (!VideoFileExtensions.isVideo(requested)) return requested;
+        int dot = requested.lastIndexOf('.');
+        String base = requested.substring(0, dot);
+        Set<String> occupied = new HashSet<>(reserved);
+        for (var file : siblings) {
+            if (!file.fullPath().equals(self.fullPath()) && VideoFileExtensions.isVideo(file.name())
+                    && !stem(file.name()).equals(stem(self.name()))) occupied.add(stem(file.name()));
+        }
+        String candidate = requested;
+        for (int n = 2; occupied.contains(stem(candidate)); n++) {
+            String tail = "-" + n + requested.substring(dot);
+            while ((base + tail).getBytes(StandardCharsets.UTF_8).length > 240)
+                base = base.substring(0, base.offsetByCodePoints(base.length(), -1));
+            candidate = base + tail;
+        }
+        reserved.add(stem(candidate));
+        return candidate;
     }
 
     private void reconcileAcceptedVideos(List<ExpectedVideo> videos, String target, Consumer<FileDelivery> record) {
