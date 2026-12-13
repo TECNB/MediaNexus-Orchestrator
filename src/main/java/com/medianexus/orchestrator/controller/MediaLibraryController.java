@@ -36,8 +36,12 @@ public class MediaLibraryController {
             @Parameter(description = "Bangumi id，仅用于手动动漫转换 TMDB")
             @RequestParam(name = "bgm_id", required = false) String bgmId,
             @Parameter(description = "剧集或动漫目标季度")
-            @RequestParam(name = "season_number", required = false) Integer seasonNumber
+            @RequestParam(name = "season_number", required = false) Integer seasonNumber,
+            @Parameter(description = "手动下载目标 MOVIE、TV 或 ANIME，缺省沿用普通在库检查")
+            @RequestParam(name = "manual_category", required = false) String category
     ) {
+        if (paths.enabled() && category != null)
+            return ApiResponse.success(presenceService.checkManual(mediaType, tmdbId, bgmId, seasonNumber, category));
         var check = presenceService.check(mediaType, tmdbId, bgmId, seasonNumber);
         return ApiResponse.success(new MediaLibraryPresenceResponse(check.checkAvailable(), check.exists(),
                 check.tmdbId(), check.matchedTitle(), check.seasonNumber(), paths.enabled() && check.tmdbId() != null));

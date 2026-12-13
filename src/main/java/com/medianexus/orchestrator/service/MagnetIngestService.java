@@ -697,6 +697,7 @@ public class MagnetIngestService {
             TaskRetryReference retryReference, boolean staged
     ) {
         var target = ReleaseTarget.of(plan.title(), plan.originalTitle(), null, plan.year(), null, null);
+        if (staged) mediaLibraryPresenceService.requireManualDestination("MOVIE", plan.tmdbId(), null, plan.savePath());
         String safetyRecord = staged ? submissionSafety.checkManualMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
                 : submissionSafety.checkMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
         String taskId = UUID.randomUUID().toString();
@@ -862,10 +863,12 @@ public class MagnetIngestService {
             TaskRetryReference retryReference, boolean staged
     ) {
         var target = ReleaseTarget.of(plan.title(), plan.originalTitle(), null, null, plan.seasonNumber(), null);
+        String category = ANIME_PRODUCT_TYPE.equals(persistedProductType) ? "ANIME" : "TV";
+        if (staged) mediaLibraryPresenceService.requireManualDestination(category, plan.tmdbId(), plan.seasonNumber(), plan.savePath());
         String safetyRecord = staged ? submissionSafety.checkManualSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
                 : submissionSafety.checkSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
         String taskId = UUID.randomUUID().toString();
-        String tempPath = staged ? manualPaths.media(taskId, ANIME_PRODUCT_TYPE.equals(persistedProductType) ? "ANIME" : "TV", plan.savePath()) : plan.savePath();
+        String tempPath = staged ? manualPaths.media(taskId, category, plan.savePath()) : plan.savePath();
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         LocalDateTime now = LocalDateTime.now();
 

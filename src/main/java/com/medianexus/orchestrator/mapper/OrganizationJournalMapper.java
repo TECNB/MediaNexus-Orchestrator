@@ -47,6 +47,14 @@ public interface OrganizationJournalMapper {
     int manualStage(@Param("type") String type, @Param("id") String id, @Param("stage") String stage,
                     @Param("status") String status, @Param("error") String error);
 
+    /** 通知回执不改变确认版本，也不能覆盖并发确认后的调度时间。 */
+    @Update("""
+        UPDATE library_organization_journal SET next_check=9223372036854775807
+        WHERE task_type=#{row.taskType} AND task_id=#{row.taskId} AND phase='MANUAL' AND status='WAITING'
+          AND version=#{row.version} AND owner_token=#{row.ownerToken} AND next_check=0
+        """)
+    int finishMissingNotice(@Param("row") Row row);
+
     @Select("""
         SELECT task_type AS taskType,task_id AS taskId,payload,phase,status,version,owner_token AS ownerToken,
                next_check AS nextCheck,attempt,last_error AS lastError

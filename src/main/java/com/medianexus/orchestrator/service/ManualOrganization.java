@@ -137,10 +137,7 @@ class ManualOrganization {
             session.transition("REJECTED", "已拒绝，原版与暂存文件均已保留");
         } else if ("CONFIRM_REPLACE".equals(action) && !s.missing().isEmpty()) {
             session.transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请再次确认是否替换");
-            String result = notices.sendToWeComUser(s.userId, "missing:" + row.taskId(), "替换后将缺集",
-                    s.input.title() + " 第 " + s.input.season() + " 季将缺少 " + s.missing() + "，请到任务详情确认。",
-                    "/tasks/" + row.taskType() + "/" + row.taskId());
-            session.log("missing_confirm", "缺集提醒发送结果 · " + result);
+            session.notifyMissing();
         } else {
             if ("RESUME".equals(action)) s.step = Step.RESUME_DELIVERY;
             session.transition("ORGANIZING", switch (action) {
@@ -157,6 +154,10 @@ class ManualOrganization {
     void run(Row row) {
         Session session = new Session(row);
         State s = session.s;
+        if ("MISSING_CONFIRM".equals(s.phase) && "WAITING".equals(row.status()) && row.nextCheck() != Long.MAX_VALUE) {
+            session.notifyMissing();
+            return;
+        }
         if (!s.choices().isEmpty() || "COMPLETE".equals(row.status())) return;
         try {
             session.mapping();
@@ -197,6 +198,14 @@ class ManualOrganization {
         void log(String stage, String message) {
             events.milestone(row.taskType(), row.taskId(), stage, message, null);
         }
+        // 确认关口先落库。进程在通知前退出时，调度器只补通知，沿用企微事件键去重。
+        void notifyMissing() {
+            String result = notices.sendToWeComUser(s.userId, "missing:" + row.taskId(), "替换后将缺集",
+                    s.input.title() + " 第 " + s.input.season() + " 季将缺少 " + s.missing() + "，请到任务详情确认。",
+                    "/tasks/" + row.taskType() + "/" + row.taskId());
+            if (mapper.finishMissingNotice(row) == 1)
+                log("missing_confirm", "缺集提醒发送结果 · " + result);
+        }
         void advance() {
             var input = s.input;
             if (s.step == Step.PLAN && s.decision == null) {
@@ -232,7 +241,7 @@ class ManualOrganization {
                 save(0);
             }
             if (s.step == Step.BACKUP) {
-                if (s.actions.isEmpty() && !s.existing.equals(replacement.inspect(input.category(), input.tmdbId(), input.season(), plan)))
+                if (!ManualReplacementArchive.moveStarted(s.actions) && !s.existing.equals(replacement.inspect(input.category(), input.tmdbId(), input.season(), plan)))
                     throw new ManualReplacement.Conflict("原版清单已变化，已停止替换");
                 replacement.backup(s.existing, s.actions, this::checkpoint);
                 s.step = Step.PUBLISH;
@@ -282,6 +291,7 @@ class ManualOrganization {
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
                 cd2.verifyFiles(s.snapshot);
                 if (tmdb > 0) acceptance.verify(row.taskType(), payload);
+                if (s.existing != null) replacement.verifyPublished(input, plan);
                 s.step = Step.CLEANUP;
                 if (s.existing != null) replacement.cleanup(s.existing, s.actions, this::checkpoint);
                 s.step = Step.FINISH;
@@ -319,7 +329,7 @@ class ManualOrganization {
                 default -> phase.toLowerCase(Locale.ROOT);
             };
             tx.executeWithoutResult(ignored -> {
-                save(paused ? Long.MAX_VALUE : 0L);
+                save(paused && !"MISSING_CONFIRM".equals(phase) ? Long.MAX_VALUE : 0L);
                 if (mapper.manualStage(row.taskType(), row.taskId(), stage, failed ? "FAILED" : "ORGANIZING",
                         failed || "DELIVERY_FAILED".equals(phase) ? message : null) != 1)
                     throw new IllegalStateException("原任务状态已变化");

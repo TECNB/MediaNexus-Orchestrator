@@ -35,6 +35,27 @@ class MediaLibraryPresenceServiceTest {
     }
 
     @Test
+    void manualPreviewAndAdmissionRefuseConflictOrUnavailableEvidence() {
+        var replacement = mock(ManualReplacement.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "replacement", replacement);
+        when(replacement.preview("TV", 42, 2)).thenReturn(true).thenThrow(new ManualReplacement.Conflict("禁止跨盘替换"));
+        var allowed = service.checkManual("series", 42, null, 2, "TV");
+        assertThat(allowed.exists()).isTrue();
+        assertThat(allowed.manualReplacementEnabled()).isTrue();
+        var refused = service.checkManual("series", 42, null, 2, "TV");
+        assertThat(refused.replacementConflict()).contains("跨盘");
+        assertThat(refused.manualReplacementEnabled()).isFalse();
+        when(replacement.existingAt("TV", 42, 2, "/target")).thenThrow(new ManualReplacement.Conflict("禁止跨盘替换"))
+                .thenThrow(new EmbyClientException("unavailable"));
+        assertThatThrownBy(() -> service.requireManualDestination("TV", 42, 2, "/target"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("跨盘");
+        assertThatThrownBy(() -> service.requireManualDestination("TV", 42, 2, "/target"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("暂时无法核实");
+        assertThatThrownBy(() -> service.checkManual("series", 42, null, 2, "MOVIE"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("类别");
+    }
+
+    @Test
     void reportsMoviePresentByTmdbId() {
         when(embyClient.findMoviesByTmdbId(36557)).thenReturn(List.of(
                 new EmbyCatalogItem("movie-1", "007：大战皇家赌场", "Movie", "/movies/Casino Royale", null)

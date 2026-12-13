@@ -30,8 +30,9 @@ class ManualOrganizationTest {
     private final ManualReplacement replacement = mock(ManualReplacement.class);
     private final StrmDeliveryService delivery = mock(StrmDeliveryService.class);
     private final OrganizationRecoveryAcceptance acceptance = mock(OrganizationRecoveryAcceptance.class);
+    private final IngestExceptionNotifier notices = mock(IngestExceptionNotifier.class);
     private final ManualOrganization manual = new ManualOrganization(mapper, json, tx, paths, client, scheduler,
-            planner, cd2, replacement, mock(IngestExceptionNotifier.class), mock(IngestTaskEvents.class), delivery, acceptance);
+            planner, cd2, replacement, notices, mock(IngestTaskEvents.class), delivery, acceptance);
     private final String temp = "/B/MediaNexus-Ingest/task";
     private final String target = "/B/Movies/Arrival";
     private final ManualIngestPlanner.Input input = new ManualIngestPlanner.Input("MOVIE", 42, "Arrival", null, 2016, null, null, null);
@@ -43,11 +44,11 @@ class ManualOrganizationTest {
     ManualOrganizationTest() {
         when(paths.media("task", "MOVIE", target)).thenReturn(temp);
         when(client.offlineDirectoryForPath(target)).thenReturn(new OpenListClient.OfflineDirectory("account", "/", "/Movies/Arrival"));
-        when(mapper.insertManual(eq("movie"), eq("task"), anyString(), anyString())).thenAnswer(call -> {
-            row = new Row("movie", "task", call.getArgument(2), "MANUAL", "RUNNING", 0, call.getArgument(3), 0, 0, null);
+        when(mapper.insertManual(anyString(), eq("task"), anyString(), anyString())).thenAnswer(call -> {
+            row = new Row(call.getArgument(0), "task", call.getArgument(2), "MANUAL", "RUNNING", 0, call.getArgument(3), 0, 0, null);
             return 1;
         });
-        when(mapper.get("movie", "task")).thenAnswer(call -> row);
+        when(mapper.get(anyString(), eq("task"))).thenAnswer(call -> row);
         when(mapper.checkpoint(any(), anyString(), eq("MANUAL"), anyString(), anyLong(), eq(0), isNull())).thenAnswer(call -> {
             assertThat((Row) call.getArgument(0)).isEqualTo(row);
             String payload = call.getArgument(1);
@@ -55,11 +56,11 @@ class ManualOrganizationTest {
                 failPhase = null;
                 return 0;
             }
-            row = new Row("movie", "task", payload, "MANUAL", call.getArgument(3), row.version() + 1,
+            row = new Row(row.taskType(), "task", payload, "MANUAL", call.getArgument(3), row.version() + 1,
                     row.ownerToken(), call.getArgument(4), 0, null);
             return 1;
         });
-        when(mapper.manualStage(eq("movie"), eq("task"), anyString(), anyString(), any())).thenReturn(1);
+        when(mapper.manualStage(anyString(), eq("task"), anyString(), anyString(), any())).thenReturn(1);
         doAnswer(call -> {
             call.<Consumer<TransactionStatus>>getArgument(0).accept(mock(TransactionStatus.class));
             return null;
@@ -76,6 +77,94 @@ class ManualOrganizationTest {
     private void continueWith(String action) {
         manual.decide(row, action, row.version());
         manual.run(row);
+    }
+
+    @Test void movieRequiresOneExplicitChoiceBeforeBackup() {
+        var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
+        when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
+        start("PASS");
+        assertThat(manual.status(row).actions()).containsExactly("CONFIRM_REPLACE", "REJECT");
+        verify(replacement, never()).backup(any(), anyMap(), any());
+        continueWith("CONFIRM_REPLACE");
+        var order = inOrder(replacement, cd2, acceptance);
+        order.verify(replacement).backup(eq(old), anyMap(), any());
+        order.verify(cd2).resume(any(), anyMap(), any());
+        order.verify(acceptance).verify(eq("movie"), any());
+        order.verify(replacement).verifyPublished(input, plan);
+        order.verify(replacement).cleanup(eq(old), anyMap(), any());
+        assertThat(manual.status(row).phase()).isEqualTo("COMPLETE");
+        verifyNoInteractions(notices);
+    }
+
+    @Test void interruptedBackupPreparationRechecksOldVersionBeforeMoving() {
+        var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
+        when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old, old, null);
+        doAnswer(call -> {
+            var checkpoint = call.<com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint>getArgument(2);
+            checkpoint.save("replacement:root", com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.DONE);
+            throw new IllegalStateException("interrupted");
+        }).when(replacement).backup(any(), anyMap(), any());
+        start("PASS");
+        continueWith("CONFIRM_REPLACE");
+        continueWith("RECHECK");
+        verify(replacement, times(3)).inspect("MOVIE", 42, null, plan);
+        verify(replacement).backup(any(), anyMap(), any());
+        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        verify(cd2, never()).capture(any());
+    }
+
+    private void startSeason() {
+        var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 2, null, null);
+        when(paths.media("task", "TV", target)).thenReturn(temp);
+        when(planner.plan(eq(temp), eq(target), anyList(), eq(series)))
+                .thenReturn(new ManualIngestPlanner.Decision(plan, List.of(), "PASS"));
+        when(replacement.inspect("TV", 42, 2, plan)).thenReturn(new ManualReplacement.Existing(
+                "old", target, "/backup", "proof", Map.of(), List.of(), List.of(2, 4)));
+        manual.start("series", "task", "hash", 17L, temp, target, series, "owner");
+        assertThat(manual.status(row).phase()).isEqualTo("REPLACE_CONFIRM");
+        manual.decide(row, "CONFIRM_REPLACE", row.version());
+        assertThat(manual.status(row).phase()).isEqualTo("MISSING_CONFIRM");
+    }
+
+    @Test void missingEpisodesNotifyOwnerAndRejectLeavesOriginalIntact() {
+        startSeason();
+        verify(notices).sendToWeComUser(eq(17L), eq("missing:task"), anyString(), contains("第 2 季将缺少 [2, 4]"),
+                eq("/tasks/series/task"));
+        long revision = row.version();
+        continueWith("REJECT");
+        assertThat(manual.status(row).phase()).isEqualTo("REJECTED");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> manual.decide(row, "CONFIRM_MISSING", revision))
+                .hasMessageContaining("状态已变化");
+        verify(replacement, never()).backup(any(), anyMap(), any());
+        verifyNoInteractions(delivery);
+    }
+
+    @Test void missingNoticeRecoversWithoutAuthorizingWrites() {
+        startSeason();
+        assertThat(row.nextCheck()).isZero();
+        manual.run(row);
+        verify(mapper, times(2)).finishMissingNotice(row);
+        assertThat(manual.status(row).actions()).containsExactly("CONFIRM_MISSING", "REJECT");
+        verify(replacement, never()).backup(any(), anyMap(), any());
+    }
+
+    @Test void confirmedSeasonRetainsBackupUntilExactDeliveryAndResumesOnlyVerification() {
+        startSeason();
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_series", "task")).thenReturn("MOUNT", "COMPLETE");
+        continueWith("CONFIRM_MISSING");
+        verify(replacement).backup(any(), anyMap(), any());
+        verify(replacement, never()).cleanup(any(), anyMap(), any());
+        doThrow(new IllegalStateException()).doNothing().when(replacement).verifyPublished(any(), eq(plan));
+        manual.run(row);
+        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        verify(replacement, never()).cleanup(any(), anyMap(), any());
+        continueWith("RECHECK");
+        verify(replacement).cleanup(any(), anyMap(), any());
+        verify(cd2).resume(any(), anyMap(), any());
+        verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
     }
 
     @Test void failedGateCheckpointsCannotAuthorizeIdentityOrReplacement() {

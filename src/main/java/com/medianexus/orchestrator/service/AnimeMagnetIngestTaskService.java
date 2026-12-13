@@ -565,6 +565,8 @@ public class AnimeMagnetIngestTaskService {
     ) {
         String taskId = UUID.randomUUID().toString();
         boolean staged = manualEnabled();
+        if (staged && seed.tmdbId() != null)
+            mediaLibraryPresenceService.requireManualDestination("ANIME", seed.tmdbId(), seed.seasonNumber(), seed.savePath());
         String tempPath = staged ? manualPaths.media(taskId, "ANIME", seed.savePath()) : seed.savePath();
         String evidence = staged ? submissionSafety.checkManualSeries(seed.tmdbId(), seed.magnet(),
                 ReleaseTarget.of(seed.title(), seed.name(), seed.nameCn(), null, seed.seasonNumber(), null), releaseMetadata) : null;

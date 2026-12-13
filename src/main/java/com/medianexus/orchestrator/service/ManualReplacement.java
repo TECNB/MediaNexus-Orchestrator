@@ -92,25 +92,57 @@ public class ManualReplacement {
         }
         if (videos == 0) throw new Conflict("新资源没有可核验的正片");
 
-        // 仅 Bangumi ID 的动漫由受理入口检查在库状态，此处只允许空位新增。
-        ReplacementItem old = null;
-        if (tmdbId != null) old = movie ? unique(emby.replacementMovies(tmdbId)) : oldSeason(tmdbId, season);
+        Scope old = locate(binding, tmdbId, season);
         if (old == null) {
             archive.requireVacant(root, target, output);
             return null;
         }
-        Path folder = movie ? path(old.path()).getParent() : path(old.path());
-        if (folder == null || !folder.startsWith(output) || folder.equals(output))
-            throw new Conflict("旧版不在同盘目标媒体库内，禁止跨盘替换");
-        Path directory = root.resolve(output.relativize(folder));
+        Path directory = old.directory();
         if (!directory.equals(target)) {
             if (target.startsWith(directory) || directory.startsWith(target)) throw new Conflict("新旧目录重叠，无法隔离旧版");
             archive.requireVacant(root, target, output);
         }
+        var missing = new TreeSet<>(old.episodes());
+        missing.removeAll(episodes);
+        Path backup = stage.getParent().getParent().resolve("MediaNexus-Backup").resolve(stage.getFileName())
+                .resolve(directory.getFileName());
+        var files = archive.inventory(root, directory, old.names());
+        Existing existing = new Existing(old.id(), directory.toString(), backup.toString(), proof, files, old.pointers(),
+                List.copyOf(missing));
+        archive.requireOriginal(existing);
+        return existing;
+    }
+
+    private record Scope(String id, Path directory, List<Pointer> pointers, Set<String> names, Set<Integer> episodes) {}
+
+    /** 下载前只读定位。预览按当前创建盘，实际接单按最终保存路径（重试可能仍在原盘）。 */
+    boolean preview(String category, int tmdbId, Integer season) {
+        return existingAt(category, tmdbId, season, targets.creationRoot(category, null));
+    }
+
+    boolean existingAt(String category, int tmdbId, Integer season, String destination) {
+        var binding = targets.bindingForPath(category, destination)
+                .orElseThrow(() -> new Conflict("未登记目标媒体库，无法核实同盘范围"));
+        return locate(binding, tmdbId, season) != null;
+    }
+
+    private Scope locate(CategoryBinding binding, Integer tmdbId, Integer season) {
+        // 仅 Bangumi 身份只能在已核实的空目录新增。
+        if (tmdbId == null) return null;
+        boolean movie = "MOVIE".equals(binding.category());
+        ReplacementItem old = movie ? unique(emby.replacementMovies(tmdbId)) : oldSeason(tmdbId, season);
+        if (old == null) return null;
+        Path output = path(binding.strmRootPath());
+        Path root = path(binding.rootPath());
+        Path media = mediaRoot(binding);
+        Path folder = movie ? path(old.path()).getParent() : path(old.path());
+        if (folder == null || !folder.startsWith(output) || folder.equals(output))
+            throw new Conflict("旧版不在同盘目标媒体库内，禁止跨盘替换");
+        Path directory = root.resolve(output.relativize(folder));
         List<ReplacementItem> items = movie ? List.of(old) : emby.replacementEpisodes(old.id(), season);
         if (items.isEmpty()) throw new Conflict("旧季没有可核验的正片，无法确认替换范围");
         var pointers = new ArrayList<Pointer>();
-        var missing = new TreeSet<Integer>();
+        var episodes = new TreeSet<Integer>();
         var names = new HashSet<String>();
         var paths = new HashSet<String>();
         Path sourceFolder = media.resolve(output.relativize(folder));
@@ -128,20 +160,34 @@ public class ManualReplacement {
             if (!movie) {
                 long last = item.end() == null ? item.index() : item.end();
                 for (long episode = item.index(); episode <= last; episode++) {
-                    if (!missing.add((int) episode)) throw new Conflict("旧季集号重复，无法唯一定位旧版");
+                    if (!episodes.add((int) episode)) throw new Conflict("旧季集号重复，无法唯一定位旧版");
                 }
             }
             pointers.add(new Pointer(item.id(), item.path(), source, item.index(), item.end()));
         }
-        missing.removeAll(episodes);
         pointers.sort(Comparator.comparing(Pointer::path));
-        Path backup = stage.getParent().getParent().resolve("MediaNexus-Backup").resolve(stage.getFileName())
-                .resolve(directory.getFileName());
-        var files = archive.inventory(root, directory, names);
-        Existing existing = new Existing(old.id(), directory.toString(), backup.toString(), proof, files, pointers,
-                List.copyOf(missing));
-        archive.requireOriginal(existing);
-        return existing;
+        return new Scope(old.id(), directory, pointers, names, episodes);
+    }
+
+    /** 旧版清理前还要排除残留版本和集号错配，单靠新路径都已收录无法证明这一点。 */
+    void verifyPublished(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan) {
+        var binding = targets.bindingForPath(input.category(), plan.targetDirectory()).orElseThrow();
+        var current = locate(binding, input.tmdbId(), input.season());
+        if (current == null || !current.directory().equals(path(plan.targetDirectory())))
+            throw new IllegalStateException("新版尚未在目标目录唯一收录");
+        var expected = new java.util.HashMap<String, Integer>();
+        for (var entry : plan.publication().entries()) {
+            if ("VIDEO".equals(entry.kind())) expected.put(entry.targetName(), entry.episode());
+        }
+        if (!expected.keySet().equals(current.names()))
+            throw new IllegalStateException("新版正片清单与收录不一致");
+        if ("MOVIE".equals(input.category())) return;
+        for (var pointer : current.pointers()) {
+            String name = path(pointer.source()).getFileName().toString();
+            if (!pointer.episode().equals(expected.get(name))
+                    || pointer.end() != null && !pointer.end().equals(pointer.episode()))
+                throw new IllegalStateException("新版集号与收录不一致");
+        }
     }
 
     private ReplacementItem oldSeason(int tmdbId, int season) {

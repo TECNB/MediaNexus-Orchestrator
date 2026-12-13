@@ -36,6 +36,38 @@ public class MediaLibraryPresenceService {
         this.deletionWorkflow = deletionWorkflow;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private ManualReplacement replacement;
+
+    public MediaLibraryPresenceResponse checkManual(String mediaType, Integer tmdbId, String bgmId,
+                                                     Integer seasonNumber, String category) {
+        authService.requireCurrentUser();
+        boolean movie = "movie".equals(normalizeMediaType(mediaType));
+        if (movie ? !"MOVIE".equals(category) : !java.util.Set.of("TV", "ANIME").contains(category))
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "下载类别与媒体类型不一致");
+        Integer season = movie ? null : validateSeasonNumber(seasonNumber);
+        Integer id = resolveTmdbId(tmdbId, bgmId);
+        if (id == null) return new MediaLibraryPresenceResponse(false, false, null, null, season);
+        try {
+            boolean exists = replacement.preview(category, id, season);
+            return new MediaLibraryPresenceResponse(true, exists, id, null, season, true);
+        } catch (ManualReplacement.Conflict conflict) {
+            return new MediaLibraryPresenceResponse(false, false, id, null, season, false, conflict.getMessage());
+        } catch (EmbyClientException | IllegalStateException unavailable) {
+            return new MediaLibraryPresenceResponse(false, false, id, null, season, false, "暂时无法核实旧版与目标盘，请稍后重试");
+        }
+    }
+
+    void requireManualDestination(String category, int tmdbId, Integer season, String savePath) {
+        try {
+            replacement.existingAt(category, tmdbId, season, savePath);
+        } catch (ManualReplacement.Conflict conflict) {
+            throw new BusinessException(ErrorCode.CONFLICT, conflict.getMessage(), HttpStatus.CONFLICT);
+        } catch (EmbyClientException | IllegalStateException unavailable) {
+            throw new BusinessException(ErrorCode.CONFLICT, "暂时无法核实旧版与目标盘，请稍后重试", HttpStatus.CONFLICT);
+        }
+    }
+
     public MediaLibraryPresenceResponse check(
             String mediaType,
             Integer tmdbId,

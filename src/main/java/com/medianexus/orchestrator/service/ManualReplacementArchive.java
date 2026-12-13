@@ -103,6 +103,10 @@ class ManualReplacementArchive {
         if (!expected.equals(new HashSet<>(strm.strmFiles(folder)))) throw new Conflict("旧版目录还有其他 STRM 指针，无法隔离替换");
     }
 
+    static boolean moveStarted(Map<String, ActionState> actions) {
+        return actions.containsKey(MOVE);
+    }
+
     void backup(Existing old, Map<String, ActionState> actions, Checkpoint checkpoint) {
         requireMapping(old);
         Path original = Path.of(old.directory());

@@ -120,6 +120,31 @@ class ManualReplacementTest {
     private Existing inspect() { return replacement.inspect("TV", 42, 1, plan); }
 
     @Test
+    void checksOnlySelectedSeasonBeforeDownloadAndValidatesEpisodeMappingBeforeCleanup() throws Exception {
+        oldSeason();
+        assertThat(replacement.existingAt("TV", 42, 1, TARGET)).isTrue();
+        assertThat(replacement.existingAt("TV", 42, 2, TARGET)).isFalse();
+        var input = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
+        var published = LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(
+                new Entry(1, STAGE + "/a.mkv", "one.mkv", 101, 1, "VIDEO", ""),
+                new Entry(2, STAGE + "/b.mkv", "two.mkv", 102, 2, "VIDEO", "")));
+        replacement.verifyPublished(input, published);
+        when(emby.replacementEpisodes("season", 1)).thenReturn(List.of(episode("two", 1), episode("one", 2)));
+        assertThatThrownBy(() -> replacement.verifyPublished(input, published)).hasMessageContaining("集号");
+        verifyNoInteractions(cd2, organizer, reads);
+    }
+
+    @Test
+    void rejectsCrossDriveAndAmbiguousMoviesAtAdmission() {
+        var movie = new ReplacementItem("m", "/strm/old/Movies/Film/v.strm", null, null, List.of("/mount/old/Movies/Film/v.mkv"));
+        when(emby.replacementMovies(42)).thenReturn(List.of(), List.of(movie), List.of(movie, movie));
+        assertThat(replacement.preview("MOVIE", 42, null)).isFalse();
+        assertThatThrownBy(() -> replacement.preview("MOVIE", 42, null)).hasMessageContaining("跨盘");
+        assertThatThrownBy(() -> replacement.existingAt("MOVIE", 42, null, "/new/Movies/Film")).hasMessageContaining("多个");
+        verifyNoInteractions(cd2, organizer, reads);
+    }
+
+    @Test
     void probesAllStagedVideosBeforeAllowingAdditionAndRejectsOccupiedTargets() {
         assertThat(inspect()).isNull();
         verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);

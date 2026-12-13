@@ -14,8 +14,14 @@ public record MediaLibraryPresenceResponse(
         String matchedTitle,
         @JsonProperty("season_number")
         Integer seasonNumber,
-        @JsonProperty("manual_replacement_enabled") boolean manualReplacementEnabled
+        @JsonProperty("manual_replacement_enabled") boolean manualReplacementEnabled,
+        @Schema(description = "拒绝手动替换的原因，无冲突时为 null", nullable = true)
+        @JsonProperty("replacement_conflict") String replacementConflict
 ) {
+    public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title, Integer season, boolean enabled) {
+        this(available, exists, tmdbId, title, season, enabled, null);
+    }
+
     public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title, Integer season) {
         this(available, exists, tmdbId, title, season, false);
     }
