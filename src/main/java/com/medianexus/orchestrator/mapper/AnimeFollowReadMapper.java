@@ -25,6 +25,24 @@ public interface AnimeFollowReadMapper {
             """)
     List<EpisodeRow> episodes();
 
+    /** 从完成交付的计划只投影正片集号，不把文件路径或发布元数据带到看板。 */
+    @Select("""
+            SELECT t.tmdb_id AS tmdbId,t.season_number AS season,t.id AS taskId,
+                   JSON_ARRAYAGG(video.episode) AS episodes
+            FROM anime_magnet_ingest_tasks t
+            JOIN library_organization_journal j ON j.task_type='anime' AND j.task_id=t.id
+            JOIN JSON_TABLE(IF(JSON_VALID(j.payload),j.payload,'{}'),
+                    '$.decision.plan.publication.entries[*]' COLUMNS (
+                        kind VARCHAR(24) PATH '$.kind', episode INT PATH '$.episode'
+                    )) AS video ON video.kind='VIDEO' AND video.episode>0
+            WHERE j.phase='MANUAL' AND j.status='COMPLETE' AND t.status='SUCCEEDED'
+              AND t.tmdb_id>0 AND COALESCE(t.source_type,'')!='AUTOBANGUMI'
+            GROUP BY t.tmdb_id,t.season_number,t.id,t.finished_at
+            ORDER BY t.finished_at DESC,t.id DESC
+            """)
+    List<Publication> publications();
+
+    record Publication(int tmdbId, int season, String taskId, String episodes) {}
     record BindingRow(Integer ruleId, String intentJson, LocalDateTime createdAt) {}
     record EpisodeRow(String ruleId, String receiptTaskId, int episode, LocalDateTime firstReceivedAt,
                       String taskId, String status, String stage, String releaseTitle, String errorMessage,

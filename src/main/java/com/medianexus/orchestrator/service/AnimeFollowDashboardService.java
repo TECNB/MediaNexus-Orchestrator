@@ -113,6 +113,8 @@ public class AnimeFollowDashboardService {
         }
 
         Map<Integer, CompletableFuture<JsonNode>> seriesById = new HashMap<>();
+        var publications = reads.publications().stream().collect(java.util.stream.Collectors.groupingBy(
+                row -> row.tmdbId() + ":" + row.season()));
         List<Supplier<Subscription>> pending = new ArrayList<>();
         LocalDateTime now = LocalDateTime.now(clock);
         for (List<Rule> group : groups.values()) {
@@ -128,7 +130,8 @@ public class AnimeFollowDashboardService {
             List<EpisodeRow> rows = group.stream().flatMap(r -> byRule.getOrDefault(
                     String.valueOf(r.source.ruleId), List.of()).stream()).toList();
             pending.add(() -> subscription(primary, group.stream().map(Rule::source).toList(), rows,
-                    catalog.join(), series.join(), stock.join(), now));
+                    catalog.join(), series.join(), stock.join(), now,
+                    publications.getOrDefault(id + ":" + primary.season, List.of())));
         }
         return new Overview(pending.stream().map(Supplier::get).toList(), timestamp(now), null);
     }
@@ -146,7 +149,8 @@ public class AnimeFollowDashboardService {
                         int tmdbId, boolean ambiguous, LocalDateTime boundAt, Source source) {}
 
     private Subscription subscription(Rule primary, List<Source> sources, List<EpisodeRow> rows, JsonNode metadata,
-                                      JsonNode series, AnimeSeasonInventory.Snapshot stock, LocalDateTime now) {
+                                      JsonNode series, AnimeSeasonInventory.Snapshot stock, LocalDateTime now,
+                                      List<AnimeFollowReadMapper.Publication> publications) {
         JsonNode rule = primary.rule, binding = primary.binding, migration = primary.migration;
         int season = primary.season;
         if (metadata != null && metadata.path("season_number").asInt(-1) != season) metadata = null;
@@ -219,13 +223,33 @@ public class AnimeFollowDashboardService {
                 schedule.expectedEpisodes(), schedule.airedEpisodes(), schedule.missingEpisodes(stock.episodes()),
                 schedule.possibleMissingEpisodes(stock.episodes()), schedule.upcomingEpisodes(),
                 Objects.toString(schedule.nextAirDate(), null), timestamp(progress), sources,
-                "WAITING_FIRST".equals(status) && primary.tmdbId > 0 ? timestamp(primary.boundAt) : null, List.of());
+                "WAITING_FIRST".equals(status) && primary.tmdbId > 0 ? timestamp(primary.boundAt) : null,
+                librarySources(publications, stock, schedule));
     }
 
     private String safeText(String value) {
         if (value == null) return null;
         return value.replaceAll("(?i)(?:https?://|magnet:)[^\\s]+", "[链接已隐藏]")
                 .replaceAll("(?i)(?:authorization|cookie|token|passkey|api[_-]?key|password|secret)\\s*[:=].*", "[敏感信息已隐藏]");
+    }
+
+    private List<AnimeLibrarySource> librarySources(List<AnimeFollowReadMapper.Publication> publications,
+                                                   AnimeSeasonInventory.Snapshot stock, AnimeSeasonSchedule schedule) {
+        if (stock.episodes() == null || publications.isEmpty()) return List.of();
+        Map<Integer, AnimeLibrarySource> sources = new TreeMap<>();
+        for (var row : publications) {
+            Set<Integer> videos = new HashSet<>();
+            try {
+                for (var entry : json.readTree(row.episodes())) videos.add(entry.asInt());
+            } catch (com.fasterxml.jackson.core.JsonProcessingException unreadable) {
+                continue;
+            }
+            boolean fullSeason = schedule.ended() && schedule.fullCatalog() && videos.size() > 1
+                    && videos.size() == schedule.expectedEpisodes().size() && videos.containsAll(schedule.expectedEpisodes());
+            for (int episode : videos) if (stock.episodes().contains(episode))
+                sources.putIfAbsent(episode, new AnimeLibrarySource(episode, fullSeason ? "SEASON" : "MANUAL", row.taskId()));
+        }
+        return List.copyOf(sources.values());
     }
 
     private String diagnostic(JsonNode rule, JsonNode binding, JsonNode migration, JsonNode metadata, List<EpisodeRow> rows) {

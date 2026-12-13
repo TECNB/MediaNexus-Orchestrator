@@ -240,4 +240,22 @@ class AnimeFollowDashboardServiceTest {
         return new EpisodeRow("110",receipt,ep,time,task,status,status.toLowerCase(),"Show - "+ep,null,time,
                 "SUCCEEDED".equals(status)?time.plusMinutes(30):null,"AUTO",null);
     }
+    @Test void onlyAttributesVerifiedVideosToCompletedManualPublications() throws Exception {
+        when(inventory.check(42, 2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED", List.of(1, 2), "2026-12-08T10:05:00+08:00"));
+        when(reads.publications()).thenReturn(List.of(
+                new AnimeFollowReadMapper.Publication(42, 1, "other-season", "[1]"),
+                new AnimeFollowReadMapper.Publication(42, 2, "manual", "[2,3]")));
+        var card = service.overview().subscriptions().get(1);
+        assertThat(card.librarySources()).containsExactly(new AnimeLibrarySource(2, "MANUAL", "manual"));
+        assertThat(card.deliveredCount()).isEqualTo(1);
+        when(tmdb.getTvDetails(42,"zh-CN")).thenReturn(json.readTree("""
+                {"id":42,"status":"Ended","last_episode_to_air":{"season_number":2}}
+                """));
+        when(tmdb.getTvSeasonDetails(42,2,"zh-CN")).thenReturn(json.readTree("""
+                {"season_number":2,"episodes":[{"episode_number":1},{"episode_number":2}]}
+                """));
+        when(reads.publications()).thenReturn(List.of(new AnimeFollowReadMapper.Publication(42,2,"whole","[1,2]")));
+        assertThat(service.overview().subscriptions().get(1).librarySources()).containsExactly(
+                new AnimeLibrarySource(1,"SEASON","whole"), new AnimeLibrarySource(2,"SEASON","whole"));
+    }
 }
