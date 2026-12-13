@@ -175,11 +175,33 @@ public class AnimeMagnetIngestTaskService {
     private static final String WITHOUT_ORGANIZATION_JOURNAL = "NOT EXISTS (SELECT 1 FROM library_organization_journal j "
             + "WHERE j.task_type='anime' AND j.task_id=anime_magnet_ingest_tasks.id)";
 
+    // 只续接已持久接单且阶段明确的补集。SUBMITTED 没有远端回执，保留原有待核实流程。
+    private static final String RESUMABLE_BACKFILL = """
+            (COALESCE(source_type,'')='AUTOBANGUMI' AND COALESCE(release_guid,'') LIKE 'anime-backfill:%'
+             AND temp_path=CONCAT(save_path,'/autobangumi-',id) AND error_message IS NULL
+             AND ((status='PENDING' AND stage='created' AND openlist_task_id IS NULL)
+               OR (status IN ('DOWNLOADING','ORGANIZING') AND stage=LOWER(status)
+                   AND COALESCE(openlist_task_id,'')<>''))
+             AND EXISTS (SELECT 1 FROM autobangumi_release_receipts r
+                         WHERE r.task_id=anime_magnet_ingest_tasks.id AND r.btih=anime_magnet_ingest_tasks.magnet_hash
+                           AND r.tmdb_id=anime_magnet_ingest_tasks.tmdb_id AND r.season_number=anime_magnet_ingest_tasks.season_number))
+            """;
+
+    @EventListener(ApplicationReadyEvent.class)
+    @org.springframework.core.annotation.Order(101)
+    public void resumeBackfills() {
+        for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
+                .apply(WITHOUT_ORGANIZATION_JOURNAL).apply(RESUMABLE_BACKFILL))) {
+            scheduleEpisodeTask(task.getId());
+        }
+    }
+
     @org.springframework.core.annotation.Order(100)
     @EventListener(ApplicationReadyEvent.class)
     public void markUnfinishedTasksInterrupted() {
         for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
+                .apply("NOT " + RESUMABLE_BACKFILL)
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))
                 .and(query -> query.in(AnimeMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
                         .or().like(AnimeMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")))) {
@@ -189,6 +211,7 @@ public class AnimeMagnetIngestTaskService {
         }
         LambdaUpdateWrapper<AnimeMagnetIngestTask> updateWrapper = new LambdaUpdateWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
+                .apply("NOT " + RESUMABLE_BACKFILL)
                 .apply(ManualIngestPaths.EXCLUDE_RESUMABLE)
                 .in(AnimeMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .and(query -> query.isNull(AnimeMagnetIngestTask::getStage).or().ne(AnimeMagnetIngestTask::getStage, "strm_delivery"))

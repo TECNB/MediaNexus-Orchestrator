@@ -703,6 +703,24 @@ class AnimeMagnetIngestTaskServiceTest {
         verify(setup.client(),never()).addOfflineDownload(anyString(),anyString());
     }
 
+    @Test void restartContinuesBackfillWithItsExistingRemoteDownload() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        var task = setup.task();
+        task.setStatus("DOWNLOADING");
+        task.setStage("downloading");
+        task.setErrorMessage(null);
+        task.setReleaseGuid("anime-backfill:batch");
+        task.setOpenlistTaskId("remote-download");
+        when(taskMapper.selectList(any())).thenReturn(List.of(task));
+        taskExecutor.runImmediately = true;
+        setup.worker().resumeBackfills();
+        verify(scheduler).scheduleTask(eq("DOWNLOADING"), eq("remote-download"), eq(task.getTempPath()),
+                eq("hash"), any(), any(), any());
+        verify(setup.client(), never()).addOfflineDownload(anyString(), anyString());
+        verify(taskMapper, never()).insert(any(AnimeMagnetIngestTask.class));
+    }
+
     @Test void bridgeQueuedEpisodeWithSubmissionEvidenceCannotBeReplayed() {
         var setup=episodePlanner(List.of("Show - 02.mkv"));
         prepareEpisodeRecovery(setup);setup.task().setStatus("INTERRUPTED");
@@ -838,12 +856,14 @@ class AnimeMagnetIngestTaskServiceTest {
 
     private static class ControlledExecutor extends AbstractExecutorService {
 
+        private boolean runImmediately;
         private boolean reject;
         private int executions;
 
         @Override
         public void execute(Runnable command) {
             executions++;
+            if (runImmediately) command.run();
             if (reject) {
                 throw new RejectedExecutionException("executor stopped");
             }
