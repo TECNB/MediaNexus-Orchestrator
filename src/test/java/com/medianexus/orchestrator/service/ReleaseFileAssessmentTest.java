@@ -264,4 +264,17 @@ class ReleaseFileAssessmentTest {
         assertThat(result.inventory().identityConflict()).isTrue();
         assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO","VIDEO","DISCARD","DISCARD");
     }
+
+    @Test void secondaryIndexerDroppingAnArticleRequiresIndependentExactEvidence() {
+        var target = new ReleaseTarget(List.of("March Comes In Like a Lion"), null, 2, null, 1);
+        String shortTitle = "March Comes in Like Lion S02 1080p NF WEBRip DDP5 x264 YE";
+        String exact = "March.Comes.in.Like.a.Lion.S02";
+        var pack = table(exact, exact + "E01.1080p.mkv");
+        assertThat(assessment.seriesPreview(target, List.of(shortTitle, "6"+exact, exact), pack).status())
+                .isEqualTo("RECOMMENDABLE");
+        assertThat(assessment.seriesPreview(target, List.of(shortTitle), table("S02", "01.mkv")).status())
+                .isNotEqualTo("RECOMMENDABLE");
+        assertThat(assessment.seriesPreview(target, List.of(shortTitle.replace("Lion", "Tiger")), pack).status())
+                .isNotEqualTo("RECOMMENDABLE");
+    }
 }

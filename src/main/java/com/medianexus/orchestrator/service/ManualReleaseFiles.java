@@ -207,12 +207,9 @@ final class ManualReleaseFiles {
                 else seasonDeclared = true;
             }
         }
-        if (interactive && !target.matchesSeriesRelease(text) && (source.equals("发布标题") || source.equals("受理标题"))
-                && text.matches("^[0-9]{1,3}[A-Za-z].*") && !tags.explicitSeasonTags(text).isEmpty()
-                && target.matchesSeriesRelease(text.replaceFirst("^[0-9]+", ""))) {
-            // A leading tracker count is tolerated only as a hint. The root or files must still prove identity.
-            return;
-        }
+        if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
+                && !target.matchesSeriesRelease(text) && !tags.explicitSeasonTags(text).isEmpty()
+                && indexerVariant(text)) return;
         if (interactive ? target.matchesSeriesRelease(text) : target.matches(text)) identity.add(source);
         else if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
                 && !target.possiblyRelated(text) && !isNumberOnly(text) && !"全集".equals(text.strip())) identityConflict(source + "与目标作品不符");
@@ -221,6 +218,18 @@ final class ManualReleaseFiles {
             if (named.find() && !target.matches(named.group(1)) && !named.group(1).matches("(?i)(?:season|s|ep?|\\d+|video|disc|cd|part|s\\d{1,2}e\\d{1,3})"))
                 identityConflict(source + "标注的作品名称与目标不符");
         }
+    }
+
+    // These variants do not establish identity. The original title, root or filenames must match independently.
+    private boolean indexerVariant(String text) {
+        if (text.matches("^[0-9]{1,3}[A-Za-z].*") && target.matchesSeriesRelease(text.replaceFirst("^[0-9]+", "")))
+            return true;
+        var named = NAMED_RELEASE.matcher(text);
+        if (!named.find()) return false;
+        String declared = ReleaseTarget.comparable(named.group(1));
+        if (!declared.matches("[a-z]+(?: [a-z]+){3,}")) return false;
+        return target.titles().stream().map(ReleaseTarget::comparable)
+                .anyMatch(alias -> !alias.equals(declared) && alias.replaceFirst(" (?:a|an|the) ", " ").equals(declared));
     }
 
     void expect(String path, String bytes) {
