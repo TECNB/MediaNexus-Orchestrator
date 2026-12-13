@@ -46,6 +46,12 @@ public record OpenListIngestTaskCenterItemResponse(
         LocalDateTime createdAt,
         @Schema(description = "任务更新时间")
         @JsonProperty("updated_at")
-        LocalDateTime updatedAt
+        LocalDateTime updatedAt,
+        @Schema(description = "目标季度，未记录或非剧集时为 null", nullable = true) Integer season,
+        @Schema(description = "已关联可查询海报的作品") @JsonProperty("has_artwork") boolean hasArtwork
 ) {
+    @JsonProperty("display")
+    public IngestDisplay display() {
+        return IngestDisplay.of(status, stage);
+    }
 }

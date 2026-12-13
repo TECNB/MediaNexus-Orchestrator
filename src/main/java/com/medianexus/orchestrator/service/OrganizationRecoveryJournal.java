@@ -42,7 +42,7 @@ public class OrganizationRecoveryJournal {
 
     public record ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
                                List<String> actions, long revision, List<Integer> missingEpisodes,
-                               Map<String, Long> milestones) {}
+                               Map<String, Long> milestones, Integer previousVideoCount) {}
 
     public ManualStatus manualStatus(String type, String id) {
         Row row = mapper.get(type, id);
@@ -50,7 +50,7 @@ public class OrganizationRecoveryJournal {
         var result = manual.status(row);
         if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()) return result;
         return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
-                result.revision(), result.missingEpisodes(), result.milestones());
+                result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount());
     }
 
     public void prepareManual(String type, String id, String temp, String target, String category) {

@@ -21,6 +21,8 @@ public record OpenListIngestExecutionResponse(
         List<String> actions,
         @Schema(description = "执行版本，未记录版本也无可用操作时为 null", nullable = true) Long revision,
         @Schema(description = "替换后将失去的旧集号") @JsonProperty("missing_episodes") List<Integer> missingEpisodes,
+        @Schema(description = "原版本的播放指针数，没有旧版快照时为 null", nullable = true)
+        @JsonProperty("previous_video_count") Integer previousVideoCount,
         List<Check> checks,
         List<File> files,
         @Schema(description = "已记录的 T0 至 T8 时间点，Unix 毫秒，未观测的时间点省略") Map<String, Long> milestones

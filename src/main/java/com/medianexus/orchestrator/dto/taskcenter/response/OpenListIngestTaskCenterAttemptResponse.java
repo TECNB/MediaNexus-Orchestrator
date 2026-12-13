@@ -48,4 +48,8 @@ public record OpenListIngestTaskCenterAttemptResponse(
         @JsonProperty("updated_at")
         LocalDateTime updatedAt
 ) {
+    @JsonProperty("display")
+    public IngestDisplay display() {
+        return IngestDisplay.of(status, stage);
+    }
 }

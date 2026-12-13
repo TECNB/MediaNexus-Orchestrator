@@ -108,7 +108,8 @@ class OpenListIngestExecution {
         String phase = phase(task, manual, evidence);
         return new OpenListIngestExecutionResponse(poster(task), task.season(), hint(task.hashes()), safe(task.target()),
                 phase, message(task, manual, phase), ops.actions(), ops.revision(),
-                manual == null ? List.of() : manual.missingEpisodes(), checks, files(plans, evidence), milestones);
+                manual == null ? List.of() : manual.missingEpisodes(),
+                manual == null ? null : manual.previousVideoCount(), checks, files(plans, evidence), milestones);
     }
 
     private String phase(Task task, ManualStatus manual, Evidence evidence) {
@@ -207,7 +208,7 @@ class OpenListIngestExecution {
     });
 
     /** 摘要轮询复用同一作品的封面。仅按任务保存的 TMDB ID 取竖版海报，不按同名作品猜测。 */
-    private String poster(Task task) {
+    String poster(Task task) {
         if (task.tmdbId() == null || task.tmdbId() <= 0) return null;
         boolean movie = "movie".equals(task.type());
         String key = (movie ? "movie:" : "tv:") + task.tmdbId();

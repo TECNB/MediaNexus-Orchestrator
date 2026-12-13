@@ -26,6 +26,8 @@ public record OpenListIngestTaskCenterListResponse(
         Integer needsAttentionCount,
         @Schema(description = "当前产品、来源和关键词条件下的已完成任务数量")
         @JsonProperty("succeeded_count")
-        Integer succeededCount
+        Integer succeededCount,
+        @Schema(description = "各用户状态的任务数量，按类别、来源及关键词统计")
+        @JsonProperty("state_counts") java.util.Map<String, Long> stateCounts
 ) {
 }

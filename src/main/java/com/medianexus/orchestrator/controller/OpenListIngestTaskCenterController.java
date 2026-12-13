@@ -57,6 +57,12 @@ public class OpenListIngestTaskCenterController {
             @Parameter(description = "状态视图：ALL、IN_PROGRESS、NEEDS_ATTENTION 或 SUCCEEDED")
             @Pattern(regexp = "(?i)ALL|IN_PROGRESS|NEEDS_ATTENTION|SUCCEEDED", message = "状态视图无效")
             @RequestParam(name = "view", required = false) String view,
+            @Parameter(description = "用户状态，省略时不限")
+            @Pattern(regexp = "RUNNING|WAITING|ERROR|DONE|STOPPED", message = "用户状态无效")
+            @RequestParam(name = "state", required = false) String state,
+            @Parameter(description = "业务阶段，省略时不限")
+            @Pattern(regexp = "CREATE|DOWNLOAD|ORGANIZE|DELIVER|FINISH", message = "业务阶段无效")
+            @RequestParam(name = "step", required = false) String step,
             @Parameter(description = "任务产品类别：ALL、MOVIE、SERIES、ANIME 或 ADULT")
             @Pattern(regexp = "(?i)ALL|MOVIE|SERIES|ANIME|ADULT", message = "任务产品类别无效")
             @RequestParam(name = "product_type", required = false) String productType,
@@ -78,8 +84,14 @@ public class OpenListIngestTaskCenterController {
                 sourceType,
                 keyword,
                 page,
-                pageSize == null ? null : Integer.valueOf(pageSize)
+                pageSize == null ? null : Integer.valueOf(pageSize), state, step
         ));
+    }
+
+    @GetMapping("/tasks/{taskType}/{taskId}/poster")
+    @Operation(summary = "读取有权查看的任务海报地址，无可用封面时为空")
+    public ApiResponse<String> poster(@PathVariable("taskType") String taskType, @PathVariable("taskId") String taskId) {
+        return ApiResponse.success(taskCenterService.poster(taskType, taskId));
     }
 
     @GetMapping("/tasks/{taskType}/{taskId}")

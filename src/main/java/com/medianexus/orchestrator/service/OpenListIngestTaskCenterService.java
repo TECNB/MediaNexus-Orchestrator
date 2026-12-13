@@ -180,6 +180,12 @@ public class OpenListIngestTaskCenterService {
             Integer page,
             Integer pageSize
     ) {
+        return listOpenListIngestTasks(view, productType, sourceType, keyword, page, pageSize, null, null);
+    }
+
+    public OpenListIngestTaskCenterListResponse listOpenListIngestTasks(
+            String view, String productType, String sourceType, String keyword,
+            Integer page, Integer pageSize, String state, String step) {
         User user = authService.requireCurrentUser();
         String normalizedView = normalizeView(view);
         String normalizedProductType = normalizeProductType(productType);
@@ -220,14 +226,19 @@ public class OpenListIngestTaskCenterService {
                 .filter(item -> matchesSourceType(item, normalizedSourceType))
                 .filter(item -> matchesKeyword(item, normalizedKeyword))
                 .toList();
-        int total = (int) searchableItems.stream()
+        var filtered = searchableItems.stream()
+                .filter(item -> state == null || state.equals(item.response().display().state()))
+                .filter(item -> step == null || step.equals(item.response().display().step()))
                 .filter(item -> matchesView(item, normalizedView))
-                .count();
+                .toList();
+        int total = filtered.size();
         int normalizedPage = normalizePage(page, total, normalizedPageSize);
         int offset = (normalizedPage - 1) * normalizedPageSize;
-        List<OpenListIngestTaskCenterItemResponse> pageItems = searchableItems.stream()
-                .filter(item -> matchesView(item, normalizedView))
-                .sorted(taskCenterOrdering())
+        List<OpenListIngestTaskCenterItemResponse> pageItems = filtered.stream()
+                .sorted(NEEDS_ATTENTION_VIEW.equals(normalizedView)
+                        ? Comparator.comparing((TaskCenterListingCandidate item) -> !"WAITING".equals(item.response().display().state()))
+                            .thenComparing(taskCenterOrdering())
+                        : taskCenterOrdering())
                 .skip(offset)
                 .limit(normalizedPageSize)
                 .map(TaskCenterListingCandidate::response)
@@ -241,8 +252,20 @@ public class OpenListIngestTaskCenterService {
                 searchableItems.size(),
                 countByView(searchableItems, IN_PROGRESS_VIEW),
                 countByView(searchableItems, NEEDS_ATTENTION_VIEW),
-                countByView(searchableItems, SUCCEEDED_VIEW)
+                countByView(searchableItems, SUCCEEDED_VIEW),
+                searchableItems.stream().collect(Collectors.groupingBy(item -> item.response().display().state(), Collectors.counting()))
         );
+    }
+
+    public String poster(String taskType, String id) {
+        User user = authService.requireCurrentUser();
+        Task task = switch (normalizeTaskType(taskType)) {
+            case MOVIE_TASK_TYPE -> new Task(getAccessibleMovieTask(id, user));
+            case SERIES_TASK_TYPE -> new Task(getAccessibleSeriesTask(id, user));
+            case ANIME_TASK_TYPE -> new Task(getAccessibleAnimeTask(id, user));
+            default -> throw taskNotFoundException();
+        };
+        return execution.poster(task);
     }
 
     public OpenListIngestTaskCenterDetailResponse getOpenListIngestTaskDetail(
@@ -733,12 +756,24 @@ public class OpenListIngestTaskCenterService {
         if (!NEEDS_ATTENTION_STATUSES.contains(task.status())) {
             throw badRequest("当前任务状态不支持重试");
         }
-        if (needsDecision(task.stage()) || "strm_delivery".equals(task.stage())
-                || "stopped".equals(task.stage()) || "rejected".equals(task.stage())
-                || !task.adult() && (journal.manualStatus(task.type(), task.id()) != null
-                    || journal.status(task.type(), task.id()) != null || downloadTimes(task).containsKey("T2"))) {
+        if (blocksRedownload(task, () -> downloadTimes(task))) {
             throw badRequest("请核对原任务的整理或交付结果，不能重新下载");
         }
+    }
+
+    private boolean blocksRedownload(Task task, java.util.function.Supplier<Map<String, Long>> times) {
+        return needsDecision(task.stage()) || "strm_delivery".equals(task.stage())
+                || "stopped".equals(task.stage()) || "rejected".equals(task.stage())
+                || !task.adult() && (journal.manualStatus(task.type(), task.id()) != null
+                    || journal.status(task.type(), task.id()) != null || times.get().containsKey("T2"));
+    }
+
+    private List<String> retryActions(Task task, String source, Map<String, Long> times) {
+        if (!NEEDS_ATTENTION_STATUSES.contains(task.status()) || blocksRedownload(task, () -> times)) return List.of();
+        if (task.adult()) return "LTX".equals(source) || JAVDB_AUTOMATION_SOURCE.equals(source)
+                ? List.of() : List.of("ADULT_BATCH");
+        return MANUAL_MAGNET_SOURCE.equals(source) || PROWLARR_RELEASE_SOURCE.equals(source) || PANSOU_SOURCE.equals(source)
+                ? List.of("MAGNET", "RELEASE") : List.of();
     }
 
     private TaskRetryReference retryReference(
@@ -765,6 +800,7 @@ public class OpenListIngestTaskCenterService {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = movieLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
+        var times = downloadTimes(current);
         return new OpenListIngestTaskCenterDetailResponse(
                 MOVIE_TASK_TYPE,
                 task.getId(),
@@ -796,7 +832,8 @@ public class OpenListIngestTaskCenterService {
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
                 task.getFinishedAt(),
-                execution.read(current, user.getId(), downloadTimes(current))
+                execution.read(current, user.getId(), times),
+                retryActions(current, sourceType(task.getSourceType()), times)
         );
     }
 
@@ -804,6 +841,7 @@ public class OpenListIngestTaskCenterService {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = seriesLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
+        var times = downloadTimes(current);
         return new OpenListIngestTaskCenterDetailResponse(
                 SERIES_TASK_TYPE,
                 task.getId(),
@@ -835,7 +873,8 @@ public class OpenListIngestTaskCenterService {
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
                 task.getFinishedAt(),
-                execution.read(current, user.getId(), downloadTimes(current))
+                execution.read(current, user.getId(), times),
+                retryActions(current, sourceType(task.getSourceType()), times)
         );
     }
 
@@ -843,6 +882,7 @@ public class OpenListIngestTaskCenterService {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = animeLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
+        var times = downloadTimes(current);
         return new OpenListIngestTaskCenterDetailResponse(
                 ANIME_TASK_TYPE,
                 task.getId(),
@@ -874,7 +914,8 @@ public class OpenListIngestTaskCenterService {
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
                 task.getFinishedAt(),
-                execution.read(current, user.getId(), downloadTimes(current))
+                execution.read(current, user.getId(), times),
+                retryActions(current, sourceType(task.getSourceType()), times)
         );
     }
 
@@ -882,6 +923,7 @@ public class OpenListIngestTaskCenterService {
         Map<Long, User> creatorsById = currentUserById(user);
         TaskLogWindow logs = adultLogWindow(task.getId(), null, null, logLimit);
         var current = new Task(task);
+        var times = downloadTimes(current);
         return new OpenListIngestTaskCenterDetailResponse(
                 ADULT_TASK_TYPE,
                 task.getId(),
@@ -913,7 +955,8 @@ public class OpenListIngestTaskCenterService {
                 task.getCreatedAt(),
                 task.getUpdatedAt(),
                 task.getFinishedAt(),
-                execution.read(current, user.getId(), downloadTimes(current))
+                execution.read(current, user.getId(), times),
+                retryActions(current, sourceType(task.getSourceType()), times)
         );
     }
 
@@ -1734,6 +1777,7 @@ public class OpenListIngestTaskCenterService {
         LambdaQueryWrapper<MovieMagnetIngestTask> queryWrapper = ownedMovieTasks(user)
                 .select(
                         MovieMagnetIngestTask::getId,
+                        MovieMagnetIngestTask::getTmdbId,
                         MovieMagnetIngestTask::getStatus,
                         MovieMagnetIngestTask::getStage,
                         MovieMagnetIngestTask::getMagnetHash,
@@ -1772,6 +1816,7 @@ public class OpenListIngestTaskCenterService {
         LambdaQueryWrapper<SeriesMagnetIngestTask> queryWrapper = ownedSeriesTasks(user)
                 .select(
                         SeriesMagnetIngestTask::getId,
+                        SeriesMagnetIngestTask::getTmdbId,
                         SeriesMagnetIngestTask::getStatus,
                         SeriesMagnetIngestTask::getStage,
                         SeriesMagnetIngestTask::getMagnetHash,
@@ -1822,6 +1867,7 @@ public class OpenListIngestTaskCenterService {
         LambdaQueryWrapper<AnimeMagnetIngestTask> queryWrapper = ownedAnimeTasks(user)
                 .select(
                         AnimeMagnetIngestTask::getId,
+                        AnimeMagnetIngestTask::getTmdbId,
                         AnimeMagnetIngestTask::getStatus,
                         AnimeMagnetIngestTask::getStage,
                         AnimeMagnetIngestTask::getMagnetHash,
@@ -1914,7 +1960,8 @@ public class OpenListIngestTaskCenterService {
                 1,
                 taskCenterDetailPath(MOVIE_TASK_TYPE, task.getId()),
                 task.getCreatedAt(),
-                task.getUpdatedAt()
+                task.getUpdatedAt(),
+                null, task.getTmdbId() != null && task.getTmdbId() > 0
         );
         return listingCandidate(
                 response,
@@ -1946,7 +1993,8 @@ public class OpenListIngestTaskCenterService {
                 1,
                 taskCenterDetailPath(SERIES_TASK_TYPE, task.getId()),
                 task.getCreatedAt(),
-                task.getUpdatedAt()
+                task.getUpdatedAt(),
+                task.getSeasonNumber(), task.getTmdbId() != null && task.getTmdbId() > 0
         );
         return listingCandidate(
                 response,
@@ -1979,7 +2027,8 @@ public class OpenListIngestTaskCenterService {
                 1,
                 taskCenterDetailPath(ANIME_TASK_TYPE, task.getId()),
                 task.getCreatedAt(),
-                task.getUpdatedAt()
+                task.getUpdatedAt(),
+                task.getSeasonNumber(), task.getTmdbId() != null && task.getTmdbId() > 0
         );
         return listingCandidate(
                 response,
@@ -2012,7 +2061,8 @@ public class OpenListIngestTaskCenterService {
                 1,
                 taskCenterDetailPath(ADULT_TASK_TYPE, task.getId()),
                 task.getCreatedAt(),
-                task.getUpdatedAt()
+                task.getUpdatedAt(),
+                null, false
         );
         return listingCandidate(
                 response,
@@ -2237,7 +2287,8 @@ public class OpenListIngestTaskCenterService {
                 attemptCount,
                 response.detailPath(),
                 response.createdAt(),
-                response.updatedAt()
+                response.updatedAt(),
+                response.season(), response.hasArtwork()
         );
     }
 
@@ -2420,12 +2471,11 @@ public class OpenListIngestTaskCenterService {
     }
 
     private boolean matchesView(TaskCenterListingCandidate item, String view) {
-        String status = item.response().status();
-        boolean waiting = "ORGANIZING".equals(status) && needsDecision(item.response().stage());
+        String state = item.response().display().state();
         return switch (view) {
-            case IN_PROGRESS_VIEW -> IN_PROGRESS_STATUSES.contains(status) && !waiting;
-            case NEEDS_ATTENTION_VIEW -> NEEDS_ATTENTION_STATUSES.contains(status) || waiting;
-            case SUCCEEDED_VIEW -> "SUCCEEDED".equals(status);
+            case IN_PROGRESS_VIEW -> "RUNNING".equals(state);
+            case NEEDS_ATTENTION_VIEW -> "WAITING".equals(state) || "ERROR".equals(state);
+            case SUCCEEDED_VIEW -> "DONE".equals(state);
             default -> true;
         };
     }

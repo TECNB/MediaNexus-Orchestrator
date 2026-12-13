@@ -93,6 +93,12 @@ public record OpenListIngestTaskCenterDetailResponse(
         @JsonProperty("finished_at")
         LocalDateTime finishedAt,
         @Schema(description = "当前尝试的执行证据，历史任务无记录时为 null", nullable = true)
-        OpenListIngestExecutionResponse execution
+        OpenListIngestExecutionResponse execution,
+        @Schema(description = "允许的新尝试类型：MAGNET、RELEASE、ADULT_BATCH")
+        @JsonProperty("retry_actions") List<String> retryActions
 ) {
+    @JsonProperty("display")
+    public IngestDisplay display() {
+        return IngestDisplay.of(status, stage);
+    }
 }

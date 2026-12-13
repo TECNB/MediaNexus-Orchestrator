@@ -679,6 +679,30 @@ class OpenListIngestTaskCenterServiceTest {
     }
 
     @Test
+    void filtersDisplayBeforePagingAndSeparatesRejections() {
+        authService.currentUser = user(1L, "USER");
+        var stages = List.of("rejected", "stopped", "missing_confirm", "review", "delivery_failed");
+        var tasks = stages.stream().map(stage -> {
+            var task = movieTask(stage, "电影", List.of("stopped", "rejected").contains(stage) ? "FAILED" : "ORGANIZING",
+                    "hash", LocalDateTime.now());
+            task.setStage(stage);
+            task.setAttemptGroupId(stage);
+            return task;
+        }).toList();
+        when(movieTaskMapper.selectList(any())).thenReturn(tasks);
+        var list = service.listOpenListIngestTasks("NEEDS_ATTENTION", "MOVIE", null, null, 1, 10);
+        assertThat(list.total()).isEqualTo(4);
+        assertThat(list.items().get(0).display().state()).isEqualTo("WAITING");
+        assertThat(list.stateCounts()).containsEntry("STOPPED", 1L).containsEntry("ERROR", 3L);
+        var stopped = service.listOpenListIngestTasks("ALL", "MOVIE", null, null, 3, 10, "STOPPED", "ORGANIZE");
+        assertThat(stopped.items()).extracting("stage").containsExactly("rejected");
+        assertThat(stopped.page()).isOne();
+        var delivery = service.listOpenListIngestTasks("NEEDS_ATTENTION", "MOVIE", null, null, 1, 10, "ERROR", "DELIVER");
+        assertThat(delivery.items()).extracting("stage").containsExactly("delivery_failed");
+        assertThat(delivery.needsAttentionCount()).isEqualTo(4);
+    }
+
+    @Test
     void countsWaitingDecisionsOnlyInAttentionAfterCollapsingAttempts() {
         authService.currentUser = user(1L, "USER");
         var tasks = List.of("identity_confirm", "replace_confirm", "missing_confirm", "review", "delivery_failed", "strm_delivery")
@@ -705,13 +729,18 @@ class OpenListIngestTaskCenterServiceTest {
         task.setStage("missing_confirm");
         when(movieTaskMapper.selectById("m")).thenReturn(task);
         when(journal.manualStatus("movie", "m")).thenReturn(new OrganizationRecoveryJournal.ManualStatus(
-                null, "MISSING_CONFIRM", "确认缺集", List.of("CONFIRM_MISSING", "REJECT"), 7L, List.of(12), Map.of()));
+                null, "MISSING_CONFIRM", "确认缺集", List.of("CONFIRM_MISSING", "REJECT"), 7L, List.of(12), Map.of(), 12));
         var confirm = new OpenListIngestDecisionRequest("CONFIRM_MISSING", 7L);
         authService.currentUser = user(2L, "USER");
         assertThatThrownBy(() -> service.decide("movie", "m", confirm)).hasMessageContaining("不存在");
         verify(journal, never()).manualStatus("movie", "m");
         authService.currentUser = user(2L, "ADMIN");
-        assertThat(service.getOpenListIngestTaskDetail("movie", "m").execution().actions()).isEmpty();
+        var detail = service.getOpenListIngestTaskDetail("movie", "m");
+        assertThat(detail.execution().actions()).isEmpty();
+        assertThat(detail.retryActions()).isEmpty();
+        assertThat(detail.execution().previousVideoCount()).isEqualTo(12);
+        assertThat(detail.display().state()).isEqualTo("WAITING");
+        assertThat(detail.attemptChain().currentAttempt().display()).isEqualTo(detail.display());
         assertThatThrownBy(() -> service.decide("movie", "m", confirm)).hasMessageContaining("原发起人");
         assertThatThrownBy(() -> service.decide("movie", "m", new OpenListIngestDecisionRequest("REJECT", 7L)))
                 .hasMessageContaining("原发起人");
@@ -752,7 +781,7 @@ class OpenListIngestTaskCenterServiceTest {
         var decision = new ManualIngestPlanner.Decision(plan, List.of(
                 new ManualIngestPlanner.Check("identity", "核验", "PASS", task.getErrorMessage())), "PASS");
         when(journal.manualStatus("series", "s")).thenReturn(new OrganizationRecoveryJournal.ManualStatus(
-                decision, "REVIEW", "交付失败", List.of("RESUME"), 12L, List.of(), Map.of("T3", 31L, "T4", 41L)));
+                decision, "REVIEW", "交付失败", List.of("RESUME"), 12L, List.of(), Map.of("T3", 31L, "T4", 41L), null));
         when(delivery.evidence("manual_series", "s")).thenReturn(new StrmDeliveryService.Evidence("EMBY", "timeout", List.of(
                 new StrmDeliveryService.FileStatus(task.getSavePath() + "/S01E02.mkv", "VERIFIED", "VERIFIED", "FAILED"),
                 new StrmDeliveryService.FileStatus(task.getSavePath() + "/S01E01.mkv", "VERIFIED", "VERIFIED", "VERIFIED")),

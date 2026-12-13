@@ -137,7 +137,8 @@ class ManualOrganization {
     ManualStatus status(Row row) {
         State s = read(row);
         String phase = "DELIVERY_FAILED".equals(s.phase) ? "REVIEW" : s.phase;
-        return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones);
+        return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones,
+                s.existing == null ? null : s.existing.pointers().size());
     }
 
     void decide(Row row, String action, long revision) {
