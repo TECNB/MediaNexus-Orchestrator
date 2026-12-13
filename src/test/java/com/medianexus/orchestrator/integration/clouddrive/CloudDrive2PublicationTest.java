@@ -400,11 +400,40 @@ class CloudDrive2PublicationTest {
         assertThat(drive.deleted).containsExactly(CLOUD);
     }
 
+    @Test void cachedPublishFilesCannotCompleteOrAdvanceToNextWave() {
+        var snapshot = organizer.capture(plan(source(1, "A/main.mkv", "main.mkv", "VIDEO", 42),
+                source(2, "B/sub.srt", "sub.srt", "SUBTITLE", 12),
+                source(3, "notes.doc", null, "RETAIN", 20)));
+        drive.cachedFileMove = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThat(states.values()).containsExactly(DONE, SENT);
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/A/main.mkv"));
+        assertThat(drive.tree).containsEntry(CLOUD + "/B/sub.srt", 12L).containsEntry(CLOUD + "/notes.doc", 20L);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void publishFilesWaitsForPreviousWaveVisibilityBeforeSavingNextIntent() {
+        var snapshot = organizer.capture(plan(source(1, "A/main.mkv", "main.mkv", "VIDEO", 42),
+                source(2, "B/sub.srt", "sub.srt", "SUBTITLE", 12),
+                source(3, "notes.doc", null, "RETAIN", 20)));
+        organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":publishFiles") && drive.moves.size() == 1) {
+                if (state == DONE) drive.staleMovedTargetRefreshes = 1;
+                else assertThat(drive.staleMovedTargetRefreshes).isZero();
+            }
+            states.put(key, state);
+        });
+        assertThat(states.values()).containsExactly(DONE, DONE, DONE);
+        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.deleted).isEmpty();
+    }
+
     @Test void cachedSupplementNeverAuthorizesCleanupOrResend() {
         drive.put(FINAL + "/old.mkv", 20);
         var snapshot = organizer.captureSupplement(plan(source(1, "new.mkv", "new.mkv", "VIDEO", 42)),
                 Map.of("old.mkv", 20L));
-        drive.cachedSupplement = true;
+        drive.cachedFileMove = true;
         assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
         assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
         assertThat(states.values()).containsExactly(SENT);
@@ -455,7 +484,8 @@ class CloudDrive2PublicationTest {
         final List<String> reads = new ArrayList<>();
         int staleTargetReads;
         int staleRenameRefreshes;
-        boolean cachedSupplement;
+        boolean cachedFileMove;
+        int staleMovedTargetRefreshes;
         String delayed;
         boolean stale;
         boolean partial;
@@ -481,8 +511,13 @@ class CloudDrive2PublicationTest {
                 staleTargetReads--;
                 return List.of();
             }
-            if (path.equals(FINAL) && forceRefresh && cachedSupplement && !moves.isEmpty())
-                return List.of();
+            if (path.equals(FINAL) && forceRefresh && !moves.isEmpty()) {
+                if (cachedFileMove) return List.of();
+                if (staleMovedTargetRefreshes > 0) {
+                    staleMovedTargetRefreshes--;
+                    return List.of();
+                }
+            }
             if (path.equals("/Cloud/TV")) stale = false;
             if (stale && path.equals(parentPath(FINAL)))
                 throw new CloudDrive2ClientException("list", Status.Code.INTERNAL, null);

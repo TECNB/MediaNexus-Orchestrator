@@ -33,6 +33,7 @@ import java.util.function.Supplier;
 final class CloudDrive2Publication implements AutoCloseable {
     private final CloudDrive2PublicationTiming timing;
     static final String PROVIDER = "CD2_STAGED";
+    private static final Set<String> FILE_PUBLICATIONS = Set.of("supplement", "publishFiles");
     private static final int MAX_TREE_ENTRIES = 20_000;
     private static final int MAX_TREE_DEPTH = 64;
     static final long DIRECTORY = -1;
@@ -172,9 +173,9 @@ final class CloudDrive2Publication implements AutoCloseable {
             var after = new LinkedHashMap<>(expected);
             step.apply(after);
             var touched = changedParents(expected, after);
-            // 目录刚改名或腾空时，强刷可能短暂落后于普通列表。先等双端稳定再提交发布意图。
-            if (step.operation().equals("publish") && i > next)
-                awaitManifest(layout, expected, "publishGate");
+            // 建目录、改名或上一波移动后，强刷可能短暂落后于普通列表。首波已在循环前取证。
+            if (i > next && (step.operation().equals("publish") || FILE_PUBLICATIONS.contains(step.operation())))
+                awaitManifest(layout, expected, step.operation() + "Gate");
             checkpoint.save(step.key(), ActionState.SENT);
             // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
             if (step.affectsTree() && !safeToWrite(layout, step, expected, after, touched))
@@ -551,10 +552,10 @@ final class CloudDrive2Publication implements AutoCloseable {
         try {
             if (uncertain == null) {
                 await(() -> confirmed.test(new View()) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
-                // 批量补集即使回执成功也可能只在缓存中可见，清理前要有独立双端证据。
-                if (!operation.equals("supplement")) return;
+                // 逐文件发布即使回执成功也可能只在缓存中可见，确认每波完成前要有独立双端证据。
+                if (!FILE_PUBLICATIONS.contains(operation)) return;
             }
-            String reason = uncertain == null ? "supplementProof" : "uncertain";
+            String reason = uncertain == null ? operation + "Proof" : "uncertain";
             await(() -> confirmed.test(fresh(reason)) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
         } catch (CloudDrive2ClientException failure) {
             if (uncertain != null) failure.addSuppressed(uncertain);
