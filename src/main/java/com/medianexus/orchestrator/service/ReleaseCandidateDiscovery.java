@@ -24,6 +24,15 @@ public class ReleaseCandidateDiscovery {
         this.tables = tables;
     }
 
+    List<Found> searchPanSou(String query, boolean refresh) {
+        return timedSearch("PanSou", query, () -> panSou(panSou.searchMagnets(new PanSouSearchCommand(query, refresh)), query));
+    }
+
+    List<Found> searchProwlarr(String query, boolean refresh) {
+        return timedSearch("Prowlarr", query, () -> prowlarr(refresh
+                ? prowlarr.refreshQueries(List.of(query)).get(query) : prowlarr.search(query), query));
+    }
+
     public String moviePrimaryQuery(String title, Integer year) {
         return settings.usesPanSouForMagnetSearch() ? title : title + " " + year;
     }

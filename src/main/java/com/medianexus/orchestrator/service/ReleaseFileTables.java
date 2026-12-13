@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 public class ReleaseFileTables {
     private final GuangyaClient guangya;
     private final ProwlarrClient prowlarr;
-    private final Cache<String, Evidence> tables = CacheBuilder.newBuilder().maximumSize(256)
+    private final Cache<String, Evidence> tables = CacheBuilder.newBuilder().maximumSize(1024)
             .expireAfterWrite(2, TimeUnit.HOURS).build();
     private final Cache<String, List<ProwlarrRelease>> releases = CacheBuilder.newBuilder().maximumSize(2048)
             .expireAfterWrite(2, TimeUnit.HOURS).build();
@@ -156,8 +156,10 @@ public class ReleaseFileTables {
                         ResolvedTorrent resolved = original(source, budget);
                         if (!identity(resolved.magnet()).equals(hash)) throw invalid("原始 torrent hash 与搜索身份不一致");
                         bind(source, resolved);
-                        if (resolved.table().isPresent()) return new Evidence(resolved.table().get(),
-                                "原始 torrent 文件表；回退原因：" + failure.getMessage());
+                        if (resolved.table().isPresent()) {
+                            budget.reportFallback(failure);
+                            return new Evidence(resolved.table().get(), "原始 torrent 文件表；回退原因：" + failure.getMessage());
+                        }
                     } catch (GuangyaException originalFailure) {
                         if (originalFailure.reason() == GuangyaException.Reason.INVALID_RESPONSE
                                 || originalFailure.reason() == GuangyaException.Reason.BUDGET_EXHAUSTED) throw originalFailure;

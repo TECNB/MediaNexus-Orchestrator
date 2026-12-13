@@ -9,7 +9,7 @@ import org.springframework.web.bind.annotation.*;
 
 @RestController
 @RequestMapping("/api/v1/resources/releases/comparisons")
-@Tag(name = "文件表候选比较", description = "当前登录用户的搜索快照；轮询不自动延长预算")
+@Tag(name = "文件表候选比较", description = "当前登录用户的搜索快照")
 public class ReleaseComparisonController {
     private final ReleaseCandidateComparison comparisons;
     public ReleaseComparisonController(ReleaseCandidateComparison comparisons) { this.comparisons = comparisons; }
@@ -20,8 +20,15 @@ public class ReleaseComparisonController {
         return ApiResponse.success(comparisons.comparison(id));
     }
 
+    @DeleteMapping("/{id}")
+    @Operation(summary = "停止当前用户的资源核验并释放快照")
+    public ApiResponse<Boolean> cancel(@PathVariable String id) {
+        comparisons.cancel(id);
+        return ApiResponse.success(true);
+    }
+
     @PostMapping("/{id}/continue")
-    @Operation(summary = "明确继续下一轮比较", description = "复用已查文件表及队列，使用新一轮有界预算；不会下载或自动入库。")
+    @Operation(summary = "重试失败部分", description = "复用已查文件表及队列，仅补查失败项；不会下载或自动入库。")
     public ApiResponse<ProwlarrReleaseSearchResponse> resume(@PathVariable String id) {
         return ApiResponse.success(comparisons.continueComparison(id));
     }

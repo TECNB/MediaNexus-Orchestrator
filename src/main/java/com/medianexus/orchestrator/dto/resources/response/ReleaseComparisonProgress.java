@@ -13,5 +13,7 @@ public record ReleaseComparisonProgress(
         @JsonProperty("resolve_requests") int resolveRequests,
         @JsonProperty("search_queries") int searchQueries,
         String message,
-        @JsonProperty("recommended_ref") String recommendedRef
+        @JsonProperty("recommended_ref") String recommendedRef,
+        @JsonProperty("searching") boolean searching,
+        @JsonProperty("pending_refs") java.util.List<String> pendingRefs
 ) {}

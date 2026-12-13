@@ -214,6 +214,19 @@ class GuangyaClientTest {
         assertThat(client.cached(MAGNET)).isEmpty();
     }
 
+    @Test void continuousSearchKeepsPerRequestTimeoutWithoutRoundLimit() {
+        status = 429;
+        response = "{}";
+        ResolveBudget budget = ResolveBudget.continuous(failure -> {});
+        for (int i = 0; i < 21; i++) {
+            budget.acquireOriginalMetadata();
+            assertThatThrownBy(() -> client.resolve(MAGNET, budget)).isInstanceOfSatisfying(GuangyaException.class,
+                    e -> assertThat(e.reason()).isEqualTo(GuangyaException.Reason.ACCOUNT_BLOCKED));
+        }
+        assertThat(budget.requestTimeout()).isEqualTo(java.time.Duration.ofSeconds(8));
+        assertThat(requests).hasSize(21);
+    }
+
     @Test void twentyHttpAttemptsAreSharedAndOrdinaryFailureNeverRetries() {
         status = 503; response = "{}";
         ResolveBudget budget = ResolveBudget.start();

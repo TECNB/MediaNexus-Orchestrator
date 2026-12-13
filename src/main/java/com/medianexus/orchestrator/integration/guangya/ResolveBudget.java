@@ -11,12 +11,32 @@ public final class ResolveBudget {
     private final Instant totalDeadline;
     private final Instant resolveDeadline;
     private final long deadlineNanos;
-    private final Semaphore concurrent = new Semaphore(2, true);
+    private final Semaphore concurrent;
+    private final boolean continuous;
+
+    private java.util.function.Consumer<GuangyaException> fallbackObserver = failure -> {};
+
+    public void reportFallback(GuangyaException failure) { fallbackObserver.accept(failure); }
+
+    private ResolveBudget() {
+        continuous = true;
+        concurrent = new Semaphore(4, true);
+        totalDeadline = resolveDeadline = Instant.MAX;
+        deadlineNanos = 0;
+    }
+
+    public static ResolveBudget continuous(java.util.function.Consumer<GuangyaException> fallbackObserver) {
+        ResolveBudget budget = new ResolveBudget();
+        budget.fallbackObserver = fallbackObserver;
+        return budget;
+    }
     private int resolveRequests;
     private int originalRequests;
     private Object authenticationRefresh;
 
     public ResolveBudget(Instant totalDeadline, Instant resolveDeadline) {
+        continuous = false;
+        concurrent = new Semaphore(2, true);
         this.totalDeadline = Objects.requireNonNull(totalDeadline);
         this.resolveDeadline = Objects.requireNonNull(resolveDeadline);
         Instant deadline = totalDeadline.isBefore(resolveDeadline) ? totalDeadline : resolveDeadline;
@@ -32,18 +52,19 @@ public final class ResolveBudget {
     public synchronized int resolveRequests() { return resolveRequests; }
     public synchronized boolean authenticationRefreshUsed() { return authenticationRefresh != null; }
     public Duration remaining() {
+        if (continuous) return Duration.ofDays(1); // 单次 HTTP 超时由 requestTimeout 和 ProwlarrClient 分别限定
         long nanos = deadlineNanos - System.nanoTime();
         if (nanos <= 0) throw exhausted();
         return Duration.ofNanos(nanos);
     }
     public synchronized void acquireOriginalMetadata() {
         remaining();
-        if (originalRequests >= 20) throw exhausted();
+        if (!continuous && originalRequests >= 20) throw exhausted();
         originalRequests++;
     }
     synchronized void countResolveRequest() {
         remaining();
-        if (resolveRequests >= 20) throw exhausted();
+        if (!continuous && resolveRequests >= 20) throw exhausted();
         resolveRequests++;
     }
     synchronized void joinAuthenticationRefresh(Object sharedRefresh) {

@@ -290,41 +290,91 @@ class ReleaseCandidateComparisonTest {
         } finally { release.countDown(); }
     }
 
-    @Test void movieContinuationResetsExpiredDeadlineToFortyFiveSeconds() throws Exception {
-        var initial = search.searchMovie(new MovieReleaseSearchRequest(null, null, "Arrival", null, 2016, "1080p"));
-        await(initial.comparison().id());
-        var cache = (com.google.common.cache.Cache<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(search, "comparisons");
-        Object comparison = cache.getIfPresent(initial.comparison().id());
-        org.springframework.test.util.ReflectionTestUtils.setField(comparison, "status", "PAUSED");
-        org.springframework.test.util.ReflectionTestUtils.setField(comparison, "deadline", java.time.Instant.EPOCH);
-        search.continueComparison(initial.comparison().id());
-        java.time.Instant deadline = (java.time.Instant) org.springframework.test.util.ReflectionTestUtils.getField(comparison, "deadline");
-        assertThat(java.time.Duration.between(java.time.Instant.now(), deadline).toSeconds()).isBetween(40L, 45L);
-        await(initial.comparison().id());
+    @Test void streamsFourSearchesAndRefillsFourSlotsUntilAllCandidatesFinish() throws Exception {
+        var started = new CountDownLatch(4);
+        var slowSource = new CountDownLatch(1);
+        var slowFile = new CountDownLatch(1);
+        var fifth = new CountDownLatch(1);
+        var firstFour = new CountDownLatch(4);
+        AtomicInteger requests = new AtomicInteger();
+        when(client.searchMagnets(any())).thenAnswer(call -> {
+            started.countDown();
+            if (!started.await(2, TimeUnit.SECONDS)) throw new IllegalStateException();
+            return new PanSouSearchResult(java.util.stream.IntStream.rangeClosed(1, 120)
+                    .mapToObj(i -> entry(i, "Show S01 1080p", null)).toList());
+        });
+        when(prowlarr.search(anyString())).thenAnswer(call -> {
+            started.countDown();
+            slowSource.await(5, TimeUnit.SECONDS);
+            return List.of();
+        });
+        doAnswer(call -> {
+            String ref = call.getArgument(0);
+            int n = requests.incrementAndGet();
+            firstFour.countDown();
+            if (!firstFour.await(2, TimeUnit.SECONDS)) throw new IllegalStateException();
+            if (n == 5) fifth.countDown();
+            if (ref.equals(magnet(1))) slowFile.await(5, TimeUnit.SECONDS);
+            String quality = ref.equals(magnet(1)) ? "1080p" : "2160p";
+            return table(ref, "Show Season 1 " + quality, "Show.S01E01." + quality + ".mkv");
+        }).when(guangya).resolve(anyString(), any());
+        try {
+            String id = search.searchSeries(request).comparison().id();
+            assertThat(fifth.await(3, TimeUnit.SECONDS)).isTrue();
+            var first = search.comparison(id);
+            assertThat(first.comparison().searching()).isTrue();
+            assertThat(first.comparison().recommendedRef()).isNotNull().isNotEqualTo(magnet(1));
+            slowFile.countDown();
+            slowSource.countDown();
+            var result = await(id);
+            assertThat(result.comparison().recommendedRef()).isEqualTo(magnet(1));
+            assertThat(result.comparison().checked()).isEqualTo(120);
+            assertThat(requests.get()).isEqualTo(120);
+            verify(client, times(2)).searchMagnets(any());
+            verify(prowlarr, times(2)).search(anyString());
+        } finally { slowSource.countDown(); slowFile.countDown(); }
     }
 
-    @Test void budgetPauseRetainsCurrentChoiceAndOnlyExplicitContinueEvaluatesRemaining() throws Exception {
-        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show Complete 1080p", 100L), entry(2, "Show", null), entry(3, "Show S1-S4", null))));
-        when(guangya.resolve(eq(magnet(2)), any())).thenThrow(new GuangyaException(GuangyaException.Reason.BUDGET_EXHAUSTED, "预算暂停"));
-        var initial = search.searchSeries(request);
-        var paused = await(initial.comparison().id());
-        assertThat(paused.comparison().status()).isEqualTo("PAUSED");
-        assertThat(paused.comparison().recommendedRef()).isEqualTo(magnet(1));
-        assertThat(paused.comparison().pending()).isEqualTo(2);
-        verify(guangya, never()).resolve(eq(magnet(3)), any());
-        search.comparison(initial.comparison().id());
-        verify(guangya, never()).resolve(eq(magnet(3)), any());
-        when(guangya.resolve(eq(magnet(2)), any())).thenAnswer(call -> {
-            ResolveBudget budget = call.getArgument(1);
-            assertThat(java.time.Duration.between(java.time.Instant.now(), budget.totalDeadline()).toSeconds()).isBetween(70L, 75L);
-            return table(magnet(2), "Show Season 1 1080p", "Show.S01E01.mkv");
-        });
-        var cache = (com.google.common.cache.Cache<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(search, "comparisons");
-        org.springframework.test.util.ReflectionTestUtils.setField(cache.getIfPresent(initial.comparison().id()), "deadline", java.time.Instant.EPOCH);
-        search.continueComparison(initial.comparison().id());
-        assertThat(await(initial.comparison().id()).comparison().status()).isEqualTo("COMPLETE");
-        verify(guangya, times(1)).resolve(eq(magnet(1)), any());
-        verify(guangya, times(1)).resolve(eq(magnet(3)), any());
+    @Test void retryKeepsSuccessAndOnlyResolvesTransientFailures() throws Exception {
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show", null), entry(2, "Show", null))));
+        doThrow(new GuangyaException(GuangyaException.Reason.UNAVAILABLE, "暂不可用"))
+                .doReturn(table(magnet(2), "Show Season 1 1080p", "Show.S01E01.mkv"))
+                .when(guangya).resolve(eq(magnet(2)), any());
+        String id = search.searchSeries(request).comparison().id();
+        assertThat(await(id).comparison().status()).isEqualTo("BLOCKED");
+        search.continueComparison(id);
+        assertThat(await(id).comparison().status()).isEqualTo("COMPLETE");
+        verify(guangya).resolve(eq(magnet(1)), any());
+        verify(guangya, times(2)).resolve(eq(magnet(2)), any());
+    }
+
+    @Test void cancelStopsDispatchAndDiscardsLateResults() throws Exception {
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(java.util.stream.IntStream.rangeClosed(1, 30)
+                .mapToObj(i -> entry(i, "Show", null)).toList()));
+        var entered = new CountDownLatch(4);
+        var finish = new CountDownLatch(1);
+        doAnswer(call -> {
+            entered.countDown();
+            finish.await(3, TimeUnit.SECONDS);
+            return table(call.getArgument(0), "Show Season 1 1080p", "Show.S01E01.mkv");
+        }).when(guangya).resolve(anyString(), any());
+        String id = search.searchSeries(request).comparison().id();
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        search.cancel(id);
+        finish.countDown();
+        assertThatThrownBy(() -> search.comparison(id)).isInstanceOf(ProwlarrReleaseIngestService.NoMatchingReleaseException.class);
+        verify(guangya, times(4)).resolve(anyString(), any());
+    }
+
+    @Test void upstreamBackoffHalvesConcurrencyAndIgnoresRejectedFiles() {
+        try (var pool = new ReleaseResolutionPool()) {
+            pool.report(new GuangyaException(GuangyaException.Reason.RESOURCE_REJECTED, "353"));
+            assertThat(pool.concurrency()).isEqualTo(4);
+            pool.report(new GuangyaException(GuangyaException.Reason.ACCOUNT_BLOCKED, "429"));
+            assertThat(pool.concurrency()).isEqualTo(2);
+            pool.report(new GuangyaException(GuangyaException.Reason.UNAVAILABLE, "timeout"));
+            assertThat(pool.concurrency()).isEqualTo(1);
+        }
     }
 
     @Test void automationNeverReturnsCandidateWhileQueueIsPaused() {

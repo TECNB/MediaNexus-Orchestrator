@@ -37,6 +37,8 @@ public class ReleaseCandidateComparison implements AutoCloseable {
     @org.springframework.beans.factory.annotation.Autowired
     public void shareSubmissionEvidence(ReleaseSubmissionSafety submissionSafety) { this.submissionSafety = submissionSafety; }
     private final Cache<String, Comparison> comparisons = CacheBuilder.newBuilder().maximumSize(200).expireAfterAccess(1, TimeUnit.HOURS).build();
+    private final ReleaseResolutionPool resolutions = new ReleaseResolutionPool();
+    private final ExecutorService sources = Executors.newFixedThreadPool(8);
     private final ExecutorService rounds = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(32), runnable -> {
                 Thread thread = new Thread(runnable, "release-comparison"); thread.setDaemon(true); return thread;
@@ -47,10 +49,10 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         this.discovery = discovery; this.tags = tags; this.fileTables = fileTables; this.assessment = assessment; this.auth = auth;
     }
 
-    public ProwlarrReleaseSearchResponse searchMovie(MovieReleaseSearchRequest request) { return start(movie(request), false).view(); }
-    public ProwlarrReleaseSearchResponse refreshMovie(MovieReleaseSearchRequest request) { return start(movie(request), true).view(); }
-    public ProwlarrReleaseSearchResponse searchSeries(SeriesReleaseSearchRequest request) { return start(series(request), false).view(); }
-    public ProwlarrReleaseSearchResponse refreshSeries(SeriesReleaseSearchRequest request) { return start(series(request), true).view(); }
+    public ProwlarrReleaseSearchResponse searchMovie(MovieReleaseSearchRequest request) { return start(movie(request), false, request.bangumiTitle()).view(); }
+    public ProwlarrReleaseSearchResponse refreshMovie(MovieReleaseSearchRequest request) { return start(movie(request), true, request.bangumiTitle()).view(); }
+    public ProwlarrReleaseSearchResponse searchSeries(SeriesReleaseSearchRequest request) { return start(series(request), false, request.bangumiTitle()).view(); }
+    public ProwlarrReleaseSearchResponse refreshSeries(SeriesReleaseSearchRequest request) { return start(series(request), true, request.bangumiTitle()).view(); }
     public ProwlarrReleaseRecommendationResponse recommendMovie(MovieReleaseRecommendationRequest request) { return recommendMovie(request, NO_PROGRESS); }
     public ProwlarrReleaseRecommendationResponse recommendMovie(MovieReleaseRecommendationRequest request, Consumer<ReleaseSearchProgress> progress) {
         return recommend(movieTarget(request.tmdbId(), ReleaseTarget.of(request.title(), request.originalTitle(), null, request.year(), null, request.quality())), false, progress);
@@ -100,12 +102,13 @@ public class ReleaseCandidateComparison implements AutoCloseable {
     public ProwlarrReleaseSearchResponse continueComparison(String id) {
         Comparison comparison = owned(id);
         synchronized (comparison) {
-            if (!"RUNNING".equals(comparison.status) && !"COMPLETE".equals(comparison.status)) {
-                comparison.message = "正在继续比较，复用已查文件表与证据";
+            if (!comparison.cancelled && !"RUNNING".equals(comparison.status) && !"COMPLETE".equals(comparison.status)) {
+                comparison.message = "正在重试失败部分";
+                comparison.checkedFailures.removeAll(comparison.retryable);
+                comparison.retryable.clear();
                 comparison.status = "RUNNING";
-                comparison.resetDeadline();
                 comparison.queries.removeAll(comparison.failedQueries);
-                comparison.searchFailed = false;
+                comparison.failedQueries.clear();
                 comparison.failureCode = null;
                 enqueue(comparison);
             }
@@ -120,16 +123,18 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         return comparison;
     }
 
-    private Comparison start(ReleaseTarget target, boolean refresh) {
+    private Comparison start(ReleaseTarget target, boolean refresh, String alias) {
         Comparison comparison = new Comparison(target, refresh, auth.requireCurrentUser().getId());
+        if (alias != null && !alias.isBlank() && !alias.strip().equals(target.titles().get(0)))
+            comparison.panSouAlias = alias.strip();
         comparisons.put(comparison.id, comparison);
         enqueue(comparison);
         return comparison;
     }
 
     private void enqueue(Comparison comparison) {
-        try { comparison.round = rounds.submit(() -> runRound(comparison)); }
-        catch (RejectedExecutionException exception) { pause(comparison, "比较队列繁忙；请稍后明确继续，尚未执行新解析"); }
+        try { comparison.round = rounds.submit(new InteractiveSearch(comparison)::run); }
+        catch (RejectedExecutionException exception) { pause(comparison, "比较队列繁忙；请稍后重试，尚未执行新解析"); }
     }
 
     private ProwlarrReleaseRecommendationResponse recommend(ReleaseTarget target, boolean refresh, Consumer<ReleaseSearchProgress> progress) {
@@ -151,6 +156,223 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         var selected = usable.get(0);
         return new ProwlarrReleaseRecommendationResponse(view.query(), target.quality(), selected.resolutionTags().stream()
                 .filter(target.qualities()::contains).findFirst().orElse(null), selected, usable, view.comparison());
+    }
+
+    public void cancel(String id) {
+        Comparison comparison = owned(id);
+        synchronized (comparison) {
+            comparison.cancelled = true;
+            if (comparison.round != null) comparison.round.cancel(true);
+            comparisons.invalidate(id);
+        }
+    }
+
+    private List<SearchQuery> interactivePlan(Comparison comparison) {
+        ReleaseTarget target = comparison.target;
+        List<String> titles = target.season() == null ? movieTitles(target) : target.titles();
+        String suffix = target.season() == null ? " " + target.year() : " S%02d".formatted(target.season());
+        String first = titles.get(0);
+        String second = titles.size() > 1 ? titles.get(1) : first;
+        String alias = comparison.panSouAlias != null ? comparison.panSouAlias : second;
+        List<SearchQuery> plan = new ArrayList<>();
+        for (String query : List.of(first, alias.equals(first) ? first + suffix : alias))
+            plan.add(new SearchQuery("PanSou:" + query, query, () -> discovery.searchPanSou(query, comparison.refresh)));
+        for (String query : List.of(second + suffix, first.equals(second) ? first : first + suffix))
+            plan.add(new SearchQuery("Prowlarr:" + query, query, () -> discovery.searchProwlarr(query, comparison.refresh)));
+        return plan;
+    }
+
+    /** 单一协调线程写入快照。工作线程只读取候选副本，慢来源不能覆盖后来合并的冲突证据。 */
+    private final class InteractiveSearch {
+        final Comparison state;
+        final BlockingQueue<Runnable> events = new LinkedBlockingQueue<>();
+        final ResolveBudget budget = ResolveBudget.continuous(resolutions::report);
+        final Map<Discovered, Future<?>> active = new HashMap<>();
+        final List<Future<?>> searches = new ArrayList<>();
+        final Queue<Discovered> waiting = new ArrayDeque<>();
+        int searching;
+
+        InteractiveSearch(Comparison state) { this.state = state; }
+
+        void run() {
+            try {
+                synchronized (state) {
+                    for (SearchQuery query : interactivePlan(state)) {
+                        if (state.cancelled || !state.queries.add(query.key())) continue;
+                        searching++;
+                        searches.add(sources.submit(() -> search(query)));
+                    }
+                    state.searching = searching > 0;
+                    prioritize();
+                }
+                while (!state.cancelled) {
+                    synchronized (state) {
+                        while (!state.cancelled && active.size() < 4 && !waiting.isEmpty()) {
+                            Discovered candidate = waiting.remove();
+                            if (!pending(candidate) || active.containsKey(candidate)) continue;
+                            Discovered copy = new Discovered(candidate);
+                            active.put(candidate, resolutions.submit(() -> state.cancelled, () -> resolve(candidate, copy)));
+                        }
+                        if (searching == 0 && active.isEmpty()) {
+                            state.discovered.clear();
+                            boolean failed = !state.failedQueries.isEmpty() || !state.retryable.isEmpty();
+                            state.status = failed ? "BLOCKED" : "COMPLETE";
+                            state.message = failed ? "已保留结果，可重试失败部分" : "核验完成";
+                            return;
+                        }
+                    }
+                    Runnable event = events.take();
+                    synchronized (state) { if (!state.cancelled) event.run(); }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException failure) {
+                pause(state, "部分核验中断，已保留结果");
+            } finally {
+                searches.forEach(task -> task.cancel(true));
+                active.values().forEach(task -> task.cancel(false));
+            }
+        }
+
+        void search(SearchQuery query) {
+            try {
+                var entries = query.search().call();
+                events.add(() -> {
+                    state.searching = --searching > 0;
+                    for (var entry : entries) {
+                        try { merge(entry, query.key()); }
+                        catch (RuntimeException invalid) {
+                            Discovered candidate = state.candidates.get(entry.identity());
+                            if (candidate != null) {
+                                candidate.version++;
+                                candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE",
+                                        "来源声明无法安全核验", null, null, null, false, false), candidate.item.resolutionTags());
+                                state.retryable.remove(candidate);
+                            }
+                        }
+                    }
+                    prioritize();
+                });
+            } catch (Exception failed) {
+                events.add(() -> {
+                    state.searching = --searching > 0;
+                    state.failedQueries.add(query.key());
+                });
+            }
+        }
+
+        void merge(ReleaseCandidateDiscovery.Found entry, String query) {
+            String id = entry.identity();
+            var entries = state.discovered.computeIfAbsent(id, ignored -> new ArrayList<>());
+            entries.add(entry);
+            Discovered candidate = state.candidates.get(id);
+            if (candidate == null) {
+                if (!state.target.possiblyRelated(entry.item().title())
+                        && entry.sourceTitles().stream().noneMatch(state.target::possiblyRelated)) return;
+                candidate = new Discovered(entry, query);
+                state.candidates.put(id, candidate);
+                for (var previous : entries) candidate.merge(previous, query);
+            } else {
+                int before = candidate.titles.size();
+                var previous = candidate.item;
+                var originalRelease = candidate.release;
+                candidate.merge(entry, query);
+                // 已展示的提交引用保持稳定，避免同一 BTIH 的补源重置人工匹配。
+                if (!previous.downloadRef().equals(candidate.item.downloadRef())) {
+                    candidate.release = originalRelease;
+                    var merged = candidate.item;
+                    candidate.item = new ProwlarrReleaseItemResponse(previous.title(), merged.size(), merged.seeders(),
+                            merged.leechers(), merged.grabs(), merged.indexer(), previous.publishDate(), previous.indexerId(),
+                            previous.downloadRef(), previous.resolutionTags(), previous.dynamicRangeTags(), previous.seasonTags(),
+                            merged.matchSource(), merged.matchQuery(), previous.reviewFlags(), previous.evidence());
+                }
+                if ("UNSUITABLE".equals(previous.evidence().status())) {
+                    candidate.item = candidate.item.withEvidence(previous.evidence(), previous.resolutionTags());
+                } else if (before != candidate.titles.size() || state.retryable.contains(candidate) && entry.release() != null) {
+                    candidate.version++;
+                    state.checkedFailures.remove(candidate);
+                    state.retryable.remove(candidate);
+                    candidate.item = candidate.item.withEvidence(ReleaseFileEvidence.unverified("重新核验来源声明"), candidate.item.resolutionTags());
+                } else candidate.item = candidate.item.withEvidence(previous.evidence(), previous.resolutionTags());
+            }
+            rememberTitles(candidate);
+            for (String title : candidate.titles) {
+                String conflict = state.target.conflict(title);
+                if (conflict == null) continue;
+                candidate.version++;
+                state.retryable.remove(candidate);
+                candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE", conflict,
+                        null, null, null, false, false), candidate.item.resolutionTags());
+                break;
+            }
+        }
+
+        boolean pending(Discovered candidate) {
+            return "UNVERIFIED".equals(candidate.item.evidence().status()) && !state.checkedFailures.contains(candidate);
+        }
+
+        void prioritize() {
+            waiting.clear();
+            state.candidates.values().stream().filter(this::pending).filter(c -> !active.containsKey(c))
+                    .sorted(Comparator.comparingInt(this::priority)).forEach(waiting::add);
+        }
+
+        int priority(Discovered candidate) {
+            var item = candidate.item;
+            int quality = item.resolutionTags().stream().filter(state.target.qualities()::contains)
+                    .mapToInt(state.target.qualities()::indexOf).min().orElse(3);
+            if (state.target.season() == null) return quality;
+            return quality + (item.seasonTags().size() > 1 ? 8 : PACK.matcher(item.title()).find() ? 0 : 4);
+        }
+
+        void resolve(Discovered candidate, Discovered copy) {
+            try {
+                Checked checked = evaluate(state, copy, budget);
+                resolutions.report(checked.failure);
+                events.add(() -> accept(candidate, checked));
+            } catch (RuntimeException failure) {
+                var unavailable = new GuangyaException(GuangyaException.Reason.UNAVAILABLE, "暂无法核验");
+                events.add(() -> accept(candidate, new Checked(copy, copy.item.withEvidence(
+                        ReleaseFileEvidence.unverified(unavailable.getMessage()), copy.item.resolutionTags()), unavailable)));
+            }
+        }
+
+        void accept(Discovered candidate, Checked checked) {
+            active.remove(candidate);
+            state.resolveRequests = budget.resolveRequests();
+            if (candidate.version != checked.candidate.version) {
+                if (pending(candidate)) waiting.add(candidate);
+                return;
+            }
+            candidate.magnet = checked.candidate.magnet;
+            candidate.titles.addAll(checked.candidate.titles);
+            candidate.item = candidate.item.withEvidence(checked.item.evidence(), checked.item.resolutionTags());
+            state.checkedFailures.add(candidate);
+            if (checked.failure != null && checked.failure.reason() != GuangyaException.Reason.INVALID_RESPONSE
+                    && checked.failure.reason() != GuangyaException.Reason.RESOURCE_REJECTED) state.retryable.add(candidate);
+            if (candidate.magnet != null && candidate.release != null && ReleaseFileTables.magnet(candidate.release).isEmpty()) {
+                String hash = PanSouMagnetIdentity.fromUrl(candidate.magnet).orElseThrow().btih();
+                Discovered existing = state.candidates.get(hash);
+                if (existing == null) {
+                    state.candidates.values().remove(candidate);
+                    state.candidates.put(hash, candidate);
+                } else if (existing != candidate) {
+                    existing.titles.addAll(candidate.titles);
+                    existing.sources.addAll(candidate.sources);
+                    existing.queries.addAll(candidate.queries);
+                    existing.version++;
+                    state.retryable.remove(candidate);
+                    state.checkedFailures.remove(candidate);
+                    state.candidates.values().remove(candidate);
+                    if (!"UNSUITABLE".equals(existing.item.evidence().status())) {
+                        state.checkedFailures.remove(existing);
+                        state.retryable.remove(existing);
+                        existing.item = existing.item.withEvidence(ReleaseFileEvidence.unverified("合并来源后核验"), existing.item.resolutionTags());
+                        if (!active.containsKey(existing)) waiting.add(existing);
+                    }
+                }
+            }
+        }
     }
 
     private void runRound(Comparison comparison) {
@@ -331,7 +553,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             for (Discovered candidate : queue.subList(i, Math.min(i + 2, queue.size()))) {
                 Future<Checked> future = pool.submit(() -> {
                     try (var binding = IngestStageTiming.bind(timingContext)) {
-                        return evaluate(comparison, candidate, budget);
+                        return resolutions.execute(() -> evaluate(comparison, candidate, budget));
                     }
                 });
                 batch.add(future); futures.add(future);
@@ -499,7 +721,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         return id == null ? target : seriesAliases.enrich(id, target);
     }
 
-    @PreDestroy @Override public void close() { rounds.shutdownNow(); }
+    @PreDestroy @Override public void close() { rounds.shutdownNow(); sources.shutdownNow(); resolutions.close(); }
 
     private final class Comparison {
         final String id = UUID.randomUUID().toString();
@@ -514,6 +736,10 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         Instant deadline;
         final Map<String, List<ReleaseCandidateDiscovery.Found>> discovered = new LinkedHashMap<>();
         boolean searchFailed;
+        volatile boolean cancelled;
+        boolean searching;
+        String panSouAlias;
+        final Set<Discovered> retryable = new HashSet<>();
         String failureCode;
         final Set<Discovered> checkedFailures = new HashSet<>();
         String status = "RUNNING";
@@ -539,7 +765,9 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             int pending = (int) candidates.values().stream().filter(candidate -> "UNVERIFIED".equals(candidate.item.evidence().status()) && !checkedFailures.contains(candidate)).count();
             String ref = items.stream().filter(ReleaseCandidateComparison.this::recommendable).map(ProwlarrReleaseItemResponse::downloadRef).findFirst().orElse(null);
             return new ProwlarrReleaseSearchResponse(String.join(" / ", target.titles()), items, new ReleaseComparisonProgress(id, status,
-                    snapshotAt, candidates.size() - pending, pending, resolveRequests, queries.size(), message, ref));
+                    snapshotAt, candidates.size() - pending, pending, resolveRequests, queries.size(), message, ref, searching,
+                    candidates.values().stream().filter(candidate -> "UNVERIFIED".equals(candidate.item.evidence().status())
+                            && !checkedFailures.contains(candidate)).map(candidate -> candidate.item.downloadRef()).toList()));
         }
     }
     private static final class Discovered {
@@ -550,6 +778,14 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         String magnet;
         ProwlarrReleaseItemResponse item;
         boolean sizeConflict;
+        int version;
+        Discovered(Discovered original) {
+            titles.addAll(original.titles);
+            release = original.release;
+            item = original.item;
+            magnet = original.magnet;
+            version = original.version;
+        }
         Discovered(ReleaseCandidateDiscovery.Found entry, String query) {
             item = entry.item(); release = entry.release();
             magnet = release == null ? item.downloadRef() : ReleaseFileTables.magnet(release).orElse(null);
