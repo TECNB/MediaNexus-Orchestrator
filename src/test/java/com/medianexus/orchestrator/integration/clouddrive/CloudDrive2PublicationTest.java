@@ -250,6 +250,7 @@ class CloudDrive2PublicationTest {
             if (key.endsWith(":directory") && state == DONE) throw new IllegalStateException("shutdown");
         })).hasMessage("shutdown");
         int before = drive.writes();
+        drive.stale = true;
         var json = new ObjectMapper();
         var saved = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
         drive.put(CLOUD + "/Season 01/extra.mkv", 777);
@@ -257,7 +258,9 @@ class CloudDrive2PublicationTest {
         drive.tree.remove(CLOUD + "/Season 01/extra.mkv");
         assertThat(organizer().inspectPublication(saved, states)).contains("publish", "吻合");
         assertThat(drive.writes()).isEqualTo(before);
+        drive.stale = true;
         organizer().resume(saved, states, states::put);
+        assertThat(drive.stale).isFalse();
         organizer().resume(saved, states, states::put);
         assertThat(drive.moves).hasSize(1);
         organizer.verifyFiles(saved);

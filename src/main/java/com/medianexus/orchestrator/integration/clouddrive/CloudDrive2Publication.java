@@ -192,21 +192,24 @@ final class CloudDrive2Publication {
 
     void verifyFiles(Snapshot snapshot) {
         var layout = validated(snapshot);
+        if (!matches(layout, layout.complete())) throw blocked("CD2 最终清单不符 · " + lastDifference);
+    }
+
+    /** DAV 新建或更名后可能持有过期的父目录视图。仅重读已登记根下的祖先，不重放写操作。 */
+    private List<CloudDrive2FileEntry> refreshedList(String mapped) {
         try {
-            if (matches(layout, layout.complete())) return;
-        } catch (CloudDrive2ClientException unavailable) {
-            if (unavailable.getStatusCode() != Status.Code.INTERNAL) throw unavailable;
-            // DAV 父目录视图过期时，从映射根逐级强刷一次。验收阶段不能创建目录。
-            String target = snapshot.plan().targetDirectory();
-            String parent = paths.root();
-            for (String name : paths.fromIngest(target).substring(parent.length()).split("/")) {
-                if (name.isEmpty()) continue;
-                if (!directoryPresent(parent, name)) throw unavailable;
+            return files.list(mapped, true);
+        } catch (CloudDrive2ClientException stale) {
+            String root = paths.root();
+            if (!Set.of(Status.Code.INTERNAL, Status.Code.NOT_FOUND, Status.Code.UNKNOWN).contains(stale.getStatusCode())
+                    || !mapped.startsWith(root + "/")) throw stale;
+            String parent = root;
+            for (String name : mapped.substring(root.length() + 1).split("/")) {
+                if (!present(files.list(parent, true), parent, name)) throw stale;
                 parent = join(parent, name);
             }
-            if (matches(layout, layout.complete())) return;
+            return files.list(mapped, true);
         }
-        throw blocked("CD2 源仍在或目标目录清单不符");
     }
 
     private CloudDrive2PublicationSteps validated(Snapshot snapshot) {
@@ -317,8 +320,12 @@ final class CloudDrive2Publication {
     }
 
     private boolean directoryPresent(String parent, String name) {
+        return present(refreshedList(parent), parent, name);
+    }
+
+    private boolean present(List<CloudDrive2FileEntry> children, String parent, String name) {
         boolean found = false;
-        for (var entry : files.list(parent, true)) {
+        for (var entry : children) {
             if (!name.equalsIgnoreCase(entry.name())) continue;
             if (found || !entry.directory() || !entry.name().equals(name) || !join(parent, name).equals(entry.fullPath()))
                 throw blocked("目录名冲突或路径不符");
@@ -359,7 +366,7 @@ final class CloudDrive2Publication {
 
     private List<CloudDrive2FileEntry> list(String parent) {
         String mapped = paths.fromIngest(parent);
-        var entries = files.list(mapped, true);
+        var entries = refreshedList(mapped);
         var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         for (var entry : entries) {
             requireName(entry.name());
