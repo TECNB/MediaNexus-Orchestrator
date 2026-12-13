@@ -56,4 +56,19 @@ class SeriesReleaseAliasesTest {
                 """));
         assertThat(new SeriesReleaseAliases(tmdb).enrich(108255,target).matches("All Creatures Great and Small S07 1080p")).isFalse();
     }
+
+    @Test void regionNeedsConsistentCatalogEvidence() throws Exception {
+        var tmdb = mock(TmdbClient.class);
+        var details = json.readTree("""
+                {"id":1,"name":"办公室","original_name":"The Office","origin_country":["US"],"seasons":[{"season_number":1}]}
+                """);
+        when(tmdb.getTvDetails(1,"zh-CN")).thenReturn(details);
+        when(tmdb.getTvDetails(1,"en-US")).thenReturn(details);
+        var target = ReleaseTarget.of("办公室","The Office",null,null,1,null);
+        var enriched = new SeriesReleaseAliases(tmdb).enrich(1, target);
+        assertThat(enriched.conflictingSeriesTitle("The.Office.US.S01E01.mkv")).isFalse();
+        assertThat(enriched.conflictingSeriesTitle("The.Office.UK.S01E01.mkv")).isTrue();
+        when(tmdb.getTvDetails(1,"en-US")).thenReturn(json.readTree(details.toString().replace("US","GB")));
+        assertThat(new SeriesReleaseAliases(tmdb).enrich(1, target).conflictingSeriesTitle("The.Office.US.S01E01.mkv")).isTrue();
+    }
 }

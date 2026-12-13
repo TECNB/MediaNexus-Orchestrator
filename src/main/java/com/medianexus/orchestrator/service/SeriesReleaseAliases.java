@@ -58,6 +58,14 @@ public class SeriesReleaseAliases {
             titles.add(target.titles().get(0));
             titles.addAll(names.titles());
             titles.addAll(target.titles());
+            var countries = names.local().path("origin_country");
+            if (countries.isArray() && countries.size() == 1 && countries.equals(names.english().path("origin_country"))) {
+                String region = countries.get(0).asText();
+                String original = names.local().path("original_name").asText("");
+                if (region.matches("US|GB") && original.equals(names.english().path("original_name").asText(""))
+                        && original.matches("[a-zA-Z]+(?: [a-zA-Z]+)+"))
+                    titles.add(original + ("GB".equals(region) ? " UK" : " US"));
+            }
             Integer count = null;
             for (JsonNode node : names.local().path("seasons")) {
                 if (node.path("season_number").asInt(-1) == target.season()

@@ -340,4 +340,33 @@ class ReleaseFileAssessmentTest {
         var sequel = new ReleaseTarget(List.of("Film Part 1"), 2011, null, null);
         assertThat(MovieReleaseTitle.ambiguousPart(sequel, "Film_(part_1).mkv")).isFalse();
     }
+
+    @Test void extendedSeriesNamesCannotUseTheShorterShowsEpisodes() {
+        var show = new ReleaseTarget(List.of("办公室", "The Office", "The Office US"), null, 1, null, 6);
+        String root = "The Office US S01 COMPLETE 1080p";
+        String[] episodes = java.util.stream.IntStream.rangeClosed(1, 6)
+                .mapToObj(i -> "The.Office.US.S01E0" + i + ".1080p.mkv").toArray(String[]::new);
+        assertThat(assessment.seriesPreview(show, List.of(root), table(root, episodes)).status()).isEqualTo("RECOMMENDABLE");
+        for (String suffix : List.of("Movers", "UK", "New Adventures")) {
+            String other = root.replace("US", suffix);
+            String video = episodes[0].replace("US", suffix);
+            for (var pack : List.of(table(other, episodes), table(root, video))) {
+                var preview = assessment.seriesPreview(show, List.of(root), pack);
+                assertThat(preview.status()).isEqualTo("UNSUITABLE");
+                assertThat(preview.reason()).contains("扩展片名");
+                assertThat(assessment.selectedSeries(show, List.of(root), pack,
+                        new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
+                                java.util.Map.of(preview.inventory().files().get(0).key(), 1), true, true)).status()).isEqualTo("UNSUITABLE");
+                assertThat(assessment.assess(show, List.of(root), pack).evidence().status()).isNotEqualTo("RECOMMENDABLE");
+            }
+            assertThat(assessment.seriesPreview(show, List.of(other), table(root, episodes)).status()).isEqualTo("UNSUITABLE");
+        }
+        String joined = "办公室The.Office.US.S01E05.双语字幕.1080p.BluRay.x264-UnIon字幕组.mp4";
+        var single = assessment.seriesPreview(show, List.of(joined), table(joined, joined));
+        assertThat(single.inventory().identityConflict()).isFalse();
+        assertThat(single.status()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(assessment.selectedSeries(show, List.of(joined), table(joined, joined),
+                new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
+                        java.util.Map.of(single.inventory().files().get(0).key(), 5), false, false)).status()).isEqualTo("RECOMMENDABLE");
+    }
 }

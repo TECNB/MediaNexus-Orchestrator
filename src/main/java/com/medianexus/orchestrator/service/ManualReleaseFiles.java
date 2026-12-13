@@ -238,6 +238,8 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (series && target.conflictingSeriesTitle(text))
+            conflict(source + "在目标剧名与季号之间含未匹配的扩展片名，不能确认同一作品");
         if (series && SeriesEpisodeEvidence.supplement(text, target))
             conflict(source + "声明周年特辑或幕后内容，不能作为正剧");
         if (series && target.hasDifferentAirYear(text)) conflictingYear = true;

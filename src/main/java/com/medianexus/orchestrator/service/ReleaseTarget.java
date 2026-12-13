@@ -22,7 +22,29 @@ public record ReleaseTarget(List<String> titles, Integer year, Integer season, S
     }
 
     private static final Pattern JOINED_TITLES = Pattern.compile(
-            "(?i)^(\\p{IsHan}{2,})([a-z]+(?: [a-z]+)+) s\\d{1,2}e\\d{1,3}(?:[ .](?:2160p|1080p|720p|4k))?(?: (?:mkv|mp4|avi|ts))?$");
+            "(?i)^(\\p{IsHan}{2,})([a-z]+(?: [a-z]+)+) s\\d{1,2}e\\d{1,3}(?: (?:双语字幕|中文字幕))?(?:[ .](?:2160p|1080p|720p|4k)(?: (?:bluray|web dl|webrip) [xh]26[45](?: [a-z0-9]+字幕组)?)?)?(?: (?:mkv|mp4|avi|ts))?$");
+
+    private static final Pattern SEASON_START = Pattern.compile(" (?:s|season ?)\\d{1,2}(?:e\\d{1,3})?(?=[ .]|$)");
+
+    /** 季号前紧连的英文扩展词可能属于另一部剧。只有完整目录别名能解释地区或副标题。 */
+    boolean conflictingSeriesTitle(String text) {
+        String normalized = comparable(text);
+        var seasonStart = SEASON_START.matcher(normalized);
+        if (!seasonStart.find()) return false;
+        String prefix = normalized.substring(0, seasonStart.start()).replaceFirst(" (?:19|20)\\d{2}$", "");
+        var aliases = titles.stream().map(ReleaseTarget::comparable).toList();
+        for (String alias : aliases) {
+            if (!alias.matches("[a-z]+(?: [a-z]+)+")) continue;
+            int start = prefix.lastIndexOf(alias + " ");
+            if (start < 0 || start > 0 && Character.isLetterOrDigit(prefix.charAt(start - 1))
+                    && !aliases.contains(prefix.substring(0, start))) continue;
+            String remainder = prefix.substring(start + alias.length() + 1);
+            if (remainder.matches("[a-z]+(?: [a-z]+)*") && !aliases.contains(prefix.substring(start))
+                    && !aliases.contains(remainder) && !remainder.matches("complete|batch|bluray|web dl|webrip|hdtv"))
+                return true;
+        }
+        return false;
+    }
 
     boolean matchesJoinedSeriesTitles(String text) {
         if (season == null) return false;
