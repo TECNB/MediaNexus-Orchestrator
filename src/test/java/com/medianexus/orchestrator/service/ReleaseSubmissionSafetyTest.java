@@ -338,6 +338,47 @@ class ReleaseSubmissionSafetyTest {
         assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("缺第 10 集");
     }
 
+    @Test void mergedFilesAndSpecialsAreNeverSelectableAsRegularEpisodes() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, null, 12, true);
+        for (String name : List.of("Show.07-09.1080p.mkv", "Show.S00E01.mkv", "Show.S01E01-E03.mkv")) {
+            cacheTable("Show", name);
+            var evidence = safety.preview(MAGNET, target, client.cached(MAGNET).orElseThrow());
+            assertThat(evidence.inventory().files()).hasSize(1);
+            assertThat(evidence.status()).as(name).isEqualTo("UNSUITABLE");
+        }
+    }
+
+    @Test void interactiveSelectionKeepsOnlyChosenFilesAndChecksIdentityAndSafety() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, null, 12, true);
+        cacheTable("Show 07-09", "07.mkv", "07.mp4", "08.mkv", "09.mkv", "广告.pdf");
+        var table = client.cached(MAGNET).orElseThrow();
+        var preview = safety.preview(MAGNET, target, table);
+        assertThat(preview.status()).as(preview.reason()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(preview.inventory().confirmSeason()).isFalse();
+        var files = preview.inventory().files();
+        var matches = Map.of(files.get(1).key(), 7, files.get(2).key(), 8);
+        var release = metadata("Show 07-09", false).forSelection(
+                new SeriesReleaseOpenListIngestRequest.Selection(matches, false, false), null);
+        var evidence = safety.checkManualSeries(null, MAGNET, target, release);
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
+        var input = new ManualIngestPlanner.Input("TV", null, "Show", null, null, 1, "Show 07-09", evidence);
+        var received = files.stream().map(file -> new OpenListFileInfo(file.path(), file.bytes(), false, "/stage")).toList();
+        var decision = planner.plan("/stage", "/library", received, input);
+        assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
+        assertThat(decision.plan().expectedTargetNames()).containsExactlyInAnyOrder("Show - S01E07.mp4", "Show - S01E08.mkv");
+        assertThat(planner.plan("/stage", "/library", received.subList(1, 5), input).verdict()).isEqualTo("STOP");
+        var multiple = new ReleaseTarget(List.of("Show"), null, 1, null, 12);
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, multiple, release)).hasMessageContaining("季度");
+        var confirmed = release.forSelection(new SeriesReleaseOpenListIngestRequest.Selection(matches, true, false), null);
+        assertThat(safety.checkManualSeries(null, MAGNET, multiple, confirmed)).contains("assigned=7");
+        cacheTable("Show S02", "07.mkv", "07.mp4", "08.mkv");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, multiple, confirmed)).hasMessageContaining("冲突");
+        var admin = release.forSelection(new SeriesReleaseOpenListIngestRequest.Selection(matches, true, true), null);
+        assertThat(safety.checkManualSeries(null, MAGNET, multiple, admin)).startsWith("SELECTED_ADMIN");
+        cacheTable("Show S02", "07.mkv", "07.mp4", "08.mkv", "unknown.pdf");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, multiple, admin)).hasMessageContaining("未判明");
+    }
+
     private ReleaseIngestMetadata metadata(String title, boolean accepted) {
         return new ReleaseIngestMetadata("PROWLARR", title, null, null, 1, "opaque", List.of("1080p"), List.of())
                 .withUnverifiedRisk(accepted);

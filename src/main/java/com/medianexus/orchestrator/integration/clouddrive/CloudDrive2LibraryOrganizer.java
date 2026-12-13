@@ -58,6 +58,10 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         return publication(stagingDirectory).readStaging(stagingDirectory);
     }
 
+    public Snapshot captureSupplement(LibraryOrganizationPlan plan, Map<String, Long> retained) {
+        return publication(plan.targetDirectory()).capture(plan, retained);
+    }
+
     public void prepareParent(String targetDirectory) {
         publication(targetDirectory).prepareParent(targetDirectory);
     }

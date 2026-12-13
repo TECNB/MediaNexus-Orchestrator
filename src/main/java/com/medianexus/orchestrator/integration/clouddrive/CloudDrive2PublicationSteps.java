@@ -88,7 +88,32 @@ final class CloudDrive2PublicationSteps {
         if (current.entrySet().stream().anyMatch(item -> item.getValue() != DIRECTORY && !assembled.contains(item.getKey())))
             throw blocked("归拢后仍有残余文件");
         removeUnretained(assembled);
-        publish(common);
+        if (snapshot.retainedFiles().isEmpty()) publish(common);
+        else supplement(snapshot, common);
+    }
+
+    private void supplement(Snapshot snapshot, String common) {
+        // 旧文件仅作为每一步都必须吻合的只读证据，永不进入删除、改名或移动源。
+        initial.put(target, DIRECTORY);
+        current.put(target, DIRECTORY);
+        snapshot.retainedFiles().forEach((name, size) -> {
+            boolean folder = name.endsWith("/");
+            String leaf = folder ? name.substring(0, name.length() - 1) : name;
+            String path = join(target, leaf);
+            CloudDrive2Publication.requirePath(path);
+            if (!target.equals(parentPath(path)) || current.putIfAbsent(path, folder ? DIRECTORY : size) != null)
+                throw blocked("补集目标目录不明确");
+            initial.put(path, folder ? DIRECTORY : size);
+        });
+        var paths = snapshot.files().stream().map(file -> join(common, fileName(file.finalPath()))).toList();
+        for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
+            var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
+            var sources = wave.stream().map(this::cloud).toList();
+            add("supplement", manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
+                    () -> files.move(sources, targetCloud));
+        }
+        add("cleanup", manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
+                () -> files.delete(List.of(sourceCloud)));
     }
 
     private void removeUnretained(Set<String> retained) {

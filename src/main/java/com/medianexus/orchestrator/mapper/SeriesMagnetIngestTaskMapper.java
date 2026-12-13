@@ -9,6 +9,14 @@ import org.apache.ibatis.annotations.Update;
 @Mapper
 public interface SeriesMagnetIngestTaskMapper extends BaseMapper<SeriesMagnetIngestTask> {
 
+    @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            + "AND TABLE_NAME = 'series_magnet_ingest_tasks' AND COLUMN_NAME = 'combination_id'")
+    int countCombinationColumn();
+
+    @Update("ALTER TABLE series_magnet_ingest_tasks ADD COLUMN combination_id VARCHAR(36) NULL, "
+            + "ADD COLUMN selected_episodes TEXT NULL")
+    void addCombinationColumns();
+
     @Update("""
             CREATE TABLE IF NOT EXISTS series_magnet_ingest_tasks (
                 id VARCHAR(36) NOT NULL,

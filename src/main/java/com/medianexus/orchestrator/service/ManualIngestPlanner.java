@@ -43,6 +43,10 @@ public class ManualIngestPlanner {
                 || input.originalTitle() == null || input.originalTitle().isBlank()
                 ? target.titles().get(0) : input.originalTitle().strip();
         var inventory = new ManualReleaseFiles(rename, tags, target, input.category(), fileTitle);
+        if (input.season() != null && input.submissionEvidence() != null
+                && input.submissionEvidence().startsWith("SELECTED_")) {
+            inventory.selectSeries(input.submissionEvidence().startsWith("SELECTED_ADMIN;"));
+        }
         inventory.declaration(input.releaseTitle(), "发布标题");
         if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());
         String root = LibraryOrganizationPlan.normalizePath(stagingDirectory);

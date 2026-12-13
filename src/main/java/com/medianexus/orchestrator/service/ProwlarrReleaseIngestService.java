@@ -204,7 +204,34 @@ public class ProwlarrReleaseIngestService {
         );
     }
 
+    @org.springframework.transaction.annotation.Transactional
+    public String combineSeries(List<SeriesReleaseOpenListIngestRequest> packages) {
+        authService.requireCurrentUser();
+        var first = packages.get(0);
+        var episodes = new java.util.HashSet<Integer>();
+        for (var part : packages) {
+            if (first.tmdbId() == null || !first.tmdbId().equals(part.tmdbId())
+                    || !java.util.Objects.equals(first.seasonNumber(), part.seasonNumber())
+                    || !java.util.Objects.equals(first.title(), part.title())
+                    || !java.util.Objects.equals(first.originalTitle(), part.originalTitle())
+                    || !java.util.Objects.equals(first.taskProductType(), part.taskProductType()))
+                throw badRequest("组合资源必须属于同一作品、季度和任务类别");
+            if (part.selection() == null || part.selection().files() == null || part.selection().files().isEmpty()
+                    || part.selection().files().values().stream().anyMatch(n -> !episodes.add(n)))
+                throw badRequest("每个资源包至少选择一集，重复集必须选定唯一来源");
+        }
+        String group = java.util.UUID.randomUUID().toString();
+        for (var part : packages) submitSeries(part, group);
+        return group;
+    }
+
     public SeriesMagnetIngestTaskResponse ingestSelectedSeries(SeriesReleaseOpenListIngestRequest request) {
+        return submitSeries(request, null);
+    }
+
+    private SeriesMagnetIngestTaskResponse submitSeries(SeriesReleaseOpenListIngestRequest request, String group) {
+        if (request != null && request.selection() != null && request.selection().overrideIdentity())
+            authService.requireAdminUser();
         authService.requireCurrentUser();
         String title = requiredText(request == null ? null : request.title(), "剧集标题不能为空");
         String releaseTitle = requiredText(request == null ? null : request.releaseTitle(), "发布标题不能为空");
@@ -227,6 +254,10 @@ public class ProwlarrReleaseIngestService {
                 request.resolutionTags(),
                 request.dynamicRangeTags()
         ).selectedRelease(request.episodeMatches());
+        if (request.selection() != null) {
+            if (request.episodeMatches() != null && !request.episodeMatches().isEmpty()) throw badRequest("不能同时提交两套文件匹配");
+            releaseMetadata = releaseMetadata.forSelection(request.selection(), group);
+        }
         if (requiresAnimeSeriesTask(request.taskProductType())) {
             return magnetIngestService.createAnimeSeasonSeriesTask(ingestRequest, releaseMetadata);
         }
@@ -369,20 +400,13 @@ public class ProwlarrReleaseIngestService {
         authService.requireCurrentUser();
         String releaseTitle = requiredText(request == null ? null : request.releaseTitle(), "发布标题不能为空");
         String magnet = resolveMagnet(request.indexerId(), request.downloadRef(), releaseTitle);
-        return magnetIngestService.createSeriesRetryTask(
-                originalTask,
-                magnet,
-                requestMetadata(
-                        releaseTitle,
-                        request.indexer(),
-                        request.size(),
-                        request.indexerId(),
-                        request.downloadRef(),
-                        request.resolutionTags(),
-                        request.dynamicRangeTags()
-                ).selectedRelease(request.episodeMatches()),
-                retryReference
-        );
+        var metadata = requestMetadata(releaseTitle, request.indexer(), request.size(), request.indexerId(),
+                request.downloadRef(), request.resolutionTags(), request.dynamicRangeTags()).selectedRelease(request.episodeMatches());
+        if (request.selection() != null) {
+            if (request.selection().overrideIdentity()) authService.requireAdminUser();
+            metadata = metadata.forSelection(request.selection(), null);
+        }
+        return magnetIngestService.createSeriesRetryTask(originalTask, magnet, metadata, retryReference);
     }
 
     public AnimeMagnetIngestTaskResponse ingestSelectedAnimeRetry(

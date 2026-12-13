@@ -21,7 +21,13 @@ public record ReleaseFileEvidence(
 
     public record Inventory(@Schema(description = "TMDB 目标季集数，电影或目录未知时为空", nullable = true) Integer expected,
                             @Schema(description = "目标名称与目录别名") java.util.List<String> titles,
-                            @Schema(description = "受理清单") java.util.List<File> files) {}
+                            @Schema(description = "受理清单") java.util.List<File> files,
+                            @JsonProperty("confirm_season") boolean confirmSeason,
+                            @JsonProperty("identity_conflict") boolean identityConflict) {
+        public Inventory(Integer expected, java.util.List<String> titles, java.util.List<File> files) {
+            this(expected, titles, files, false, false);
+        }
+    }
     public record File(String path, long bytes, String kind, Integer episode, String reason,
                        @Schema(description = "仅可人工匹配的视频返回文件标识", nullable = true) String key) {}
 

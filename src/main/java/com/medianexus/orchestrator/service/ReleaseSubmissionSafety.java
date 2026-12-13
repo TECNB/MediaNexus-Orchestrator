@@ -62,12 +62,21 @@ public class ReleaseSubmissionSafety {
     ReleaseFileEvidence preview(String magnet, ReleaseTarget target, TorrentFileTable table) {
         try {
             // 手动选片的偏好只影响排序，允许范围与创建任务时的 ReleaseTarget 一致。
-            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes());
+            target = new ReleaseTarget(target.titles(), target.year(), target.season(), null, target.expectedEpisodes(), target.uniqueSeason());
+            if (target.season() != null) {
+                var sources = recordedTitles(magnet, ReleaseIngestMetadata.manual());
+                return assessment.seriesPreview(target, sources, table);
+            }
             var titles = manualTitles(magnet, target, ReleaseIngestMetadata.manual());
             requireSafeTable(table.identity().btih(), target, table);
             return assessment.selected(target, titles, table, java.util.Map.of());
         } catch (BusinessException reject) {
-            return new ReleaseFileEvidence("UNSUITABLE", reject.getMessage(), table.totalBytes(), null, null, false, false);
+            if (target.season() == null)
+                return new ReleaseFileEvidence("UNSUITABLE", reject.getMessage(), table.totalBytes(), null, null, false, false);
+            var files = table.files().stream().map(file -> new ReleaseFileEvidence.File(file.path(),
+                    file.sizeBytes(), "UNKNOWN", null, reject.getMessage(), null)).toList();
+            return new ReleaseFileEvidence("UNSUITABLE", reject.getMessage(), table.totalBytes(), null, null, false, false,
+                    new ReleaseFileEvidence.Inventory(target.expectedEpisodes(), target.titles(), files));
         }
     }
 
@@ -87,6 +96,17 @@ public class ReleaseSubmissionSafety {
     private String checkManual(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
         var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
+        if (release.selection() != null) {
+            var sources = recordedTitles(magnet, release);
+            if (sources.stream().anyMatch(name -> name.lines().count() != 1))
+                throw rejected("发布标题含换行，无法安全记录清单");
+            var selected = resolveSubmission(hash, magnet, release, sources);
+            if (selected.table() == null) throw rejected("未取得文件清单，无法核实所选文件");
+            var evidence = assessment.selectedSeries(target, sources, selected.table(), release.selection());
+            if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
+            return tableRecord(sources, selected.table(), selected.source(),
+                    release.selection().overrideIdentity() ? "SELECTED_ADMIN" : "SELECTED_SERIES", evidence, release.episodeMatches());
+        }
         var submission = resolveSubmission(hash, magnet, release, manualTitles(magnet, target, release));
         if (submission.table() == null) {
             if (release.episodeMatches() != null) throw rejected("未取得文件清单，无法确认入库内容");
@@ -235,15 +255,20 @@ public class ReleaseSubmissionSafety {
         return titles;
     }
 
-    private List<String> sourceDeclarations(String magnet, ReleaseTarget target, ReleaseIngestMetadata release) {
+    private List<String> recordedTitles(String magnet, ReleaseIngestMetadata release) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
-        String unsafe = unsafeTargets.getIfPresent(hash + ":" + target);
-        if (unsafe != null) throw rejected(unsafe);
         String invalid = invalidTables.getIfPresent(hash);
         if (invalid != null) throw rejected(invalid);
         for (String source : fileTables.sourceMagnets(magnet)) rememberTitles(hash, source, null);
         rememberSourceTitles(magnet, fileTables.sourceTitles(magnet));
-        List<String> titles = rememberTitles(hash, magnet, release.releaseTitle());
+        return rememberTitles(hash, magnet, release.releaseTitle());
+    }
+
+    private List<String> sourceDeclarations(String magnet, ReleaseTarget target, ReleaseIngestMetadata release) {
+        String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
+        String unsafe = unsafeTargets.getIfPresent(hash + ":" + target);
+        if (unsafe != null) throw rejected(unsafe);
+        List<String> titles = recordedTitles(magnet, release);
         for (String title : titles) {
             String conflict = target.conflict(title);
             if (conflict != null) throw rejected(conflict);

@@ -48,8 +48,20 @@ public record OpenListIngestTaskCenterItemResponse(
         @JsonProperty("updated_at")
         LocalDateTime updatedAt,
         @Schema(description = "目标季度，未记录或非剧集时为 null", nullable = true) Integer season,
-        @Schema(description = "已关联可查询海报的作品") @JsonProperty("has_artwork") boolean hasArtwork
+        @Schema(description = "已关联可查询海报的作品") @JsonProperty("has_artwork") boolean hasArtwork,
+        @Schema(description = "组合入库的独立执行包") java.util.List<PackageProgress> packages
 ) {
+    public record PackageProgress(String id, String title, String episodes, IngestDisplay display,
+                                  String error, @JsonProperty("detail_path") String detailPath) {}
+
+    public OpenListIngestTaskCenterItemResponse(String taskType, String id, String productType, Long userId,
+            String username, String title, String status, String stage, String sourceType, String releaseTitle,
+            String progressSummary, int attemptCount, String detailPath, LocalDateTime createdAt,
+            LocalDateTime updatedAt, Integer season, boolean hasArtwork) {
+        this(taskType, id, productType, userId, username, title, status, stage, sourceType, releaseTitle,
+                progressSummary, attemptCount, detailPath, createdAt, updatedAt, season, hasArtwork, java.util.List.of());
+    }
+
     @JsonProperty("display")
     public IngestDisplay display() {
         return IngestDisplay.of(status, stage);

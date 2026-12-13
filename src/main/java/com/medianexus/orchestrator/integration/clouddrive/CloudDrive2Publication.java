@@ -94,6 +94,10 @@ final class CloudDrive2Publication {
     }
 
     Snapshot capture(LibraryOrganizationPlan plan) {
+        return capture(plan, Map.of());
+    }
+
+    Snapshot capture(LibraryOrganizationPlan plan, Map<String, Long> retained) {
         files.requireWritersQuiet();
         String proof = registry.organizationNamespaceProof();
         String stage = plan.publication().stagingDirectory();
@@ -110,9 +114,9 @@ final class CloudDrive2Publication {
             return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
         }, "CD2 暂存源文件或大小与计划不符");
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
-                source.directoryIds(), account);
+                source.directoryIds(), account, retained);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
-        if (!layout.initial().equals(source.manifest()) || !matches(layout, layout.initial()))
+        if (!layout.initial().entrySet().containsAll(source.manifest().entrySet()) || !matches(layout, layout.initial()))
             throw blocked("源清单变化或发布目标已存在");
         return snapshot;
     }

@@ -7,7 +7,16 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** 目录身份与既有画质允许范围；未知与明确冲突分离，不从集数或容量推导身份。 */
-public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes) {
+public record ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes, boolean uniqueSeason) {
+    public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality, Integer expectedEpisodes) {
+        this(titles, year, season, quality, expectedEpisodes, false);
+    }
+
+    public boolean matchesSeriesRelease(String text) {
+        if (matches(text)) return true;
+        if (season == null || text == null) return false;
+        return matches(text.replaceAll("(?i)(?:第\\s*)?(?:ep?)?\\d{1,3}\\s*[-~～至–]\\s*(?:ep?)?\\d{1,3}(?!\\d)集?|全集", " "));
+    }
     public ReleaseTarget(List<String> titles, Integer year, Integer season, String quality) {
         this(titles, year, season, quality, null);
     }

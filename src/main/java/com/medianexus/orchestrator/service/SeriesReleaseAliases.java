@@ -64,11 +64,21 @@ public class SeriesReleaseAliases {
                         && node.path("episode_count").isIntegralNumber() && node.path("episode_count").asInt() > 0)
                     count = node.path("episode_count").asInt();
             }
-            return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality(), count);
+            return new ReleaseTarget(List.copyOf(titles), target.year(), target.season(), target.quality(), count,
+                    onlyRegularSeason(names.local()) && onlyRegularSeason(names.english()) && target.season() > 0);
         } catch (RuntimeException failure) {
             log.warn("Series release aliases unavailable tmdbId={}; retaining original identity", tmdbId);
             return target;
         }
+    }
+
+    private static boolean onlyRegularSeason(JsonNode details) {
+        int regular = 0;
+        for (JsonNode node : details.path("seasons")) {
+            if (!node.path("season_number").isIntegralNumber()) return false;
+            if (node.path("season_number").asInt() > 0) regular++;
+        }
+        return regular == 1 && details.path("number_of_seasons").asInt(1) == 1;
     }
 
     private static boolean uniqueSeason(JsonNode details, int season) {

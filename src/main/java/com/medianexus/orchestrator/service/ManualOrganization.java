@@ -62,6 +62,7 @@ class ManualOrganization {
         public ManualIngestPlanner.Input input;
         public ManualIngestPlanner.Decision decision;
         public ManualReplacement.Existing existing;
+        public ManualReplacement.Existing supplement;
         public String predecessor;
 
         OfflineIngestScheduler.ReplacementTarget replacementTarget() {
@@ -297,6 +298,16 @@ class ManualOrganization {
             if (s.step == Step.INSPECT) {
                 s.predecessor = scheduler.isolatedPredecessor(s.replacementTarget());
                 s.existing = inspect(plan);
+                if (s.predecessor == null && s.existing != null && s.target.equals(s.existing.directory())
+                        && input.season() != null && input.submissionEvidence() != null
+                        && input.submissionEvidence().startsWith("SELECTED_")
+                        && s.existing.pointers().stream().allMatch(pointer -> pointer.episode() != null
+                            && plan.publication().entries().stream().filter(e -> "VIDEO".equals(e.kind()))
+                                .noneMatch(e -> e.episode() >= pointer.episode()
+                                        && e.episode() <= (pointer.end() == null ? pointer.episode() : pointer.end())))) {
+                    s.supplement = s.existing;
+                    s.existing = null;
+                }
                 s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
                 if (s.existing != null) {
                     transition("REPLACE_CONFIRM", (s.predecessor == null ? "已找到同盘旧版，" :
@@ -317,7 +328,10 @@ class ManualOrganization {
             if (s.step == Step.PUBLISH) {
                 if (s.snapshot == null) {
                     cd2.prepareParent(s.target);
-                    s.snapshot = cd2.capture(plan);
+                    if (s.supplement != null && !s.supplement.equals(inspect(plan)))
+                        throw new ManualReplacement.Conflict("原版清单已变化，已停止补集");
+                    s.snapshot = s.supplement == null ? cd2.capture(plan)
+                            : cd2.captureSupplement(plan, s.supplement.files());
                     save(0);
                 }
                 cd2.resume(s.snapshot, s.actions, this::checkpoint);

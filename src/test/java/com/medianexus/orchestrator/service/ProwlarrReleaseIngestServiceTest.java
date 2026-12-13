@@ -101,6 +101,36 @@ class ProwlarrReleaseIngestServiceTest {
         verify(anime).createRetryTask(eq(original), eq(MAGNET), any(ReleaseIngestMetadata.class), eq(chain));
     }
 
+    @Test void retryCarriesOnlySelectedFilesAndRechecksAdmin() {
+        var old = new SeriesMagnetIngestTask();
+        var choice = part(9, true).selection();
+        var request = new OpenListReleaseRetryRequest("Show S01", "Indexer", 100L, null, MAGNET,
+                List.of("1080p"), List.of(), false, null, choice);
+        var chain = new TaskRetryReference("group", "SERIES", "old");
+        service.ingestSelectedSeriesRetry(old, request, chain);
+        verify(auth).requireAdminUser();
+        verify(ingest).createSeriesRetryTask(eq(old), eq(MAGNET), argThat(m -> choice.equals(m.selection())), eq(chain));
+    }
+
+    @Test void combinationRejectsOverlapBeforeCreationAndOverrideRequiresAdmin() {
+        var part = part(1, false);
+        assertThatThrownBy(() -> service.combineSeries(List.of(part, part))).hasMessageContaining("唯一来源");
+        doThrow(new IllegalStateException("仅管理员")).when(auth).requireAdminUser();
+        assertThatThrownBy(() -> service.ingestSelectedSeries(part(1, true))).hasMessageContaining("仅管理员");
+        verifyNoInteractions(ingest);
+        service.combineSeries(List.of(part, part(2, false)));
+        var metadata = ArgumentCaptor.forClass(ReleaseIngestMetadata.class);
+        verify(ingest, times(2)).createSeriesTask(any(), metadata.capture());
+        assertThat(metadata.getAllValues()).extracting(ReleaseIngestMetadata::combinationId)
+                .doesNotContainNull().containsOnly(metadata.getValue().combinationId());
+    }
+
+    private SeriesReleaseOpenListIngestRequest part(int episode, boolean override) {
+        return new SeriesReleaseOpenListIngestRequest("Show", "Show", 1, "SERIES", "Show S01", "Indexer", 100L,
+                null, MAGNET, List.of("1080p"), List.of(), 1, false, null,
+                new SeriesReleaseOpenListIngestRequest.Selection(java.util.Map.of("file", episode), true, override));
+    }
+
     private SeriesReleaseOpenListIngestRequest selected(Integer indexer, String ref, boolean accepted, String type) {
         return new SeriesReleaseOpenListIngestRequest("Show", "Show", 1, type, "Show S01 1080p", "Indexer", 100L,
                 indexer, ref, List.of("1080p"), List.of(), 1, accepted);

@@ -57,6 +57,14 @@ public class SeriesMagnetIngestTask {
 
     private String openlistTaskId;
 
+    private String combinationId;
+    private String selectedEpisodes;
+
+    public String getCombinationId() { return combinationId; }
+    public void setCombinationId(String value) { combinationId = value; }
+    public String getSelectedEpisodes() { return selectedEpisodes; }
+    public void setSelectedEpisodes(String value) { selectedEpisodes = value; }
+
     private String attemptGroupId;
 
     private String retryOfTaskType;

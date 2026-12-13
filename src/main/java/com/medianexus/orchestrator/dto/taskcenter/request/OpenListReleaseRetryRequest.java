@@ -33,8 +33,15 @@ public record OpenListReleaseRetryRequest(
         boolean acceptUnverifiedRisk,
         @JsonProperty("episode_matches")
         @Schema(description = "整季重选时指定的文件集号，缺省不指定", nullable = true, requiredMode = Schema.RequiredMode.NOT_REQUIRED)
-        java.util.Map<String, Integer> episodeMatches
+        java.util.Map<String, Integer> episodeMatches,
+        @jakarta.validation.Valid com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection selection
 ) {
+    public OpenListReleaseRetryRequest(String releaseTitle, String indexer, Long size, Integer indexerId,
+            String downloadRef, List<String> resolutionTags, List<String> dynamicRangeTags, boolean risk,
+            java.util.Map<String, Integer> matches) {
+        this(releaseTitle, indexer, size, indexerId, downloadRef, resolutionTags, dynamicRangeTags, risk, matches, null);
+    }
+
     public OpenListReleaseRetryRequest(String releaseTitle, String indexer, Long size, Integer indexerId,
             String downloadRef, List<String> resolutionTags, List<String> dynamicRangeTags, boolean risk) {
         this(releaseTitle, indexer, size, indexerId, downloadRef, resolutionTags, dynamicRangeTags, risk, null);

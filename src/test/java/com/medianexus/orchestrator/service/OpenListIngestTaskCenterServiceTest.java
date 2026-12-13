@@ -181,6 +181,26 @@ class OpenListIngestTaskCenterServiceTest {
         assertThat(listed.items().get(0).title()).contains("ABC-SEARCH");
     }
 
+    @Test void combinationCountsOnceAndRetainsFailedPackageEpisodes() {
+        authService.currentUser = user(1L, "ADMIN");
+        var first = seriesTask("p1", "Show", "SERIES", LocalDateTime.now());
+        var second = seriesTask("p2", "Show", "SERIES", LocalDateTime.now());
+        for (var part : List.of(first, second)) {
+            part.setCombinationId("group");
+            part.setAttemptGroupId(part.getId());
+            part.setSelectedEpisodes(part == first ? "1、2" : "3、4");
+        }
+        first.setStatus("SUCCEEDED");
+        second.setStatus("FAILED");
+        second.setErrorMessage("下载失败");
+        when(seriesTaskMapper.selectList(any())).thenReturn(List.of(first, second));
+        var items = service.listOpenListIngestTasks().items();
+        assertThat(items).hasSize(1);
+        assertThat(items.get(0).display().state()).isEqualTo("ERROR");
+        assertThat(items.get(0).packages().get(1).episodes()).isEqualTo("3、4");
+        assertThat(items.get(0).packages().get(1).error()).isEqualTo("下载失败");
+    }
+
     @Test
     void listsMovieSeriesAndTwoAnimeSourcesByUpdatedAt() {
         authService.currentUser = user(1L, "ADMIN");

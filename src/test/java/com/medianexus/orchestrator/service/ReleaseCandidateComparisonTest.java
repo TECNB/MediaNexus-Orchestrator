@@ -42,6 +42,28 @@ class ReleaseCandidateComparisonTest {
     }
     @AfterEach void close() { search.close(); }
 
+    @Test void interactiveRangeUsesActualFilesAndIgnoresSpecialsInSeasonCount() throws Exception {
+        var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        when(tmdb.getTvDetails(eq(10), anyString())).thenReturn(json.readTree("""
+                {"id":10,"name":"Show","seasons":[{"season_number":0},{"season_number":1,"episode_count":2}]}
+                """));
+        var aliases = new SeriesReleaseAliases(tmdb);
+        var safety = new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags));
+        org.springframework.test.util.ReflectionTestUtils.setField(search, "seriesAliases", aliases);
+        search.shareSubmissionEvidence(safety);
+        when(prowlarr.search("Show S01")).thenReturn(List.of(new com.medianexus.orchestrator.integration.prowlarr.ProwlarrRelease(
+                "Show 07-09 全集 1080p", 209715200L, 2, null, null, "Indexer", null, 7, "guid", magnet(2))));
+        when(guangya.resolve(eq(magnet(2)), any())).thenReturn(table(magnet(2), "Show 07-09",
+                "01.1080p.HD国语中字无水印.mp4", "02.mkv", "更多剧集下载请访问官网.png", "官网推广图.png", "站点二维码.png"));
+        var result = search.previewSeries(new SeriesReleaseRecommendationRequest(null, 10, null, "Show", null, 1, "1080p"));
+        var evidence = result.items().get(0).evidence();
+        assertThat(evidence.status()).as(evidence.reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(evidence.targetFiles()).isEqualTo(2);
+        assertThat(evidence.inventory().files()).hasSize(5);
+        assertThat(result.item()).isNotNull();
+    }
+
     @Test void interactivePreviewUsesCatalogCountAndTheSameAdmissionAsSubmission() throws Exception {
         var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();

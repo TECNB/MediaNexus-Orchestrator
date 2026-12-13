@@ -347,6 +347,8 @@ public class DatabaseInitializer implements ApplicationRunner {
     }
 
     private void ensureSeriesMagnetTaskTagColumns() {
+        if (seriesMagnetIngestTaskMapper.countCombinationColumn() == 0)
+            seriesMagnetIngestTaskMapper.addCombinationColumns();
         Integer taskProductTypeColumnCount = seriesMagnetIngestTaskMapper.countTaskProductTypeColumn();
         if (taskProductTypeColumnCount == null || taskProductTypeColumnCount == 0) {
             seriesMagnetIngestTaskMapper.addTaskProductTypeColumn();

@@ -128,6 +128,18 @@ public class MovieSeriesResourceController {
         return ApiResponse.success(prowlarrReleaseIngestService.ingestSeries(request));
     }
 
+    @PostMapping("/series/releases/combination")
+    @Operation(summary = "按唯一集号来源组合提交同一季的多个资源包")
+    public ApiResponse<CombinationAccepted> combineSeries(@Valid @RequestBody Combination request) {
+        return ApiResponse.success(new CombinationAccepted(prowlarrReleaseIngestService.combineSeries(request.packages())));
+    }
+
+    @io.swagger.v3.oas.annotations.media.Schema(description = "任务中心组合主任务标识")
+    public record CombinationAccepted(String id) {}
+
+    public record Combination(@jakarta.validation.constraints.Size(min = 2) @jakarta.validation.constraints.NotNull
+            java.util.List<@jakarta.validation.constraints.NotNull @Valid SeriesReleaseOpenListIngestRequest> packages) {}
+
     @PostMapping("/series/releases/openlist-ingest")
     @Operation(summary = "使用指定剧集发布资源创建 OpenList 入库任务")
     public ApiResponse<SeriesMagnetIngestTaskResponse> ingestSelectedSeriesRelease(

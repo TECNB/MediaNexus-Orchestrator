@@ -219,7 +219,7 @@ public class OpenListIngestTaskCenterService {
         candidates.addAll(adultTasks.stream()
                 .map(task -> adultItem(task, creatorsById))
                 .toList());
-        List<TaskCenterListingCandidate> latestAttemptCandidates = collapseAttemptChains(candidates);
+        List<TaskCenterListingCandidate> latestAttemptCandidates = groupPackages(collapseAttemptChains(candidates), seriesTasks);
 
         List<TaskCenterListingCandidate> searchableItems = latestAttemptCandidates.stream()
                 .filter(item -> matchesProductType(item, normalizedProductType))
@@ -587,7 +587,7 @@ public class OpenListIngestTaskCenterService {
                 task.getReleaseSize(),
                 splitTags(task.getResolutionTags()),
                 splitTags(task.getDynamicRangeTags()),
-                task.getTmdbId()
+                task.getTmdbId(), task.getSelectedEpisodes()
         );
     }
 
@@ -874,7 +874,8 @@ public class OpenListIngestTaskCenterService {
                 task.getUpdatedAt(),
                 task.getFinishedAt(),
                 execution.read(current, user.getId(), times),
-                retryActions(current, sourceType(task.getSourceType()), times)
+                retryActions(current, sourceType(task.getSourceType()), times).stream()
+                        .filter(action -> task.getSelectedEpisodes() == null || !"MAGNET".equals(action)).toList()
         );
     }
 
@@ -1834,6 +1835,9 @@ public class OpenListIngestTaskCenterService {
                         SeriesMagnetIngestTask::getCreatedByUserId,
                         SeriesMagnetIngestTask::getOrganizedCount,
                         SeriesMagnetIngestTask::getSkippedCount,
+                        SeriesMagnetIngestTask::getCombinationId,
+                        SeriesMagnetIngestTask::getSelectedEpisodes,
+                        SeriesMagnetIngestTask::getErrorMessage,
                         SeriesMagnetIngestTask::getCreatedAt,
                         SeriesMagnetIngestTask::getUpdatedAt
                 );
@@ -2211,6 +2215,51 @@ public class OpenListIngestTaskCenterService {
         );
     }
 
+    private List<TaskCenterListingCandidate> groupPackages(List<TaskCenterListingCandidate> latest,
+                                                           List<SeriesMagnetIngestTask> tasks) {
+        var owners = new java.util.HashMap<String, SeriesMagnetIngestTask>();
+        var byId = new java.util.HashMap<String, SeriesMagnetIngestTask>();
+        for (var task : tasks) {
+            byId.put(task.getId(), task);
+            if (task.getCombinationId() != null) owners.put(task.getAttemptGroupId(), task);
+        }
+        if (owners.isEmpty()) return latest;
+        var result = new ArrayList<TaskCenterListingCandidate>();
+        var groups = new LinkedHashMap<String, List<TaskCenterListingCandidate>>();
+        for (var candidate : latest) {
+            var owner = owners.get(candidate.attemptGroupId());
+            if (owner == null) result.add(candidate);
+            else groups.computeIfAbsent(owner.getCombinationId(), key -> new ArrayList<>()).add(candidate);
+        }
+        for (var group : groups.entrySet()) {
+            var parts = group.getValue();
+            parts.sort(Comparator.comparing(TaskCenterListingCandidate::attemptGroupId));
+            var packages = parts.stream().map(part -> {
+                var item = part.response();
+                var task = byId.get(item.id());
+                return new OpenListIngestTaskCenterItemResponse.PackageProgress(item.id(), item.releaseTitle(),
+                        owners.get(part.attemptGroupId()).getSelectedEpisodes(), item.display(),
+                        task == null ? null : safe(task.getErrorMessage()), item.detailPath());
+            }).toList();
+            long done = packages.stream().filter(part -> "DONE".equals(part.display().state())).count();
+            var priority = List.of("WAITING", "ERROR", "STOPPED", "RUNNING", "DONE");
+            var active = parts.stream().map(TaskCenterListingCandidate::response)
+                    .min(Comparator.comparingInt(item -> priority.indexOf(item.display().state()))).orElseThrow();
+            var first = parts.get(0).response();
+            var response = new OpenListIngestTaskCenterItemResponse(SERIES_TASK_TYPE, group.getKey(), first.productType(),
+                    first.createdByUserId(), first.createdByUsername(), first.title(), active.status(), active.stage(),
+                    first.sourceType(), "组合入库", "已完成 " + done + " / " + parts.size() + " 个资源包", 1,
+                    active.detailPath(), first.createdAt(), parts.stream().map(part -> part.response().updatedAt())
+                    .filter(java.util.Objects::nonNull).max(Comparator.naturalOrder()).orElse(first.createdAt()),
+                    first.season(), first.hasArtwork(), packages);
+            result.add(new TaskCenterListingCandidate(response, group.getKey(),
+                    parts.stream().flatMap(part -> part.searchValues().stream()).toList(),
+                    new TaskAttemptKey(SERIES_TASK_TYPE, group.getKey()), null, parts.stream()
+                            .map(TaskCenterListingCandidate::originSourceType).distinct().collect(Collectors.joining(","))));
+        }
+        return result;
+    }
+
     private List<TaskCenterListingCandidate> collapseAttemptChains(List<TaskCenterListingCandidate> candidates) {
         Map<String, List<TaskCenterListingCandidate>> candidatesByAttemptGroup = candidates.stream()
                 .collect(Collectors.groupingBy(
@@ -2463,6 +2512,8 @@ public class OpenListIngestTaskCenterService {
                     || ((JAVDB_AUTOMATION_SOURCE.equals(sourceType) || "LTX".equals(sourceType))
                     && sourceType.equals(item.originSourceType()));
         }
+        if (!item.response().packages().isEmpty())
+            return ALL_FILTER.equals(sourceType) || java.util.Arrays.asList(item.originSourceType().split(",")).contains(sourceType);
         return ALL_FILTER.equals(sourceType) || sourceType.equals(item.originSourceType());
     }
 

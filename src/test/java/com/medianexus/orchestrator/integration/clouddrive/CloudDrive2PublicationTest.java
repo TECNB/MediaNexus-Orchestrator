@@ -110,6 +110,21 @@ class CloudDrive2PublicationTest {
         assertThatThrownBy(() -> organizer.prepareStaging("/pikpak/TV/Show")).hasMessageContaining("暂存");
     }
 
+    @Test void supplementsResumeWithFrozenOldFilesWithoutReplacingThem() throws Exception {
+        drive.put(FINAL, -1);
+        drive.put(FINAL + "/S01E01.mkv", 99);
+        var plan = plan(source(1, "raw.mkv", "S01E02.mkv", "VIDEO", 1024));
+        var snapshot = organizer.captureSupplement(plan, Map.of("S01E01.mkv", 99L));
+        var json = new ObjectMapper();
+        var persisted = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
+        organizer.resume(persisted, states, states::put);
+        organizer().resume(persisted, states, states::put);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.tree).containsEntry(FINAL + "/S01E01.mkv", 99L)
+                .containsEntry(FINAL + "/S01E02.mkv", 1024L).doesNotContainKey(CLOUD);
+        assertThat(organizer.published(persisted)).isTrue();
+    }
+
     @Test void singleFileUsesDedicatedDirectoryAndRoundTripsJournalWithoutPathIds() throws Exception {
         var snapshot = organizer.capture(plan(source(1, "raw.mkv", "S01E01.mkv", "VIDEO", 1024)));
         assertThat(snapshot.provider()).isEqualTo("CD2_STAGED");

@@ -14,11 +14,17 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
     void verifyFiles(Snapshot snapshot);
 
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
-                    List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof) {
+                    List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
+                    Map<String, Long> retainedFiles) {
+        public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
+                        List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof) {
+            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, Map.of());
+        }
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths, List<FileEvidence> files) {
             this(plan, namespaceProof, cloudPaths, files, "CD2", Map.of(), null);
         }
         public Snapshot {
+            retainedFiles = retainedFiles == null ? Map.of() : Map.copyOf(retainedFiles);
             cloudPaths = Map.copyOf(cloudPaths);
             files = List.copyOf(files);
             provider = provider == null ? "CD2" : provider;

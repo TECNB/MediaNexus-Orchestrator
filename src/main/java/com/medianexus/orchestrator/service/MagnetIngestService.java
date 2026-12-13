@@ -816,6 +816,12 @@ public class MagnetIngestService {
             targetRegistry.rootForExistingPath("TV", originalTask.getSavePath(), cleanConfigValue(openListProperties.getTvRootPath()));
         }
 
+        if (originalTask.getSelectedEpisodes() != null) {
+            if (releaseMetadata.selection() == null || !originalTask.getSelectedEpisodes().equals(
+                    releaseMetadata.selection().files().values().stream().sorted().map(String::valueOf)
+                            .collect(java.util.stream.Collectors.joining("、"))))
+                throw badRequest("请重新选择覆盖原任务集号的发布资源：" + originalTask.getSelectedEpisodes());
+        }
         SeriesTaskPlan plan = new SeriesTaskPlan(
                 normalizedMagnet,
                 magnetHash,
@@ -889,6 +895,10 @@ public class MagnetIngestService {
         task.setSeasonNumber(plan.seasonNumber());
         task.setTmdbId(plan.tmdbId());
         task.setTaskProductType(persistedProductType);
+        task.setCombinationId(releaseMetadata.combinationId());
+        if (releaseMetadata.selection() != null)
+            task.setSelectedEpisodes(releaseMetadata.episodeMatches().values().stream().sorted()
+                    .map(String::valueOf).collect(java.util.stream.Collectors.joining("、")));
         applyReleaseMetadata(task, releaseMetadata);
         task.setSeriesName(plan.seriesName());
         task.setSeasonFolder(plan.seasonFolder());
@@ -920,8 +930,22 @@ public class MagnetIngestService {
                     plan.magnetHash(),
                     plan.savePath()
             );
-            executorService.submit(() -> runSeriesTask(taskId));
-            taskNotifier.seriesStarted(task);
+            if (releaseMetadata.combinationId() != null) {
+                // 整组预检、额度及清单在同一事务提交；失败回滚时不能启动任何下载。
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override public void afterCommit() {
+                                try {
+                                    executorService.submit(() -> runSeriesTask(taskId));
+                                } catch (RuntimeException failure) {
+                                    markSeriesFailed(taskId, safeMessage(failure));
+                                }
+                            }
+                        });
+            } else {
+                executorService.submit(() -> runSeriesTask(taskId));
+                taskNotifier.seriesStarted(task);
+            }
             return response;
         } catch (RuntimeException exception) {
             removeSeriesTaskAfterCreationFailure(taskId, exception);

@@ -33,6 +33,11 @@ public class ReleaseFileAssessment {
 
     private Review review(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table, Map<String, Integer> matches) {
         var inventory = new ManualReleaseFiles(rename, tags, target, target.season() == null ? "MOVIE" : "TV", target.titles().get(0));
+        return inspect(target, sourceTitles, table, matches, inventory);
+    }
+
+    private Review inspect(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table,
+                           Map<String, Integer> matches, ManualReleaseFiles inventory) {
         matches.forEach(inventory::assign);
         sourceTitles.forEach(title -> inventory.declaration(title, "发布标题"));
         inventory.declaration(table.rootName(), "发布根目录");
@@ -53,6 +58,75 @@ public class ReleaseFileAssessment {
         return new Review(new ReleaseFileEvidence("STOP".equals(result.verdict()) ? "UNSUITABLE" : "CONFIRM".equals(result.verdict())
                 ? "UNVERIFIED" : "RECOMMENDABLE", reason, table.totalBytes(), videos.stream().mapToLong(entry -> entry.bytes()).sum(),
                 videos.size(), preview, false), inventory, result);
+    }
+
+    ReleaseFileEvidence seriesPreview(ReleaseTarget target, List<String> titles, TorrentFileTable table) {
+        var files = new ManualReleaseFiles(rename, tags, target, "TV", target.titles().get(0));
+        files.previewSeries();
+        var review = inspect(target, titles, table, Map.of(), files);
+        boolean confirm = !files.seasonDeclared() && !target.uniqueSeason();
+        var entries = inventory(target, review).files().stream().map(file -> "VIDEO".equals(file.kind())
+                ? new ReleaseFileEvidence.File(file.path(), file.bytes(), file.kind(), file.episode(), file.reason(),
+                        ManualReleaseFiles.fileKey(file.path(), file.bytes())) : file).toList();
+        var inventory = new ReleaseFileEvidence.Inventory(target.expectedEpisodes(), target.titles(), entries,
+                confirm, files.identityConflict());
+        var videos = entries.stream().filter(file -> file.key() != null).toList();
+        var episodes = videos.stream().map(ReleaseFileEvidence.File::episode).filter(java.util.Objects::nonNull).toList();
+        var unknown = entries.stream().filter(file -> "UNKNOWN".equals(file.kind()) && file.key() == null)
+                .filter(file -> !file.reason().contains("字幕无法唯一")).findFirst();
+        String status = "UNSUITABLE";
+        String reason;
+        if (table.rootName().lines().count() != 1 || table.files().stream().anyMatch(file -> file.path().lines().count() != 1))
+            reason = "文件表名称无效，无法安全记录清单";
+        else if (ReleaseVersion.isCamera(table.rootName()) || table.files().stream().anyMatch(file -> ReleaseVersion.isCamera(file.path())))
+            reason = "文件表存在明确枪版声明";
+        else if (!files.unsafeReason().isEmpty()) reason = files.unsafeReason();
+        else if (inventory.expected() == null) reason = "未取得 TMDB 本季集数";
+        else if (videos.isEmpty()) reason = unknown.map(ReleaseFileEvidence.File::reason).orElse("没有可入库正片");
+        else if (unknown.isPresent())
+            reason = unknown.get().path() + "：" + unknown.get().reason();
+        else if (videos.stream().map(ReleaseFileEvidence.File::key).distinct().count() != videos.size())
+            reason = "存在同名同大小视频，无法唯一定位版本";
+        else if (episodes.stream().anyMatch(n -> n < 1 || n > inventory.expected())) reason = "文件集号超出目标季范围";
+        else if (!files.recognized() && !files.identityConflict()) reason = "无法确认作品名称";
+        else {
+            status = "NEEDS_PROCESSING";
+            if (files.identityConflict()) reason = review.result().checks().get(0).reason();
+            else if (confirm) reason = "未标明季度，请确认目标季";
+            else if (episodes.stream().distinct().count() != episodes.size()) reason = "同集多个版本，请选择每集来源";
+            else if (!files.pending().isEmpty()) reason = "待匹配 " + files.pending().size() + " 个视频";
+            else if (!"PASS".equals(review.result().checks().get(3).result()) || !"PASS".equals(review.result().checks().get(2).result())) {
+                status = "UNSUITABLE";
+                reason = review.evidence().reason();
+            } else if (episodes.size() < inventory.expected()) reason = "缺 " + missing(inventory).size() + " 集";
+            else {
+                reason = "已齐集";
+                status = "RECOMMENDABLE";
+            }
+        }
+        var evidence = review.evidence();
+        return new ReleaseFileEvidence(status, reason, table.totalBytes(), evidence.targetBytes(),
+                evidence.targetFiles(), evidence.preview(), evidence.camera(), inventory);
+    }
+
+    ReleaseFileEvidence selectedSeries(ReleaseTarget target, List<String> titles, TorrentFileTable table,
+            com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection choice) {
+        var preview = seriesPreview(target, titles, table);
+        var inventory = preview.inventory();
+        if ("UNSUITABLE".equals(preview.status())) return preview;
+        if (choice.overrideIdentity() && !inventory.identityConflict())
+            return new ReleaseFileEvidence("UNSUITABLE", "冲突信息已更新，请重新核对", null, null, null, false, false);
+        if (inventory.identityConflict() && !choice.overrideIdentity()
+                || inventory.confirmSeason() && !choice.confirmSeason() && !choice.overrideIdentity())
+            return new ReleaseFileEvidence("UNSUITABLE", preview.reason(), null, null, null, false, false);
+        var files = new ManualReleaseFiles(rename, tags, target, "TV", target.titles().get(0));
+        files.selectSeries(choice.overrideIdentity());
+        var allowed = inventory.files().stream().map(ReleaseFileEvidence.File::key)
+                .filter(java.util.Objects::nonNull).collect(Collectors.toSet());
+        if (choice.files() == null || choice.files().isEmpty() || !allowed.containsAll(choice.files().keySet())
+                || choice.files().values().stream().anyMatch(n -> n == null || n <= 0 || n > inventory.expected()))
+            return new ReleaseFileEvidence("UNSUITABLE", "文件或集号已变化，请重新选择", null, null, null, false, false);
+        return inspect(target, titles, table, choice.files(), files).evidence();
     }
 
     ReleaseFileEvidence selected(ReleaseTarget target, List<String> titles, TorrentFileTable table, Map<String, Integer> matches) {

@@ -50,7 +50,33 @@ final class ManualReleaseFiles {
     private final List<Entry> entries = new ArrayList<>();
     private final Map<String, Integer> assignments = new HashMap<>();
     private final Map<String, String> pending = new HashMap<>();
+    private static final Pattern MERGED_EPISODES = Pattern.compile(
+            "(?i)(?:^|[^0-9])(?:第|ep?)?\\d{1,3}\\s*(?:[-~～至–+&]|、)\\s*(?:第|ep?)?\\d{1,3}(?!\\d)(?:集|话|話|[ ._\\[\\]】)]|$)");
+    private static final Pattern SPECIAL_SEASON = Pattern.compile("(?i)(?<![a-z0-9])s(?:eason)?[ ._-]*0{1,2}(?!\\d)|第\\s*0+\\s*季");
+    private static final Pattern MARKED_EPISODE = Pattern.compile("(?i)(?<![a-z0-9])s\\d{1,2}e(\\d{1,3})(?![a-z0-9])");
+    private static final Pattern SERIES_PROMO = Pattern.compile(
+            "(?i)^(?:[【\\[])?(?:广告|廣告|推广|推廣|宣传|广告说明|推广说明|官网推广图|站点二维码|网站二维码|更多(?:高清|无水印)?(?:剧集|影视|电影|资源)(?:打包)?下载请访问(?:官网)?|扫码关注|关注公众号|更多资源请访问|最新资源下载|本站发布页|永久发布地址|advertisement|promo|ads?)(?:[】\\]]|[ ._：:！!-])*(?:\\d+|(?:https?[:：])?www\\.[\\w.-]+)?\\.(?:txt|url|html?|jpe?g|png|webp|gif|pdf|docx?|mp4|mkv|avi|mov|ts)$");
+    private boolean choosing;
+    private boolean interactive;
+    private boolean overrideIdentity;
+    private final Set<String> identityConflicts = new LinkedHashSet<>();
+    private final Set<Integer> omitted = new HashSet<>();
     private boolean seasonDeclared;
+
+    void previewSeries() { interactive = true; }
+    void selectSeries(boolean override) {
+        interactive = choosing = true;
+        overrideIdentity = override;
+        seasonDeclared = true;
+    }
+    private void identityConflict(String reason) {
+        if (!interactive) conflict(reason);
+        else if (!overrideIdentity) identityConflicts.add(reason);
+    }
+    boolean identityConflict() { return !identityConflicts.isEmpty(); }
+    boolean recognized() { return !identity.isEmpty() || overrideIdentity; }
+    String unsafeReason() { return String.join("；", conflicts); }
+
     private boolean hasTable;
     private boolean collision;
 
@@ -99,27 +125,30 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (interactive && SPECIAL_SEASON.matcher(text).find()) conflict(source + "标注特别篇，不能作为正季入库");
         if (ReleaseVersion.isCamera(text)) conflict(source + "含明确枪版声明");
         String reason = target.conflict(text);
-        if (reason != null) conflict(source + "中" + reason);
+        if (reason != null) identityConflict(source + "中" + reason);
         for (String season : tags.explicitSeasonTags(text)) {
             if (!series) conflict(source + "明确为季度内容，与目标电影冲突");
             else if (!Integer.valueOf(season.substring(1)).equals(target.season()))
-                conflict(source + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
+                identityConflict(source + "标注第 " + Integer.parseInt(season.substring(1)) + " 季，与目标第 " + target.season() + " 季冲突");
             else seasonDeclared = true;
         }
         if (series) {
             var cross = CROSS.matcher(text);
             while (cross.find()) {
-                if (!Integer.valueOf(cross.group(1)).equals(target.season())) conflict(source + "季度与目标季冲突");
+                if (!Integer.valueOf(cross.group(1)).equals(target.season())) identityConflict(source + "季度与目标季冲突");
                 else seasonDeclared = true;
             }
         }
-        if (target.matches(text)) identity.add(source);
+        if (interactive ? target.matchesSeriesRelease(text) : target.matches(text)) identity.add(source);
+        else if (interactive && (source.equals("发布标题") || source.equals("受理标题"))
+                && !target.possiblyRelated(text) && !isNumberOnly(text) && !"全集".equals(text.strip())) identityConflict(source + "与目标作品不符");
         else {
             var named = NAMED_RELEASE.matcher(text);
             if (named.find() && !target.matches(named.group(1)) && !named.group(1).matches("(?i)(?:season|s|ep?|\\d+|video|disc|cd|part|s\\d{1,2}e\\d{1,3})"))
-                conflict(source + "标注的作品名称与目标不符");
+                identityConflict(source + "标注的作品名称与目标不符");
         }
     }
 
@@ -141,7 +170,7 @@ final class ManualReleaseFiles {
         if (hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
             conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
-        if (PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
+        if (interactive && SERIES_PROMO.matcher(name).matches() || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
                 || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;
@@ -168,11 +197,26 @@ final class ManualReleaseFiles {
         }
         RenameResult video;
         if (series) {
-            if (MULTIPLE.matcher(name).find()) {
+            if (MULTIPLE.matcher(name).find() || interactive && MERGED_EPISODES.matcher(name).find()) {
                 invalid(path, bytes, "包含多个集号或季度不符");
                 return;
             }
             video = episode(name);
+            if (video == null && interactive) {
+                var marked = MARKED_EPISODE.matcher(name);
+                if (marked.find()) video = rename.assignedVideo(name, fileTitle, target.season(), Integer.parseInt(marked.group(1)));
+            }
+            if (choosing) {
+                Integer selected = assignments.remove(fileKey(name, bytes));
+                if (selected == null) {
+                    if (video != null) omitted.add(video.episodeNumber());
+                    entries.add(file.entry("DISCARD", null, null, "本次未选择的视频"));
+                    return;
+                }
+                if (video != null && !selected.equals(video.episodeNumber()))
+                    conflict("已识别集号不能改为其他集");
+                video = rename.assignedVideo(name, fileTitle, target.season(), selected);
+            }
             if (video == null && target.season() != null) {
                 String key = fileKey(name, bytes);
                 Integer chosen = assignments.remove(key);
@@ -222,6 +266,8 @@ final class ManualReleaseFiles {
         String name = file.name();
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
+        if (video == null && detected != null && omitted.contains(detected.episodeNumber()))
+            return file.entry("DISCARD", null, null, "对应视频本次未选择");
         if (video == null || duplicateVideos.contains(video.episodeNumber()))
             return file.entry("UNKNOWN", null, null, "字幕无法唯一对应正片");
         var normalized = SubtitleFilenamePlanner.automaticName(video.baseName(), name);
@@ -256,12 +302,14 @@ final class ManualReleaseFiles {
         long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
         long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();
         long keptSubtitles = entries.stream().filter(entry -> "SUBTITLE".equals(entry.kind())).count();
-        boolean ambiguous = identity.isEmpty() || series && !seasonDeclared && !Integer.valueOf(1).equals(target.season());
+        boolean ambiguous = !recognized() || series && !seasonDeclared && !Integer.valueOf(1).equals(target.season());
         String identityReason = identity.isEmpty() ? "未找到明确对应目标的作品声明" : String.join("、", identity) + "与目标匹配";
         if (series && !seasonDeclared) identityReason += "，未明确标注季度";
+        var reasons = new LinkedHashSet<>(conflicts);
+        reasons.addAll(identityConflicts);
         var checks = List.of(
-                new Check("identity", series ? "作品与季度" : "作品身份", !conflicts.isEmpty() ? "CONFLICT" : ambiguous ? "WARN" : "PASS",
-                        conflicts.isEmpty() ? identityReason : String.join("；", conflicts)),
+                new Check("identity", series ? "作品与季度" : "作品身份", !reasons.isEmpty() ? "CONFLICT" : ambiguous ? "WARN" : "PASS",
+                        reasons.isEmpty() ? identityReason : String.join("；", reasons)),
                 new Check("episodes", series ? "集号覆盖" : "正片数量", episodeConflicts.isEmpty() ? "PASS" : "CONFLICT",
                         episodeConflicts.isEmpty() ? (series ? "识别到 " + videos.size() + " 个不同集号" : "识别到 " + videos.size() + " 部正片")
                                 : String.join("；", episodeConflicts)),

@@ -45,6 +45,14 @@ public record OpenListReleaseRetryContextResponse(
         List<String> dynamicRangeTags,
         @JsonProperty("tmdb_id")
         @Schema(description = "原任务 TMDB 编号，旧任务未记录时为空", nullable = true)
-        Integer tmdbId
+        Integer tmdbId,
+        @JsonProperty("selected_episodes") @Schema(description = "原资源包选定的集号，历史任务为空", nullable = true)
+        String selectedEpisodes
 ) {
+    public OpenListReleaseRetryContextResponse(String taskType, String taskId, String productType, String title,
+            String originalTitle, Integer year, Integer seasonNumber, String qualityTag, String releaseTitle,
+            String releaseIndexer, Long releaseSize, List<String> resolutionTags, List<String> dynamicRangeTags, Integer tmdbId) {
+        this(taskType, taskId, productType, title, originalTitle, year, seasonNumber, qualityTag, releaseTitle,
+                releaseIndexer, releaseSize, resolutionTags, dynamicRangeTags, tmdbId, null);
+    }
 }

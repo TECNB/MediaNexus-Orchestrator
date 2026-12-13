@@ -270,7 +270,9 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             entries.add(entry);
             Discovered candidate = state.candidates.get(id);
             if (candidate == null) {
-                if (!state.target.possiblyRelated(entry.item().title())
+                if (!state.target.matchesSeriesRelease(entry.item().title())
+                        && entry.sourceTitles().stream().noneMatch(state.target::matchesSeriesRelease)
+                        && !state.target.possiblyRelated(entry.item().title())
                         && entry.sourceTitles().stream().noneMatch(state.target::possiblyRelated)) return;
                 candidate = new Discovered(entry, query);
                 state.candidates.put(id, candidate);
@@ -305,7 +307,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             rememberTitles(candidate);
             for (String title : candidate.titles) {
                 String conflict = state.target.conflict(title);
-                if (conflict == null) continue;
+                if (conflict == null || state.target.season() != null) continue;
                 candidate.version++;
                 state.retryable.remove(candidate);
                 candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE", conflict,
@@ -515,7 +517,8 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                     for (var entry : batch.entries) {
                         String identity = entry.identity();
                         comparison.discovered.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(entry);
-                        if (!comparison.target.possiblyRelated(entry.item().title())
+                        if (!(comparison.owner != null && comparison.target.matchesSeriesRelease(entry.item().title()))
+                                && !comparison.target.possiblyRelated(entry.item().title())
                                 && entry.sourceTitles().stream().noneMatch(comparison.target::possiblyRelated)
                                 && !comparison.candidates.containsKey(identity)) continue;
                         var candidate = comparison.candidates.get(identity);
@@ -532,7 +535,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                         rememberTitles(candidate);
                         for (String title : candidate.titles) {
                             String conflict = comparison.target.conflict(title);
-                            if (conflict != null) candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE", conflict, null, null, null, false, false), candidate.item.resolutionTags());
+                            if (conflict != null && (comparison.owner == null || comparison.target.season() == null)) candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE", conflict, null, null, null, false, false), candidate.item.resolutionTags());
                         }
                     }
                 }
