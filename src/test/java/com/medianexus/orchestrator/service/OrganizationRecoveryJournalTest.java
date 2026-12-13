@@ -288,6 +288,23 @@ class OrganizationRecoveryJournalTest {
         verify(lane, never()).completeOrganizationRecovery(anyString(), anyCollection(), anyString());
     }
 
+    @Test void isolatedSeriesRefusesDuplicateBeforeSubmission() throws Exception {
+        journal.organize("series", "old", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        when(db.unfinished()).thenReturn(List.of(new Row("series", "old", row.get().payload(),
+                "VERIFY", "ISOLATED", 1, "retired", 0, 1, "EMBY_SERIES_IDENTITY_CONFLICT")));
+        try (var scheduler = new OfflineIngestScheduler(openList)) {
+            new OrganizationRecoveryJournal(db, json, scheduler, openList, files, acceptance).startupGuardInstalled();
+            var download = mock(OfflineIngestScheduler.Download.class);
+            var result = scheduler.enqueue("/library", "hash", Duration.ofMinutes(5), Duration.ofSeconds(1), download);
+            assertThatThrownBy(() -> result.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class).hasMessageContaining("已隔离");
+            verify(download).failed(any());
+            verify(download, never()).prepare();
+            verify(download, never()).submit();
+            assertThat(scheduler.alternativeReleaseAvailable("/library", "other")).isFalse();
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"REFRESH,WAITING", "VERIFY,WAITING", "VERIFY,ISOLATED", "REFRESH,ISOLATED"})
     void startupAndDispatchKeepFinalFilesWithoutReclaimingParentAndFenceForeignOwner(String phase, String status) throws Exception {

@@ -259,6 +259,7 @@ public class OrganizationRecoveryJournal {
     public void startupGuardInstalled() {
         // Install every exclusion, including permanently isolated rows, before enabling the dispatcher.
         for (Row row : mapper.unfinished()) {
+            if ("ISOLATED".equals(row.status())) scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId());
             if ("MANUAL".equals(row.phase())) {
                 var state = manual.read(row);
                 scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), state.directory, state.hash);
@@ -562,6 +563,7 @@ public class OrganizationRecoveryJournal {
             if (shortObservation) persistAt(row.phase(), status, attempt, error, System.currentTimeMillis()
                     + (identityPending ? Math.min(3000, EMBY_IDENTITY_WAIT_MILLIS - elapsed) : 3000));
             else persist(row.phase(), status, attempt, error);
+            if ("ISOLATED".equals(status)) scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId());
         }
         void save(String phase, String status, String error) { persist(phase, status, row.attempt(), error); }
         void persist(String phase, String status, int attempt, String error) {

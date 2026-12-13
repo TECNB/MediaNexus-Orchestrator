@@ -52,6 +52,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     private final List<RestartClaim> restartClaims = new ArrayList<>();
     private final java.util.Set<String> recoveryWorkers = new java.util.HashSet<>();
     private final java.util.Set<RecoveryClaim> newRecoveryAdmissions = new java.util.HashSet<>();
+    private final java.util.Set<String> isolatedOwners = new java.util.HashSet<>();
     private int activeDownloads;
     private volatile boolean closed;
 
@@ -366,6 +367,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     public void completeOrganizationRecovery(String owner, Collection<OpenListClient.OfflineDirectory> directories, String hash) {
         synchronized (this) {
+            isolatedOwners.remove(owner);
             for (var directory : directories) organizationRecoveryClaims.remove(new RecoveryClaim(owner,
                     downloadKey(hash), directory));
             restartClaims.removeIf(claim -> claim.owner().equals(owner) && downloadKey(hash).equals(claim.hash()));
@@ -381,16 +383,34 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
 
+    synchronized void markRecoveryIsolated(String owner) {
+        isolatedOwners.add(owner);
+        drain();
+    }
+
+    private boolean blocks(Job job, RecoveryClaim claim) {
+        return !job.hash.isBlank() && job.hash.equals(claim.hash())
+                || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(scope, claim.directory()));
+    }
+
     private synchronized void drain() {
         if (closed) return;
         // ponytail: all accounts share the conservative bucket; mount/category IDs prove no account separation.
         for (int i = 0; i < waiting.size();) {
             Job job = waiting.get(i);
+            // Isolated journals never run in the dispatcher. Only reject work with no prior receipt.
+            if (job.directoryResolved && job.upstreamId == null && job.finishedOrganization == null
+                    && organizationRecoveryClaims.stream().anyMatch(claim ->
+                    isolatedOwners.contains(claim.owner()) && blocks(job, claim))) {
+                waiting.remove(i);
+                submissions.execute(() -> fail(job, new IllegalStateException(
+                        "历史整理任务已隔离，仍占用相同资源或目标目录。未提交下载，请先核实原任务和在库文件。")));
+                continue;
+            }
             if ((activeDownloads >= CAPACITY && job.finishedOrganization == null) || !job.directoryResolved
                     || restartConflict(jobOwner(job), job.hash, job.path, job.directory)
                     || claimed.stream().anyMatch(other -> conflicts(job, other))
-                    || organizationRecoveryClaims.stream().anyMatch(other ->
-                    !job.hash.isBlank() && job.hash.equals(other.hash()) || jobDirectories(job).stream().anyMatch(scope -> directoriesConflict(scope, other.directory())))) {
+                    || organizationRecoveryClaims.stream().anyMatch(other -> blocks(job, other))) {
                 i++;
                 continue;
             }
