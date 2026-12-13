@@ -164,6 +164,17 @@ public class MovieSeriesFileRenameService {
                 || sizeBytes <= MAX_PROMOTIONAL_ATTACHMENT_BYTES && SMALL_STANDALONE_PROMOTION.matcher(basename).matches();
     }
 
+    private static final Pattern SITE_ATTACHMENT = Pattern.compile(
+            "(?i)更多(?:电视|高清)?剧集(?:打包)?下载请访问\\s*高清剧集网官网[（(]www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+[）)]");
+    private static final Pattern PROMO_ATTACHMENT_EXTENSION = Pattern.compile("(?i)\\.(?:docx?|pdf|txt|png|jpe?g|gif|webp)$");
+
+    boolean isSeriesSiteAttachment(String name) {
+        var extension = PROMO_ATTACHMENT_EXTENSION.matcher(name);
+        if (!extension.find()) return false;
+        String stem = name.substring(0, extension.start());
+        return SMALL_STANDALONE_PROMOTION.matcher(stem).matches() || SITE_ATTACHMENT.matcher(stem).matches();
+    }
+
     public String qualityFull(String name) {
         List<String> values = new ArrayList<>();
         String normalizedName = normalizeQualityText(mainName(name));

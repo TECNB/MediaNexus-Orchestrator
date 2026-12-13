@@ -170,7 +170,8 @@ final class ManualReleaseFiles {
         if (hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
             conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
-        if (interactive && SERIES_PROMO.matcher(name).matches() || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
+        if (interactive && (SERIES_PROMO.matcher(name).matches() || rename.isSeriesSiteAttachment(name))
+                || PROMOTION.matcher(name).matches() || rename.isPromotionalVideo(name, bytes)
                 || rename.isVideo(name) && SAMPLE.matcher(name).matches() && !target.matches(name)) {
             entries.add(file.entry("DISCARD", null, null, "明确的推广或预告附件"));
             return;

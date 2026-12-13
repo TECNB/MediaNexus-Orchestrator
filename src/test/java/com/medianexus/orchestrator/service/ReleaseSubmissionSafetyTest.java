@@ -338,6 +338,22 @@ class ReleaseSubmissionSafetyTest {
         assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("缺第 10 集");
     }
 
+    @Test void siteDocumentsAndImagesAllowManualVersionsButNeverUnknownAttachments() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, null, 1, true);
+        String doc = "【更多高品质资源请访问 www.example.org】【更多高品质资源请访问 www.example.org】.doc";
+        String png = "更多电视剧集下载请访问 高清剧集网官网（www.example.org）.png";
+        cacheTable("Show", "01.mp4", "01.mkv", doc, png);
+        var preview = safety.preview(MAGNET, target, client.cached(MAGNET).orElseThrow());
+        assertThat(preview.status()).as(preview.reason()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(preview.inventory().files()).extracting("kind").containsExactly("VIDEO", "VIDEO", "DISCARD", "DISCARD");
+        String key = preview.inventory().files().get(1).key();
+        var release = metadata("Show", false).forSelection(
+                new SeriesReleaseOpenListIngestRequest.Selection(Map.of(key, 1), false, false), null);
+        assertThat(safety.checkManualSeries(null, MAGNET, target, release)).contains("assigned=1");
+        cacheTable("Show", "01.mkv", "Show." + png);
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("未判明");
+    }
+
     @Test void mergedFilesAndSpecialsAreNeverSelectableAsRegularEpisodes() {
         var target = new ReleaseTarget(List.of("Show"), null, 1, null, 12, true);
         for (String name : List.of("Show.07-09.1080p.mkv", "Show.S00E01.mkv", "Show.S01E01-E03.mkv")) {
