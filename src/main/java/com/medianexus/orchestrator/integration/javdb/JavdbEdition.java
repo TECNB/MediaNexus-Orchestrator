@@ -30,13 +30,28 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
     }
 
     public static Optional<JavdbEdition> parse(String magnetOrFilename) {
+        var declaration = declarations(magnetOrFilename);
+        if (declaration.codes().size() != 1 || declaration.conflict()) return Optional.empty();
+        String name = declaration.name();
+        // Remove the work number before looking for tokens: a C/U studio prefix is not an edition marker.
+        String markers = CODE.matcher(name).replaceAll(" ");
+        return Optional.of(new JavdbEdition(declaration.codes().iterator().next(),
+                SUBTITLES.matcher(markers).find(), CRACKED.matcher(markers).find()));
+    }
+
+    record Declarations(String name, Set<String> codes, boolean conflict) {
+        static final Declarations EMPTY = new Declarations("", Set.of(), false);
+        static final Declarations CONFLICT = new Declarations("", Set.of(), true);
+    }
+
+    static Declarations declarations(String magnetOrFilename) {
         if (magnetOrFilename == null || magnetOrFilename.isBlank()) {
-            return Optional.empty();
+            return Declarations.EMPTY;
         }
         String name = magnetOrFilename.trim();
         if (name.regionMatches(true, 0, "magnet:", 0, 7)) {
             if (!name.regionMatches(true, 0, "magnet:?", 0, 8)) {
-                return Optional.empty();
+                return Declarations.EMPTY;
             }
             Set<String> displayNames = new LinkedHashSet<>();
             try {
@@ -47,18 +62,19 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
                     }
                 }
             } catch (IllegalArgumentException exception) {
-                return Optional.empty();
+                return Declarations.EMPTY;
             }
-            if (displayNames.size() != 1) {
-                return Optional.empty();
+            if (displayNames.size() > 1) return Declarations.CONFLICT;
+            if (displayNames.isEmpty()) {
+                return Declarations.EMPTY;
             }
             name = displayNames.iterator().next();
         } else if (name.regionMatches(true, 0, "ed2k://", 0, 7)) {
             var ed2k = Ed2kFileLink.parse(name);
-            if (ed2k.isEmpty()) return Optional.empty();
+            if (ed2k.isEmpty()) return Declarations.EMPTY;
             name = ed2k.get().filename();
         } else if (name.contains("://")) {
-            return Optional.empty();
+            return Declarations.EMPTY;
         }
         name = Normalizer.normalize(name, Normalizer.Form.NFKC).toUpperCase(Locale.ROOT);
         name = SITE_PREFIX.matcher(name).replaceAll(" ");
@@ -69,13 +85,7 @@ public record JavdbEdition(String code, boolean chineseSubtitles, boolean cracke
         while (matcher.find()) {
             codes.add(canonicalCode(matcher));
         }
-        if (codes.size() != 1) {
-            return Optional.empty();
-        }
-        // Remove the work number before looking for tokens: a C/U studio prefix is not an edition marker.
-        String markers = CODE.matcher(name).replaceAll(" ");
-        return Optional.of(new JavdbEdition(codes.iterator().next(),
-                SUBTITLES.matcher(markers).find(), CRACKED.matcher(markers).find()));
+        return new Declarations(name, codes, codes.size() > 1);
     }
 
     /** Strict work-number normalization shared with the upstream identity check. */

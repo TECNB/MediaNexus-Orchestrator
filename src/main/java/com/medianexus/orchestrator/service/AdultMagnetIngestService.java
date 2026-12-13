@@ -475,6 +475,13 @@ public class AdultMagnetIngestService {
                 ? buildTaskPlan(request, taskId)
                 : buildRetryPlan(request, taskId, retryReference);
         if (rclonePilot != null) rejectPilotReplay(plan);
+        if (retryReference != null && publication != null && MANUAL_MAGNET_SOURCE.equals(sourceType)) {
+            var claimed = publication.claimedKeys(retryReference.taskId()).stream()
+                    .map(PikPakPatClient::canonicalBtih).collect(java.util.stream.Collectors.toSet());
+            if (plan.items().stream().map(AdultMagnetItem::magnetHash).map(PikPakPatClient::canonicalBtih)
+                    .anyMatch(claimed::contains))
+                throw badRequest("原批次已受理或发布的资源不能重复下载，请仅重试失败项");
+        }
         if (MANUAL_MAGNET_SOURCE.equals(sourceType) && publication != null && publication.enabled()) {
             Set<String> keys = new HashSet<>();
             for (var item : plan.items()) {
@@ -686,6 +693,7 @@ public class AdultMagnetIngestService {
         try (var timing = IngestStageTiming.task("adult", id)) {
             var links = exactPersistedMagnets(task);
             var items = publication.items(task, List.copyOf(links.keySet()));
+            var previouslyPublished = items.stream().filter(AdultPublication.Item::published).toList();
             var requests = new ArrayList<OfflineIngestScheduler.DownloadRequest>();
             for (var item : items) {
                 String link = links.get(item.key);
@@ -702,7 +710,7 @@ public class AdultMagnetIngestService {
                 }
             }
             var completions = offlineScheduler.enqueueBatch(requests);
-            offlineScheduler.finishBatchAfter(completions, () -> finishPublication(task, links));
+            offlineScheduler.finishBatchAfter(completions, () -> finishPublication(task, links, previouslyPublished));
         } catch (RuntimeException unavailable) {
             activePublications.remove(id);
             reviewPublication(id, "无法确认原批次的账号、清单或调度状态，请核查原任务");
@@ -774,7 +782,8 @@ public class AdultMagnetIngestService {
         }
     }
 
-    private void finishPublication(AdultMagnetIngestTask task, Map<String, String> links) {
+    private void finishPublication(AdultMagnetIngestTask task, Map<String, String> links,
+                                   List<AdultPublication.Item> previouslyPublished) {
         String id = task.getId();
         try {
             var items = publication.items(task, List.copyOf(links.keySet()));
@@ -791,12 +800,19 @@ public class AdultMagnetIngestService {
             taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>().eq(AdultMagnetIngestTask::getId, id)
                     .set(AdultMagnetIngestTask::getFailedMagnetsJson, objectMapper.writeValueAsString(failures)));
             if (published.size() + failures.size() != items.size()) {
+                // 调度器会释放已结束轮询的认领，缺失回执仍须保护原任务。
+                for (var item : items) {
+                    if ("ACCEPTED".equals(item.phase()) || "CANCEL_SENT".equals(item.phase()))
+                        offlineScheduler.retainRestartClaim("adult:" + id, task.getTargetPath(), item.key);
+                }
                 reviewPublication(id, "部分下载或整理结果待核查，保留暂存目录，待全批确认后交付");
                 return;
             }
             if (videos.isEmpty()) {
                 markFinished(id, "FAILED", "stopped", "本批次没有可交付的正式视频");
             } else {
+                // 其他条目可能在数次重启后才结清，交付前只读复核早先发布的原快照。
+                previouslyPublished.forEach(AdultPublication.Item::verifyPublished);
                 if ("JAV".equals(task.getCategory()) && javMetadataCompletion != null && javMetadataProperties.isEnabled()) {
                     for (var item : published) registerPublication(item, links.get(item.key));
                 }

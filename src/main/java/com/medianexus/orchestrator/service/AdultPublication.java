@@ -3,7 +3,7 @@ package com.medianexus.orchestrator.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
-import com.medianexus.orchestrator.integration.javdb.JavdbEdition;
+import com.medianexus.orchestrator.integration.javdb.AdultWorkIdentity;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.mapper.AdultPublicationMapper;
@@ -17,6 +17,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -76,6 +78,7 @@ public class AdultPublication {
         var rows = mapper.items(task.getId());
         if (rows.size() != keys.size() || rows.isEmpty()) throw new IllegalStateException("Adult 批次记录不全");
         var items = new java.util.ArrayList<Item>();
+        var destinations = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         for (var row : rows) {
             var saved = decode(row);
             if (row.itemIndex() != items.size() + 1 || !saved.key().equals(keys.get(items.size()))
@@ -84,7 +87,16 @@ public class AdultPublication {
                     || saved.upstreamId() != null && !validReceipt(saved.upstreamId())
                     || saved.upstreamId() == null && !List.of("QUEUED", "SUBMIT_SENT", "FAILED").contains(row.phase()))
                 throw new IllegalStateException("Adult 暂存账号、路径或下载记录已变化");
-            items.add(new Item(task, row, saved));
+            if (List.of("PLANNED", "FILES", "PUBLISHED").contains(row.phase())) {
+                var plan = saved.decision().plan();
+                if (!saved.staging().equals(plan.publication().stagingDirectory())
+                        || !task.getTargetPath().equals(LibraryOrganizationPlan.parentPath(plan.targetDirectory())))
+                    throw new IllegalStateException("Adult 原整理计划不属于当前任务");
+                if (!"PLANNED".equals(row.phase()) && (!"PASS".equals(saved.decision().verdict())
+                        || !plan.equals(saved.snapshot().plan()) || !destinations.add(plan.targetDirectory())))
+                    throw new IllegalStateException("Adult 正式目录与原整理计划不匹配");
+            }
+            items.add(new Item(task, row, saved, destinations));
         }
         return items;
     }
@@ -98,11 +110,15 @@ public class AdultPublication {
         final int index;
         final String key;
         final String staging;
+        // 同批整理由调度器串行执行，重启后从已冻结的快照重建目录归属。
+        private final Set<String> destinations;
         private long revision;
         private String phase;
         private Evidence evidence;
 
-        private Item(AdultMagnetIngestTask task, AdultPublicationMapper.Item row, Evidence evidence) {
+        private Item(AdultMagnetIngestTask task, AdultPublicationMapper.Item row, Evidence evidence,
+                     Set<String> destinations) {
+            this.destinations = destinations;
             this.task = task;
             this.index = row.itemIndex();
             this.key = evidence.key();
@@ -162,6 +178,13 @@ public class AdultPublication {
             }
             if ("PLANNED".equals(phase)) {
                 var decision = evidence.decision();
+                if ("PASS".equals(decision.verdict())
+                        && destinations.contains(decision.plan().targetDirectory())) {
+                    decision = conflict(decision, "同批其他条目已认领该正式目录，保留本项暂存文件");
+                    save("FAILED", new Evidence(key, staging, evidence.account(), upstreamId(), decision, null, Map.of()));
+                    log.accept("同批正式目录重复，停止本项整理");
+                    return;
+                }
                 if ("STOP".equals(decision.verdict())) {
                     transition("FAILED");
                     log.accept("清单核验冲突，保留暂存目录并停止本项整理");
@@ -171,6 +194,7 @@ public class AdultPublication {
                 cd2.prepareParent(decision.plan().targetDirectory());
                 var snapshot = cd2.capture(decision.plan());
                 save("FILES", new Evidence(key, staging, evidence.account(), upstreamId(), decision, snapshot, Map.of()));
+                destinations.add(decision.plan().targetDirectory());
             }
             if (!"FILES".equals(phase)) throw new IllegalStateException("Adult 整理记录不匹配");
             cd2.resume(evidence.snapshot(), evidence.actions(), (action, state) -> {
@@ -182,6 +206,10 @@ public class AdultPublication {
             cd2.verifyFiles(evidence.snapshot());
             transition("PUBLISHED");
             log.accept("CD2 已核对暂存源与正式目录，等待全批交付");
+        }
+
+        void verifyPublished() {
+            cd2.verifyFiles(evidence.snapshot());
         }
 
         List<StrmDeliveryService.Video> videos() {
@@ -209,26 +237,56 @@ public class AdultPublication {
 
     private Decision plan(AdultMagnetIngestTask task, String staging, String link, List<OpenListFileInfo> files) {
         boolean numbered = "JAV".equals(task.getCategory());
-        String declared = JavdbEdition.parse(link).map(JavdbEdition::code).orElse(null);
-        String title = numbered ? declared : "OTHER";
-        if (title == null) {
-            var codes = files.stream().flatMap(file -> java.util.stream.Stream.of(file.name(),
-                            file.path().substring(staging.length())))
-                    .map(JavdbEdition::parse).flatMap(java.util.Optional::stream).map(JavdbEdition::code)
-                    .distinct().toList();
-            title = codes.size() == 1 ? codes.get(0) : "未识别番号";
-        }
-        var input = new ManualIngestPlanner.Input("ADULT", null, title, null, null, null, declared, null);
-        var result = planner.plan(staging, LibraryOrganizationPlan.join(task.getTargetPath(), title), files, input);
+        var result = numbered ? numberedPlan(task, staging, link, files)
+                : classify(task, staging, files, "OTHER", null);
         if (!"PASS".equals(result.verdict())) return result;
         var entries = result.plan().publication().entries();
         String name = entries.stream().filter(entry -> "VIDEO".equals(entry.kind())).findFirst().orElseThrow().targetName();
         String folder = name.substring(0, name.lastIndexOf('.'));
-        if (folder.equals(title)) return result;
+        if (folder.equals(LibraryOrganizationPlan.fileName(result.plan().targetDirectory()))) return result;
         if (folder.isBlank() || folder.equals(".") || folder.equals("..") || folder.contains("/") || folder.contains("\\"))
             throw new IllegalStateException("Adult 正片目录名无效");
         return new Decision(LibraryOrganizationPlan.publish(staging, LibraryOrganizationPlan.join(task.getTargetPath(),
                 folder), entries), result.checks(), result.verdict());
+    }
+
+    private Decision numberedPlan(AdultMagnetIngestTask task, String staging, String link, List<OpenListFileInfo> files) {
+        var identity = new AdultWorkIdentity();
+        identity.include(link);
+        String declared = identity.uniqueCode();
+        String title = declared;
+        if (title == null) {
+            var candidates = new AdultWorkIdentity();
+            for (var file : files) {
+                if (VideoFileExtensions.isVideo(file.name()))
+                    candidates.include(file.path().substring(staging.length()) + "/" + file.name());
+            }
+            title = Objects.requireNonNullElse(candidates.uniqueCode(), "未识别番号");
+        }
+        var result = classify(task, staging, files, title, declared);
+        var classified = result.plan().publication().entries();
+        for (var entry : classified) {
+            if ("VIDEO".equals(entry.kind())) identity.include(entry.sourcePath().substring(staging.length()));
+        }
+        String code = identity.uniqueCode();
+        for (var entry : classified) {
+            if ("SUBTITLE".equals(entry.kind())) identity.include(entry.sourcePath().substring(staging.length()));
+        }
+        if (identity.conflicting()) return conflict(result, "链接、正片目录、文件名或字幕中存在冲突番号");
+        if (code == null) return conflict(result, "链接与正片路径均未提供唯一番号");
+        return code.equals(title) ? result : classify(task, staging, files, code, declared);
+    }
+
+    private Decision classify(AdultMagnetIngestTask task, String staging, List<OpenListFileInfo> files,
+                              String title, String declared) {
+        var input = new ManualIngestPlanner.Input("ADULT", null, title, null, null, null, declared, null);
+        return planner.plan(staging, LibraryOrganizationPlan.join(task.getTargetPath(), title), files, input);
+    }
+
+    private Decision conflict(Decision decision, String reason) {
+        var checks = decision.checks().stream().map(check -> "identity".equals(check.key())
+                ? new ManualIngestPlanner.Check("identity", check.label(), "CONFLICT", reason) : check).toList();
+        return new Decision(decision.plan(), checks, "STOP");
     }
 
     private String encode(Evidence value) {

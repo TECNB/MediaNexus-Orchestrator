@@ -96,6 +96,81 @@ class AdultPublicationTest {
                 .when(scheduler).finishBatchAfter(anyList(), any());
     }
 
+    private AdultPublication realPlanning() {
+        var real = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(),
+                mock(MovieReleaseAliases.class), mock(SeriesReleaseAliases.class));
+        when(cd2.capture(any())).thenAnswer(call -> new Snapshot(call.getArgument(0), "proof", Map.of(), List.of(),
+                "CD2_STAGED", Map.of(), "account"));
+        return new AdultPublication(mapper, json, paths, real, cd2, client);
+    }
+
+    private void downloaded(AdultPublication.Item item) {
+        item.transition("SUBMIT_SENT");
+        item.accepted("pat:adult:item" + item.index);
+        item.transition("DOWNLOADED");
+    }
+
+    @Test void realPlanUsesFeatureDirectoryAndKeepsSubtitleWhileDiscardingOnlyPromotion() {
+        var item = realPlanning().items(task, keys).get(0);
+        downloaded(item);
+        when(cd2.readStaging(staging)).thenReturn(List.of(
+                new OpenListFileInfo("main.mkv", 900000000L, false, staging + "/ABC-123"),
+                new OpenListFileInfo("main.chs.srt", 720L, false, staging + "/ABC-123"),
+                new OpenListFileInfo("推广说明.txt", 300L, false, staging + "/DEF-456")));
+        item.publish(links.get(0), ignored -> {});
+        var plan = publication.decisions(id).get(0).plan();
+        assertThat(plan.targetDirectory()).isEqualTo(target + "/ABC-123");
+        assertThat(plan.expectedTargetNames()).containsExactlyInAnyOrder("ABC-123.mkv", "ABC-123.zh-CN.srt");
+        assertThat(item.deleted()).isOne();
+        assertThat(item.videos()).containsExactly(new StrmDeliveryService.Video(target + "/ABC-123/ABC-123.mkv", 900000000L));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "'',main.mp4,ABC-123.srt",
+            "&dn=ABC-123,ABC-123_DEF-456.mp4,ABC-123.srt",
+            "&dn=ABC-123&dn=DEF-456,ABC-123.mp4,ABC-123.srt",
+            "&dn=ABC-123,DEF-456.mp4,ABC-123.srt",
+            "'',ABC-123.mp4,DEF-456.srt",
+            "'',ABC-123.mp4,unknown.bin",
+            "'',ABC-123.mp4,ABC-123.mkv"
+    })
+    void unsafeInventoryIsFrozenWithoutWrites(String declaration, String name, String other) {
+        var item = realPlanning().items(task, keys).get(0);
+        downloaded(item);
+        when(cd2.readStaging(staging)).thenReturn(List.of(new OpenListFileInfo(name, 900000000L, false, staging),
+                new OpenListFileInfo(other, 900000000L, false, staging)));
+        item.publish(links.get(0) + declaration, ignored -> {});
+        assertThat(item.failed()).isTrue();
+        assertThat(publication.decisions(id).get(0).verdict()).isEqualTo("STOP");
+        verify(cd2).readStaging(staging);
+        verifyNoMoreInteractions(cd2);
+    }
+
+    @Test void recoveredOtherBatchRejectsSameDirectoryAndRechecksOriginalBeforeSingleDelivery() {
+        task.setCategory("OTHER");
+        var real = realPlanning();
+        ReflectionTestUtils.setField(service, "publication", real);
+        var items = real.items(task, keys);
+        items.forEach(this::downloaded);
+        when(cd2.readStaging(anyString())).thenAnswer(call -> List.of(
+                new OpenListFileInfo("Original.mp4", 900000000L, false, call.getArgument(0))));
+        items.get(0).publish(links.get(0), ignored -> {});
+        doThrow(new IllegalStateException("source reappeared")).doNothing().when(cd2).verifyFiles(any());
+        service.resumePublications();
+        assertThat(rows).extracting(AdultPublicationMapper.Item::phase).containsExactly("PUBLISHED", "FAILED");
+        verifyNoInteractions(delivery);
+        service.recheckPublication(id);
+        verify(cd2, times(2)).readStaging(anyString());
+        verify(cd2).capture(any());
+        verify(cd2).resume(any(), any(), any());
+        verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(target), eq(List.of(
+                new StrmDeliveryService.Video(target + "/Original/Original.mp4", 900000000L))),
+                eq(new StrmDeliveryService.Completion("adult", id, "PARTIAL_SUCCESS", 0, 0)), any());
+        verifyNoMoreInteractions(delivery);
+        verify(client, never()).addOfflineDownload(any(), any(), any());
+    }
+
     @Test void restartObservesAcceptedIdAndNeverResubmitsUnknownItem() {
         var items = publication.items(task, keys);
         items.get(0).transition("SUBMIT_SENT");

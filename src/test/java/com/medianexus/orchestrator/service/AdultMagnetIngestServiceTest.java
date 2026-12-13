@@ -110,6 +110,33 @@ class AdultMagnetIngestServiceTest {
         org.mockito.Mockito.verify(pilot, org.mockito.Mockito.never()).prepare(anyString());
     }
 
+    @Test void enabledManualBatchCreatesOneCheckpointPerUniqueLinkAndBlocksPublishedRetry() {
+        var publication = mock(AdultPublication.class);
+        when(publication.enabled()).thenReturn(true);
+        var transactions = new org.springframework.transaction.support.TransactionTemplate(
+                mock(org.springframework.transaction.PlatformTransactionManager.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "publication", publication);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "transactions", transactions);
+        String hash = "a".repeat(40);
+        String magnet = "magnet:?xt=urn:btih:" + hash;
+        String ed2k = "ed2k://|file|ABC-123.mkv|123|" + "b".repeat(32) + "|/";
+        service.createTask(new com.medianexus.orchestrator.dto.magnet.request.AdultMagnetIngestTaskCreateRequest(
+                "JAV", List.of(magnet, ed2k, magnet)));
+        var task = insertedTask.get();
+        assertThat(task.getCreatedByUserId()).isEqualTo(9L);
+        assertThat(task.getMagnetCount()).isEqualTo(2);
+        assertThat(task.getDuplicateCount()).isOne();
+        verify(publication).create(task, 1, hash);
+        verify(publication).create(task, 2, "ed2k:" + "b".repeat(32));
+        task.setStatus("PARTIAL_SUCCESS");
+        task.setStage("partial_success");
+        when(publication.claimedKeys(task.getId())).thenReturn(List.of(hash));
+        var retry = new TaskRetryReference(task.getId(), "ADULT", task.getId());
+        assertThatThrownBy(() -> service.createRetryTask("JAV", List.of(magnet), retry))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("不能重复下载");
+        verify(taskMapper).insert(any(AdultMagnetIngestTask.class));
+    }
+
     private static final String PRE_SUBMIT_REFUSAL = "OpenList 存在未接管离线/传输任务，需人工核实后重启调度";
 
     private AdultMagnetIngestTask refusedAutomationTask(int count) throws Exception {
