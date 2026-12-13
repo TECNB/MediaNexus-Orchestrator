@@ -22,6 +22,8 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** 持久交付只写一次生成/通知请求；结果未知时只读观察，不重下、不移动、不补全库扫描。 */
 @Service
@@ -87,7 +89,8 @@ public class StrmDeliveryService {
     private AdultRclonePilot adultPilot;
     @org.springframework.beans.factory.annotation.Autowired
     private com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration smart;
-    private final AtomicBoolean busy = new AtomicBoolean();
+    private final AtomicBoolean queued = new AtomicBoolean();
+    private volatile boolean initialized;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "strm-delivery"); thread.setDaemon(true); return thread;
     });
@@ -100,7 +103,7 @@ public class StrmDeliveryService {
         this.properties = properties; this.events = events;
     }
 
-    @PostConstruct public void initialize() { mapper.createTable(); }
+    @PostConstruct public void initialize() { mapper.createTable(); initialized = true; }
     @PreDestroy public void close() { worker.shutdownNow(); }
 
     @org.springframework.transaction.annotation.Transactional
@@ -134,6 +137,7 @@ public class StrmDeliveryService {
             try {
                 mapper.insert(completion.type(), completion.taskId(), encode(new Payload(manifest, List.of(), 0, 0,
                         new Progress(manifest, "MOUNT", "PENDING"))), deadline);
+                wakeAfterCommit();
                 return;
             } catch (DuplicateKeyException raced) { existing = mapper.get(completion.type(), completion.taskId()); }
         }
@@ -160,6 +164,18 @@ public class StrmDeliveryService {
                 : saved.notified() == saved.paths().size() ? "VERIFY" : "NOTIFY";
         if (mapper.resume(row, phase, System.currentTimeMillis() + properties.getCompletionTimeout().toMillis()) != 1)
             throw new IllegalStateException("DELIVERY_RECOVERY_CONFLICT");
+        wakeAfterCommit();
+    }
+
+    private void wakeAfterCommit() {
+        if (!initialized) return;
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            schedulePoll();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { schedulePoll(); }
+        });
     }
 
     /** 单次只读验收；缺任何一个最终视频都失败，既不生成也不发送通知。 */
@@ -255,54 +271,62 @@ public class StrmDeliveryService {
 
     @Scheduled(fixedDelayString = "#{@smartStrmProperties.pollInterval.toMillis()}")
     public void schedulePoll() {
-        if (!busy.compareAndSet(false, true)) return;
+        if (!queued.compareAndSet(false, true)) return;
         try {
             worker.execute(() -> {
+                queued.set(false); // 单线程执行，运行中新增任务最多再排一次。
                 try { runDue(); }
                 catch (RuntimeException unavailable) { /* 下次轮询恢复；不记录外部响应或受保护配置。 */ }
-                finally { busy.set(false); }
             });
-        } catch (java.util.concurrent.RejectedExecutionException stopped) { busy.set(false); }
+        } catch (java.util.concurrent.RejectedExecutionException stopped) { queued.set(false); }
     }
 
     // Package-visible deterministic entry for focused tests; production uses only the dedicated worker.
-    void pollOnce() {
-        if (!busy.compareAndSet(false, true)) return;
-        try { runDue(); } finally { busy.set(false); }
-    }
+    void pollOnce() { runDue(); }
 
     private void runDue() {
-        for (Row row : mapper.due(System.currentTimeMillis())) {
-            long lease = System.currentTimeMillis() + 60_000;
-            if (mapper.claim(row, lease) != 1) continue;
-            Row claimed = new Row(row.taskType(), row.taskId(), row.payload(), row.phase(), row.deadline(),
-                    row.version() + 1, lease, row.lastError());
-            Payload payload = null;
-            try {
-                payload = decode(claimed);
-                advance(claimed, payload);
-            }
-            catch (RuntimeException unavailable) {
-                // A successful checkpoint may already have consumed this version: CAS must not overwrite it.
-                String reason = unavailable.getMessage();
-                if (reason == null || !reason.matches("DELIVERY_[A-Z_]+")) reason = "DELIVERY_CHECK_PENDING";
-                mapper.checkpoint(claimed, payload == null ? claimed.payload() : encode(payload), claimed.phase(), nextCheck(), reason);
+        for (Row due : mapper.due(System.currentTimeMillis())) {
+            Row row = due;
+            // 每次只沿已提交的成功断点前进。分批通知或逐文件任务让出线程，避免独占队列。
+            for (int step = 0; row != null && step < 8; step++) {
+                if (Thread.currentThread().isInterrupted()) return;
+                long lease = System.currentTimeMillis() + 60_000;
+                if (mapper.claim(row, lease) != 1) break;
+                Row claimed = new Row(row.taskType(), row.taskId(), row.payload(), row.phase(), row.deadline(),
+                        row.version() + 1, lease, row.lastError());
+                Payload payload = null;
+                try {
+                    payload = decode(claimed);
+                    row = advance(claimed, payload);
+                } catch (RuntimeException unavailable) {
+                    // CAS 不允许旧版本覆盖已提交的外部写入意图。
+                    String reason = unavailable.getMessage();
+                    if (reason == null || !reason.matches("DELIVERY_[A-Z_]+")) reason = "DELIVERY_CHECK_PENDING";
+                    // 只读等待由下一轮调度复核，避免再加一个完整周期而错过下一轮。
+                    long next = switch (reason) {
+                        case "DELIVERY_OUTPUT_PENDING", "DELIVERY_OUTPUT_INCOMPLETE", "DELIVERY_EMBY_PENDING" ->
+                                System.currentTimeMillis();
+                        default -> nextCheck();
+                    };
+                    mapper.checkpoint(claimed, payload == null ? claimed.payload() : encode(payload), claimed.phase(), next, reason);
+                    break;
+                }
             }
         }
     }
 
-    private void advance(Row row, Payload payload) {
+    private Row advance(Row row, Payload payload) {
         Progress progress = payload.progress();
         if ("FAILING".equals(row.phase())) {
             events.publishEvent(new Failed(payload.manifest().completion(), "DELIVERY_DEADLINE_EXCEEDED"));
             checkpoint(row, payload, "FAILED", "DELIVERY_DEADLINE_EXCEEDED");
-            return;
+            return null;
         }
         if (System.currentTimeMillis() >= row.deadline()) {
             progress.failedStep = row.phase();
             progress.failure = row.lastError() == null || "DELIVERY_ADMIN_RESUMED".equals(row.lastError())
                     ? "DELIVERY_DEADLINE_EXCEEDED" : row.lastError();
-            checkpoint(row, payload, "FAILING", "DELIVERY_DEADLINE_EXCEEDED"); return;
+            checkpoint(row, payload, "FAILING", "DELIVERY_DEADLINE_EXCEEDED"); return null;
         }
         Manifest m = payload.manifest();
         if (m.pilot() != null) adultPilot.validate(m.directory(), m.pilot());
@@ -311,38 +335,37 @@ public class StrmDeliveryService {
         switch (row.phase()) {
             case "PREPARE", "GENERATE" -> {
                 requireSources(m, progress);
-                if (m.pilot() != null) { checkpoint(row, payload, "PILOT_NEXT", null); return; }
+                if (m.pilot() != null) { return checkpoint(row, payload, "PILOT_NEXT", null); }
                 try {
                     List<String> existing = verifyOutputs(m, progress);
-                    checkpoint(row, payload.withPaths(existing), "NOTIFY", null);
-                    return;
+                    return checkpoint(row, payload.withPaths(existing), "NOTIFY", null);
                 } catch (IllegalStateException notReady) {
                     if (!Set.of("DELIVERY_OUTPUT_PENDING", "DELIVERY_OUTPUT_INCOMPLETE").contains(notReady.getMessage())) throw notReady;
                     // Sources were checked in this pass. Persist the unknown write before submitting.
                 }
                 Row generating = checkpoint(row, payload, "GENERATING", "DELIVERY_GENERATION_UNKNOWN");
-                if (generating == null) return;
+                if (generating == null) return null;
                 var outcome = refresh.submitDeliveryRefresh(m.category(), m.directory());
                 // SKIPPED proves no submission. FAILED/exception is unknown and must never be resubmitted.
                 if (outcome.status() == AutoSymlinkRefreshService.Status.SKIPPED) {
                     checkpoint(generating, payload, "GENERATE", "DELIVERY_GENERATION_NOT_SUBMITTED");
                 } else if (outcome.status() == AutoSymlinkRefreshService.Status.SUBMITTED) {
                     progress.mark("T6");
-                    checkpoint(generating, payload, "GENERATING", null);
+                    return checkpoint(generating, payload, "GENERATING", null);
                 }
             }
             case "GENERATING" -> {
                 List<String> outputs = verifyOutputs(m, progress);
-                checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
+                return checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
             }
-            case "PILOT_NEXT" -> submitPilotFile(row, payload);
-            case "PILOT_GENERATING" -> verifyPilotFile(row, payload);
-            case "NOTIFY" -> notifyNext(row, payload);
+            case "PILOT_NEXT" -> { return submitPilotFile(row, payload); }
+            case "PILOT_GENERATING" -> { return verifyPilotFile(row, payload); }
+            case "NOTIFY" -> { return notifyNext(row, payload); }
             case "NOTIFY_UNKNOWN" -> {
                 requireFrozenOutputs(payload);
                 if (exact(payload, payload.paths().subList(payload.notified(), payload.unknownEnd()))) {
                     Payload observed = payload.range(payload.unknownEnd(), payload.unknownEnd());
-                    checkpoint(row, observed, observed.notified() == observed.paths().size() ? "VERIFY" : "NOTIFY", null);
+                    return checkpoint(row, observed, observed.notified() == observed.paths().size() ? "VERIFY" : "NOTIFY", null);
                 } else checkpoint(row, payload, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
             }
             case "VERIFY" -> {
@@ -352,48 +375,48 @@ public class StrmDeliveryService {
                 verifyMount(m, progress);
                 progress.phase = "EMBY";
                 Row verified = checkpoint(row, payload, "VERIFY", null);
-                if (verified == null) return;
+                if (verified == null) return null;
                 // Synchronous listeners own idempotent task completion. Never COMPLETE before they return.
                 try { events.publishEvent(new Delivered(m.completion())); }
                 catch (RuntimeException unavailable) {
-                    checkpoint(verified, payload, "VERIFY", "DELIVERY_COMPLETION_PENDING"); return;
+                    checkpoint(verified, payload, "VERIFY", "DELIVERY_COMPLETION_PENDING"); return null;
                 }
                 progress.phase = "COMPLETE";
                 checkpoint(verified, payload, "COMPLETE", null);
             }
             default -> throw new IllegalStateException("DELIVERY_PHASE_INVALID");
         }
+        return null;
     }
 
-    private void submitPilotFile(Row row, Payload payload) {
+    private Row submitPilotFile(Row row, Payload payload) {
         Manifest m = payload.manifest();
         int index = payload.paths().size();
         if (index == m.videos().size()) {
             List<String> outputs = verifyOutputs(m, payload.progress());
             verifyMount(m, payload.progress());
-            checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
-            return;
+            return checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
         }
         Expected candidate = expected(m).get(index);
         if (!verifyMountedFile(candidate, index, payload.progress())) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
         payload.progress().phase = "STRM";
         smart.requirePublishedSources(m.pilot().smartTask(), Map.of(candidate.source(), candidate.bytes()));
         if (candidate.source().equals(strm.resolveOwnedMediaSourcePath(pilotOutput(candidate).toString()))) {
-            verifyPilotFile(row, payload);
-            return;
+            return verifyPilotFile(row, payload);
         }
         Row sent = checkpoint(row, payload.range(0, index + 1), "PILOT_GENERATING", "DELIVERY_GENERATION_UNKNOWN");
-        if (sent == null) return;
+        if (sent == null) return null;
         try {
             smart.submitPilotFile(m.pilot().smartTask(), m.sourceRoot(), m.outputRoot(), Path.of(candidate.source()));
             payload.progress().mark("T6");
-            checkpoint(sent, payload.range(0, index + 1), "PILOT_GENERATING", null);
+            return checkpoint(sent, payload.range(0, index + 1), "PILOT_GENERATING", null);
         } catch (com.medianexus.orchestrator.integration.autosymlink.AutoSymlinkClientException.NotSubmitted unsent) {
             checkpoint(sent, payload, "PILOT_NEXT", "DELIVERY_GENERATION_NOT_SUBMITTED");
+            return null;
         }
     }
 
-    private void verifyPilotFile(Row row, Payload payload) {
+    private Row verifyPilotFile(Row row, Payload payload) {
         Manifest m = payload.manifest();
         Expected candidate = expected(m).get(payload.paths().size());
         Path output = pilotOutput(candidate);
@@ -403,7 +426,7 @@ public class StrmDeliveryService {
         if (!verified) throw new IllegalStateException("DELIVERY_OUTPUT_PENDING");
         List<String> paths = new ArrayList<>(payload.paths());
         paths.add(output.toString());
-        checkpoint(row, payload.withPaths(List.copyOf(paths)), "PILOT_NEXT", null);
+        return checkpoint(row, payload.withPaths(List.copyOf(paths)), "PILOT_NEXT", null);
     }
 
     private static Path pilotOutput(Expected candidate) {
@@ -411,17 +434,17 @@ public class StrmDeliveryService {
         return candidate.parent().resolve(source.substring(0, source.lastIndexOf('.')) + ".strm");
     }
 
-    private void notifyNext(Row row, Payload payload) {
+    private Row notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
-        if (exact(payload, payload.paths())) { checkpoint(row, payload, "VERIFY", null); return; }
+        if (exact(payload, payload.paths())) { return checkpoint(row, payload, "VERIFY", null); }
         verifyMount(payload.manifest(), payload.progress());
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = payload.range(payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
-        if (saved == null) return;
+        if (saved == null) return null;
         emby.notifyMediaCreated(payload.paths().subList(payload.notified(), end));
         Payload notified = payload.range(end, end);
-        checkpoint(saved, notified, end == payload.paths().size() ? "VERIFY" : "NOTIFY", null);
+        return checkpoint(saved, notified, end == payload.paths().size() ? "VERIFY" : "NOTIFY", null);
     }
 
     private boolean exact(Payload payload, List<String> paths) {

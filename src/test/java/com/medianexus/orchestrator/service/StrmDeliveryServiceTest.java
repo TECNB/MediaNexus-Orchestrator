@@ -18,6 +18,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -176,7 +177,7 @@ class StrmDeliveryServiceTest {
         Path one = pointer("one.strm", "one.mkv");
         Path two = pointer("two.strm", "two.mp4");
         doThrow(new IllegalStateException()).doNothing().when(mountedVideos).requireRegularFile(mounted + "/Movie/two.mp4", 64);
-        tick(2);
+        tick(1);
         assertEquals("NOTIFY", stored.get().phase());
         verify(emby, never()).notifyMediaCreated(any());
         tick(1);
@@ -278,12 +279,53 @@ class StrmDeliveryServiceTest {
         verifyNoInteractions(emby, refresh, events);
     }
 
+    @Test void committedDeliveryWakesWorkerWithoutWaitingForTimer() throws Exception {
+        indexed(pointer("one.strm", "one.mkv"));
+        indexed(pointer("two.strm", "two.mp4"));
+        delivery.initialize();
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            enqueue();
+            verify(mapper, never()).due(anyLong());
+            var callbacks = TransactionSynchronizationManager.getSynchronizations();
+            assertEquals(1, callbacks.size());
+            callbacks.get(0).afterCommit();
+            verify(events, timeout(2000)).publishEvent(new StrmDeliveryService.Delivered(completion));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            delivery.close();
+        }
+    }
+
+    @Test void readyGenerationNotifiesImmediatelyAndPendingIndexYieldsToNextPoll() throws Exception {
+        properties.setPollInterval(Duration.ofSeconds(2));
+        when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie")).thenAnswer(inv -> {
+            pointer("one.strm", "one.mkv");
+            pointer("two.strm", "two.mp4");
+            return AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted");
+        });
+        enqueue();
+        tick(1);
+        assertEquals("VERIFY", stored.get().phase());
+        assertEquals("DELIVERY_EMBY_PENDING", stored.get().lastError());
+        assertTrue(stored.get().nextCheck() <= System.currentTimeMillis());
+        verify(emby).notifyMediaCreated(any());
+        verify(emby, times(4)).findVideoItemsByPath(anyString());
+        verifyNoInteractions(events);
+        indexed(root.resolve("Movie/one.strm"));
+        indexed(root.resolve("Movie/two.strm"));
+        tick(1);
+        assertEquals("COMPLETE", stored.get().phase());
+        verify(emby).notifyMediaCreated(any());
+        verify(refresh).submitDeliveryRefresh(anyString(), anyString());
+    }
+
     @Test void completeManifestAndExactEmbyPassWithoutGeneration() throws Exception {
         Path one = pointer("one.mkv.strm", "one.mkv");
         Path two = pointer("two.strm", "two.mp4");
         indexed(one); indexed(two);
         assertEquals(List.of(one.toString(), two.toString()), delivery.verifiedStrmPaths("MOVIE", "/ingest/Movie", videos));
-        enqueue(); tick(8);
+        enqueue(); tick(1);
         assertEquals("COMPLETE", stored.get().phase());
         verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
         verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
