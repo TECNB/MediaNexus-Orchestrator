@@ -277,4 +277,67 @@ class ReleaseFileAssessmentTest {
         assertThat(assessment.seriesPreview(target, List.of(shortTitle.replace("Lion", "Tiger")), pack).status())
                 .isNotEqualTo("RECOMMENDABLE");
     }
+
+    @Test void blocksSeriesSupplementsEvenWithAnEpisodeMarker() {
+        for (String name : List.of("剧情元素.Elements.of.Chernobyl.S01E05.End.720p.mp4", "Chernobyl.10th.Anniversary.S01E01.2029.mkv")) {
+            var show = new ReleaseTarget(List.of("Chernobyl"), null, 1, null, 5);
+            var pack = table("Chernobyl S01", name);
+            var evidence = assessment.seriesPreview(show, List.of("Chernobyl S01"), pack);
+            assertThat(evidence.status()).as(evidence.reason()).isEqualTo("UNSUITABLE");
+            assertThat(assessment.assess(show, List.of("Chernobyl S01 1080p"), pack).evidence().status()).isNotEqualTo("RECOMMENDABLE");
+        }
+        var drama = new ReleaseTarget(List.of("Chernobyl"), null, 1, null, 5);
+        assertThat(assessment.seriesPreview(drama, List.of("Chernobyl S01"),
+                table("Chernobyl S01", "Chernobyl.S01E05.End.1080p.mp4")).status()).isEqualTo("NEEDS_PROCESSING");
+        var reply = new ReleaseTarget(List.of("Reply 1988"), null, 1, null, 20);
+        for (String name : List.of("1988.10th.Anniversary.S01E01.2025.mkv", "Reply.1988.S01E01.mkv")) {
+            var result = assessment.seriesPreview(reply, List.of("Reply 1988 S01"), table("Reply 1988 S01", name));
+            assertThat(result.status()).as(result.reason()).isEqualTo(name.startsWith("1988") ? "UNSUITABLE" : "NEEDS_PROCESSING");
+        }
+    }
+
+    @Test void completeSeasonResolvesClockTitlesAndSpacedNumbers() {
+        var show = new ReleaseTarget(List.of("Chernobyl"), null, 1, null, 2);
+        String root = "Chernobyl S01";
+        for (var pack : List.of(table(root, "Chernobyl - S01E01 - 1.23.45.mkv", "Chernobyl - S01E02 - Open Wide.mkv"),
+                table(root, "Chernobyl S01 01.mkv", "Chernobyl S01 02.mkv", "notes.txt"))) {
+            var result = assessment.seriesPreview(show, List.of(root), pack);
+            assertThat(result.status()).as(result.toString()).isEqualTo("RECOMMENDABLE");
+            var selection = result.inventory().files().stream().filter(f -> f.key() != null)
+                    .collect(java.util.stream.Collectors.toMap(f -> f.key(), f -> f.episode()));
+            assertThat(assessment.selectedSeries(show, List.of(root), pack,
+                    new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(selection, false, false))
+                    .status()).isEqualTo("RECOMMENDABLE");
+        }
+        var duplicate = table(root, "Chernobyl S01 01.mkv", "other/Chernobyl S01 01.mkv");
+        assertThat(assessment.seriesPreview(show, List.of(root), duplicate).status()).isNotEqualTo("RECOMMENDABLE");
+        for (String bad : List.of("Chernobyl.S01E04.2019.S01E01.mkv", "Chernobyl - S01E01 - 1.23.45.mkv",
+                "Chernobyl S01 01.mkv", "Chernobyl S02 01.mkv")) {
+            assertThat(assessment.seriesPreview(show, List.of(root), table(root, bad)).status()).isNotEqualTo("RECOMMENDABLE");
+        }
+    }
+
+    @Test void otherSeasonsNeverCountAsTargetEpisodes() {
+        var show = new ReleaseTarget(List.of("Dark"), null, 1, null, 2);
+        var result = assessment.seriesPreview(show, List.of("Dark S01"), table("Dark", "Season 1/Dark.S01E01.mkv",
+                "Season 2/Dark.S02E01.mkv", "Season 2/Dark.S02E02.mkv"));
+        assertThat(result.status()).isEqualTo("UNSUITABLE");
+        assertThat(result.inventory().files()).filteredOn(f -> "VIDEO".equals(f.kind())).extracting(f -> f.episode()).containsExactly(1);
+    }
+
+    @Test void onlyPairedMovieSamplesAreRetainedAndSplitFilesRemainBlocked() {
+        var movie = new ReleaseTarget(List.of("Silenced"), 2011, null, null);
+        String root = "Silenced 2011 1080p";
+        for (String suffix : List.of(".sample", " (Sample)", "-Sample")) {
+            var pack = table(root, "Silenced.2011.mkv", "Sample/Silenced.2011" + suffix + ".mkv");
+            var evidence = assessment.selected(movie, List.of(root), pack, java.util.Map.of());
+            assertThat(evidence.status()).as(evidence.reason()).isEqualTo("RECOMMENDABLE");
+            assertThat(evidence.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO", "RETAIN");
+            assertThat(assessment.assess(movie, List.of(root), pack).isolationRequired()).isTrue();
+        }
+        for (String bad : List.of("TLoR_(part_1).mkv", "Silenced.2011.DISC2.mkv", "Silenced.2011.Sample.mkv"))
+            assertThat(assessment.selected(movie, List.of(root), table(root, bad), java.util.Map.of()).status()).as(bad).isEqualTo("UNSUITABLE");
+        var sequel = new ReleaseTarget(List.of("Film Part 1"), 2011, null, null);
+        assertThat(MovieReleaseTitle.ambiguousPart(sequel, "Film_(part_1).mkv")).isFalse();
+    }
 }

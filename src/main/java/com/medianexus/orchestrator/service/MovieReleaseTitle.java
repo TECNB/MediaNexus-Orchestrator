@@ -6,10 +6,19 @@ import java.util.regex.Pattern;
 final class MovieReleaseTitle {
     private static final Pattern POSSESSIVE = Pattern.compile("(?i)(?<=\\p{IsLatin})['’](?=s\\b)");
     private static final Pattern EXTENDED = Pattern.compile("(?i)(?<![a-z0-9])special[ ._-]+extended[ ._-]+edition(?![a-z0-9])");
+    private static final Pattern PART_SUFFIX = Pattern.compile("(?i)\\(part[ ._-]*(\\d{1,3})\\)\\.[a-z0-9]+$");
     private static final Pattern SPLIT_OR_EXTRA = Pattern.compile(
             "(?i)(?<![a-z0-9])(?:cd|disc|disk|pt)[ ._-]*\\d+(?![a-z0-9])|(?:part)[ ._-]*\\d+[ ._-]*(?:of|/)[ ._-]*\\d+|making[ ._-]+of|featurette|documentary|behind[ ._-]+the[ ._-]+scenes|花絮|纪录片");
 
     private MovieReleaseTitle() {}
+
+    static boolean ambiguousPart(ReleaseTarget target, String name) {
+        var part = PART_SUFFIX.matcher(name);
+        if (!part.find()) return false;
+        String suffix = " part " + part.group(1);
+        return target.titles().stream().map(ReleaseTarget::comparable)
+                .noneMatch(title -> title.endsWith(suffix) && ReleaseTarget.comparable(name).startsWith(title + " "));
+    }
 
     static boolean splitOrSupplement(String text) {
         return SPLIT_OR_EXTRA.matcher(text).find();

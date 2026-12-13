@@ -95,6 +95,8 @@ final class ManualReleaseFiles {
                 && CREDIT.matcher(path.substring(path.lastIndexOf('/') + 1)).find();
     }
 
+    private static final Pattern SAMPLE_SUFFIX = Pattern.compile("(?i)[ ._-]+(?:sample|\\(sample\\)|\\[sample\\])(?=\\.[a-z0-9]+$)");
+    private Set<String> movieNames = Set.of();
     private Map<String, String> seasonNames = Map.of();
     private final Set<Integer> joinedEpisodes = new HashSet<>();
     private boolean conflictingYear;
@@ -108,6 +110,9 @@ final class ManualReleaseFiles {
                 if (!receivedNames.add(name)) repeatedNames.add(name);
             }
         }
+        if (!series && !adult)
+            movieNames = paths.stream().map(path -> path.substring(path.lastIndexOf('/') + 1))
+                    .collect(java.util.stream.Collectors.toSet());
         if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict())
             seasonNames = SeriesEpisodeEvidence.completeSeason(paths, target, rename);
         if (!interactive || target.expectedEpisodes() == null) return;
@@ -233,6 +238,8 @@ final class ManualReleaseFiles {
             });
             return;
         }
+        if (series && SeriesEpisodeEvidence.supplement(text, target))
+            conflict(source + "声明周年特辑或幕后内容，不能作为正剧");
         if (series && target.hasDifferentAirYear(text)) conflictingYear = true;
         if (interactive && target.matchesJoinedSeriesTitles(text)) {
             var declared = MARKED_EPISODE.matcher(text);
@@ -381,6 +388,29 @@ final class ManualReleaseFiles {
             subtitles.add(file);
             entries.add(null); // 字幕可能排在对应视频之前，保留清单中的原编号。
             return;
+        }
+        if (!adult && !series) {
+            if (MovieReleaseTitle.ambiguousPart(target, name)) conflict("视频末尾分片标记无法确认完整正片");
+            var sample = SAMPLE_SUFFIX.matcher(name);
+            if (rename.isMovieSample(name) && sample.find() && movieNames.contains(sample.replaceFirst(""))) {
+                entries.add(file.entry("RETAIN", null, null, "同名样片，原件留在暂存区"));
+                return;
+            }
+        }
+        if (series && !receiving) {
+            var marker = MARKED_EPISODE.matcher(name);
+            if (SeriesEpisodeEvidence.supplement(name, target)) {
+                invalid(path, bytes, "周年特辑或幕后内容，不能计入正剧");
+                return;
+            }
+            if (marker.find() && marker.find()) {
+                invalid(path, bytes, "包含多个明确季集号");
+                return;
+            }
+            if (tags.explicitSeasonTags(name).stream().anyMatch(tag -> !Integer.valueOf(tag.substring(1)).equals(target.season()))) {
+                invalid(path, bytes, "视频文件名「" + name + "」与目标第 " + target.season() + " 季冲突");
+                return;
+            }
         }
         String episodeName = series ? SeriesEpisodeEvidence.separateYear(seasonNames.getOrDefault(name, name), target) : name;
         if (!episodeName.equals(name)) catalogEpisode = true;

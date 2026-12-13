@@ -9,6 +9,10 @@ import java.util.regex.Pattern;
 /** 只为解析生成候选名称，原始路径和所有身份声明仍按原文核验。 */
 final class SeriesEpisodeEvidence {
     private static final Pattern MARKER = Pattern.compile("(?i)(?<![a-z0-9])(se?)(\\d{1,2})e(\\d{1,3})(?![a-z0-9])");
+    private static final Pattern SPACED = Pattern.compile("(?i)^(.+?) +S(\\d{1,2}) +(\\d{2,3})(\\.[a-z0-9]+)$");
+    private static final Pattern CLOCK_TITLE = Pattern.compile("^ +- +\\d{1,2}\\.[0-5]\\d\\.[0-5]\\d\\.[a-zA-Z0-9]+$");
+    private static final Pattern ANNIVERSARY = Pattern.compile("(?i)(?<![a-z0-9])\\d{1,3}(?:st|nd|rd|th)[ ._-]+anniversary[ ._-]+s\\d{1,2}e\\d");
+    private static final Pattern MAKING_OF = Pattern.compile("(?i)(?<![a-z0-9])(?:elements|making)[ ._-]+of[ ._-]+(.+?)[ ._-]+s\\d{1,2}e\\d");
     private static final Pattern EXTRA_NUMBER = Pattern.compile(
             "(?i)(?:s\\d{1,2}[ ._-]*e|(?<![a-z])ep?|第|\\[|\\d{1,2}x)\\s*\\d{1,3}(?!\\d)");
     private static final Pattern TITLE = Pattern.compile(
@@ -19,12 +23,18 @@ final class SeriesEpisodeEvidence {
             "(?i)(?:原声|原聲|原音|正片音轨)\\s*(?:[+＋&、]|和|及)\\s*(?:导演)?评论音轨"
             + "|(?:original[ ._-]+audio|main[ ._-]+audio)\\s*(?:[+&]|and|with)\\s*(?:director['’]?s?[ ._-]+)?commentary");
 
+    static boolean supplement(String text, ReleaseTarget target) {
+        var making = MAKING_OF.matcher(text);
+        return ANNIVERSARY.matcher(text).find() || making.find() && target.matches(making.group(1));
+    }
+
     static boolean requiresCatalog(String path) {
         String name = path.substring(path.lastIndexOf('/') + 1);
         var marker = MARKER.matcher(name);
-        if (!marker.find()) return false;
+        if (!marker.find()) return SPACED.matcher(name).matches();
         String suffix = name.substring(marker.end());
-        return marker.group(1).length() == 2 || YEAR.matcher(suffix).find() || TITLE.matcher(suffix).find();
+        return marker.group(1).length() == 2 || YEAR.matcher(suffix).find() || TITLE.matcher(suffix).find()
+                || CLOCK_TITLE.matcher(suffix).matches();
     }
 
     static boolean unclearCommentary(String text) {
@@ -37,9 +47,18 @@ final class SeriesEpisodeEvidence {
         var replacements = new HashMap<String, String>();
         String edition = null;
         int alternative = 0;
+        int spacedCount = 0;
         for (String path : paths) {
             String name = path.substring(path.lastIndexOf('/') + 1);
             if (!rename.isVideo(name)) continue;
+            var spaced = SPACED.matcher(name);
+            if (spaced.matches()) {
+                if (target.titles().stream().map(ReleaseTarget::comparable).noneMatch(ReleaseTarget.comparable(spaced.group(1))::equals))
+                    return Map.of();
+                name = spaced.group(1) + " S" + spaced.group(2) + "E" + spaced.group(3) + spaced.group(4);
+                replacements.put(spaced.group(), name);
+                spacedCount++;
+            }
             var marker = MARKER.matcher(name);
             if (!marker.find() || !Integer.valueOf(marker.group(2)).equals(target.season())) return Map.of();
             int number = Integer.parseInt(marker.group(3));
@@ -54,6 +73,8 @@ final class SeriesEpisodeEvidence {
                 alternative++;
                 replacements.put(name, prefix + "S" + marker.group(2) + "E" + marker.group(3) + suffix);
             } else {
+                if (CLOCK_TITLE.matcher(suffix).matches() && target.matches(prefix))
+                    replacements.put(name, name.substring(0, marker.end()) + suffix.substring(suffix.lastIndexOf('.')));
                 var title = TITLE.matcher(suffix);
                 if (title.find() && Integer.parseInt(title.group(1)) > target.expectedEpisodes()
                         && target.matches(prefix)) {
@@ -61,7 +82,8 @@ final class SeriesEpisodeEvidence {
                 }
             }
         }
-        if (seen.size() != target.expectedEpisodes() || alternative > 0 && alternative != seen.size()) return Map.of();
+        if (seen.size() != target.expectedEpisodes() || spacedCount > 0 && spacedCount != seen.size()
+                || alternative > 0 && alternative != seen.size()) return Map.of();
         return replacements;
     }
 
