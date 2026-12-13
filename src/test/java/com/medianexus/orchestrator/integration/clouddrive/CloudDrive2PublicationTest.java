@@ -64,6 +64,13 @@ class CloudDrive2PublicationTest {
         return LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(entries));
     }
 
+    @Test void oversizedTreeCannotProducePartialPlanOrWrites() {
+        drive.put(CLOUD + "/movie.mkv", 42);
+        drive.put(CLOUD + "/sub".repeat(65) + "/unknown.txt", 1);
+        assertThatThrownBy(() -> organizer.readStaging(STAGE)).hasMessageContaining("层级");
+        assertThat(drive.writes()).isZero();
+    }
+
     @Test void createsOnlyMissingParentsAndReadsStableLogicalPaths() {
         drive.tree.clear();
         drive.put("/Cloud", -1);

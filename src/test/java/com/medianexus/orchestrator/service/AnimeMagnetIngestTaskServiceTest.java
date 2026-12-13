@@ -449,6 +449,50 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(plan.getValue().cleanupExcludedDirectories()).contains(setup.task().getTempPath());
     }
 
+    @Test void stagedPendingAnimeWithReceiptOrErrorCannotSubmitAgain() {
+        ReflectionTestUtils.setField(service, "manualPaths", new ManualIngestPaths(false, null, null, null));
+        var task = animeTask();
+        task.setTempPath("/B/MediaNexus-Ingest/" + task.getId());
+        task.setStatus("PENDING");
+        when(taskMapper.selectList(any())).thenReturn(List.of(task));
+        task.setOpenlistTaskId("pat:original");
+        service.resumeManualTasks();
+        task.setOpenlistTaskId(null);
+        task.setErrorMessage("unresolved");
+        service.resumeManualTasks();
+        assertThat(taskExecutor.executions).isZero();
+        task.setErrorMessage(null);
+        service.resumeManualTasks();
+        assertThat(taskExecutor.executions).isOne();
+    }
+
+    @Test void stagedAnimeClaimsLibraryAndRecoversReceiptWithoutSubmittingAgain() {
+        var setup = episodePlanner(List.of());
+        var task = setup.task();
+        task.setSourceType("MANUAL");
+        task.setStatus("PENDING");
+        task.setMagnetHash("hash");
+        task.setMagnet("fixture");
+        task.setTempPath("/B/MediaNexus-Ingest/" + task.getId());
+        when(taskMapper.selectById(task.getId())).thenReturn(task);
+        var scheduler = mock(OfflineIngestScheduler.class);
+        ReflectionTestUtils.setField(setup.worker(), "offlineScheduler", scheduler);
+        ReflectionTestUtils.setField(setup.worker(), "manualPaths", new ManualIngestPaths(false, null, null, null));
+        ReflectionTestUtils.invokeMethod(setup.worker(), "runTask", task.getId());
+        var callback = ArgumentCaptor.forClass(OfflineIngestScheduler.Download.class);
+        verify(scheduler).scheduleTask(eq("PENDING"), eq(null), eq(task.getSavePath()), eq("hash"), any(), any(), callback.capture());
+        var download = callback.getValue();
+        download.prepare();
+        verify(setup.journal()).prepareManual("anime", task.getId(), task.getTempPath(), task.getSavePath(), "ANIME");
+        when(setup.client().addOfflineDownload(task.getTempPath(), "fixture")).thenReturn("pat:original");
+        download.recoverSubmittedCheckpoint(download.submit());
+        verify(taskMapper, times(2)).update(any());
+        download.organize("pat:original");
+        verify(setup.client()).addOfflineDownload(anyString(), anyString());
+        verify(setup.journal()).startManual(eq("anime"), eq(task.getId()), eq("hash"), any(),
+                eq(task.getTempPath()), eq(task.getSavePath()), any());
+    }
+
     @Test void manualAnimeSeasonUsesPatJournalInsteadOfCd2Organizer() {
         var setup = episodePlanner(List.of("Show - 02.mkv"));
         setup.task().setSourceType("MANUAL");

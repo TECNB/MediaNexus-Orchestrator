@@ -29,6 +29,8 @@ import java.util.function.Supplier;
 /** 仅操作同盘专属暂存区。CD2 的 ID 随路径改变，恢复依据是已冻结的完整清单和已提交的写入意图。 */
 final class CloudDrive2Publication {
     static final String PROVIDER = "CD2_STAGED";
+    private static final int MAX_TREE_ENTRIES = 20_000;
+    private static final int MAX_TREE_DEPTH = 64;
     static final long DIRECTORY = -1;
     private final CloudDrive2FileOperations files;
     private final CloudDrive2Properties properties;
@@ -282,9 +284,14 @@ final class CloudDrive2Publication {
         manifest.put(path, DIRECTORY);
         while (!queue.isEmpty()) {
             String parent = queue.removeFirst();
-            for (var entry : list(parent)) {
+            var children = list(parent);
+            if (children.size() > MAX_TREE_ENTRIES - (manifest.size() - 1))
+                throw blocked("CD2 目录清单超过读取上限，禁止使用部分清单");
+            for (var entry : children) {
                 String child = join(parent, entry.name());
                 if (entry.directory()) {
+                    if (child.substring(path.length()).chars().filter(c -> c == '/').count() > MAX_TREE_DEPTH)
+                        throw blocked("CD2 目录层级超过读取上限，禁止使用部分清单");
                     queue.addLast(child);
                     directories.put(child, entry.id() == null ? "" : entry.id());
                     manifest.put(child, DIRECTORY);

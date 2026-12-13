@@ -18,6 +18,27 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class PendingIngestRecoveryTest {
+    @Test void stagedPendingWithJournalNeverReturnsToDownloadQueue() {
+        var movies = mock(MovieMagnetIngestTaskMapper.class);
+        var series = mock(SeriesMagnetIngestTaskMapper.class);
+        var client = mock(OpenListClient.class);
+        var service = service(movies, series, client, mock(MediaLibraryPresenceService.class));
+        var journal = mock(OrganizationRecoveryJournal.class);
+        ReflectionTestUtils.setField(service, "manualPaths", new ManualIngestPaths(false, null, null, null));
+        ReflectionTestUtils.setField(service, "organizationJournal", journal);
+        var movie = new MovieMagnetIngestTask();
+        movie.setId("film"); movie.setTempPath("/B/MediaNexus-Ingest/film"); movie.setStatus("PENDING");
+        var show = new SeriesMagnetIngestTask();
+        show.setId("show"); show.setTempPath("/B/MediaNexus-Ingest/show"); show.setStatus("PENDING");
+        when(journal.status(anyString(), anyString())).thenAnswer(call -> new OrganizationRecoveryJournal.RecoveryStatus(
+                call.getArgument(0), call.getArgument(1), "MANUAL", "RUNNING", 0, 0, null));
+        ReflectionTestUtils.invokeMethod(service, "resumePendingMovie", movie);
+        ReflectionTestUtils.invokeMethod(service, "resumePendingSeries", show);
+        verify(journal).status("movie", "film");
+        verify(journal).status("series", "show");
+        verifyNoInteractions(movies, series, client);
+    }
+
     @Test void pendingRecoveryRevalidatesFileEvidenceWithoutRiskPermissionAndNeverSubmitsOnReadFailure() {
         var movies = mock(MovieMagnetIngestTaskMapper.class);
         var series = mock(SeriesMagnetIngestTaskMapper.class);

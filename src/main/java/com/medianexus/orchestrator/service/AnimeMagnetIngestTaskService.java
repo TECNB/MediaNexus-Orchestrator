@@ -209,6 +209,7 @@ public class AnimeMagnetIngestTaskService {
         for (var task : taskMapper.selectList(new LambdaQueryWrapper<AnimeMagnetIngestTask>()
                 .apply(WITHOUT_ORGANIZATION_JOURNAL)
                 .in(AnimeMagnetIngestTask::getStatus, List.of("PENDING", "DOWNLOADING", "ORGANIZING")))) {
+            if ("PENDING".equals(task.getStatus()) && (task.getOpenlistTaskId() != null || task.getErrorMessage() != null)) continue;
             if (manualPaths.staged(task.getId(), task.getTempPath())) executorService.submit(() -> runTask(task.getId()));
         }
     }
@@ -712,6 +713,9 @@ public class AnimeMagnetIngestTaskService {
                             return openListClient.addOfflineDownload(task.getTempPath(), task.getMagnet());
                         }
                         public void submitted(String id) { markDownloading(taskId, id); }
+                        public void recoverSubmittedCheckpoint(String id) {
+                            updateTask(taskId, "DOWNLOADING", "downloading", id, null, null);
+                        }
                         public void progress(OpenListOfflineTaskInfo snapshot) { refreshTaskUpdatedAt(taskId); }
                         public void organize(String id) {
                             if (!staged) safeDeleteOpenListTask(taskId, id);
@@ -1194,9 +1198,10 @@ public class AnimeMagnetIngestTaskService {
             updateWrapper.set(AnimeMagnetIngestTask::getFinishedAt, LocalDateTime.now());
         }
         int updated = taskMapper.update(updateWrapper);
-        if (("strm_delivery".equals(stage) || "organization_recovery".equals(stage)
+        if (("submitted".equals(stage) || "downloading".equals(stage) || "organizing".equals(stage)
+                || "strm_delivery".equals(stage) || "organization_recovery".equals(stage)
                 || "succeeded".equals(stage) || "delivery_failed".equals(stage)) && updated != 1)
-            throw new IllegalStateException("动漫交付检查点未持久化");
+            throw new IllegalStateException("动漫任务检查点未持久化");
         if (failedTask != null) {
             taskNotifier.failed("anime", taskId, failedTask.getCreatedByUserId(), failedTask.getTitle(), failedTask.getStage(), errorMessage);
         }

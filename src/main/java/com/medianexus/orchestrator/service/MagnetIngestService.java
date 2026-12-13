@@ -321,7 +321,10 @@ public class MagnetIngestService {
     }
 
     private void resumePendingMovie(MovieMagnetIngestTask task) {
-        if (staged(task.getId(), task.getTempPath())) { runMovieTask(task.getId()); return; }
+        if (staged(task.getId(), task.getTempPath())) {
+            if (organizationJournal.status("movie", task.getId()) == null) runMovieTask(task.getId());
+            return;
+        }
         try {
             var presence = mediaLibraryPresenceService.checkForAutomation(new BgmWishlistTaskGateway.Target(
                     "MOVIE", task.getTmdbId(), null, task.getTitle(), task.getOriginalTitle(), task.getYear()));
@@ -338,7 +341,10 @@ public class MagnetIngestService {
     }
 
     private void resumePendingSeries(SeriesMagnetIngestTask task) {
-        if (staged(task.getId(), task.getTempPath())) { runSeriesTask(task.getId()); return; }
+        if (staged(task.getId(), task.getTempPath())) {
+            if (organizationJournal.status("series", task.getId()) == null) runSeriesTask(task.getId());
+            return;
+        }
         try {
             var presence = mediaLibraryPresenceService.checkForAutomation(new BgmWishlistTaskGateway.Target(
                     "SERIES", task.getTmdbId(), task.getSeasonNumber(), task.getTitle(), task.getOriginalTitle(), null));

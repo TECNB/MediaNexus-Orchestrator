@@ -52,7 +52,7 @@ class ManualOrganization {
     }
 
     // Each step describes the next work, so REVIEW can resume without repeating completed steps.
-    enum Step { PLAN, INSPECT, BACKUP, PUBLISH, ENQUEUE, DELIVERY, VERIFY, CLEANUP, FINISH }
+    enum Step { PLAN, INSPECT, BACKUP, PUBLISH, ENQUEUE, RESUME_DELIVERY, DELIVERY, VERIFY, CLEANUP, FINISH }
     static final class State {
         public String hash;
         public Long userId;
@@ -142,7 +142,7 @@ class ManualOrganization {
                     "/tasks/" + row.taskType() + "/" + row.taskId());
             session.log("missing_confirm", "缺集提醒发送结果 · " + result);
         } else {
-            if ("RESUME".equals(action)) s.step = Step.ENQUEUE;
+            if ("RESUME".equals(action)) s.step = Step.RESUME_DELIVERY;
             session.transition("ORGANIZING", switch (action) {
                 case "CONFIRM_IDENTITY" -> "已确认作品身份，等待继续整理";
                 case "CONFIRM_REPLACE" -> "已确认替换，等待复核并备份原版";
@@ -171,12 +171,17 @@ class ManualOrganization {
                 case INSPECT -> "新资源挂载或旧版范围尚未核实";
                 case BACKUP -> "旧版备份待核查";
                 case PUBLISH -> "文件发布待核查";
-                case ENQUEUE, DELIVERY -> "交付任务待核查";
+                case ENQUEUE, RESUME_DELIVERY, DELIVERY -> "交付任务待核查";
                 case VERIFY -> "目标文件、指针或 Emby 身份待核查";
                 case CLEANUP -> "备份清理待核查";
                 case FINISH -> "原任务完成状态待核查";
             };
-            session.transition("REVIEW", reason + "，已保留现场");
+            // 事务可能回滚，内存中的下一步可能仍需确认。只从本执行者最后提交的断点进入核查。
+            Row saved = mapper.get(row.taskType(), row.taskId());
+            if (saved == null) throw failure;
+            if (!saved.ownerToken().equals(row.ownerToken()) || !"RUNNING".equals(saved.status())
+                    || saved.version() > session.row.version()) return;
+            new Session(saved).transition("REVIEW", reason + "，已保留现场");
         }
     }
 
@@ -194,11 +199,14 @@ class ManualOrganization {
         }
         void advance() {
             var input = s.input;
-            if (s.step == Step.PLAN) {
+            if (s.step == Step.PLAN && s.decision == null) {
                 var tree = cd2.readStaging(s.temp);
                 if (tree.isEmpty()) throw new IllegalStateException("暂存区尚未可读");
                 s.decision = planner.plan(s.temp, s.target, tree, input);
                 s.milestones.put("T3", System.currentTimeMillis());
+                save(0);
+            }
+            if (s.step == Step.PLAN) {
                 s.step = Step.INSPECT;
                 if (!Set.of("PASS", "CONFIRM").contains(s.decision.verdict()) || s.decision.plan() == null
                         || s.decision.plan().publication().entries().stream().anyMatch(e -> "UNKNOWN".equals(e.kind()))) {
@@ -248,11 +256,12 @@ class ManualOrganization {
                     LibraryOrganizationPlan.join(s.target, e.targetName()), e.bytes())).toList();
             int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind())).count();
             String type = "manual_" + row.taskType();
-            if (s.step == Step.ENQUEUE) {
-                String status = delivery.status(type, row.taskId());
-                if (status == null) delivery.enqueue(input.category(), s.target, videos,
+            if (s.step == Step.ENQUEUE || s.step == Step.RESUME_DELIVERY) {
+                // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。
+                delivery.enqueue(input.category(), s.target, videos,
                         new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
-                else if ("FAILED".equals(status)) delivery.resumeSaved(type, row.taskId());
+                if (s.step == Step.RESUME_DELIVERY && "FAILED".equals(delivery.status(type, row.taskId())))
+                    delivery.resumeSaved(type, row.taskId());
                 s.step = Step.DELIVERY;
                 transition("MOUNT", "已排入交付队列，等待挂载、指针和 Emby 验收");
             }
@@ -306,6 +315,7 @@ class ManualOrganization {
             boolean paused = !s.choices().isEmpty() || failed;
             String stage = switch (phase) {
                 case "MOUNT", "STRM", "EMBY" -> "strm_delivery";
+                case "ORGANIZING" -> s.step == Step.FINISH ? "strm_delivery" : "organizing";
                 default -> phase.toLowerCase(Locale.ROOT);
             };
             tx.executeWithoutResult(ignored -> {
