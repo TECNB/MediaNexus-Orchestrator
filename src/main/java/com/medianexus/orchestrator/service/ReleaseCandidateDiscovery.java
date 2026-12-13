@@ -25,12 +25,15 @@ public class ReleaseCandidateDiscovery {
     }
 
     List<Found> searchPanSou(String query, boolean refresh) {
-        return timedSearch("PanSou", query, () -> panSou(panSou.searchMagnets(new PanSouSearchCommand(query, refresh)), query));
+        return timedSearch("PanSou", query, () -> panSou.searchMagnets(new PanSouSearchCommand(query, refresh)).entries().stream()
+                .filter(entry -> PanSouMagnetIdentity.fromUrl(entry.url()).isPresent())
+                .map(entry -> panSouCandidate(entry, query)).toList());
     }
 
     List<Found> searchProwlarr(String query, boolean refresh) {
-        return timedSearch("Prowlarr", query, () -> prowlarr(refresh
-                ? prowlarr.refreshQueries(List.of(query)).get(query) : prowlarr.search(query), query));
+        return timedSearch("Prowlarr", query, () -> (refresh
+                ? prowlarr.refreshQueries(List.of(query)).get(query) : prowlarr.search(query)).stream()
+                .map(release -> prowlarrCandidate(release, query)).toList());
     }
 
     public String moviePrimaryQuery(String title, Integer year) {
@@ -52,28 +55,36 @@ public class ReleaseCandidateDiscovery {
     private List<Found> panSou(PanSouSearchResult result, String query) {
         return result.entries().stream().filter(entry -> PanSouMagnetIdentity.fromUrl(entry.url()).isPresent()).map(entry -> {
             tables.rememberSourceTitles(entry.url(), entry.sourceTitles());
-            var parsed = tags.parse(entry.note());
-            var item = new ProwlarrReleaseItemResponse(entry.note(), entry.sizeBytes(), null, null, null,
-                    entry.source(), entry.datetime(), null, entry.url(), parsed.resolutionTags(), parsed.dynamicRangeTags(),
-                    parsed.seasonTags(), "PanSou；来源报告体积/画质/字幕为声明；做种与可下载性未知", query, List.of(),
-                    ReleaseFileEvidence.unverified("排队等待文件表补证"));
-            return new Found(PanSouMagnetIdentity.fromUrl(entry.url()).orElseThrow().btih(), item, null, entry.sizeConflict(), entry.sourceTitles());
+            return panSouCandidate(entry, query);
         }).toList();
+    }
+
+    private Found panSouCandidate(PanSouSearchEntry entry, String query) {
+        var parsed = tags.parse(entry.note());
+        var item = new ProwlarrReleaseItemResponse(entry.note(), entry.sizeBytes(), null, null, null,
+                entry.source(), entry.datetime(), null, entry.url(), parsed.resolutionTags(), parsed.dynamicRangeTags(),
+                parsed.seasonTags(), "PanSou；来源报告体积/画质/字幕为声明；做种与可下载性未知", query, List.of(),
+                ReleaseFileEvidence.unverified("排队等待文件表补证"));
+        return new Found(PanSouMagnetIdentity.fromUrl(entry.url()).orElseThrow().btih(), item, null, entry.sizeConflict(), entry.sourceTitles());
     }
 
     private List<Found> prowlarr(List<ProwlarrRelease> releases, String query) {
         return releases.stream().map(release -> {
             tables.remember(release);
-            var parsed = tags.parse(release.title());
-            var item = new ProwlarrReleaseItemResponse(release.title(), release.size(), release.seeders(), release.leechers(),
-                    release.grabs(), release.indexer(), release.publishDate(), release.indexerId(), release.downloadRef(),
-                    parsed.resolutionTags(), parsed.dynamicRangeTags(), parsed.seasonTags(),
-                    "Prowlarr；容量/做种为索引器报告，目标内容等待文件表核验", query, List.of(),
-                    ReleaseFileEvidence.unverified("排队等待文件表补证"));
-            String identity = ReleaseFileTables.magnet(release).flatMap(PanSouMagnetIdentity::fromUrl)
-                    .map(PanSouMagnetIdentity::btih).orElse("release:" + release.indexerId() + ":" + release.downloadRef());
-            return new Found(identity, item, release, false);
+            return prowlarrCandidate(release, query);
         }).toList();
+    }
+
+    private Found prowlarrCandidate(ProwlarrRelease release, String query) {
+        var parsed = tags.parse(release.title());
+        var item = new ProwlarrReleaseItemResponse(release.title(), release.size(), release.seeders(), release.leechers(),
+                release.grabs(), release.indexer(), release.publishDate(), release.indexerId(), release.downloadRef(),
+                parsed.resolutionTags(), parsed.dynamicRangeTags(), parsed.seasonTags(),
+                "Prowlarr；容量/做种为索引器报告，目标内容等待文件表核验", query, List.of(),
+                ReleaseFileEvidence.unverified("排队等待文件表补证"));
+        String identity = ReleaseFileTables.magnet(release).flatMap(PanSouMagnetIdentity::fromUrl)
+                .map(PanSouMagnetIdentity::btih).orElse("release:" + release.indexerId() + ":" + release.downloadRef());
+        return new Found(identity, item, release, false);
     }
 
     public record Found(String identity, ProwlarrReleaseItemResponse item, ProwlarrRelease release, boolean sizeConflict,

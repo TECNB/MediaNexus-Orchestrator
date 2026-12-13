@@ -170,7 +170,8 @@ public class ReleaseCandidateComparison implements AutoCloseable {
     private List<SearchQuery> interactivePlan(Comparison comparison) {
         ReleaseTarget target = comparison.target;
         List<String> titles = target.season() == null ? movieTitles(target) : target.titles();
-        String suffix = target.season() == null ? " " + target.year() : " S%02d".formatted(target.season());
+        String suffix = target.season() != null ? " S%02d".formatted(target.season())
+                : target.year() == null ? "" : " " + target.year();
         String first = titles.get(0);
         String second = titles.size() > 1 ? titles.get(1) : first;
         String alias = comparison.panSouAlias != null ? comparison.panSouAlias : second;
@@ -241,9 +242,11 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                     state.searching = --searching > 0;
                     for (var entry : entries) {
                         try { merge(entry, query.key()); }
-                        catch (RuntimeException invalid) {
+                        catch (com.medianexus.orchestrator.common.exception.BusinessException invalid) {
                             Discovered candidate = state.candidates.get(entry.identity());
                             if (candidate != null) {
+                                if (submissionSafety != null && candidate.magnet != null)
+                                    submissionSafety.rememberInvalidFileTable(candidate.magnet);
                                 candidate.version++;
                                 candidate.item = candidate.item.withEvidence(new ReleaseFileEvidence("UNSUITABLE",
                                         "来源声明无法安全核验", null, null, null, false, false), candidate.item.resolutionTags());
@@ -271,8 +274,12 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                         && entry.sourceTitles().stream().noneMatch(state.target::possiblyRelated)) return;
                 candidate = new Discovered(entry, query);
                 state.candidates.put(id, candidate);
-                for (var previous : entries) candidate.merge(previous, query);
+                for (var previous : entries) {
+                    candidate.merge(previous, query);
+                    rememberSource(previous);
+                }
             } else {
+                rememberSource(entry);
                 int before = candidate.titles.size();
                 var previous = candidate.item;
                 var originalRelease = candidate.release;
@@ -305,6 +312,11 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                         null, null, null, false, false), candidate.item.resolutionTags());
                 break;
             }
+        }
+
+        void rememberSource(ReleaseCandidateDiscovery.Found entry) {
+            if (entry.release() == null) fileTables.rememberSourceTitles(entry.item().downloadRef(), entry.sourceTitles());
+            else fileTables.remember(entry.release());
         }
 
         boolean pending(Discovered candidate) {

@@ -290,6 +290,22 @@ class ReleaseCandidateComparisonTest {
         } finally { release.countDown(); }
     }
 
+    @Test void missingMovieYearDoesNotGenerateNullQuery() throws Exception {
+        String id = search.searchMovie(new MovieReleaseSearchRequest(null, null, "Arrival", null, null, null)).comparison().id();
+        assertThat(await(id).comparison().searchQueries()).isEqualTo(2);
+        verify(client).searchMagnets(new PanSouSearchCommand("Arrival", false));
+        verify(prowlarr).search("Arrival");
+    }
+
+    @Test void invalidDeclarationDoesNotDiscardHealthySibling() throws Exception {
+        var invalid = new PanSouSearchEntry(magnet(1), "", "Show", null, "source", null, false, List.of("x".repeat(4097)));
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(invalid, entry(2, "Show", null))));
+        var result = await(search.searchSeries(request).comparison().id());
+        assertThat(result.comparison().recommendedRef()).isEqualTo(magnet(2));
+        assertThat(result.items()).extracting(item -> item.evidence().status()).containsExactly("RECOMMENDABLE", "UNSUITABLE");
+        verify(guangya, never()).resolve(eq(magnet(1)), any());
+    }
+
     @Test void streamsFourSearchesAndRefillsFourSlotsUntilAllCandidatesFinish() throws Exception {
         var started = new CountDownLatch(4);
         var slowSource = new CountDownLatch(1);
