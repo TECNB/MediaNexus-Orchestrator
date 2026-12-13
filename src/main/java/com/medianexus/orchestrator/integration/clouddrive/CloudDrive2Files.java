@@ -7,17 +7,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class CloudDrive2Files {
 
-    private final CloudDrive2FileOperations client;
-
-    public static CloudDrive2Files staged(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient pat) {
-        return new CloudDrive2Files(new PikPakStagedFiles(pat));
-    }
-
-    private CloudDrive2Files(CloudDrive2FileOperations client) {
-        this.client = client;
-    }
-
-    @org.springframework.beans.factory.annotation.Autowired
+    private final CloudDrive2GrpcClient client;
 
     public CloudDrive2Files(CloudDrive2GrpcClient client) {
         this.client = client;

@@ -44,8 +44,8 @@ import org.junit.jupiter.api.io.TempDir;
 class ManualReplacementTest {
     private static final String STAGE = "/new/MediaNexus-Ingest/task";
     private static final String TARGET = "/new/TV/Show/Season 01";
-    private static final String SOURCE = "/new/TV/Show/Season 01";
-    private static final String ROOT = "/new/MediaNexus-Backup";
+    private static final String SOURCE = "/NewCloud/TV/Show/Season 01";
+    private static final String ROOT = "/NewCloud/MediaNexus-Backup";
     private static final String TASK = ROOT + "/task";
     private static final String BACKUP = TASK + "/Season 01";
     private final EmbyClient emby = mock(EmbyClient.class);
@@ -77,15 +77,15 @@ class ManualReplacementTest {
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
         var archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
-        replacement = new ManualReplacement(emby, targets, json, reads, strm, archive);
+        replacement = new ManualReplacement(emby, targets, properties, json, reads, strm, archive);
         folder = output.resolve("Show/Season 01");
         when(cd2.list(anyString(), eq(true))).thenAnswer(call -> {
             String path = call.getArgument(0);
             if (!directories.containsKey(path)) throw new AssertionError("Unexpected list " + path);
             return directories.get(path);
         });
-        directories.put("/new/TV", List.of(directory("/new/TV/Show")));
-        directories.put("/new/TV/Show", List.of());
+        directories.put("/NewCloud/TV", List.of(directory("/NewCloud/TV/Show")));
+        directories.put("/NewCloud/TV/Show", List.of());
     }
 
     private static Listed directory(String path) {
@@ -112,9 +112,9 @@ class ManualReplacementTest {
         when(emby.replacementSeries(42)).thenReturn(List.of(show));
         when(emby.replacementSeasons("show")).thenReturn(List.of(season));
         when(emby.replacementEpisodes("season", 1)).thenReturn(List.of(two, one), List.of(one, two));
-        directories.put("/new/TV/Show", List.of(directory(SOURCE)));
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
         directories.put(SOURCE, files(SOURCE));
-        directories.put("/new", List.of(directory(ROOT)));
+        directories.put("/NewCloud", List.of(directory(ROOT)));
         directories.put(ROOT, List.of(directory(TASK)));
         directories.put(TASK, List.of());
     }
@@ -153,7 +153,7 @@ class ManualReplacementTest {
         String path = TARGET + "/" + name;
         var input = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
         var previous = new Snapshot(plan, "mapping", Map.of(), List.of(new FileEvidence(path, path, path, "id", "", 222)));
-        directories.put("/new/TV/Show", List.of(directory(SOURCE)));
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
         var video = new Listed(name, SOURCE + "/" + name, 222, false);
         directories.put(SOURCE, List.of(video, directory(SOURCE + "/release")));
         directories.put(SOURCE + "/release", List.of());
@@ -172,7 +172,7 @@ class ManualReplacementTest {
         assertThat(inspect()).isNull();
         verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/a.mkv", 101);
         verify(reads).requireReadable("/mount/new/MediaNexus-Ingest/task/sub/b.mkv", 102);
-        directories.put("/new/TV/Show", List.of(directory(SOURCE)));
+        directories.put("/NewCloud/TV/Show", List.of(directory(SOURCE)));
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
         verifyNoInteractions(organizer);
     }
@@ -192,7 +192,7 @@ class ManualReplacementTest {
         Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/one.mkv\n/other.mkv");
         assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).isInstanceOf(Conflict.class);
         when(emby.replacementSeries(42)).thenReturn(List.of());
-        directories.put("/new/TV/Show", List.of());
+        directories.put("/NewCloud/TV/Show", List.of());
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
         verify(cd2, never()).move(anyString(), anyString());
     }
@@ -200,10 +200,10 @@ class ManualReplacementTest {
     @Test
     void bangumiOnlyAnimeAllowsOnlyVacantAdditionAfterAdmission() {
         var anime = LibraryOrganizationPlan.publish(STAGE, "/new/Anime/Show/Season 01", plan.publication().entries());
-        directories.put("/new/Anime", List.of());
+        directories.put("/NewCloud/Anime", List.of());
         assertThat(replacement.inspect("ANIME", null, 1, anime)).isNull();
-        directories.put("/new/Anime", List.of(directory("/new/Anime/Show")));
-        directories.put("/new/Anime/Show", List.of(directory("/new/Anime/Show/Season 01")));
+        directories.put("/NewCloud/Anime", List.of(directory("/NewCloud/Anime/Show")));
+        directories.put("/NewCloud/Anime/Show", List.of(directory("/NewCloud/Anime/Show/Season 01")));
         assertThatThrownBy(() -> replacement.inspect("ANIME", null, 1, anime)).isInstanceOf(Conflict.class);
         verifyNoInteractions(emby, organizer);
     }
@@ -248,7 +248,7 @@ class ManualReplacementTest {
         Existing old = inspect();
         doAnswer(call -> {
             assertThat(actions).containsValue(ActionState.SENT);
-            directories.put("/new/TV/Show", List.of());
+            directories.put("/NewCloud/TV/Show", List.of());
             directories.put(TASK, List.of(directory(BACKUP)));
             directories.put(BACKUP, files(BACKUP));
             throw new IllegalStateException("lost move");

@@ -45,11 +45,8 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         this.properties = properties;
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
-    private com.medianexus.orchestrator.integration.pikpak.PikPakPatClient pat;
-
     private CloudDrive2Publication publication() {
-        return new CloudDrive2Publication(pat == null ? fileOperations : new PikPakStagedFiles(pat), properties, targetRegistry, openList);
+        return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList);
     }
 
     public void prepareStaging(String stagingDirectory) {

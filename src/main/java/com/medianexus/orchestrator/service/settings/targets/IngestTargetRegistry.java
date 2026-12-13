@@ -96,13 +96,6 @@ public class IngestTargetRegistry {
         return targetForPath(state, path, IngestTargetState.Target::ingestPrefix).cloudDrivePrefix();
     }
 
-    /** 直接反查播放挂载所属的入库路径，不能借用 CD2 别名推断操作盘。 */
-    public String ingestPathForMedia(String sourcePath) {
-        String path = normalizePath(sourcePath);
-        var target = targetForPath(readState(), path, IngestTargetState.Target::mediaSourcePrefix);
-        return mappedPath(path, target.mediaSourcePrefix(), target.ingestPrefix());
-    }
-
     public String toCloudDriveMediaPath(String sourcePath, String legacySource, String legacyCloud) {
         String path = normalizePath(sourcePath);
         IngestTargetState state = readState();
