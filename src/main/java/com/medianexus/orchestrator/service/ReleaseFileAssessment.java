@@ -217,6 +217,8 @@ public class ReleaseFileAssessment {
                 || table.files().stream().anyMatch(file -> target.matchesJoinedSeriesTitles(
                         file.path().substring(file.path().lastIndexOf('/') + 1)))))
             return assessment("NEEDS_PROCESSING", "连写别名对应单集，请按分集选择入库", table, null, null, false, false, List.of());
+        var retained = shared.result().entries().stream().filter(entry -> "RETAIN".equals(entry.kind()))
+                .map(entry -> entry.sourcePath()).collect(Collectors.toSet());
         boolean identity = target.matches(table.rootName());
         Set<Integer> rootSeasons = seasons(table.rootName());
         List<TorrentFileTable.Entry> main = new ArrayList<>();
@@ -238,6 +240,7 @@ public class ReleaseFileAssessment {
             if (target.season() == null && !rename.isMovieFeatureVideo(name, file.sizeBytes())) continue;
             String relative = file.path().startsWith(table.rootName() + "/") ? file.path().substring(table.rootName().length() + 1) : file.path();
             if (target.season() == null) {
+                if (retained.contains(file.path())) continue;
                 boolean extended = MovieReleaseTitle.matchesExtendedEdition(target, name)
                         && sourceTitles.stream().anyMatch(title -> MovieReleaseTitle.declaresExtendedEdition(target, title));
                 if (AUXILIARY_DIRECTORY.matcher(relative).find()

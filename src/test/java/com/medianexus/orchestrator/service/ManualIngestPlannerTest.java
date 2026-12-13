@@ -209,4 +209,13 @@ class ManualIngestPlannerTest {
                 .contains("identity", "episodes", "extra");
         assertThat(plan(request, "a/Show.S01E05.mkv", "b/Show.S01E05.mkv").verdict()).isEqualTo("STOP");
     }
+
+    @Test void movieDeliveryKeepsPairedMakingOfOutOfPublication() {
+        String main = "Farewell My Concubine (1993) (1080p BluRay x265 10bit Tigole).mkv";
+        var input = new Input("MOVIE", null, "Farewell My Concubine", null, 1993, null, main, null);
+        var decision = plan(input, main, "Featurettes/Making of Farewell My Concubine (1993).mkv");
+        assertThat(decision.verdict()).isEqualTo("PASS");
+        assertThat(decision.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
+        assertThat(decision.plan().expectedTargetNames()).hasSize(1);
+    }
 }

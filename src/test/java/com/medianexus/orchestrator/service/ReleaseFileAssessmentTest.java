@@ -369,4 +369,18 @@ class ReleaseFileAssessmentTest {
                 new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
                         java.util.Map.of(single.inventory().files().get(0).key(), 5), false, false)).status()).isEqualTo("RECOMMENDABLE");
     }
+
+    @Test void pairedMakingOfStaysInStaging() {
+        var movie = ReleaseTarget.of("Farewell My Concubine", null, null, 1993, null, null);
+        String root = "Farewell My Concubine (1993) (1080p BluRay x265 10bit Tigole)";
+        String extra = "Featurettes/Making of Farewell My Concubine (1993).mkv";
+        var pack = table(root, root + ".mkv", extra);
+        var result = assessment.assess(movie, List.of(root), pack);
+        assertThat(result.evidence().status()).isEqualTo("RECOMMENDABLE");
+        assertThat(result.evidence().targetFiles()).isEqualTo(1);
+        assertThat(result.isolationRequired()).isTrue();
+        for (String bad : List.of(extra.replace("1993", "1994"), extra.replace("Making of ", ""), "Featurettes/CD2.mkv"))
+            assertThat(assessment.assess(movie, List.of(root), table(root, root + ".mkv", bad)).evidence().status())
+                    .as(bad).isNotEqualTo("RECOMMENDABLE");
+    }
 }

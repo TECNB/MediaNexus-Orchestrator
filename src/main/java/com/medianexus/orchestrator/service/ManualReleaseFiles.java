@@ -97,6 +97,7 @@ final class ManualReleaseFiles {
 
     private static final Pattern SAMPLE_SUFFIX = Pattern.compile("(?i)[ ._-]+(?:sample|\\(sample\\)|\\[sample\\])(?=\\.[a-z0-9]+$)");
     private final Map<String, Integer> verifiedStems = new HashMap<>();
+    private String makingOfPath;
     private Set<String> movieNames = Set.of();
     private Map<String, String> seasonNames = Map.of();
     private final Set<Integer> joinedEpisodes = new HashSet<>();
@@ -111,9 +112,11 @@ final class ManualReleaseFiles {
                 if (!receivedNames.add(name)) repeatedNames.add(name);
             }
         }
-        if (!series && !adult)
+        if (!series && !adult) {
+            makingOfPath = MovieReleaseTitle.pairedMakingOf(target, paths.stream().filter(rename::isVideo).toList());
             movieNames = paths.stream().map(path -> path.substring(path.lastIndexOf('/') + 1))
                     .collect(java.util.stream.Collectors.toSet());
+        }
         if (series && target.expectedEpisodes() != null && explicitTargetSeason && recognized() && !identityConflict())
             seasonNames = SeriesEpisodeEvidence.completeSeason(paths, target, rename);
         if (!interactive || target.expectedEpisodes() == null) return;
@@ -386,6 +389,10 @@ final class ManualReleaseFiles {
         }
         if (series && rename.isVideo(name) && SeriesEpisodeEvidence.standaloneCommentary(name, target)) {
             entries.add(file.entry("RETAIN", null, null, "独立评论视频，原件留在暂存区"));
+            return;
+        }
+        if (path.equals(makingOfPath)) {
+            entries.add(file.entry("RETAIN", null, null, "同名同年制作花絮，原件留在暂存区"));
             return;
         }
         String[] segments = relative.split("/");

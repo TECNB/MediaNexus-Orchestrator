@@ -1,5 +1,6 @@
 package com.medianexus.orchestrator.service;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 /** 电影文件名变体只允许省略标点或定冠词，保留分部、数字和副标题。 */
@@ -11,6 +12,23 @@ final class MovieReleaseTitle {
             "(?i)(?<![a-z0-9])(?:cd|disc|disk|pt)[ ._-]*\\d+(?![a-z0-9])|(?:part)[ ._-]*\\d+[ ._-]*(?:of|/)[ ._-]*\\d+|making[ ._-]+of|featurette|documentary|behind[ ._-]+the[ ._-]+scenes|花絮|纪录片");
 
     private MovieReleaseTitle() {}
+
+    static String pairedMakingOf(ReleaseTarget target, List<String> videos) {
+        if (target.year() == null || videos.size() != 2) return null;
+        for (String extra : videos) {
+            var match = Pattern.compile("(?i)^(.*?)(?:Featurettes/)Making of (.+)\\.[a-z0-9]+$").matcher(extra);
+            if (!match.matches() || !match.group(1).isEmpty() && !match.group(1).endsWith("/")) continue;
+            String main = videos.get(0).equals(extra) ? videos.get(1) : videos.get(0);
+            if (!main.startsWith(match.group(1))) continue;
+            String name = main.substring(match.group(1).length());
+            if (name.contains("/") || !name.startsWith(match.group(2) + " ") || splitOrSupplement(name)) continue;
+            if (!name.substring(match.group(2).length()).matches("(?i) \\((?:720p|1080p|2160p) (?:bluray|web-dl) [xh]26[45](?: 10bit)? [a-z]+\\)\\.[a-z0-9]+")) continue;
+            String identity = ReleaseTarget.comparable(match.group(2));
+            if (target.titles().stream().anyMatch(title -> identity.equals(ReleaseTarget.comparable(title) + " " + target.year())))
+                return extra;
+        }
+        return null;
+    }
 
     static boolean ambiguousPart(ReleaseTarget target, String name) {
         var part = PART_SUFFIX.matcher(name);
