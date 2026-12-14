@@ -6,6 +6,7 @@ import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
+import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import jakarta.validation.constraints.*;
 import java.io.IOException;
@@ -40,14 +41,15 @@ public class SeasonDelivery {
     private final LocalStrmDeletion pointers;
     private final MountedVideoMetadata mountedVideos;
     private final ObjectMapper json;
+    private final OrganizationJournalMapper journal;
 
     SeasonDelivery(@org.springframework.context.annotation.Lazy MagnetIngestService ingest, IngestTargetRegistry targets,
                    OpenListClient client, PikPakPatClient cloud, OfflineIngestScheduler scheduler, EmbyClient emby,
                    AnimeEpisodeRenameService names, LocalStrmDeletion pointers, MountedVideoMetadata mountedVideos,
-                   ObjectMapper json) {
+                   ObjectMapper json, OrganizationJournalMapper journal) {
         this.ingest = ingest; this.targets = targets; this.client = client; this.cloud = cloud;
         this.scheduler = scheduler; this.emby = emby; this.names = names; this.pointers = pointers;
-        this.mountedVideos = mountedVideos; this.json = json;
+        this.mountedVideos = mountedVideos; this.json = json; this.journal = journal;
     }
 
     private static final Pattern NUMBER = Pattern.compile("(?i)S(\\d{1,3})E(\\d{1,4})(?!\\d)");
@@ -70,6 +72,24 @@ public class SeasonDelivery {
         }
     }
 
+    private String occupancyReason(OfflineIngestScheduler.Occupant occupant) throws IOException {
+        if (occupant == null) return null;
+        if (occupant.isolated()) return "历史整理已隔离，保护整个季度目录";
+        String[] owner = occupant.owner().split(":", 2);
+        if (owner.length == 2) {
+            var row = journal.get(owner[0], owner[1]);
+            if (row != null && "MANUAL".equals(row.phase()) && "WAITING".equals(row.status())) {
+                return switch (json.readTree(row.payload()).path("phase").asText()) {
+                    case "REVIEW" -> "原任务已暂停，等待核查，仍占用本季目录";
+                    case "DELIVERY_FAILED" -> "原任务交付失败，等待续接，仍占用本季目录";
+                    case "IDENTITY_CONFIRM", "REPLACE_CONFIRM", "MISSING_CONFIRM" -> "原任务等待确认，仍占用本季目录";
+                    default -> "原任务仍占用本季目录";
+                };
+            }
+        }
+        return "季度目录有在途任务";
+    }
+
     private Inspection inspect(Target target, String directory) throws IOException {
         var binding = targets.bindingForPath(target.category(), directory).orElseThrow();
         Path root = Path.of(binding.rootPath()), dir = Path.of(directory);
@@ -83,7 +103,7 @@ public class SeasonDelivery {
         if (identity == null || "unknown".equals(identity.account()) || identity.rootId().isBlank()
                 || !identity.equals(cloud.offlineDirectory(directory))) throw new IOException();
         var occupant = scheduler.occupant(identity);
-        String blocked = occupant == null ? null : occupant.isolated() ? "历史整理已隔离，保护整个季度目录" : "季度目录有在途任务";
+        String blocked = occupancyReason(occupant);
         var files = new TreeMap<Integer, List<File>>();
         try (var round = cloud.readRound()) {
             if (cloud.directoryId(root.toString()) == null) throw new IOException();

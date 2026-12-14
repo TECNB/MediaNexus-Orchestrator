@@ -8,6 +8,7 @@ import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
+import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import java.nio.file.*;
 import java.util.*;
@@ -22,6 +23,7 @@ class SeasonDeliveryTest {
     final SeasonDelivery.Target target = new SeasonDelivery.Target(42, 1, "TV", "Show", null);
     final String dir = "/TV/Show/Season 1";
     final OpenListClient.OfflineDirectory account = new OpenListClient.OfflineDirectory("account", "root", dir);
+    final OrganizationJournalMapper journal = mock(OrganizationJournalMapper.class);
     SeasonDelivery service;
     Path first, second;
 
@@ -49,7 +51,7 @@ class SeasonDeliveryTest {
         Files.writeString(first, "/source/Show/Season 1/Show S01E01.mkv");
         when(emby.seasonPaths(42, 1)).thenReturn(Map.of(1, Set.of(first.toString()), 3, Set.of("/other.strm")));
         service = new SeasonDelivery(ingest, targets, client, cloud, scheduler, emby, names,
-                new LocalStrmDeletion(props), mock(MountedVideoMetadata.class), new ObjectMapper());
+                new LocalStrmDeletion(props), mock(MountedVideoMetadata.class), new ObjectMapper(), journal);
     }
 
     @Test void repairsOnlyMissingEntryAndRefreshesWithoutOverwriting() throws Exception {
@@ -65,6 +67,17 @@ class SeasonDeliveryTest {
         Files.writeString(second, "/unrelated.mkv");
         assertThatThrownBy(() -> service.repair(target, 2)).isInstanceOf(BusinessException.class);
         assertThat(Files.readString(second)).isEqualTo("/unrelated.mkv");
+    }
+
+    @Test void pausedTaskKeepsItsClaimUntilItFinishes() {
+        when(scheduler.occupant(account)).thenReturn(new OfflineIngestScheduler.Occupant("series:test", false));
+        when(journal.get("series", "test")).thenReturn(
+                new OrganizationJournalMapper.Row("series", "test", "{\"phase\":\"REVIEW\"}", "MANUAL", "WAITING", 1, "", 0, 0, null),
+                new OrganizationJournalMapper.Row("series", "test", "{}", "MANUAL", "RUNNING", 2, "", 0, 0, null));
+        var paused = service.check(target);
+        assertThat(paused.owner()).isEqualTo("series:test");
+        assertThat(paused.reason(4)).contains("暂停", "等待核查", "占用").doesNotContain("在途");
+        assertThat(service.check(target).blocked()).contains("在途");
     }
 
     @Test void isolationAndUnknownAccountPreventCreation() {
