@@ -372,6 +372,59 @@ class CloudDrive2PublicationTest {
         organizer.verifyFiles(saved);
     }
 
+    private Snapshot interruptedPublish() {
+        Entry[] entries = new Entry[27];
+        for (int i = 0; i < entries.length; i++)
+            entries[i] = source(i, "pack/" + i + ".mkv", "E" + i + ".mkv", "VIDEO", 100 + i);
+        var snapshot = organizer.capture(plan(entries));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            states.put(key, state);
+            if (key.endsWith(":publish") && state == SENT) throw new IllegalStateException("shutdown");
+        })).hasMessage("shutdown");
+        return snapshot;
+    }
+
+    private CloudDrive2LibraryOrganizer.PublishRecheck recheck(Runnable verify, Runnable consume) {
+        return new CloudDrive2LibraryOrganizer.PublishRecheck() {
+            public void save(String key, ActionState state) { states.put(key, state); }
+            public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> sources, List<String> targets) {
+                assertThat(key).isEqualTo("CD2_STAGED:2:publish");
+                assertThat(sources).containsExactly(STAGE + "/Season 01");
+                assertThat(targets).containsExactly(TARGET);
+                return new CloudDrive2LibraryOrganizer.RetryPermit(1, 500, verify, consume);
+            }
+        };
+    }
+
+    @Test void recheckMovesOnlyStableWholeSeasonOnce() {
+        var snapshot = interruptedPublish();
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        var order = new ArrayList<String>();
+        drive.loseReceipt = true;
+        organizer.resume(snapshot, states, recheck(() -> order.add("check"), () -> {
+            assertThat(drive.moves).isEmpty();
+            order.add("consume");
+        }));
+        assertThat(order).containsExactly("check", "check", "consume", "check");
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Season 01"));
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void recheckStopsOnPartialSourceOrLateMove() {
+        var snapshot = interruptedPublish();
+        drive.put(CLOUD + "/Season 01/unexpected.mkv", 17);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, recheck(() -> {}, () -> {
+            throw new AssertionError("must not consume");
+        }))).hasMessageContaining("清单不符");
+        drive.tree.remove(CLOUD + "/Season 01/unexpected.mkv");
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, recheck(() -> {},
+                () -> drive.relocate(CLOUD + "/Season 01", FINAL)))).hasMessageContaining("清单不符");
+        organizer.resume(snapshot, states, recheck(() -> {}, () -> { throw new AssertionError("already moved"); }));
+        assertThat(drive.moves).isEmpty();
+        organizer.verifyFiles(snapshot);
+    }
+
     @Test void interruptedCheckpointResumesOnlyUnsentWaves() {
         var snapshot = organizer.capture(plan(source(1, "pack/old.mkv", "new.mkv", "VIDEO", 77)));
         assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {

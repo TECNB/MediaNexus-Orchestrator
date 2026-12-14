@@ -12,7 +12,6 @@ import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.OrganizationRecoveryJournal.PublicationBatch;
-import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import java.util.*;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -20,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** The scheduler owns execution. HTTP decisions only advance a versioned journal checkpoint. */
 @Component
 class ManualOrganization {
+    private final String processId = UUID.randomUUID().toString();
     private final OrganizationJournalMapper mapper;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
@@ -72,6 +72,10 @@ class ManualOrganization {
             return new OfflineIngestScheduler.ReplacementTarget(input.tmdbId(), input.season(), target, directory);
         }
         public Snapshot snapshot;
+        public String publishRecheckProcess;
+        public Long publishRetryConsumed;
+        // 旧断点缺少 RPC 分类。新断点从登记起禁止补移，只有收到服务内部错误才开放核查。
+        public Boolean publishRpcInternal;
         public Step step = Step.PLAN;
         public String phase = "ORGANIZING";
         public String message = "正在核对暂存文件";
@@ -227,7 +231,11 @@ class ManualOrganization {
             session.transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请再次确认是否替换");
             session.notifyMissing();
         } else {
-            if ("RECHECK".equals(action)) s.milestones.put("CHECK_ACCEPTED", System.currentTimeMillis());
+            if ("RECHECK".equals(action)) {
+                s.milestones.put("CHECK_ACCEPTED", System.currentTimeMillis());
+                if (s.step == Step.PUBLISH && s.publishRetryConsumed == null)
+                    s.publishRecheckProcess = processId;
+            }
             if ("RESUME".equals(action)) s.step = Step.RESUME_DELIVERY;
             session.transition("ORGANIZING", switch (action) {
                 case "CONFIRM_IDENTITY" -> "已确认作品身份，等待继续整理";
@@ -277,6 +285,11 @@ class ManualOrganization {
                 var observed = s.batches.get(key);
                 return observed == null ? prior : prior.observed(observed.returned(), prior.confirmed(), observed.blocked());
             });
+            if (s.step == Step.PUBLISH && Boolean.FALSE.equals(paused.s.publishRpcInternal)
+                    && Arrays.stream(failure.getSuppressed()).anyMatch(error ->
+                    error instanceof CloudDrive2MoveFailure move && move.getStatusCode() == io.grpc.Status.Code.INTERNAL))
+                paused.s.publishRpcInternal = true;
+            paused.s.publishRecheckProcess = null;
             paused.s.milestones.put("CHECKED", System.currentTimeMillis());
             String detail = diagnostic(failure);
             org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
@@ -286,7 +299,7 @@ class ManualOrganization {
         }
     }
 
-    private final class Session implements Checkpoint {
+    private final class Session implements CloudDrive2LibraryOrganizer.PublishRecheck {
         Row row;
         final State s;
         Session(Row row) { this.row = row; this.s = read(row); }
@@ -412,6 +425,7 @@ class ManualOrganization {
                 } finally {
                     receipts.remove(new Attempt(row.taskType(), row.taskId()));
                 }
+                s.publishRecheckProcess = null;
                 cd2.verifyFiles(s.snapshot);
                 s.milestones.put("T4", System.currentTimeMillis());
                 s.step = Step.ENQUEUE;
@@ -482,7 +496,36 @@ class ManualOrganization {
                 throw new IllegalStateException("原隔离记录已变化，暂未释放认领");
         }
 
+        @Override public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> sources, List<String> targets) {
+            var batch = s.batches.get(key);
+            Long checked = s.milestones.get("CHECKED");
+            if (!processId.equals(s.publishRecheckProcess) || s.publishRetryConsumed != null
+                    || Boolean.FALSE.equals(s.publishRpcInternal)
+                    || s.step != Step.PUBLISH || s.supplement != null || s.snapshot == null
+                    || !s.snapshot.plan().equals(s.decision.plan())
+                    || !s.temp.equals(s.snapshot.plan().publication().stagingDirectory())
+                    || !s.target.equals(s.snapshot.plan().targetDirectory())
+                    || s.actions.get(key) != ActionState.SENT || Collections.frequency(s.actions.values(), ActionState.SENT) != 1
+                    || batch == null || !key.equals(batch.key()) || !"publish".equals(batch.operation())
+                    || batch.returned() != null || batch.confirmed() != null || batch.blocked()
+                    || !sources.equals(batch.sources()) || !targets.equals(batch.targets())
+                    || batch.registered() <= 0 || checked == null || checked < batch.registered()) return null;
+            return new CloudDrive2LibraryOrganizer.RetryPermit(batch.registered(), checked, () -> {
+                mapping();
+                if (s.existing != null) replacement.requireBackup(s.existing, s.actions, s.temp);
+                else if (s.actions.keySet().stream().anyMatch(k -> k.startsWith("replacement:")))
+                    throw new ManualReplacement.Conflict("原版备份记录不完整");
+            }, () -> {
+                mapping();
+                if (s.publishRetryConsumed != null) throw new IllegalStateException("本次补移机会已用完");
+                s.publishRetryConsumed = System.currentTimeMillis();
+                s.publishRecheckProcess = null;
+                save(0); // 先以原任务版本和执行者提交，再允许发出唯一一次补移。
+            });
+        }
+
         @Override public void scope(String key, String operation, List<String> sources, List<String> targets) {
+            if ("publish".equals(operation)) s.publishRpcInternal = false;
             s.batches.put(key, new PublicationBatch(key, operation, sources, targets, System.currentTimeMillis(),
                     null, null, false));
         }

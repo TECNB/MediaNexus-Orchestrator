@@ -289,6 +289,14 @@ public class ManualReplacement {
         return Path.of(value);
     }
 
+    void requireBackup(Existing existing, Map<String, ActionState> actions, String staging) {
+        Path stage = Path.of(staging);
+        Path expected = stage.getParent().getParent().resolve("MediaNexus-Backup").resolve(stage.getFileName())
+                .resolve(Path.of(existing.directory()).getFileName());
+        if (!expected.equals(Path.of(existing.backupDirectory()))) throw new Conflict("备份不属于原任务");
+        archive.requireBackup(existing, actions);
+    }
+
     public void backup(Existing existing, Map<String, ActionState> actions, Checkpoint checkpoint) {
         archive.backup(existing, actions, checkpoint);
     }

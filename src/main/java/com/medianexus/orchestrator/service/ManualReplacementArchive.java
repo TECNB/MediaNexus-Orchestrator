@@ -127,6 +127,25 @@ class ManualReplacementArchive {
         return actions.containsKey(MOVE);
     }
 
+    void requireBackup(Existing old, Map<String, ActionState> actions) {
+        requireMapping(old);
+        Path original = Path.of(old.directory());
+        Path backup = Path.of(old.backupDirectory());
+        Path task = backup.getParent();
+        if (actions.get(MOVE) != DONE || actions.containsKey(DELETE) || old.files().isEmpty() || old.pointers().isEmpty()
+                || present(original.getParent(), original) || files.list(cloud(task), true).size() != 1
+                || !present(task, backup) || !strm.strmFiles(pointerFolder(old)).isEmpty())
+            throw new Conflict("旧版备份或原路径已变化，停止补移");
+        requireManifest(old, backup);
+        for (int i = 0; i < old.pointers().size(); i++) {
+            Pointer pointer = old.pointers().get(i);
+            if (actions.get("replacement:save:" + i) != DONE || actions.containsKey("replacement:remove:" + i)
+                    || !Files.notExists(Path.of(pointer.path()), NOFOLLOW_LINKS))
+                throw new Conflict("旧版 STRM 备份未确认，停止补移");
+            requireSaved(old, pointer);
+        }
+    }
+
     void backup(Existing old, Map<String, ActionState> actions, Checkpoint checkpoint) {
         requireMapping(old);
         Path original = Path.of(old.directory());

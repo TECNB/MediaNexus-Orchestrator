@@ -135,6 +135,51 @@ class ManualOrganizationTest {
         assertThat(batch.sources()).containsExactly("film.mkv");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"legacy", "INTERNAL", "DEADLINE_EXCEEDED"})
+    void onlyFreshRecheckMayConsumePublishRetryEvenAfterFailure(String outcome) throws Exception {
+        var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
+        when(cd2.capture(plan)).thenReturn(snapshot);
+        String key = "CD2_STAGED:2:publish";
+        var sources = List.of(temp + "/Arrival");
+        var targets = List.of(target);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            var cp = call.<CloudDrive2LibraryOrganizer.PublishRecheck>getArgument(2);
+            int attempt = attempts.incrementAndGet();
+            if (attempt == 1) {
+                cp.scope(key, "publish", sources, targets);
+                cp.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
+            }
+            assertThat(cp.permit(key, List.of("other"), targets)).isNull();
+            var permit = cp.permit(key, sources, targets);
+            if (attempt == 2 && !"DEADLINE_EXCEEDED".equals(outcome)) {
+                assertThat(permit).isNotNull();
+                permit.verifyBackup().run();
+                permit.consume().run();
+                assertThat(json.readTree(row.payload()).path("publishRetryConsumed").asLong()).isPositive();
+            } else assertThat(permit).isNull();
+            var failure = new IllegalStateException("lost receipt");
+            if (attempt == 1 && !"legacy".equals(outcome)) {
+                var move = mock(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure.class);
+                when(move.getStatusCode()).thenReturn(io.grpc.Status.Code.valueOf(outcome));
+                failure.addSuppressed(move);
+            }
+            throw failure;
+        }).when(cd2).resume(any(), anyMap(), any());
+        start("PASS");
+        if ("legacy".equals(outcome)) {
+            var state = json.readValue(row.payload(), ManualOrganization.State.class);
+            state.publishRpcInternal = null;
+            state.milestones.put("CHECK_ACCEPTED", 1L);
+            row = new Row(row.taskType(), row.taskId(), json.writeValueAsString(state), row.phase(), row.status(),
+                    row.version(), row.ownerToken(), row.nextCheck(), 0, null);
+        }
+        continueWith("RECHECK");
+        continueWith("RECHECK");
+        assertThat(attempts.get()).isEqualTo(3);
+    }
+
     @Test void movieRequiresOneExplicitChoiceBeforeBackup() {
         var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
         when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);

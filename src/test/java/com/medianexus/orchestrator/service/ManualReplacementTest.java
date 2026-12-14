@@ -264,6 +264,10 @@ class ManualReplacementTest {
         verify(cd2).move(SOURCE, TASK);
         assertThat(folder.resolve("one.strm")).doesNotExist();
         assertThat(folder.resolve("two.strm.bak-task")).exists();
+        replacement.requireBackup(old, actions, STAGE);
+        directories.put(BACKUP, List.of());
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE)).hasMessageContaining("清单");
+        directories.put(BACKUP, files(BACKUP));
         Path fresh = Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/new.mkv");
         directories.put(BACKUP, List.of());
         assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessageContaining("清单");

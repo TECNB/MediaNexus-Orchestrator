@@ -157,8 +157,10 @@ final class CloudDrive2Publication implements AutoCloseable {
         int next = replay(layout, actions, expected);
         if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
             var pending = layout.steps().get(next++);
+            var before = new LinkedHashMap<>(expected);
             pending.apply(expected);
-            awaitManifest(layout, expected, "sentRecovery");
+            if (!retryPublish(snapshot, layout, pending, before, expected, checkpoint))
+                awaitManifest(layout, expected, "sentRecovery");
             checkpoint.save(pending.key(), ActionState.DONE);
         } else {
             awaitManifest(layout, expected, next == 0 ? "sourceGate" : "resume");
@@ -193,6 +195,55 @@ final class CloudDrive2Publication implements AutoCloseable {
             expected = after;
             checkpoint.save(step.key(), ActionState.DONE);
         }
+    }
+
+    private boolean retryPublish(Snapshot snapshot, CloudDrive2PublicationSteps layout,
+                                 CloudDrive2PublicationSteps.Step pending, Map<String, Long> before,
+                                 Map<String, Long> after, Checkpoint checkpoint) {
+        String stage = snapshot.plan().publication().stagingDirectory();
+        if (!(checkpoint instanceof CloudDrive2LibraryOrganizer.PublishRecheck manual)
+                || !"publish".equals(pending.operation()) || snapshot.existingEmptySeason()
+                || snapshot.vacateEmptySeason() || !snapshot.retainedFiles().isEmpty()
+                || pending.sources().size() != 1 || !pending.sources().get(0).startsWith(stage + "/")
+                || !pending.targets().equals(List.of(snapshot.plan().targetDirectory()))) return false;
+        var permit = manual.permit(pending.key(), pending.sources(), pending.targets());
+        if (permit == null) return false;
+        long visibility = properties.getVisibilityTimeout().toMillis();
+        long now = System.currentTimeMillis();
+        if (permit.checked() > now || permit.checked() - permit.registered() < visibility
+                || now - permit.registered() < properties.getOperationTimeout().toMillis() + visibility) return false;
+        if (matches(layout.roots(), after, fresh("recheckResult"))) return true;
+
+        // 仅接受完整、稳定的写前状态。队列为空本身不能证明 MoveFile 已终止。
+        var identities = retryEvidence(snapshot, layout, before, permit);
+        pause();
+        if (!identities.equals(retryEvidence(snapshot, layout, before, permit)))
+            throw blocked("补移前文件身份变化");
+        permit.consume().run();
+        if (!identities.equals(retryEvidence(snapshot, layout, before, permit)))
+            throw blocked("补移登记后文件身份变化");
+        writeAndConfirm("publish", () -> {
+            pending.write().run();
+            checkpoint.returned(pending.key());
+        }, view -> matches(layout.roots(), after, view.ordinary() ? fresh("retryResult") : view));
+        return true;
+    }
+
+    private Map<String, String> retryEvidence(Snapshot snapshot, CloudDrive2PublicationSteps layout,
+                                              Map<String, Long> before, CloudDrive2LibraryOrganizer.RetryPermit permit) {
+        files.requireWritersQuiet();
+        permit.verifyBackup().run();
+        requireMapping(snapshot);
+        var view = fresh("retrySource");
+        if (!matches(layout.roots(), before, view)) throw blocked("补移前双端清单不符 · " + lastDifference);
+        String root = paths.fromIngest(snapshot.plan().publication().stagingDirectory());
+        var identities = new LinkedHashMap<String, String>();
+        view.parents.values().forEach(entries -> entries.forEach(entry -> {
+            if (entry.fullPath().equals(root) || entry.fullPath().startsWith(root + "/"))
+                identities.put(entry.fullPath(), entry.id());
+        }));
+        files.requireWritersQuiet();
+        return identities;
     }
 
     private boolean safeToWrite(CloudDrive2PublicationSteps layout, CloudDrive2PublicationSteps.Step step,

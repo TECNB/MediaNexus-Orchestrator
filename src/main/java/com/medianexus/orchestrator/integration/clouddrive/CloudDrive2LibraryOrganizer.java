@@ -27,6 +27,13 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer {
+    /** 只有手动任务本次接受的核查可以提供整目录补移许可。 */
+    public interface PublishRecheck extends Checkpoint {
+        RetryPermit permit(String key, List<String> sources, List<String> targets);
+    }
+
+    public record RetryPermit(long registered, long checked, Runnable verifyBackup, Runnable consume) {}
+
 
     public static final String AUTOMATIC_PROVIDER = "CD2_AUTOMATIC";
 
