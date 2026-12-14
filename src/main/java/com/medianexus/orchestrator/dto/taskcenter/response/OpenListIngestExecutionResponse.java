@@ -53,7 +53,7 @@ public record OpenListIngestExecutionResponse(
             @Schema(description = "集号，非分集或未识别时为 null", nullable = true) Integer episode,
             @Schema(description = "VIDEO、SUBTITLE、RETAIN（暂存原件）、DISCARD 或 UNKNOWN") String kind,
             @Schema(description = "文件取舍原因，历史无计划时为 null", nullable = true) String reason,
-            @Schema(description = "CD2 挂载核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String mount,
+            @Schema(description = "CD2 挂载核验，普通入库为 SKIPPED，其他为 PENDING、UNKNOWN、FAILED 或 VERIFIED") String mount,
             @Schema(description = "STRM 指针核验，PENDING、UNKNOWN、FAILED 或 VERIFIED") String strm,
             @Schema(description = "Emby 精确收录，PENDING、UNKNOWN、FAILED 或 VERIFIED") String emby,
             @Schema(description = "挂载差异，无记录时为 null", nullable = true) @JsonProperty("mount_issue") String mountIssue,

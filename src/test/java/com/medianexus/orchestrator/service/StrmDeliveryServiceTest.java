@@ -167,35 +167,26 @@ class StrmDeliveryServiceTest {
         verify(emby).notifyMediaCreated(any());
     }
 
-    @Test void checksMountBeforeWritesAndCompletionButNotWhileWaitingForIndex() throws Exception {
+    @Test void ordinaryDeliverySkipsBothSourceProbesAndWaitsForExactIndex() throws Exception {
         when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
                 .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
-        enqueue(); tick(1);
+        enqueue();
+        assertEquals("STRM", evidence().phase());
+        tick(1);
         assertEquals("GENERATING", stored.get().phase());
-        verify(mountedVideos).requireRegularFile(mounted + "/Movie/one.mkv", 32);
-        verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
         Path one = pointer("one.strm", "one.mkv");
         Path two = pointer("two.strm", "two.mp4");
-        doThrow(new IllegalStateException()).doNothing().when(mountedVideos).requireRegularFile(mounted + "/Movie/two.mp4", 64);
-        tick(1);
-        assertEquals("NOTIFY", stored.get().phase());
-        verify(emby, never()).notifyMediaCreated(any());
-        tick(1);
-        verify(emby).notifyMediaCreated(any());
-        clearInvocations(mountedVideos);
         tick(3);
-        verifyNoInteractions(mountedVideos);
-        indexed(one); indexed(two);
-        doThrow(new IllegalStateException()).doNothing().when(mountedVideos).requireRegularFile(mounted + "/Movie/one.mkv", 32);
-        tick(1);
-        assertEquals("VERIFY", stored.get().phase());
-        assertEquals("FAILED", evidence().files().get(0).mount());
+        verify(emby).notifyMediaCreated(any());
         verifyNoInteractions(events);
+        indexed(one); indexed(two);
         tick(1);
         assertEquals("COMPLETE", stored.get().phase());
-        verify(mountedVideos, times(2)).requireRegularFile(mounted + "/Movie/two.mp4", 64);
+        assertTrue(evidence().files().stream().allMatch(file -> "SKIPPED".equals(file.mount())));
+        assertFalse(evidence().milestones().containsKey("T5"));
+        verifyNoInteractions(mountedVideos);
+        verify(refresh, never()).requireDeliverySources(anyString(), anyString(), anyMap());
         verify(refresh).submitDeliveryRefresh(anyString(), anyString());
-        verify(emby).notifyMediaCreated(any());
     }
 
     @Test void adultSubdirectoriesShareOneGenerationAndKeepIndependentPointerAndIndexEvidence() throws Exception {
@@ -207,13 +198,14 @@ class StrmDeliveryServiceTest {
                 new StrmDeliveryService.Video("/ingest/day/B/main.mkv", 64));
         when(refresh.submitDeliveryRefresh("ADULT", "/ingest/day"))
                 .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        completion = new StrmDeliveryService.Completion("adult", "task", "SUCCEEDED", 2, 0);
         delivery.enqueue("ADULT", "/ingest/day", batch, completion);
         tick(2);
         Path b = Files.writeString(Files.createDirectories(root.resolve("day/B")).resolve("main.strm"),
                 mounted + "/day/B/main.mkv");
         tick(1);
         assertEquals("PENDING", evidence().files().get(0).strm());
-        assertEquals(new StrmDeliveryService.FileStatus(batch.get(1).path(), "VERIFIED", "VERIFIED", "PENDING"),
+        assertEquals(new StrmDeliveryService.FileStatus(batch.get(1).path(), "SKIPPED", "VERIFIED", "PENDING", null, "main.strm"),
                 evidence().files().get(1));
         assertFalse(evidence().milestones().containsKey("T7"));
         verifyNoInteractions(emby);
@@ -228,6 +220,27 @@ class StrmDeliveryServiceTest {
         assertEquals("COMPLETE", evidence().phase());
         verify(refresh).submitDeliveryRefresh("ADULT", "/ingest/day");
         verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
+    }
+
+    @Test void resumedMountFailureRetainsManifestAndSkipsStaleProbe() throws Exception {
+        enqueue();
+        var row = stored.get();
+        var payload = new ObjectMapper().readValue(row.payload(), StrmDeliveryService.Payload.class);
+        payload.progress().failedStep = "PREPARE";
+        payload.progress().phase = "MOUNT";
+        payload.progress().mount(0, "FAILED", "missing");
+        stored.set(new StrmDeliveryMapper.Row(row.taskType(), row.taskId(), new ObjectMapper().writeValueAsString(payload),
+                "FAILED", 0, row.version(), 0, "DELIVERY_DEADLINE_EXCEEDED"));
+        assertEquals("FAILED", evidence().files().get(0).mount());
+        delivery.resumeSaved(completion.type(), completion.taskId());
+        when(refresh.submitDeliveryRefresh("MOVIE", "/ingest/Movie"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        tick(1);
+        assertEquals("GENERATING", stored.get().phase());
+        assertEquals("SKIPPED", evidence().files().get(0).mount());
+        assertNull(evidence().files().get(0).mountIssue());
+        verifyNoInteractions(mountedVideos);
+        verify(refresh).submitDeliveryRefresh("MOVIE", "/ingest/Movie");
     }
 
     @Test void historicalUnknownGenerationOnlyObservesAndLeavesMissingEvidenceUnknown() throws Exception {
@@ -342,7 +355,7 @@ class StrmDeliveryServiceTest {
         enqueue(); tick(1);
         assertEquals("COMPLETE", stored.get().phase());
         verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
-        verify(refresh).requireDeliverySources(eq("MOVIE"), eq("/ingest/Movie"), anyMap());
+        verify(refresh, never()).requireDeliverySources(anyString(), anyString(), anyMap());
         verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
         verify(emby, never()).notifyMediaCreated(any());
         verify(mountedVideos, atLeastOnce()).requireRegularFile(mounted + "/Movie/one.mkv", 32);

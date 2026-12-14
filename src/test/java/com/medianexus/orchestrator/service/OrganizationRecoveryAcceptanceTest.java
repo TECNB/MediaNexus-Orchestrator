@@ -136,9 +136,11 @@ class OrganizationRecoveryAcceptanceTest {
         verify(emby, never()).applyRemoteMetadata(anyString(), any(), anyBoolean());
     }
 
-    @Test void mountMetadataMismatchPreventsCompletionDespiteCorrectIndex() {
+    @Test void ordinaryDeliverySkipsMountButReplacementStillRequiresIt() {
         doThrow(new IllegalStateException("MEDIA_METADATA_NOT_READY")).when(mountedVideos).requireRegularFile("/source/video.mkv", 100);
-        assertThatThrownBy(() -> acceptance.verify("movie", payload)).hasMessage("MEDIA_METADATA_NOT_READY");
+        acceptance.verify("movie", payload);
+        verifyNoInteractions(mountedVideos);
+        assertThatThrownBy(() -> acceptance.verifyReplacementSources("movie", payload)).hasMessage("MEDIA_METADATA_NOT_READY");
     }
 
     OrganizationRecoveryJournal.Payload provenance(String status) {

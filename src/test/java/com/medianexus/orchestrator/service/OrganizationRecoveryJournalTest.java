@@ -716,11 +716,6 @@ class OrganizationRecoveryJournalTest {
         assertThat(f.marked()).isFalse();
         verifyNoInteractions(f.emby);
         f.ready();
-        doThrow(new IllegalStateException("source not ready")).when(f.mountedVideos).requireRegularFile("/source/video.mkv", 100L);
-        f.discoveryJournal.refreshAfterOrganization("anime", "id");
-        assertThat(f.marked()).isFalse();
-        verifyNoInteractions(f.emby);
-        doNothing().when(f.mountedVideos).requireRegularFile("/source/video.mkv", 100L);
         doAnswer(call -> {
             assertThat(f.marked()).isTrue();
             assertThat(row.get().phase()).isEqualTo("VERIFY");
@@ -731,6 +726,7 @@ class OrganizationRecoveryJournalTest {
         assertThat(f.marked()).isTrue();
         f.discoveryJournal.refreshAfterOrganization("anime", "id");
         assertThat(f.marked()).isTrue();
+        verifyNoInteractions(f.mountedVideos);
         verify(f.emby, times(1)).refreshLibrary("physical-root");
         verify(f.emby, never()).refreshLibrary("5273");
         verify(f.emby).requirePhysicalFolderId("5273", "/strm");

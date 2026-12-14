@@ -228,24 +228,31 @@ public class OrganizationRecoveryAcceptance {
         Set<String> covered = new HashSet<>();
         Set<String> localPaths = new HashSet<>();
         for (String link : strm.strmFiles(local)) {
-            String cloud = map.apply(strm.resolveOwnedMediaSourcePath(link));
+            String source = strm.resolveOwnedMediaSourcePath(link);
+            String cloud = map.apply(source);
             if (expected.contains(cloud)) {
+                if (!targets.ownsMediaSourcePath(source, properties.getMediaSourcePathPrefix()))
+                    throw new IllegalStateException("MEDIA_READ_PATH_OUTSIDE_TARGET");
                 if (!covered.add(cloud)) throw new IllegalStateException("STRM 文件重复映射");
                 localPaths.add(link);
             }
         }
         if (!covered.equals(expected)) throw new OrganizationVerificationException("STRM_PENDING", false);
+        return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected), map);
+    }
+
+    void verifyReplacementSources(String type, OrganizationRecoveryJournal.Payload payload) {
+        VerificationPaths paths = verifiedPaths(type, payload);
         Map<String, Long> expectedBytes = new HashMap<>();
         for (var file : payload.snapshot().files())
             expectedBytes.put(payload.snapshot().cloudPaths().get(file.finalPath()), file.bytes());
-        for (String link : localPaths) {
+        for (String link : paths.localPaths()) {
             String source = strm.resolveOwnedMediaSourcePath(link);
-            String cloud = map.apply(source);
+            String cloud = paths.toCloud().apply(source);
             if (!targets.ownsMediaSourcePath(source, properties.getMediaSourcePathPrefix()))
                 throw new IllegalStateException("MEDIA_READ_PATH_OUTSIDE_TARGET");
             mountedVideos.requireRegularFile(source, expectedBytes.get(cloud));
         }
-        return new VerificationPaths(binding, local, Set.copyOf(localPaths), Set.copyOf(expected), map);
     }
 
     /** Read-only preparation; the journal must commit discovery intent before invoking the returned write. */

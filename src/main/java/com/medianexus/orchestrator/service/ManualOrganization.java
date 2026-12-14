@@ -439,7 +439,10 @@ class ManualOrganization {
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
                 cd2.verifyFiles(s.snapshot);
                 if (tmdb > 0) acceptance.verify(row.taskType(), payload);
-                if (s.existing != null) replacement.verifyPublished(input, plan);
+                if (s.existing != null) {
+                    acceptance.verifyReplacementSources(row.taskType(), payload);
+                    replacement.verifyPublished(input, plan);
+                }
                 s.step = Step.CLEANUP;
                 if (s.existing != null) replacement.cleanup(s.existing, s.actions, this::checkpoint);
                 s.step = Step.FINISH;
