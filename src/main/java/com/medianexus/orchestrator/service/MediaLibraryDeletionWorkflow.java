@@ -206,6 +206,7 @@ public class MediaLibraryDeletionWorkflow {
             var scope = AdminMediaLibraryScope.fromRequest(library);
             if (requiresCloudManifest(scope, plan.sourcePaths())) {
                 try {
+                    localStrmDeletion.requireNoReplacementBackups(plan.strmPaths());
                     var files = cloudDeletion.resolve(scope, plan.sourcePaths(), plan.strmPaths());
                     var targets = cloudDeletion.inspect(files);
                     task.setCloudManifest(json(new MediaCloudDeletion.Manifest(targets, false)));
@@ -396,6 +397,7 @@ public class MediaLibraryDeletionWorkflow {
         AdminMediaLibraryScope scope = AdminMediaLibraryScope.fromRequest(task.getLibrary());
         boolean wholeWork = task.getSeasonId() == null
                 && scope != AdminMediaLibraryScope.ADULT_OTHER && scope != AdminMediaLibraryScope.ADULT_JAV;
+        localStrmDeletion.requireNoReplacementBackups(strmDeletionTargets);
         if (requiresCloudManifest(scope, sourcePaths)) {
             removeCloudFiles(task, scope, sourcePaths, strmPaths);
         } else {

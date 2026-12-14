@@ -15,6 +15,23 @@ class LocalStrmDeletionTest {
     Path temporaryDirectory;
 
     @Test
+    void refusesWholeSeriesBeforeRemovingAnyEpisodeWhenAnotherSeasonHasBackup() throws Exception {
+        Path show = temporaryDirectory.resolve("TV/Show");
+        Path backup = Files.createDirectories(show.resolve("Season 1")).resolve("old.strm.bak-task");
+        Path episode = Files.createDirectories(show.resolve("Season 2")).resolve("current.strm");
+        Files.writeString(backup, "old");
+        Files.writeString(episode, "current");
+        CloudDrive2Properties properties = new CloudDrive2Properties();
+        properties.setStrmPathPrefix(temporaryDirectory.toString());
+        LocalStrmDeletion deletion = new LocalStrmDeletion(properties);
+
+        assertThatThrownBy(() -> deletion.delete(List.of(episode.toString(), show.toString())))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("备份");
+        assertThat(episode).hasContent("current");
+        assertThat(backup).hasContent("old");
+    }
+
+    @Test
     void deletesOnlyPathsBelowTheConfiguredStrmRoot() throws Exception {
         Path root = temporaryDirectory.resolve("STRM");
         Path season = root.resolve("TV/Series/Season 1");

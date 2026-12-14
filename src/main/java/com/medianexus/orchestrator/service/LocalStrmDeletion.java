@@ -18,11 +18,29 @@ public class LocalStrmDeletion {
     }
 
     public void delete(List<String> paths) {
+        requireNoReplacementBackups(paths);
         paths.stream()
                 .map(this::allowedPath)
                 .distinct()
                 .sorted(Comparator.comparingInt((Path path) -> path.getNameCount()).reversed())
                 .forEach(this::deleteRecursively);
+    }
+
+    void requireNoReplacementBackups(List<String> paths) {
+        for (String value : paths) {
+            Path path = allowedPath(value);
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) continue;
+            try (var entries = Files.walk(path)) {
+                entries.forEach(LocalStrmDeletion::requireNotBackup);
+            } catch (IOException | java.io.UncheckedIOException unavailable) {
+                throw new IllegalStateException("无法核实整理任务备份，已停止删除", unavailable);
+            }
+        }
+    }
+
+    private static void requireNotBackup(Path path) {
+        if (path.getFileName().toString().contains(".strm.bak-"))
+            throw new IllegalStateException("目录中有整理任务的播放入口备份，请先核查原任务");
     }
 
     public String resolveMediaSourcePath(String value) {
@@ -112,6 +130,7 @@ public class LocalStrmDeletion {
         }
         try (var children = Files.walk(path)) {
             for (Path child : children.sorted(Comparator.reverseOrder()).toList()) {
+                requireNotBackup(child);
                 Files.deleteIfExists(child);
             }
         } catch (IOException exception) {
