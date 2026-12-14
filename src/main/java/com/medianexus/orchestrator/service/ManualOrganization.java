@@ -512,7 +512,8 @@ class ManualOrganization {
                     || batch.registered() <= 0 || checked == null || checked < batch.registered()) return null;
             return new CloudDrive2LibraryOrganizer.RetryPermit(batch.registered(), checked, () -> {
                 mapping();
-                if (s.existing != null) replacement.requireBackup(s.existing, s.actions, s.temp);
+                if (s.existing != null) replacement.requireBackup(s.existing, s.actions, s.temp,
+                        s.input.category(), s.publishRetryConsumed != null);
                 else if (s.actions.keySet().stream().anyMatch(k -> k.startsWith("replacement:")))
                     throw new ManualReplacement.Conflict("原版备份记录不完整");
             }, () -> {

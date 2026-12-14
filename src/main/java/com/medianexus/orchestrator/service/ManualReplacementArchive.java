@@ -14,7 +14,10 @@ import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
@@ -127,22 +130,63 @@ class ManualReplacementArchive {
         return actions.containsKey(MOVE);
     }
 
-    void requireBackup(Existing old, Map<String, ActionState> actions) {
+    void requireBackup(Existing old, Map<String, ActionState> actions, Path output, Set<String> videos,
+                       boolean restoreMissing) {
         requireMapping(old);
         Path original = Path.of(old.directory());
         Path backup = Path.of(old.backupDirectory());
         Path task = backup.getParent();
         if (actions.get(MOVE) != DONE || actions.containsKey(DELETE) || old.files().isEmpty() || old.pointers().isEmpty()
                 || present(original.getParent(), original) || files.list(cloud(task), true).size() != 1
-                || !present(task, backup) || !strm.strmFiles(pointerFolder(old)).isEmpty())
+                || !strm.strmFiles(pointerFolder(old)).isEmpty())
             throw new Conflict("旧版备份或原路径已变化，停止补移");
-        requireManifest(old, backup);
+        if (!old.files().equals(inventory(task, backup, videos))) throw new Conflict("旧版备份清单已变化");
+        var missing = new java.util.ArrayList<Pointer>();
         for (int i = 0; i < old.pointers().size(); i++) {
             Pointer pointer = old.pointers().get(i);
             if (actions.get("replacement:save:" + i) != DONE || actions.containsKey("replacement:remove:" + i)
                     || !Files.notExists(Path.of(pointer.path()), NOFOLLOW_LINKS))
                 throw new Conflict("旧版 STRM 备份未确认，停止补移");
-            requireSaved(old, pointer);
+            if (Files.notExists(saved(old, pointer), NOFOLLOW_LINKS)) missing.add(pointer);
+            else requireSaved(old, pointer);
+        }
+        if (missing.isEmpty()) return;
+        // 补移许可消费前只验证，最后一轮才允许重建本任务缺失的私有备份。
+        try {
+            Path root = Path.of(properties.getStrmPathPrefix()).toRealPath();
+            Path base = output.toRealPath();
+            if (!base.startsWith(root) || !Files.isDirectory(base, NOFOLLOW_LINKS))
+                throw new Conflict("旧版 STRM 根目录不可用");
+            Path directory = base;
+            for (Path name : output.relativize(pointerFolder(old))) {
+                directory = directory.resolve(name);
+                if (Files.notExists(directory, NOFOLLOW_LINKS)) {
+                    if (!restoreMissing) continue;
+                    Files.createDirectory(directory);
+                }
+                if (!Files.isDirectory(directory, NOFOLLOW_LINKS) || !directory.equals(directory.toRealPath()))
+                    throw new Conflict("旧版 STRM 目录路径不安全");
+            }
+            if (!restoreMissing) return;
+            if (!directory.equals(pointerFolder(old).toRealPath())) throw new Conflict("旧版 STRM 目录映射已变化");
+            try (var stream = Files.newDirectoryStream(directory)) {
+                if (!(stream instanceof SecureDirectoryStream<Path> folder)) throw new Conflict("无法安全创建私有指针备份");
+                for (Pointer pointer : missing) {
+                    Path target = saved(old, pointer);
+                    if (!Files.notExists(Path.of(pointer.path()), NOFOLLOW_LINKS)
+                            || !Files.notExists(target, NOFOLLOW_LINKS)) throw new Conflict("旧版指针路径已被占用");
+                    var body = ByteBuffer.wrap(pointer.source().getBytes(StandardCharsets.UTF_8));
+                    if (body.remaining() > 16384) throw new Conflict("旧版 STRM 内容超出限制");
+                    try (var channel = folder.newByteChannel(target.getFileName(),
+                            Set.of(StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW, NOFOLLOW_LINKS))) {
+                        while (body.hasRemaining()) channel.write(body);
+                    }
+                }
+            }
+            requireBackup(old, actions, output, videos, false);
+            for (Pointer pointer : old.pointers()) requireSaved(old, pointer);
+        } catch (IOException failure) {
+            throw new Conflict("旧版私有指针备份重建未确认，停止补移");
         }
     }
 

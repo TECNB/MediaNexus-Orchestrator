@@ -244,6 +244,66 @@ class ManualReplacementTest {
         assertThat(folder.resolve("one.strm")).exists();
     }
 
+    private Existing removedPrivatePointers() throws IOException {
+        oldSeason();
+        Existing old = inspect();
+        directories.put("/NewCloud/TV/Show", List.of());
+        directories.put(TASK, List.of(directory(BACKUP)));
+        directories.put(BACKUP, files(BACKUP));
+        actions.put("replacement:move", ActionState.DONE);
+        for (int i = 0; i < old.pointers().size(); i++) {
+            Files.delete(Path.of(old.pointers().get(i).path()));
+            actions.put("replacement:save:" + i, ActionState.DONE);
+        }
+        Files.delete(folder);
+        Files.delete(folder.getParent());
+        return old;
+    }
+
+    @Test void rebuildsOnlyMissingPrivatePointersAfterPermitAndCleansNormally() throws IOException {
+        Existing old = removedPrivatePointers();
+        replacement.requireBackup(old, actions, STAGE, "TV", false);
+        assertThat(folder.getParent()).doesNotExist();
+        replacement.requireBackup(old, actions, STAGE, "TV", true);
+        for (var pointer : old.pointers()) {
+            assertThat(Path.of(pointer.path())).doesNotExist();
+            assertThat(Path.of(pointer.path() + ".bak-task")).hasContent(pointer.source());
+        }
+        Path fresh = Files.writeString(folder.resolve("one.strm"), "new");
+        doAnswer(call -> { directories.put(ROOT, List.of()); return null; }).when(cd2).delete(List.of(TASK));
+        replacement.cleanup(old, actions, actions::put);
+        assertThat(fresh).hasContent("new");
+        assertThat(folder.resolve("one.strm.bak-task")).doesNotExist();
+        assertThat(folder.resolve("two.strm.bak-task")).doesNotExist();
+    }
+
+    @Test void rebuildRefusesForeignMappingMissingVideoSymlinkAndOccupiedPointers() throws IOException {
+        Existing old = removedPrivatePointers();
+        var first = old.pointers().get(0);
+        var foreign = new ManualReplacement.Pointer(first.id(), first.path(), first.source().replace("/Show/", "/Other/"), 1, null);
+        var changed = new Existing(old.id(), old.directory(), old.backupDirectory(), old.namespaceProof(), old.files(),
+                List.of(foreign, old.pointers().get(1)), List.of());
+        assertThatThrownBy(() -> replacement.requireBackup(changed, actions, STAGE, "TV", true)).isInstanceOf(Conflict.class);
+        directories.put(BACKUP, files(BACKUP).subList(1, 3));
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("清单");
+        assertThat(folder.getParent()).doesNotExist();
+        directories.put(BACKUP, files(BACKUP));
+        Path other = Files.createDirectory(output.resolve("other"));
+        Files.createSymbolicLink(folder.getParent(), other);
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("路径");
+        assertThat(other).isEmptyDirectory();
+        Files.delete(folder.getParent());
+        Files.createDirectories(folder);
+        Path original = Files.writeString(folder.resolve("one.strm"), "new");
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).isInstanceOf(Conflict.class);
+        assertThat(original).hasContent("new");
+        Files.delete(original);
+        Path occupied = Files.writeString(folder.resolve("two.strm.bak-task"), "foreign");
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("内容");
+        assertThat(occupied).hasContent("foreign");
+        assertThat(folder.resolve("one.strm.bak-task")).doesNotExist();
+    }
+
     @Test
     void reconcilesLostReceiptsWithoutRewritingAndProtectsNewPointersDuringCleanup() throws Exception {
         oldSeason();
@@ -264,9 +324,9 @@ class ManualReplacementTest {
         verify(cd2).move(SOURCE, TASK);
         assertThat(folder.resolve("one.strm")).doesNotExist();
         assertThat(folder.resolve("two.strm.bak-task")).exists();
-        replacement.requireBackup(old, actions, STAGE);
+        replacement.requireBackup(old, actions, STAGE, "TV", false);
         directories.put(BACKUP, List.of());
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE)).hasMessageContaining("清单");
+        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", false)).hasMessageContaining("清单");
         directories.put(BACKUP, files(BACKUP));
         Path fresh = Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/new.mkv");
         directories.put(BACKUP, List.of());

@@ -289,12 +289,34 @@ public class ManualReplacement {
         return Path.of(value);
     }
 
-    void requireBackup(Existing existing, Map<String, ActionState> actions, String staging) {
-        Path stage = Path.of(staging);
+    void requireBackup(Existing existing, Map<String, ActionState> actions, String staging,
+                       String category, boolean restoreMissing) {
+        Path stage = path(staging);
         Path expected = stage.getParent().getParent().resolve("MediaNexus-Backup").resolve(stage.getFileName())
                 .resolve(Path.of(existing.directory()).getFileName());
         if (!expected.equals(Path.of(existing.backupDirectory()))) throw new Conflict("备份不属于原任务");
-        archive.requireBackup(existing, actions);
+        var binding = targets.bindingForPath(category, existing.directory()).orElseThrow();
+        Path directory = path(existing.directory());
+        Path root = path(binding.rootPath());
+        if (!directory.startsWith(root) || directory.equals(root) || !root.startsWith(stage.getParent().getParent()))
+            throw new Conflict("原版目录与备份盘不一致");
+        Path relative = root.relativize(directory);
+        Path output = path(binding.strmRootPath());
+        Path media = mediaRoot(binding).resolve(relative);
+        Set<String> links = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Set<String> videos = new HashSet<>();
+        for (Pointer pointer : existing.pointers()) {
+            Path link = path(pointer.path());
+            Path source = path(pointer.source());
+            String name = source.getFileName().toString();
+            if (!output.resolve(relative).equals(link.getParent()) || !pointer.path().endsWith(".strm")
+                    || !links.add(pointer.path()) || !media.equals(source.getParent())
+                    || pointer.source().chars().anyMatch(Character::isISOControl)
+                    || !VideoFileExtensions.isVideo(name) || !videos.add(name)
+                    || existing.files().getOrDefault(name, 0L) <= 0 || !sameObject(source, directory.resolve(name)))
+                throw new Conflict("冻结指针与旧版正片或挂载映射不一致");
+        }
+        archive.requireBackup(existing, actions, output, videos, restoreMissing);
     }
 
     public void backup(Existing existing, Map<String, ActionState> actions, Checkpoint checkpoint) {
