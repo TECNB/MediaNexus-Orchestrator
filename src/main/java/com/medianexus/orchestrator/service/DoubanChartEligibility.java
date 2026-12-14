@@ -259,7 +259,8 @@ public class DoubanChartEligibility {
         var evidence = tables.cached(magnet).orElse(null);
         if (evidence == null) return false;
         var table = evidence.table();
-        if (table.files().stream().anyMatch(file -> SeriesEpisodeEvidence.requiresCatalog(file.path()))) {
+        if (table.files().stream().anyMatch(file -> SeriesEpisodeEvidence.requiresCatalog(file.path())
+                || PrimaryMediaLevel.inBonusDirectory(file.path()) && !fileAssessment.isAuxiliaryVideo(file.path()))) {
             var id = assessment.identity();
             var base = ReleaseTarget.of(id.title(), id.originalTitle(), null, null, id.seasonNumber(), null);
             var target = seriesAliases.enrich(id.tmdbId(), base);

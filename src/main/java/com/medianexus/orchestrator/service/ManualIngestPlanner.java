@@ -90,6 +90,9 @@ public class ManualIngestPlanner {
             }
             inventory.add(path, path.substring(root.length() + 1), file.size());
         }
+        if (input.season() != null && ReleaseSubmissionSafety.requiresIsolation(input.submissionEvidence())
+                && target.expectedEpisodes() != null && !inventory.completeSeason())
+            inventory.conflict("自动整季实收未覆盖完整集号，已保留暂存文件");
         var result = inventory.finish();
         return new Decision(LibraryOrganizationPlan.publish(root, targetDirectory, result.entries()),
                 result.checks(), result.verdict(), inventory.seasonExtras());

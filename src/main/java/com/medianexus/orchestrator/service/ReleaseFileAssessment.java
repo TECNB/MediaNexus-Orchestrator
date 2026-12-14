@@ -47,6 +47,7 @@ public class ReleaseFileAssessment {
         boolean preview = ReleaseVersion.isPreview(table.rootName()) || sourceTitles.stream().anyMatch(ReleaseVersion::isPreview);
         for (var file : table.files()) {
             inventory.add(file.path(), file.path(), file.sizeBytes());
+            if (inventory.independentlyRetained(file.path())) continue;
             preview |= ReleaseVersion.isPreview(file.path());
             var quality = tags.parse(file.path()).resolutionTags();
             if (quality.isEmpty()) quality = tags.parse(table.rootName()).resolutionTags();
@@ -235,12 +236,15 @@ public class ReleaseFileAssessment {
         boolean missingQuality = false;
         for (var file : table.files()) {
             String name = file.path().substring(file.path().lastIndexOf('/') + 1);
-            if (!rename.isVideo(name) || file.sizeBytes() == 0) continue;
-            if (rename.isPromotionalVideo(name, file.sizeBytes())) continue;
+            if (!rename.isVideo(name) || file.sizeBytes() == 0 || rename.isPromotionalVideo(name, file.sizeBytes())) continue;
+            if (retained.contains(file.path())) {
+                if (target.season() != null && target.expectedEpisodes() == null && !isAuxiliaryVideo(file.path()))
+                    unknown = true;
+                continue;
+            }
             if (target.season() == null && !rename.isMovieFeatureVideo(name, file.sizeBytes())) continue;
             String relative = file.path().startsWith(table.rootName() + "/") ? file.path().substring(table.rootName().length() + 1) : file.path();
             if (target.season() == null) {
-                if (retained.contains(file.path())) continue;
                 boolean extended = MovieReleaseTitle.matchesExtendedEdition(target, name)
                         && sourceTitles.stream().anyMatch(title -> MovieReleaseTitle.declaresExtendedEdition(target, title));
                 if (AUXILIARY_DIRECTORY.matcher(relative).find()
@@ -292,6 +296,8 @@ public class ReleaseFileAssessment {
                 unknown ? "包含作品内容，但编号/季度尚需映射，当前整理不能执行" : "文件表未发现本次目标正片", table, null, null, preview, false, List.copyOf(resolutions));
         long bytes = main.stream().mapToLong(TorrentFileTable.Entry::sizeBytes).sum();
         if (unallowed) return assessment("UNSUITABLE", "目标文件声明画质不在既有允许范围内", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
+        if (target.season() != null && target.expectedEpisodes() != null && episodes.size() != target.expectedEpisodes())
+            return assessment("NEEDS_PROCESSING", "目标季正片未齐，不能自动整季入库", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         if (unknown || duplicate || otherSeason || target.season() == null && main.size() != 1) {
             return assessment("NEEDS_PROCESSING", "包含目标，但有未知视频、跨季或重复版本；现有整包整理不能安全执行", table, bytes, main.size(), preview, false, List.copyOf(resolutions));
         }

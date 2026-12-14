@@ -97,6 +97,7 @@ final class ManualReleaseFiles {
 
     private static final Pattern SAMPLE_SUFFIX = Pattern.compile("(?i)[ ._-]+(?:sample|\\(sample\\)|\\[sample\\])(?=\\.[a-z0-9]+$)");
     private final Map<String, Integer> verifiedStems = new HashMap<>();
+    private Set<String> independent = Set.of();
     private String makingOfPath;
     private String samplePath;
     private Set<String> movieNames = Set.of();
@@ -106,7 +107,10 @@ final class ManualReleaseFiles {
     private boolean conflictingYear;
     private boolean catalogEpisode;
 
+    boolean independentlyRetained(String path) { return independent.contains(path); }
+
     void prepareEpisodes(List<String> paths) {
+        if (!adult) independent = PrimaryMediaLevel.independentFiles(paths, target, rename);
         if (receiving) {
             var receivedNames = new HashSet<String>();
             for (String path : paths) {
@@ -335,11 +339,14 @@ final class ManualReleaseFiles {
         entries.add(new Entry(entries.size() + 1, path, null, bytes, null, "UNKNOWN", reason));
     }
 
-    Set<Integer> seasonExtras() {
+    boolean completeSeason() {
         Integer count = target.expectedEpisodes();
-        if (!series || count == null || count <= 0 || videos.size() != count || !duplicateVideos.isEmpty()
-                || !java.util.stream.IntStream.rangeClosed(1, count).allMatch(videos::containsKey))
-            return Set.of();
+        return series && count != null && count > 0 && videos.size() == count && duplicateVideos.isEmpty()
+                && java.util.stream.IntStream.rangeClosed(1, count).allMatch(videos::containsKey);
+    }
+
+    Set<Integer> seasonExtras() {
+        if (!completeSeason()) return Set.of();
         return Set.copyOf(removable);
     }
 
@@ -364,6 +371,10 @@ final class ManualReleaseFiles {
         } else if (!receiving && hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
             conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
+        if (bytes > 0 && independent.contains(path) && !selectedNames.containsKey(name)) {
+            entries.add(file.entry("RETAIN", null, null, "正片已独立齐全，原件留在暂存区"));
+            return;
+        }
         if (bytes > 0 && bonusFiles.contains(name) && !selectedNames.containsKey(name)) {
             entries.add(file.entry(receiving ? "RETAIN" : "DISCARD", null, null, "整季正片已齐，排除发布标题声明的半集特典"));
             return;
@@ -410,12 +421,16 @@ final class ManualReleaseFiles {
         }
         String[] segments = relative.split("/");
         for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
-        if (series && rename.isSubtitle(name) && relative.matches("(?i)(?:.*/)?Featurettes/.*")) {
+        if (!adult && rename.isSubtitle(name) && PrimaryMediaLevel.inBonusDirectory(relative)) {
             invalid(path, bytes, "花絮目录字幕不能自动对应正片");
             return;
         }
         if (series && !selectedNames.containsKey(name) && SeriesEpisodeEvidence.episodeFeaturette(relative)) {
             entries.add(file.entry("RETAIN", null, null, "分集花絮，原件留在暂存区"));
+            return;
+        }
+        if (!adult && rename.isVideo(name) && PrimaryMediaLevel.inBonusDirectory(relative)) {
+            invalid(path, bytes, "附加目录视频可能与正片竞争，不能自动选择或补集");
             return;
         }
         if (!path.equals(samplePath)) declaration(name, rename.isVideo(name) ? "视频文件名" : "字幕文件名");

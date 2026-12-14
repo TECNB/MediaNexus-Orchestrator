@@ -87,11 +87,11 @@ class ReleaseFileAssessmentTest {
     }
 
     @Test
-    void filmExtrasRequireReviewWithoutInflatingTargetSize() {
+    void filmExtrasStaySeparateWithoutInflatingTargetSize() {
         var film = ReleaseTarget.of("死亡诗社", "Dead Poets Society", null, 1989, null, "1080p");
         var evidence = assessment.assess(film, List.of("Dead Poets Society 1989 1080p"),
                 table("Dead Poets Society 1989 1080p", "Dead.Poets.Society.1989.mkv", "Extras/Interview.mkv")).evidence();
-        assertThat(evidence.status()).isEqualTo("NEEDS_PROCESSING");
+        assertThat(evidence.status()).isEqualTo("RECOMMENDABLE");
         assertThat(evidence.totalBytes()).isEqualTo(2L * 100 * 1024 * 1024);
         assertThat(evidence.targetBytes()).isEqualTo(100L * 1024 * 1024);
     }
@@ -435,8 +435,13 @@ class ReleaseFileAssessmentTest {
             assertThat(result.status()).as(result.reason()).isEqualTo("RECOMMENDABLE");
             assertThat(result.inventory().files()).extracting(f -> f.kind()).containsExactly("VIDEO", "RETAIN");
             assertThat(assessment.seriesPreview(show, List.of(root), table(root, extra)).status()).isEqualTo("UNSUITABLE");
-            assertThat(assessment.assess(show, List.of(root), pack).evidence().status()).isNotEqualTo("RECOMMENDABLE");
+            var automatic = assessment.assess(show, List.of(root), pack);
+            assertThat(automatic.evidence().status()).isEqualTo("RECOMMENDABLE");
+            assertThat(automatic.isolationRequired()).isTrue();
         }
+        var nestedOnly = table(root, "Featurettes/True Detective S01E01.mkv");
+        assertThat(assessment.seriesPreview(show, List.of(root), nestedOnly).status()).isNotEqualTo("RECOMMENDABLE");
+        assertThat(assessment.assess(show, List.of(root), nestedOnly).evidence().status()).isNotEqualTo("RECOMMENDABLE");
         for (String other : List.of("Featurettes/True Detective S01E01.mkv", "Featurettes/../S01E01 - Title - Recap.mkv",
                 "S01E01 - Title - Recap.mkv", "Featurettes/Trailers/S01E01 - Title - Recap.exe.mkv"))
             assertThat(assessment.seriesPreview(show, List.of(root), table(root, main, other)).status())
@@ -469,5 +474,52 @@ class ReleaseFileAssessmentTest {
                 second.replace("102", "202"), second.replace("Seeing Things", "Episode 3")))
             assertThat(assessment.seriesPreview(detective, List.of(root), table(root, first, bad)).inventory().files()
                     .get(0).episode()).as(bad).isNull();
+    }
+    @Test void primaryLevelSeparatesBonusVideosAndNumberedAlbumWithoutGuessingTrackDependencies() {
+        for (String title : List.of("True Detective", "Game of Thrones", "My Mister")) {
+            String root = title + " S01 1080p";
+            int count = title.equals("True Detective") ? 8 : title.equals("Game of Thrones") ? 10 : 16;
+            var show = new ReleaseTarget(List.of(title), null, 1, null, count);
+            var paths = new java.util.ArrayList<String>();
+            for (int i = 1; i <= count; i++)
+                paths.add(title + (title.equals("My Mister") ? " E" : " S01E") + "%02d.mkv".formatted(i));
+            paths.addAll(switch (title) {
+                case "True Detective" -> List.of("Featurettes/Behind The Scenes/Making True Detective.mkv",
+                        "Featurettes/Featurettes/Up Close with Matthew McConaughey and Woody Harrelson - 02 - The Fight Scene.mkv",
+                        "Featurettes/Trailers/S01E01 - The Long Bright Dark - Preview.mkv");
+                case "Game of Thrones" -> List.of("Featurettes/Character Profiles.mkv", "Featurettes/Making Game of Thrones.mkv",
+                        "Featurettes/Anatomy of an Episode - S01E06 A Golden Crown.mkv");
+                default -> List.of("Original Sound Track/CD1/03. Dear Moon.mp3", "Original Sound Track/CD2/06. Suspicion.mp3");
+            });
+            var pack = table(root, paths.toArray(String[]::new));
+            var preview = assessment.seriesPreview(show, List.of(root), pack);
+            assertThat(preview.status()).as(title + preview.reason()).isEqualTo("RECOMMENDABLE");
+            assertThat(preview.inventory().files().subList(count, paths.size())).allMatch(f -> f.kind().equals("RETAIN"));
+            var result = assessment.assess(show, List.of(root), pack);
+            assertThat(result.evidence().status()).as(title + result.evidence().reason()).isEqualTo("RECOMMENDABLE");
+            assertThat(result.evidence().targetFiles()).isEqualTo(count);
+            assertThat(result.isolationRequired()).isTrue();
+            paths.remove(0);
+            assertThat(assessment.assess(show, List.of(root), table(root, paths.toArray(String[]::new))).evidence().status())
+                    .isNotEqualTo("RECOMMENDABLE");
+        }
+    }
+
+    @Test void isolatedVideosCannotHideOtherVersionsOrDependencies() {
+        String root = "The Godfather (1972) RM4K (1080p BluRay x265 10bit Tigole)";
+        var film = ReleaseTarget.of("The Godfather", null, null, 1972, null, null);
+        String behind = "Featurettes/Behind the Scenes - A Look Inside (1990).mkv";
+        var pack = table(root, root + ".mkv", behind, "Featurettes/The Masterpiece That Almost Wasn't.mkv",
+                "Featurettes/Full Circle - Preserving The Godfather (2022).mkv", "Featurettes/The Godfather - Home Movies.mkv");
+        var result = assessment.assess(film, List.of(root), pack);
+        assertThat(result.evidence().status()).as(result.evidence().reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(result.evidence().targetFiles()).isEqualTo(1);
+        assertThat(result.isolationRequired()).isTrue();
+        for (String other : List.of("Featurettes/The Godfather (1972).mkv", "Featurettes/DVD/DISC2.mkv",
+                "Featurettes/Film.exe.mkv", "Featurettes/notes.srt", "Featurettes/Audio.ac3", "fonts/film.ttf",
+                "Featurettes/Alternate.1080p.mkv", "Featurettes/The Godfather Part II.mkv", "unknown.mkv", "OST/01. audio.mp3")) {
+            var bad = table(root, root + ".mkv", behind, other);
+            assertThat(assessment.assess(film, List.of(root), bad).evidence().status()).as(other).isNotEqualTo("RECOMMENDABLE");
+        }
     }
 }

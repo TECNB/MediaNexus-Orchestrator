@@ -421,4 +421,27 @@ class ReleaseSubmissionSafetyTest {
         when(client.cached(MAGNET)).thenReturn(Optional.of(new TorrentFileTable(
                 PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), root, entries, entries.size() * 100L * 1024 * 1024)));
     }
+
+    @Test void isolatedSeasonPreservesBonusTreeAndRejectsPartialReceipt() {
+        var show = new ReleaseTarget(List.of("True Detective"), null, 1, null, 2);
+        String first = "True Detective S01E01.mkv", second = "True Detective S01E02.mkv";
+        String extra = "Making True Detective.mkv";
+        cacheTable("True Detective S01 1080p", first, second, "Featurettes/" + extra, "poster.jpg");
+        var record = safety.checkSeries(null, MAGNET, show, ReleaseIngestMetadata.manual());
+        assertThat(record).startsWith("ISOLATED;");
+        var aliases = mock(SeriesReleaseAliases.class);
+        when(aliases.enrich(eq(18), any())).thenReturn(show);
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, aliases);
+        var input = new ManualIngestPlanner.Input("TV", 18, "True Detective", null, null, 1, null, record);
+        var files = List.of(new OpenListFileInfo(extra, 104857600L, false, "/stage/Featurettes"),
+                new OpenListFileInfo("poster.jpg", 104857600L, false, "/stage"),
+                new OpenListFileInfo(first, 104857600L, false, "/stage"),
+                new OpenListFileInfo(second, 104857600L, false, "/stage"));
+        var plan = planner.plan("/stage", "/library", files, input).forNewSeason();
+        assertThat(plan.verdict()).as(plan.checks().toString()).isEqualTo("PASS");
+        assertThat(plan.plan().expectedTargetNames()).hasSize(2);
+        assertThat(plan.plan().publication().entries()).extracting(e -> e.kind())
+                .containsExactlyInAnyOrder("VIDEO", "VIDEO", "RETAIN", "RETAIN");
+        assertThat(planner.plan("/stage", "/library", files.subList(0, 3), input).verdict()).isEqualTo("STOP");
+    }
 }
