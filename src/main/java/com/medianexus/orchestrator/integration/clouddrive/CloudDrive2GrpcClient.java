@@ -173,9 +173,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                     .setDestPath(targetDirectory).setConflictPolicy(MoveFileRequest.ConflictPolicy.Skip).build();
             long started = System.nanoTime();
             try {
-                requireSuccess("move", stub().moveFile(request));
-            } catch (StatusRuntimeException exception) {
-                throw grpcFailure("CloudDrive2 move failed", exception);
+                moveRequest(request, started);
             } finally {
                 log.info("CD2 batch operation=move count={} elapsedMs={}", batch.size(),
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
@@ -190,12 +188,18 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 .setDestPath(targetDirectory)
                 .setConflictPolicy(MoveFileRequest.ConflictPolicy.Rename)
                 .build();
+        return moveRequest(request, System.nanoTime()).getResultFilePathsList();
+    }
+
+    private FileOperationResult moveRequest(MoveFileRequest request, long started) {
+        int count = request.getTheFilePathsCount();
         try {
             FileOperationResult reply = stub().moveFile(request);
-            requireSuccess("move preserving conflicts", reply);
-            return reply.getResultFilePathsList();
+            if (!reply.getSuccess())
+                throw CloudDrive2MoveFailure.recordFailure(null, reply.getErrorMessage(), count, started);
+            return reply;
         } catch (StatusRuntimeException exception) {
-            throw grpcFailure("CloudDrive2 move failed: " + sourcePath, exception);
+            throw CloudDrive2MoveFailure.recordFailure(exception, exception.getStatus().getDescription(), count, started);
         }
     }
 

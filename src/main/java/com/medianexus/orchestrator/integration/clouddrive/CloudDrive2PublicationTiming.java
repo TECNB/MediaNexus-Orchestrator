@@ -39,6 +39,11 @@ final class CloudDrive2PublicationTiming {
         writesByOperation.computeIfAbsent(operation, ignored -> new Cost()).add(elapsed);
     }
 
+    void uncertainMove(String operation, CloudDrive2MoveFailure failure) {
+        log.warn("CD2_STAGED taskId={} phase={} operation={} pendingVerification={}",
+                task, phase, operation, failure.summary());
+    }
+
     void verified(long start) {
         verification.add(System.nanoTime() - start);
     }

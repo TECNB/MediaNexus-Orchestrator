@@ -19,6 +19,15 @@ import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class ManualOrganizationTest {
+    @Test void preservesBothMoveErrorAndLaterVerificationFailure() {
+        var move = mock(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure.class);
+        when(move.summary()).thenReturn("CD2 移动请求异常 INTERNAL · 诊断编号 abc");
+        var failure = new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException(
+                "禁止重发 · 缺少目录 Season 1", io.grpc.Status.Code.FAILED_PRECONDITION, null);
+        failure.addSuppressed(move);
+        assertThat(ManualOrganization.diagnostic(failure)).contains("缺少目录 Season 1", "INTERNAL", "诊断编号 abc");
+    }
+
     private final OrganizationJournalMapper mapper = mock(OrganizationJournalMapper.class);
     private final ObjectMapper json = new ObjectMapper();
     private final TransactionTemplate tx = mock(TransactionTemplate.class);

@@ -11,6 +11,41 @@ import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class CloudDrive2GrpcClientBatchTest {
+    @Test void distinguishesRpcFailureFromRejectedMoveWithoutLeakingRemoteText() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {
+            @Override public void moveFile(MoveFileRequest request, StreamObserver<FileOperationResult> response) {
+                if (calls.incrementAndGet() == 1) {
+                    var trailers = new io.grpc.Metadata();
+                    trailers.put(io.grpc.Metadata.Key.of("x-request-id", io.grpc.Metadata.ASCII_STRING_MARSHALLER),
+                            "fd4b9e23-eb90-4a54-9ae4-aec4bb4c2770");
+                    response.onError(io.grpc.Status.INTERNAL.withDescription(
+                            "Internal Server Error token=private-value /private-path").asRuntimeException(trailers));
+                    return;
+                }
+                response.onNext(FileOperationResult.newBuilder().setSuccess(false)
+                        .setErrorMessage("WebDAV HTTP 409 Conflict https://private-path?signature=private-value").build());
+                response.onCompleted();
+            }
+        }).build().start();
+        var properties = new CloudDrive2Properties();
+        properties.setOrganizationEnabled(true);
+        properties.setHost("127.0.0.1"); properties.setPort(server.getPort()); properties.setApiToken("test");
+        var client = new CloudDrive2GrpcClient(properties);
+        try {
+            assertThatThrownBy(() -> client.move(List.of("/private-path"), "/dest"))
+                    .isInstanceOfSatisfying(CloudDrive2MoveFailure.class, failure -> {
+                        assertThat(failure.getStatusCode()).isEqualTo(io.grpc.Status.Code.INTERNAL);
+                        assertThat(failure.summary()).contains("INTERNAL", "服务内部错误", "HTTP 未提供", "诊断编号")
+                                .doesNotContain("private", "HTTP 500");
+                    });
+            assertThatThrownBy(() -> client.moveKeepingBoth("/private-path", "/dest"))
+                    .isInstanceOfSatisfying(CloudDrive2MoveFailure.class, failure ->
+                            assertThat(failure.summary()).contains("被拒绝", "HTTP 409", "目标冲突").doesNotContain("private"));
+            assertThat(calls.get()).isEqualTo(2);
+        } finally { client.close(); server.shutdownNow(); }
+    }
+
     @Test void boundsRenameAndMoveRequestsAndStopsAfterRejectedBatch() throws Exception {
         List<Integer> renames = new java.util.concurrent.CopyOnWriteArrayList<>(), moves = new java.util.concurrent.CopyOnWriteArrayList<>();
         var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {

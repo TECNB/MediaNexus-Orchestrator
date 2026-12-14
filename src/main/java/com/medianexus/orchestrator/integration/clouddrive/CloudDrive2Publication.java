@@ -552,6 +552,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             write.run();
         } catch (CloudDrive2ClientException failure) {
             uncertain = failure;
+            if (failure instanceof CloudDrive2MoveFailure move) timing.uncertainMove(operation, move);
         } finally {
             timing.write(operation, start);
         }

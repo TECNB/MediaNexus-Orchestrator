@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
@@ -167,7 +168,16 @@ class ManualOrganization {
         }
     }
 
-    private static String diagnostic(RuntimeException failure) {
+    static String diagnostic(RuntimeException failure) {
+        if (failure instanceof CloudDrive2MoveFailure move) return move.summary();
+        String result = verificationDiagnostic(failure);
+        for (var original : failure.getSuppressed()) {
+            if (original instanceof CloudDrive2MoveFailure move) return result + " · " + move.summary();
+        }
+        return result;
+    }
+
+    private static String verificationDiagnostic(RuntimeException failure) {
         if (failure instanceof com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException cd2) {
             if (cd2.getStatusCode() == io.grpc.Status.Code.FAILED_PRECONDITION
                     || "CD2 写入/传输队列未结清".equals(cd2.getMessage()))
