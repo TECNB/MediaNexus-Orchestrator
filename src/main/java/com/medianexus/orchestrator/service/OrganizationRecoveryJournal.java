@@ -2,7 +2,9 @@ package com.medianexus.orchestrator.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer.AUTOMATIC_PROVIDER;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer;
@@ -28,7 +30,7 @@ public class OrganizationRecoveryJournal {
     private final Set<String> active = new HashSet<>();
     private volatile boolean ready;
     private volatile boolean stopping;
-    private final DurableLibraryOrganizer organizer;
+    private final CloudDrive2LibraryOrganizer organizer;
     private String afterType = "";
     private String afterId = "";
 
@@ -125,6 +127,7 @@ public class OrganizationRecoveryJournal {
             if (patOrganizer == null) throw new IllegalStateException("PAT 整理器不可用");
             return patOrganizer;
         }
+        if (AUTOMATIC_PROVIDER.equals(snapshot.provider())) return organizer;
         if (!"CD2".equals(snapshot.provider())) throw new IllegalStateException("未知 journal provider，禁止写入");
         if (patOrganizer != null && patOrganizer.matches(snapshot.plan().targetDirectory()))
             throw new IllegalStateException("旧 CD2 journal 与 PAT 路由重叠；保留原提供方并暂停写入");
@@ -132,7 +135,7 @@ public class OrganizationRecoveryJournal {
     }
     private void quiet(Snapshot snapshot) {
         if ("PIKPAK_PAT".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet(snapshot.plan().targetDirectory());
-        else openList.requireOrganizationQueuesQuiet();
+        else if ("CD2".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet();
         filesFor(snapshot).requireRecoveryWritersQuiet();
     }
     private void milestone(Row row, String stage, String message, String detail) {
@@ -142,7 +145,7 @@ public class OrganizationRecoveryJournal {
     public OrganizationRecoveryJournal(OrganizationJournalMapper mapper, ObjectMapper json,
             OfflineIngestScheduler scheduler, OpenListClient openList,
             @org.springframework.beans.factory.annotation.Qualifier("cloudDrive2LibraryOrganizer")
-            com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer organizer,
+            CloudDrive2LibraryOrganizer organizer,
             OrganizationRecoveryAcceptance acceptance) {
         this.mapper = mapper; this.json = json; this.scheduler = scheduler;
         this.openList = openList; this.organizer = organizer; this.acceptance = acceptance;
@@ -229,14 +232,15 @@ public class OrganizationRecoveryJournal {
                 payload.organized(), payload.skipped(), payload.videos());
     }
 
-    /** Explicit operator reconciliation only after every captured PAT file is proven at its final identity. */
+    /** Explicit reconciliation only after the frozen provider confirms each final file identity. */
     public RecoveryStatus confirmEpisodeFiles(String id) {
         Row row=mapper.get("anime",id);
         if(row==null || "MANUAL".equals(row.phase())) throw new IllegalStateException("单集恢复记录不存在");
         Payload payload=decode(row.payload());
-        if(!"PIKPAK_PAT".equals(payload.snapshot().provider())
+        if(!supportsFileClaims(payload.snapshot())
                 || !Set.of("FILES","REFRESH","VERIFY").contains(row.phase())
                 || Set.of("COMPLETE","ISOLATED").contains(row.status())) return status("anime",id);
+        if (AUTOMATIC_PROVIDER.equals(payload.snapshot().provider())) quiet(payload.snapshot());
         filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
         if(!payload.directory().equals(openList.offlineDirectoryForPath(payload.snapshot().plan().targetDirectory())))
             throw new IllegalStateException("原单集目标映射已变化");
@@ -276,8 +280,9 @@ public class OrganizationRecoveryJournal {
         }
         try (var context = IngestStageTiming.task(type, id)) {
             acceptance.validateAdoptionTarget(type, plan.targetDirectory(), tmdbId, season);
-            DurableLibraryOrganizer selected = patOrganizer != null && patOrganizer.matches(plan.targetDirectory()) ? patOrganizer : organizer;
-            Snapshot snapshot = selected.capture(plan);
+            Snapshot snapshot = organizer.captureAutomatic(plan);
+            if (!AUTOMATIC_PROVIDER.equals(snapshot.provider()))
+                throw new IllegalStateException("自动整理必须使用 CD2 快照");
             var directory = openList.offlineDirectoryForPath(plan.targetDirectory());
             if (directory.account().equals("unknown") || directory.rootId().isBlank())
                 throw new IllegalStateException("持久整理需要已核实账号和根目录身份");
@@ -287,8 +292,7 @@ public class OrganizationRecoveryJournal {
                     && (!type.equals("movie") || !plan.renames().isEmpty() || !plan.moves().isEmpty() || !plan.deletions().isEmpty()))
                 throw new IllegalStateException("历史成功任务仅允许零文件变更的身份验收");
             acceptance.validateCapturedTarget(type, payload);
-            if ("PIKPAK_PAT".equals(snapshot.provider())
-                    && (type.equals("anime") || acceptance.isAnimeTarget(payload)))
+            if (useFileClaims(type, payload))
                 scheduler.requireOrganizationFilesAvailable(owner, recoveryFiles(payload), hash);
             if (mapper.insert(type, id, encode(payload), process) != 1) throw new IllegalStateException("整理计划未持久化");
             // Retain before mutation, including when a later error checkpoint cannot reach the database.
@@ -358,8 +362,7 @@ public class OrganizationRecoveryJournal {
                         narrowRecovery(row, payload);
                         scheduler.enqueueOrganizationVerification(owner, row.taskId(), recoveryFiles(payload),
                                 payload.hash(), () -> recover(row.taskType(), row.taskId()));
-                    } else if ("PIKPAK_PAT".equals(payload.snapshot().provider())
-                            && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload))) {
+                    } else if (useFileClaims(row.taskType(), payload)) {
                         scheduler.enqueueOrganizationReconciliation(owner, row.taskId(), payload.directory(),
                                 recoveryActionFiles(payload), payload.hash(), () -> recover(row.taskType(), row.taskId()));
                     } else scheduler.enqueueOrganizationRecovery(owner, row.taskId(), payload.snapshot().plan().targetDirectory(),
@@ -373,10 +376,17 @@ public class OrganizationRecoveryJournal {
         }
     }
 
+    // Legacy CD2 rows own the whole directory. New CD2 and frozen PAT rows retain exact episode paths.
+    private static boolean supportsFileClaims(Snapshot snapshot) {
+        return AUTOMATIC_PROVIDER.equals(snapshot.provider()) || "PIKPAK_PAT".equals(snapshot.provider());
+    }
+
+    private boolean useFileClaims(String type, Payload payload) {
+        return supportsFileClaims(payload.snapshot()) && ("anime".equals(type) || acceptance.isAnimeTarget(payload));
+    }
+
     private boolean finalFileRecovery(Row row, Payload payload) {
-        return "PIKPAK_PAT".equals(payload.snapshot().provider())
-                && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload))
-                && Set.of("REFRESH", "VERIFY").contains(row.phase());
+        return Set.of("REFRESH", "VERIFY").contains(row.phase()) && useFileClaims(row.taskType(), payload);
     }
 
 
@@ -596,8 +606,7 @@ public class OrganizationRecoveryJournal {
                 filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 save("COMPLETE", "COMPLETE", null);
-                if ("PIKPAK_PAT".equals(payload.snapshot().provider())
-                        && (row.taskType().equals("anime") || acceptance.isAnimeTarget(payload)))
+                if (useFileClaims(row.taskType(), payload))
                     scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), recoveryFiles(payload), payload.hash());
                 else scheduler.completeOrganizationRecovery(row.taskType() + ":" + row.taskId(), payload.directory(), payload.hash());
             }

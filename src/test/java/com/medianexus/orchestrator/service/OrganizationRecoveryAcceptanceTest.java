@@ -205,10 +205,12 @@ class OrganizationRecoveryAcceptanceTest {
         verifyNoInteractions(tasks);
     }
 
-    @Test void verifiesStagedPublicationWithLiveMountInsteadOfRegisteredAlias() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"CD2_STAGED", "CD2_AUTOMATIC"})
+    void verifiesPublicationWithLiveMountInsteadOfRegisteredAlias(String provider) {
         var original = payload.snapshot();
         var staged = new Snapshot(original.plan(), "mapping", original.cloudPaths(), original.files(),
-                "CD2_STAGED", Map.of(), "account");
+                provider, Map.of(), "account");
         var current = new OrganizationRecoveryJournal.Payload(staged, Map.of(), "hash", payload.directory(),
                 1, 0, 1, 1171145, null, true, null);
         when(targets.cloudMediaPaths(anyString(), anyString())).thenReturn(path -> "/registered/video.mkv");

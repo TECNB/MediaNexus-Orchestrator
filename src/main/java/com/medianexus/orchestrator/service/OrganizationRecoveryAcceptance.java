@@ -1,5 +1,6 @@
 package com.medianexus.orchestrator.service;
 
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.emby.EmbyMovieIdentitySnapshot;
 import com.medianexus.orchestrator.integration.emby.EmbyRemoteSearchCandidate;
@@ -221,8 +222,10 @@ public class OrganizationRecoveryAcceptance {
                 expected.add(payload.snapshot().cloudPaths().get(file.finalPath()));
         }
         if (expected.size() != payload.videos() || expected.isEmpty()) throw new IllegalStateException("冻结视频文件表不完整");
-        // Staged snapshots are captured against the live CD2 source, which can differ from its registered alias.
-        java.util.function.Function<String, String> map = "CD2_STAGED".equals(payload.snapshot().provider())
+        // Both CD2 publication paths freeze the live mount; legacy snapshots retain the registered alias.
+        String provider = payload.snapshot().provider();
+        boolean liveMount = "CD2_STAGED".equals(provider) || CloudDrive2LibraryOrganizer.AUTOMATIC_PROVIDER.equals(provider);
+        java.util.function.Function<String, String> map = liveMount
                 ? targets.organizationPaths(directory, properties)::fromMedia
                 : targets.cloudMediaPaths(properties.getMediaSourcePathPrefix(), properties.getCloudDrivePathPrefix());
         Set<String> covered = new HashSet<>();

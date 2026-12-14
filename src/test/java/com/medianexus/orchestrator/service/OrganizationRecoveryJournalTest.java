@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
+import static com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer.AUTOMATIC_PROVIDER;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -40,14 +41,14 @@ class OrganizationRecoveryJournalTest {
     final ObjectMapper json = new ObjectMapper();
     final LibraryOrganizationPlan plan = new LibraryOrganizationPlan("/library", List.of(), List.of(), List.of(), Set.of("video.mkv"), Set.of());
     final Snapshot snapshot = new Snapshot(plan, "mapping", Map.of("/library/video.mkv", "/cloud/video.mkv"),
-            List.of(new FileEvidence("/library/video.mkv", "/library/video.mkv", "/library/video.mkv", "official", "a".repeat(40), 100)));
+            List.of(new FileEvidence("/library/video.mkv", "/library/video.mkv", "/library/video.mkv", "official", "a".repeat(40), 100)), AUTOMATIC_PROVIDER, Map.of(), null);
     final OrganizationRecoveryJournal.FrozenTaskEvidence evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence("title", "original", 2026, 1, null, "release", "frozen file table");
     final AtomicReference<Row> row = new AtomicReference<>();
     final OrganizationRecoveryJournal journal;
     @TempDir Path temporary;
 
     OrganizationRecoveryJournalTest() {
-        when(files.capture(plan)).thenReturn(snapshot);
+        when(files.captureAutomatic(plan)).thenReturn(snapshot);
         when(openList.offlineDirectoryForPath(anyString())).thenReturn(new OpenListClient.OfflineDirectory("account", "root", "/library"));
         when(db.insert(anyString(), anyString(), anyString(), anyString())).thenAnswer(c -> {
             row.set(new Row(c.getArgument(0), c.getArgument(1), c.getArgument(2), "FILES", "RUNNING", 0, c.getArgument(3), 0, 0, null)); return 1;
@@ -142,63 +143,83 @@ class OrganizationRecoveryJournalTest {
         verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
     }
 
-    @Test void configuredPatUsesFrozenProviderAndLegacyOverlapCannotRefresh() {
-        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
-        when(pat.matches(anyString())).thenReturn(true);
-        var patSnapshot = new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(), "PIKPAK_PAT", Map.of("/library", "target"), "account:/");
-        when(pat.capture(plan)).thenReturn(patSnapshot);
+    @Test void newMovieUsesCd2EvenWhenPatMatchesAndNeverFallsBackOnCaptureFailure() {
+        var pat = patFiles();
+        when(files.captureAutomatic(plan)).thenThrow(new IllegalStateException("not visible")).thenReturn(snapshot);
+        assertThatThrownBy(this::organize).hasMessage("not visible");
+        verify(db, never()).insert(anyString(), anyString(), anyString(), anyString());
         organize();
-        verify(files, never()).capture(any());
-        verify(pat).resume(any(), anyMap(), any());
-        assertThat(row.get().payload()).contains("PIKPAK_PAT");
+        verify(files).resume(eq(snapshot), anyMap(), any());
+        assertThat(row.get().payload()).contains(AUTOMATIC_PROVIDER);
+        verifyNoInteractions(pat);
     }
 
-    @Test void sharedSeriesTaskUsesPatWhenTargetIsAnime() {
-        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
-        ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+    @Test void unexpectedLegacySnapshotCannotStartAutomaticWrites() {
+        when(files.captureAutomatic(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files()));
+        assertThatThrownBy(this::organize).hasMessageContaining("自动整理必须使用 CD2 快照");
+        verify(db, never()).insert(anyString(), anyString(), anyString(), anyString());
+        verify(files, never()).resume(any(), anyMap(), any());
+    }
+
+    @Test void sharedSeriesTaskUsesCd2AndNarrowsClaimsWhenTargetIsAnime() {
+        var pat = patFiles();
         when(acceptance.isAnimeTarget(any())).thenReturn(true);
-        when(pat.matches(anyString())).thenReturn(true);
-        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(),
-                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
         journal.organize("series", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
-        verify(pat).resume(any(), anyMap(), any());
-        verify(files, never()).capture(any());
+        verify(files).resume(eq(snapshot), anyMap(), any());
+        verify(lane).narrowOrganizationRecovery(eq("series:id"), any(), eq("hash"), anyCollection());
+        verifyNoInteractions(pat);
         assertThat(row.get().taskType()).isEqualTo("series");
-        assertThat(row.get().payload()).contains("PIKPAK_PAT");
+        assertThat(row.get().payload()).contains(AUTOMATIC_PROVIDER);
     }
 
     private com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer patFiles() {
         var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
+        ReflectionTestUtils.setField(journal, "patOrganizer", pat);
         when(pat.matches(anyString())).thenReturn(true);
-        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(),
-                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
         return pat;
     }
 
-    @Test void normalPatSentDoesNotBlockOnOtherDirectoriesDownloading() {
+    private void existingJournal(String type, String provider, String phase, Map<String, ActionState> actions) throws Exception {
+        var frozen = new Snapshot(plan, "mapping", snapshot.cloudPaths(), snapshot.files(), provider, Map.of(), null);
+        var old = new OrganizationRecoveryJournal.Payload(frozen, actions, "hash",
+                openList.offlineDirectoryForPath("/library"), 1, 0, 1, 1, null, false, evidence);
+        row.set(new Row(type, "id", json.writeValueAsString(old), phase, "WAITING", 1,
+                (String) ReflectionTestUtils.getField(journal, "process"), 0, 0, null));
+    }
+
+    @Test void frozenPatJournalContinuesWithOriginalProvider() throws Exception {
+        var pat = patFiles();
+        existingJournal("anime", "PIKPAK_PAT", "FILES", Map.of());
+        when(acceptance.refresh(anyString(), anyString())).thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
+        when(acceptance.prepareAnimeLibraryDiscovery(any())).thenReturn(() -> {});
+        ReflectionTestUtils.invokeMethod(journal, "recover", "anime", "id");
+        verify(pat).resume(any(), anyMap(), any());
+        verify(pat).verifyFiles(any());
+        verifyNoInteractions(files);
+        verify(lane).completeOrganizationRecovery(eq("anime:id"), anyCollection(), eq("hash"));
+        assertThat(row.get().status()).isEqualTo("COMPLETE");
+    }
+
+    @Test void newCd2SentChecksCd2QueueWithoutBlockingOnOtherPatDownloads() {
         var pat = patFiles();
         doThrow(new IllegalStateException("other directory downloading")).when(openList).requireOrganizationQueuesQuiet(anyString());
         doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
             checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
             checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.DONE);
             return null;
-        }).when(pat).resume(any(), anyMap(), any());
+        }).when(files).resume(any(), anyMap(), any());
         organize();
         assertThat(row.get().phase()).isEqualTo("REFRESH");
         verify(openList, never()).requireOrganizationQueuesQuiet(anyString());
+        verify(openList, never()).requireOrganizationQueuesQuiet();
+        verify(files).requireRecoveryWritersQuiet();
+        verifyNoInteractions(pat);
         verify(lane).retainOrganizationRecovery(eq("movie:id"), any(OpenListClient.OfflineDirectory.class), eq("hash"));
     }
 
-    @Test void unknownPatSentRecoveryStillRequiresQuietWriters() {
+    @Test void unknownPatSentRecoveryStillRequiresQuietWriters() throws Exception {
         var pat = patFiles();
-        doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
-            checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
-            throw new IllegalStateException("response lost");
-        }).when(pat).resume(any(), anyMap(), any());
-        organize();
-        clearInvocations(pat);
+        existingJournal("movie", "PIKPAK_PAT", "FILES", Map.of("move", ActionState.SENT));
         doThrow(new IllegalStateException("other writer")).when(openList).requireOrganizationQueuesQuiet(anyString());
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(journal, "recover", "movie", "id");
         verify(openList).requireOrganizationQueuesQuiet("/library");
@@ -206,7 +227,7 @@ class OrganizationRecoveryJournalTest {
         assertThat(row.get().phase()).isEqualTo("FILES");
     }
 
-    @Test void animePatNarrowsOnlyAfterRefreshCheckpointAndKeepsHashUntilAcceptance() {
+    @Test void animeCd2NarrowsOnlyAfterRefreshCheckpointAndKeepsHashUntilAcceptance() {
         patFiles();
         doAnswer(call -> {
             assertThat(row.get().phase()).isEqualTo("REFRESH");
@@ -214,7 +235,7 @@ class OrganizationRecoveryJournalTest {
         }).when(lane).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
         journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
         var parent = new OpenListClient.OfflineDirectory("account", "root", "/library");
-        var finals = List.of(new OpenListClient.OfflineDirectory("account", "root", "/library/video.mkv"));
+        var finals = List.of(new OpenListClient.OfflineDirectory("account", "root", "/library/video.mkv", "/library/video.mkv"));
         verify(lane).narrowOrganizationRecovery("anime:id", parent, "hash", finals);
         verify(lane, never()).completeOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
         verify(lane, never()).completeOrganizationRecovery(anyString(), anyCollection(), anyString());
@@ -231,13 +252,13 @@ class OrganizationRecoveryJournalTest {
         verify(acceptance, never()).refresh(anyString(), anyString());
     }
 
-    @Test void unknownAnimePatSentRetainsParentClaim() {
-        var pat = patFiles();
+    @Test void unknownAnimeCd2SentRetainsParentClaim() {
+        patFiles();
         doAnswer(call -> {
             Checkpoint checkpoint = call.getArgument(2);
             checkpoint.save("move", ActionState.SENT);
             throw new IllegalStateException("response lost");
-        }).when(pat).resume(any(), anyMap(), any());
+        }).when(files).resume(any(), anyMap(), any());
         journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
         assertThat(row.get().phase()).isEqualTo("FILES");
         assertThat(row.get().payload()).contains("SENT");
@@ -247,8 +268,8 @@ class OrganizationRecoveryJournalTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"FILES", "REFRESH", "VERIFY"})
     void explicitEpisodeFileConfirmationRequiresFinalIdentityAndNeverReplaysActions(String phase) {
-        var pat=patFiles();
-        doThrow(new IllegalStateException("unknown move")).when(pat).resume(any(),anyMap(),any());
+        patFiles();
+        doThrow(new IllegalStateException("unknown move")).when(files).resume(any(),anyMap(),any());
         journal.organize("anime","id",plan,1,0,1,1,1,"hash",evidence);
         var old=row.get();
         row.set(new Row("anime","id",old.payload(),phase,"WAITING",old.version(),"old-container",0,1,"OWNER_NOT_RETIRED"));
@@ -256,19 +277,27 @@ class OrganizationRecoveryJournalTest {
             Row previous=call.getArgument(0);row.set(new Row("anime","id",previous.payload(),
                     previous.phase().equals("FILES") ? "REFRESH" : previous.phase(),"WAITING",
                     previous.version()+1,call.getArgument(1),0,1,null));return 1;});
-        clearInvocations(pat);
+        clearInvocations(files);
         journal.confirmEpisodeFiles("id");
-        verify(pat,atLeastOnce()).verifyFiles(any());
-        verify(pat,never()).resume(any(),anyMap(),any());
+        verify(files,atLeastOnce()).verifyFiles(any());
+        verify(files,never()).resume(any(),anyMap(),any());
         verify(db).confirmObservedFiles(any(),anyString());
         assertThat(row.get().phase()).isEqualTo(phase.equals("FILES") ? "REFRESH" : phase);
     }
 
+    @Test void explicitEpisodeConfirmationWaitsForCd2WritersBeforeTakingOwnership() throws Exception {
+        existingJournal("anime", AUTOMATIC_PROVIDER, "FILES", Map.of("move", ActionState.SENT));
+        doThrow(new IllegalStateException("queue busy")).when(files).requireRecoveryWritersQuiet();
+        assertThatThrownBy(() -> journal.confirmEpisodeFiles("id")).hasMessage("queue busy");
+        verify(files, never()).verifyFiles(any());
+        verify(db, never()).confirmObservedFiles(any(), anyString());
+    }
+
     @Test void explicitEpisodeConfirmationWithUnverifiedFileDoesNotClaimOrAdvance() {
-        var pat=patFiles();
-        doThrow(new IllegalStateException("unknown move")).when(pat).resume(any(),anyMap(),any());
+        patFiles();
+        doThrow(new IllegalStateException("unknown move")).when(files).resume(any(),anyMap(),any());
         journal.organize("anime","id",plan,1,0,1,1,1,"hash",evidence);
-        doThrow(new IllegalStateException("not at final path")).when(pat).verifyFiles(any());
+        doThrow(new IllegalStateException("not at final path")).when(files).verifyFiles(any());
         assertThatThrownBy(()->journal.confirmEpisodeFiles("id")).hasMessageContaining("final path");
         verify(db,never()).confirmObservedFiles(any(),anyString());
         assertThat(row.get().phase()).isEqualTo("FILES");
@@ -351,7 +380,7 @@ class OrganizationRecoveryJournalTest {
         row.set(new Row("anime", "id", previous.payload(), phase, status, previous.version(), "foreign-owner", 0, 0, null));
         when(db.unfinished()).thenAnswer(call -> List.of(row.get()));
         when(db.due(anyLong(), anyString(), anyString())).thenAnswer(call -> List.of(row.get()));
-        clearInvocations(db, acceptance, pat);
+        clearInvocations(db, acceptance, pat, files);
         var schedulerClient = mock(OpenListClient.class);
         when(schedulerClient.offlineDirectoryForPath(anyString())).thenAnswer(call ->
                 new OpenListClient.OfflineDirectory("account", "root", call.getArgument(0)));
@@ -364,6 +393,7 @@ class OrganizationRecoveryJournalTest {
             assertThat(scheduler.alternativeReleaseAvailable("/other", "hash")).isFalse();
             recovering.dispatch();
             verify(pat, never()).verifyFiles(any());
+            verify(files, never()).verifyFiles(any());
             assertThat(scheduler.alternativeReleaseAvailable("/library/temp-2", "hash-2")).isTrue();
             assertThat(scheduler.alternativeReleaseAvailable("/library/video.mkv", "hash-2")).isFalse();
             verify(db, never()).claim(any(), anyString());
@@ -374,28 +404,28 @@ class OrganizationRecoveryJournalTest {
     }
 
     @Test void finalFileClaimsUseCapturedMappingAndNormalizeBothPathSpaces() {
-        var pat = patFiles();
+        patFiles();
         var mappedPlan = new LibraryOrganizationPlan("/mount//show/season/", List.of(), List.of(), List.of(), Set.of("E11.mkv"), Set.of());
         var captured = new Snapshot(mappedPlan, "mapping", Map.of(),
                 List.of(new FileEvidence("/mount/show/season/temp/E11.mkv", "/mount/show/season/temp/E11.mkv",
-                        "/mount//show/season/E11.mkv", "official", "", 100)), "PIKPAK_PAT", Map.of(), "account:root");
-        when(pat.capture(mappedPlan)).thenReturn(captured);
+                        "/mount//show/season/E11.mkv", "official", "", 100)), AUTOMATIC_PROVIDER, Map.of(), "account:root");
+        when(files.captureAutomatic(mappedPlan)).thenReturn(captured);
         var directory = new OpenListClient.OfflineDirectory("account", "root", "/cloud//season/");
         when(openList.offlineDirectoryForPath(mappedPlan.targetDirectory())).thenReturn(directory);
         journal.organize("anime", "id", mappedPlan, 1, 0, 1, 1, 1, "hash", evidence);
         verify(lane).narrowOrganizationRecovery("anime:id", directory, "hash",
-                List.of(new OpenListClient.OfflineDirectory("account", "root", "/cloud/season/E11.mkv")));
+                List.of(new OpenListClient.OfflineDirectory("account", "root", "/cloud/season/E11.mkv", "/mount/show/season/E11.mkv")));
     }
 
-    @Test void otherTaskTypesAndCd2KeepParentClaimsAfterFiles() {
-        patFiles();
+    @Test void movieAndLegacyCd2KeepParentClaimsAfterFiles() throws Exception {
         organize();
-        verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
-        ReflectionTestUtils.setField(journal, "patOrganizer", null);
-        journal.organize("anime", "cd2", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        existingJournal("anime", "CD2", "REFRESH", Map.of());
+        when(db.unfinished()).thenReturn(List.of(row.get()));
+        journal.startupGuardInstalled();
+        verify(lane).retainOrganizationRecovery(eq("anime:id"), any(OpenListClient.OfflineDirectory.class), eq("hash"));
         verify(lane, never()).narrowOrganizationRecovery(anyString(), any(), anyString(), anyCollection());
     }
-    @Test void elevenAnimePatEpisodesFinishFilesWhileEveryEmbyVerificationStaysPending() throws Exception {
+    @Test void elevenAnimeCd2EpisodesFinishFilesWhileEveryEmbyVerificationStaysPending() throws Exception {
         var pat = patFiles();
         when(openList.offlineDirectoryForPath(anyString())).thenAnswer(call ->
                 new OpenListClient.OfflineDirectory("account", "root", call.getArgument(0)));
@@ -413,8 +443,8 @@ class OrganizationRecoveryJournalTest {
                 String name = "E" + episode + ".mkv";
                 var episodePlan = new LibraryOrganizationPlan("/library", List.of(), List.of(), List.of(), Set.of(name), Set.of());
                 String path = "/library/" + name;
-                when(pat.capture(episodePlan)).thenReturn(new Snapshot(episodePlan, "mapping", Map.of(),
-                        List.of(new FileEvidence(path, path, path, "file-" + episode, "", 100)), "PIKPAK_PAT", Map.of(), "account:root"));
+                when(files.captureAutomatic(episodePlan)).thenReturn(new Snapshot(episodePlan, "mapping", Map.of(),
+                        List.of(new FileEvidence(path, path, path, "file-" + episode, "", 100)), AUTOMATIC_PROVIDER, Map.of(), "account:root"));
                 try (var context = IngestStageTiming.task("anime", id)) {
                     scheduler.enqueue("/library/temp-" + episode, hash, Duration.ofSeconds(5), Duration.ofMillis(5),
                             new OfflineIngestScheduler.Download() {
@@ -435,7 +465,7 @@ class OrganizationRecoveryJournalTest {
                 assertThat(scheduler.alternativeReleaseAvailable("/other", "hash-" + episode)).isFalse();
                 assertThat(scheduler.alternativeReleaseAvailable(path, "other")).isFalse();
             }
-            clearInvocations(db, pat);
+            clearInvocations(db, pat, files);
             assertThatThrownBy(() -> durable.organize("anime", "duplicate", plan, 1, 0, 1, 1, 1, "hash-1", evidence))
                     .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
             var duplicateTarget = new LibraryOrganizationPlan("/library", List.of(), List.of(), List.of(), Set.of("E1.mkv"), Set.of());
@@ -443,6 +473,7 @@ class OrganizationRecoveryJournalTest {
                     .isInstanceOf(java.util.concurrent.RejectedExecutionException.class);
             verify(db, never()).insert(anyString(), anyString(), anyString(), anyString());
             verify(pat, never()).resume(any(), anyMap(), any());
+            verify(files, never()).resume(any(), anyMap(), any());
             verify(acceptance, times(11)).verify(eq("anime"), any());
             verify(acceptance, never()).recordCompletion(anyString(), anyString(), any());
         }
@@ -461,16 +492,16 @@ class OrganizationRecoveryJournalTest {
     }
 
     @Test void actionDiagnosticsFollowCommittedSentAndDoneWithStableFileCorrelation() {
-        var pat = patFiles();
+        patFiles();
         var events = mock(IngestTaskEvents.class);
         org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
         var file = new FileEvidence("/library/old.mkv", "/library/video.mkv", "/library/video.mkv", "official", "", 100);
-        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file), "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        when(files.captureAutomatic(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file), AUTOMATIC_PROVIDER, Map.of("/library", "target"), "account:/"));
         doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
             checkpoint.save("/library/old.mkv -> /library/video.mkv", ActionState.SENT);
             checkpoint.save("/library/old.mkv -> /library/video.mkv", ActionState.DONE);
             return null;
-        }).when(pat).resume(any(), anyMap(), any());
+        }).when(files).resume(any(), anyMap(), any());
         doAnswer(c -> {
             Map<String, ?> fields = c.getArgument(3);
             assertThat(row.get().payload()).contains("\"" + fields.get("result") + "\"");
@@ -486,14 +517,14 @@ class OrganizationRecoveryJournalTest {
     }
 
     @Test void failedActionCheckpointEmitsNoFalseActionAndDoesNotPersistUncommittedSent() {
-        var pat = patFiles();
+        patFiles();
         var events = mock(IngestTaskEvents.class);
         org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
         doReturn(0).when(db).checkpoint(any(), contains("\"SENT\""), anyString(), anyString(), anyLong(), anyInt(), nullable(String.class));
         doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
             checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
             throw new AssertionError("uncommitted checkpoint must not authorize cloud write");
-        }).when(pat).resume(any(), anyMap(), any());
+        }).when(files).resume(any(), anyMap(), any());
         organize();
         verify(events, never()).debug(anyString(), anyString(), eq("organization.action"), anyMap());
         assertThat(row.get().payload()).doesNotContain("SENT");
@@ -501,25 +532,25 @@ class OrganizationRecoveryJournalTest {
     }
 
     @Test void diagnosticCollectorFailureDoesNotInterruptCommittedFileActions() {
-        var pat = patFiles();
+        patFiles();
         var events = mock(IngestTaskEvents.class);
         org.springframework.test.util.ReflectionTestUtils.setField(journal, "events", events);
         doThrow(new IllegalStateException("log down")).when(events).debug(anyString(), anyString(), anyString(), anyMap());
         var file = new FileEvidence("/library/video.mkv", "/library/new.mkv", "/library/new.mkv", "official", "", 100);
-        when(pat.capture(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file),
-                "PIKPAK_PAT", Map.of("/library", "target"), "account:/"));
+        when(files.captureAutomatic(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(), List.of(file),
+                AUTOMATIC_PROVIDER, Map.of("/library", "target"), "account:/"));
         doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
             checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.SENT);
             checkpoint.save("/library/video.mkv -> /library/new.mkv", ActionState.DONE);
             return null;
-        }).when(pat).resume(any(), anyMap(), any());
+        }).when(files).resume(any(), anyMap(), any());
         organize();
         assertThat(row.get().phase()).isEqualTo("REFRESH");
         verify(events, times(2)).debug(eq("movie"), eq("id"), eq("organization.action"), anyMap());
     }
 
-    @Test void legacyJournalOnNewPatRouteKeepsProtectionAndCannotRefreshOrChangeProvider() {
-        organize();
+    @Test void legacyJournalOnNewPatRouteKeepsProtectionAndCannotRefreshOrChangeProvider() throws Exception {
+        existingJournal("movie", "CD2", "REFRESH", Map.of());
         var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakLibraryOrganizer.class);
         org.springframework.test.util.ReflectionTestUtils.setField(journal, "patOrganizer", pat);
         when(pat.matches(anyString())).thenReturn(true);
@@ -606,7 +637,7 @@ class OrganizationRecoveryJournalTest {
     @Test void historicalSucceededMovieCannotAdoptFileMutations() {
         var changes = new LibraryOrganizationPlan("/library", List.of(new LibraryOrganizationPlan.RenameOperation("/library/old.mkv", "video.mkv")),
                 List.of(), List.of(), Set.of("video.mkv"), Set.of());
-        when(files.capture(changes)).thenReturn(snapshot);
+        when(files.captureAutomatic(changes)).thenReturn(snapshot);
         var historical = new OrganizationRecoveryJournal.FrozenTaskEvidence("title", "original", 2026, 1, null, "release", "table", "SUCCEEDED");
         assertThatThrownBy(() -> journal.organize("movie", "id", changes, 1, 0, 1, 1, null, "hash", historical))
                 .hasMessageContaining("零文件变更");
@@ -683,8 +714,10 @@ class OrganizationRecoveryJournalTest {
             var animePlan = new LibraryOrganizationPlan(directory, List.of(), List.of(), List.of(), Set.of("video.mkv"), Set.of());
             var animeSnapshot = new Snapshot(animePlan, "mapping", Map.of(directory + "/video.mkv", "/cloud/video.mkv"),
                     List.of(new FileEvidence(directory + "/video.mkv", directory + "/video.mkv", directory + "/video.mkv",
-                            "official", "a".repeat(40), 100)));
-            when(files.capture(animePlan)).thenReturn(animeSnapshot);
+                            "official", "a".repeat(40), 100)), AUTOMATIC_PROVIDER, Map.of(), null);
+            when(targets.organizationPaths(eq(directory), any())).thenReturn(
+                    new IngestTargetRegistry.OrganizationPaths(directory, "/source", "/cloud"));
+            when(files.captureAutomatic(animePlan)).thenReturn(animeSnapshot);
             when(refresh.submitOrganizationRefresh("ANIME", directory))
                     .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("accepted"));
             when(links.strmFiles(Path.of("/strm/Show/Season 01"))).thenReturn(List.of());
@@ -964,8 +997,8 @@ class OrganizationRecoveryJournalTest {
         assertThat(journal.status("movie", "id").lastError()).isEqualTo("OWNER_NOT_RETIRED");
     }
 
-    @Test void retirementRequiresDrainAndBothRemoteQueuesQuiet() {
-        organize();
+    @Test void retirementRequiresDrainAndBothRemoteQueuesQuietForLegacyCd2() throws Exception {
+        existingJournal("movie", "CD2", "REFRESH", Map.of());
         when(lane.quiesceOrganizationRecovery()).thenReturn(true);
         when(db.unfinished()).thenAnswer(call -> List.of(row.get()));
         journal.retireAfterQuiescence();

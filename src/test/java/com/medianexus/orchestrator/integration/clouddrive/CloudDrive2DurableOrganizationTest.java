@@ -41,6 +41,63 @@ class CloudDrive2DurableOrganizationTest {
     }
     void source() { visible.put("/Cloud/movie/sub/old.mkv", new CloudDrive2FileEntry("old.mkv", "/Cloud/movie/sub/old.mkv", 100, false, "encoded-original-path")); }
 
+    private CloudDrive2LibraryOrganizer automaticOrganizer() {
+        var cd2 = organizer();
+        when(identities.usesPat(anyString())).thenReturn(true);
+        when(identities.organizationDirectoryId("/pikpak/movie")).thenReturn("target");
+        when(identities.organizationDirectoryId("/pikpak/movie/sub")).thenReturn("source");
+        return cd2;
+    }
+
+    @Test void automaticPublicationResumesOnlyMissingCd2MoveAfterLostRenameCheckpoint() {
+        var cd2 = automaticOrganizer();
+        source();
+        var snapshot = cd2.captureAutomatic(plan);
+        assertThat(snapshot.provider()).isEqualTo("CD2_AUTOMATIC");
+        assertThat(snapshot.directoryIds()).containsEntry("/pikpak/movie/sub", "source")
+                .containsEntry("/pikpak/movie", "target");
+        Map<String, DurableLibraryOrganizer.ActionState> states = new HashMap<>();
+        doAnswer(call -> {
+            visible.clear();
+            visible.put("/Cloud/movie/sub/new.mkv", new CloudDrive2FileEntry("new.mkv", "/Cloud/movie/sub/new.mkv", 100, false));
+            throw new IllegalStateException("lost response");
+        }).when(files).rename(anyList());
+        assertThatThrownBy(() -> cd2.resume(snapshot, states, states::put)).hasMessage("lost response");
+        assertThat(states.values()).containsExactly(DurableLibraryOrganizer.ActionState.SENT);
+        doAnswer(call -> {
+            visible.clear();
+            visible.put("/Cloud/movie/new.mkv", new CloudDrive2FileEntry("new.mkv", "/Cloud/movie/new.mkv", 100, false));
+            return null;
+        }).when(files).move(anyList(), anyString());
+        automaticOrganizer().resume(snapshot, states, states::put);
+        verify(files).rename(List.of(new CloudDrive2RenameOperation("/Cloud/movie/sub/old.mkv", "new.mkv")));
+        verify(files).move(List.of("/Cloud/movie/sub/new.mkv"), "/Cloud/movie");
+        verify(files, never()).delete(anyList());
+        assertThat(states.values()).containsOnly(DurableLibraryOrganizer.ActionState.DONE);
+    }
+
+    @Test void changedAutomaticCloudMappingStopsBeforeCd2Write() {
+        var cd2 = automaticOrganizer();
+        source();
+        var snapshot = cd2.captureAutomatic(plan);
+        properties.setCloudDrivePathPrefix("/OtherCloud");
+        assertThatThrownBy(() -> cd2.resume(snapshot, new HashMap<>(), (key, state) -> {}))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        verify(files, never()).rename(anyList());
+        verify(files, never()).move(anyList(), anyString());
+    }
+
+    @Test void changedAutomaticSourceDirectoryStopsBeforeCd2Write() {
+        var cd2 = automaticOrganizer();
+        source();
+        var snapshot = cd2.captureAutomatic(plan);
+        when(identities.organizationDirectoryId("/pikpak/movie/sub")).thenReturn("another-folder");
+        assertThatThrownBy(() -> cd2.resume(snapshot, Map.of(), (key, state) -> fail("unexpected write")))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        verify(files, never()).rename(anyList());
+        verify(files, never()).move(anyList(), anyString());
+    }
+
     @Test void captureWaitsForAJustDownloadedSourceToBecomeVisible() {
         var organizer = organizer(); source();
         var calls = new java.util.concurrent.atomic.AtomicInteger();

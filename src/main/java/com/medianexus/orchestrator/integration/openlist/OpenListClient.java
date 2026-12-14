@@ -616,6 +616,15 @@ public class OpenListClient {
                 .orElse("/");
         ensureDirectoryReady(normalizedFullPath, storageRoot);
     }
+    /** A read round must end before any CD2 mutation or visibility retry. */
+    public PikPakPatClient.ReadRound identityRound() {
+        return pikpakPat == null ? null : pikpakPat.readRound();
+    }
+
+    public String organizationDirectoryId(String path) {
+        return pikpakPat.directoryId(path);
+    }
+
     /** Only official PikPak identity leaves this boundary; signed download URLs never do. */
     public record FileIdentity(String providerFileId, String gcid, long bytes, String path) { }
 
@@ -624,7 +633,7 @@ public class OpenListClient {
         if (usesPat(path)) {
             var file = pikpakPat.fileAtPath(path);
             if (file == null) return null;
-            if (file.directory()) throw new OpenListClientException("PAT 文件身份为目录");
+            if (file.directory() || !file.completed()) throw new OpenListClientException("PAT 文件身份为目录或文件尚未完成");
             return new FileIdentity(file.id(), file.gcid(), file.bytes(), path);
         }
         if (path == null || !path.equals(normalizePath(path)) || path.contains("\\")

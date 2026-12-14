@@ -28,6 +28,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer {
 
+    public static final String AUTOMATIC_PROVIDER = "CD2_AUTOMATIC";
+
     private final IngestTargetRegistry targetRegistry;
     private final CloudDrive2FileOperations fileOperations;
     private final CloudDrive2Properties properties;
@@ -187,6 +189,29 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         fileOperations.requireWritersQuiet();
     }
 
+    /** Existing in-place layouts keep their per-file plans; CD2 alone may mutate them. */
+    public Snapshot captureAutomatic(LibraryOrganizationPlan plan) {
+        if (plan.publication() != null) throw blocked();
+        try (var round = openList.identityRound()) {
+            Snapshot captured = capture(plan);
+            String root = plan.targetDirectory();
+            var account = openList.offlineDirectoryForPath(root);
+            Map<String, String> directories = new LinkedHashMap<>();
+            if (openList.usesPat(root)) {
+                for (String path : captured.cloudPaths().keySet()) {
+                    if (!path.startsWith(root + "/") || !openList.usesPat(path)) throw blocked();
+                    directories.computeIfAbsent(parentPath(path), parent -> {
+                        String id = openList.organizationDirectoryId(parent);
+                        if (id == null || id.isBlank()) throw blocked();
+                        return id;
+                    });
+                }
+            }
+            return new Snapshot(plan, captured.namespaceProof(), captured.cloudPaths(), captured.files(),
+                    AUTOMATIC_PROVIDER, directories, account.account() + ":" + account.rootId());
+        }
+    }
+
     @Override
     public Snapshot capture(LibraryOrganizationPlan plan) {
         if (plan.publication() != null) {
@@ -231,7 +256,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             CloudDrive2FileEntry source = durableEntry(original);
             if (source == null || source.directory() || source.size() <= 0) throw blocked();
             var identity = openList.readIdentity(original);
-            if (identity.bytes() != source.size() || !ids.add(identity.providerFileId())) throw blocked();
+            if (identity == null || identity.bytes() != source.size() || !ids.add(identity.providerFileId())) throw blocked();
             for (String path : new LinkedHashSet<>(List.of(renamed, target))) {
                 if (!path.equals(original) && (durableEntry(path) != null || openList.readIdentity(path) != null)) throw blocked();
             }
@@ -245,7 +270,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             if (entry == null || entry.directory() || entry.size() <= 0
                     || !finalNames.add(name.toLowerCase(java.util.Locale.ROOT))) throw blocked();
             var identity = openList.readIdentity(path);
-            if (identity.bytes() != entry.size() || !ids.add(identity.providerFileId())) throw blocked();
+            if (identity == null || identity.bytes() != entry.size() || !ids.add(identity.providerFileId())) throw blocked();
             evidence.add(new FileEvidence(path, path, path, identity.providerFileId(), identity.gcid(), entry.size()));
         }
         if (evidence.isEmpty() || evidence.size() != plan.expectedTargetNames().size()) throw blocked();
@@ -275,14 +300,14 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             if (!file.originalPath().equals(file.renamedPath())) {
                 durableAction(snapshot, file, file.originalPath(), file.renamedPath(), actions, checkpoint,
                         () -> fileOperations.rename(List.of(new CloudDrive2RenameOperation(
-                                durableCloudPath(file.originalPath()), fileName(file.renamedPath())))));
+                                snapshot.cloudPaths().get(file.originalPath()), fileName(file.renamedPath())))));
             }
         }
         for (FileEvidence file : snapshot.files()) {
             if (!file.renamedPath().equals(file.finalPath())) {
                 durableAction(snapshot, file, file.renamedPath(), file.finalPath(), actions, checkpoint,
-                        () -> fileOperations.move(List.of(durableCloudPath(file.renamedPath())),
-                                durableCloudPath(parentPath(file.finalPath()))));
+                        () -> fileOperations.move(List.of(snapshot.cloudPaths().get(file.renamedPath())),
+                                parentPath(snapshot.cloudPaths().get(file.finalPath()))));
             }
         }
         verifyFiles(snapshot);
@@ -324,6 +349,12 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     }
 
     private String durableLocation(FileEvidence evidence) {
+        try (var round = openList.identityRound()) {
+            return locateByIdentity(evidence);
+        }
+    }
+
+    private String locateByIdentity(FileEvidence evidence) {
         String location = null;
         for (String path : new LinkedHashSet<>(List.of(evidence.originalPath(), evidence.renamedPath(), evidence.finalPath()))) {
             CloudDrive2FileEntry entry = durableEntry(path);
@@ -356,15 +387,42 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         return entry;
     }
 
-    private String durableCloudPath(String path) {
+    private void requireDurablePath(String path) {
         if (!path.startsWith("/") || path.contains("\\") || java.util.Arrays.stream(path.split("/", -1))
                 .anyMatch(segment -> segment.equals("..") || segment.equals("."))) throw blocked();
+    }
+
+    private String durableCloudPath(String path) {
+        requireDurablePath(path);
         return toCloudDrivePath(path);
     }
 
     private void validateDurableMapping(Snapshot snapshot) {
         if (!targetRegistry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())) throw blocked();
-        snapshot.cloudPaths().forEach((path, cloud) -> { if (!cloud.equals(durableCloudPath(path))) throw blocked(); });
+        String root = snapshot.plan().targetDirectory();
+        var mapping = targetRegistry.organizationPaths(root, properties);
+        snapshot.cloudPaths().forEach((path, cloud) -> {
+            requireDurablePath(path);
+            if (!mapping.fromIngest(path).equals(cloud)) throw blocked();
+        });
+        for (FileEvidence file : snapshot.files()) {
+            for (String path : List.of(file.originalPath(), file.renamedPath(), file.finalPath())) {
+                if (!snapshot.cloudPaths().containsKey(path)) throw blocked();
+            }
+        }
+        if (!AUTOMATIC_PROVIDER.equals(snapshot.provider())) return;
+        var account = openList.offlineDirectoryForPath(root);
+        if (!(account.account() + ":" + account.rootId()).equals(snapshot.accountProof())) throw blocked();
+        if (openList.usesPat(root)) {
+            for (String path : snapshot.cloudPaths().keySet()) {
+                if (!path.startsWith(root + "/") || !snapshot.directoryIds().containsKey(parentPath(path))) throw blocked();
+            }
+        } else if (!snapshot.directoryIds().isEmpty()) throw blocked();
+        try (var round = openList.identityRound()) {
+            snapshot.directoryIds().forEach((path, id) -> {
+                if (!id.equals(openList.organizationDirectoryId(path))) throw blocked();
+            });
+        }
     }
 
     private CloudDrive2ClientException blocked() {
