@@ -516,7 +516,7 @@ class ReleaseFileAssessmentTest {
         assertThat(result.evidence().targetFiles()).isEqualTo(1);
         assertThat(result.isolationRequired()).isTrue();
         for (String other : List.of("Featurettes/The Godfather (1972).mkv", "Featurettes/DVD/DISC2.mkv",
-                "Featurettes/Film.exe.mkv", "Featurettes/notes.srt", "Featurettes/Audio.ac3", "fonts/film.ttf",
+                "Featurettes/Film.exe.mkv", "Featurettes/notes.exe.srt", "Featurettes/Audio.ac3", "fonts/film.ttf",
                 "Featurettes/Alternate.1080p.mkv", "Featurettes/The Godfather Part II.mkv", "unknown.mkv", "OST/01. audio.mp3")) {
             var bad = table(root, root + ".mkv", behind, other);
             assertThat(assessment.assess(film, List.of(root), bad).evidence().status()).as(other).isNotEqualTo("RECOMMENDABLE");

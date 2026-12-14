@@ -50,7 +50,7 @@ class ManualIngestPlannerTest {
         assertThat(decision.checks().get(0).result()).isEqualTo("WARN");
         assertThat(decision.plan().expectedTargetNames()).containsExactly("剧名 - S01E01.mkv");
         for (String file : List.of("S02/02.mkv", "第2季/E02.mkv", "Other.S01E02.mkv", "Show.S01E02E03.mkv",
-                "Show.S01E01.2160p.mkv", "Extras/unknown.mkv", "Extras/notes.txt", "../02.mkv", "02.chs.ass")) {
+                "Show.S01E01.2160p.mkv", "Extras/unknown.mkv", "Extras/notes.txt", "../02.mkv", "02.exe.ass")) {
             var blocked = plan(series, "01.mkv", file);
             assertThat(blocked.verdict()).as(file).isEqualTo("STOP");
             assertThat(blocked.plan().publication().entries()).hasSize(2);
@@ -76,14 +76,15 @@ class ManualIngestPlannerTest {
         assertThat(decision.verdict()).isEqualTo("STOP");
         assertThat(decision.plan().publication().entries()).filteredOn(e -> e.sourcePath().contains("Extras"))
                 .extracting(Entry::kind).containsExactlyInAnyOrder("RETAIN", "UNKNOWN");
-        assertThat(decision.checks().get(2).reason()).contains("重复");
+        assertThat(decision.plan().publication().entries()).filteredOn(e -> e.sourcePath().endsWith(".srt"))
+                .extracting(Entry::kind).containsExactly("RETAIN", "RETAIN");
     }
 
     @Test void duplicateEpisodeOnlyBlocksItsOwnSubtitleMapping() {
         var result = plan(series, "01.mkv", "01.mp4", "01.chs.srt", "02.mkv", "02.chs.srt");
         assertThat(result.verdict()).isEqualTo("STOP");
         assertThat(result.plan().publication().entries()).filteredOn(e -> e.sourcePath().endsWith(".srt"))
-                .extracting(Entry::kind).containsExactly("UNKNOWN", "SUBTITLE");
+                .extracting(Entry::kind).containsExactly("RETAIN", "SUBTITLE");
     }
 
     @Test void submissionRootResolvesIdentityOnlyForMatchingFilesAndBytes() {
@@ -223,7 +224,9 @@ class ManualIngestPlannerTest {
         var episodes = plan(series, "Show.S01E01.mkv", extra);
         assertThat(episodes.verdict()).isEqualTo("PASS");
         assertThat(episodes.plan().publication().entries()).extracting(Entry::kind).containsExactly("VIDEO", "RETAIN");
-        assertThat(plan(series, "Show.S01E01.mkv", extra, "Featurettes/S01E01.en.srt").verdict()).isEqualTo("STOP");
+        var bonus = plan(series, "Show.S01E01.mkv", extra, "Featurettes/S01E01.en.srt");
+        assertThat(bonus.verdict()).isEqualTo("PASS");
+        assertThat(bonus.plan().expectedTargetNames()).containsExactly("Show - S01E01.mkv");
         var movie = new Input("MOVIE", null, "Film", null, 2003, null, "Film 2003", null);
         var decision = plan(movie, "Film.2003.mkv", "Sample/sample-film.2003.mkv");
         assertThat(decision.verdict()).as(decision.checks().toString()).isEqualTo("PASS");
@@ -241,5 +244,25 @@ class ManualIngestPlannerTest {
         assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
         assertThat(result.plan().publication().entries()).extracting(Entry::episode).containsExactly(1, 2, 3, 4, 5, 6, 7, 8);
         assertThat(plan(input, java.util.Arrays.copyOf(names, 7)).verdict()).isEqualTo("STOP");
+    }
+
+    @Test void optionalSubtitlesKeepOnlyUnambiguousNonCollidingTracks() {
+        var plan = plan(series, "Show.S01E01.mkv", "Show.S01E02.mkv", "01.chs.srt", "01.简体.srt",
+                "02.chs.ass", "Subs/37_tam.srt", "Other.S01E02.srt", "Show.S02E01.srt", "03.chs.ass");
+        assertThat(plan.verdict()).as(plan.checks().toString()).isEqualTo("PASS");
+        assertThat(plan.plan().expectedTargetNames()).containsExactlyInAnyOrder(
+                "Show - S01E01.mkv", "Show - S01E02.mkv", "Show - S01E02.zh-CN.ass");
+        assertThat(plan.plan().publication().entries()).filteredOn(e -> e.kind().equals("RETAIN")).hasSize(6)
+                .allMatch(e -> e.targetName() == null);
+        assertThat(plan(series, "Show.S01E01.mkv", "Subs/37_tam.srt", "dub.ac3").verdict()).isEqualTo("STOP");
+        assertThat(plan(series, "Show.S01E01.mkv", "../37_tam.srt").verdict()).isEqualTo("STOP");
+    }
+
+    @Test void optionalMovieSubtitleCannotEstablishIdentityOrBorrowAnotherTitle() {
+        var movie = new Input("MOVIE", null, "Arrival", null, 2016, null, "Arrival 2016", null);
+        var result = plan(movie, "Arrival.2016.mkv", "Other.2015.srt", "Subs/37_tam.srt", "Arrival.chs.srt");
+        assertThat(result.verdict()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).containsExactlyInAnyOrder("Arrival (2016).mkv", "Arrival (2016).zh-CN.srt");
+        assertThat(plan(movie, "Other.2015.mkv", "Arrival.2016.srt").verdict()).isEqualTo("STOP");
     }
 }

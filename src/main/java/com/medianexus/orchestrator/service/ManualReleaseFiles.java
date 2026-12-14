@@ -78,7 +78,6 @@ final class ManualReleaseFiles {
     private boolean interactive;
     private boolean overrideIdentity;
     private final Set<String> identityConflicts = new LinkedHashSet<>();
-    private final Set<Integer> omitted = new HashSet<>();
     private boolean seasonDeclared;
     private boolean explicitTargetSeason;
     private boolean includesSpecial;
@@ -198,6 +197,7 @@ final class ManualReleaseFiles {
     }
 
     private boolean hasTable;
+    private boolean subtitleTableChanged;
     private boolean collision;
 
     static String fileKey(String path, long bytes) {
@@ -365,12 +365,21 @@ final class ManualReleaseFiles {
             invalid(path, bytes, "源路径重复");
             return;
         }
-        if (receiving && rename.isSubtitle(name)) {
-            if (expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
-                warnings.add("字幕新增或大小变化：" + name);
-        } else if (!receiving && hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
-            conflict("实收文件名或字节数与受理文件表不符");
         var file = new File(entries.size() + 1, path, name, bytes);
+        if (!adult && rename.isSubtitle(name)) {
+            if ((receiving || hasTable) && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
+                subtitleTableChanged = true;
+            // 字幕只依附已识别的正片，不能为正片提供作品、年份或季度声明。
+            if (bytes == 0 || PrimaryMediaLevel.inBonusDirectory(relative) || conflictsWithVideo(relative)) {
+                entries.add(file.entry("RETAIN", null, null, "字幕归属不明确，留在暂存区，可后续补字幕"));
+            } else {
+                subtitles.add(file);
+                entries.add(null);
+            }
+            return;
+        }
+        if (!receiving && hasTable && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
+            conflict("实收文件名或字节数与受理文件表不符");
         if (bytes > 0 && independent.contains(path) && !selectedNames.containsKey(name)) {
             entries.add(file.entry("RETAIN", null, null, "正片已独立齐全，原件留在暂存区"));
             return;
@@ -421,10 +430,6 @@ final class ManualReleaseFiles {
         }
         String[] segments = relative.split("/");
         for (int i = 0; i < segments.length - 1; i++) declaration(segments[i], "下载目录");
-        if (!adult && rename.isSubtitle(name) && PrimaryMediaLevel.inBonusDirectory(relative)) {
-            invalid(path, bytes, "花絮目录字幕不能自动对应正片");
-            return;
-        }
         if (series && !selectedNames.containsKey(name) && SeriesEpisodeEvidence.episodeFeaturette(relative)) {
             entries.add(file.entry("RETAIN", null, null, "分集花絮，原件留在暂存区"));
             return;
@@ -511,7 +516,6 @@ final class ManualReleaseFiles {
             if (choosing) {
                 Integer selected = assignments.remove(fileKey(name, bytes));
                 if (selected == null) {
-                    if (video != null) omitted.add(video.episodeNumber());
                     entries.add(file.entry("DISCARD", null, null, "本次未选择的视频"));
                     return;
                 }
@@ -576,23 +580,60 @@ final class ManualReleaseFiles {
         return file.entry(kind, targetName, episode, reason);
     }
 
+    private boolean conflictsWithVideo(String relative) {
+        for (String segment : relative.split("/")) {
+            if (target.conflict(segment) != null || target.conflictingSeriesTitle(segment)
+                    || tags.explicitSeasonTags(segment).stream().anyMatch(tag -> !Integer.valueOf(tag.substring(1)).equals(target.season())))
+                return true;
+            var named = NAMED_RELEASE.matcher(segment);
+            if (named.find() && !target.matches(named.group(1)) && !named.group(1).equalsIgnoreCase("Season")) return true;
+        }
+        return false;
+    }
+
+    private boolean movieSubtitleMatches(String name) {
+        String stem = name.substring(0, name.lastIndexOf('.'));
+        return target.matches(stem) || target.matches(stem.replaceFirst("(?i)(?:[ ._-](?:zh[-_]?(?:cn|tw)|chs|cht|简体|繁体|简中|繁中|[a-z]{2,3}|forced|sdh))+$", ""));
+    }
+
     private Entry subtitle(File file) {
         String name = file.name();
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
         if (series && detected == null && !verifiedStems.isEmpty())
             video = videos.get(verifiedStems.get(file.path().substring(0, file.path().lastIndexOf('.'))));
-        if (receiving && video == null) {
-            warnings.add("字幕未匹配到本次正片：" + name);
-            return file.entry("RETAIN", null, null, "没有对应正片，保留原字幕");
-        }
-        if (video == null && detected != null && omitted.contains(detected.episodeNumber()))
-            return file.entry("DISCARD", null, null, "对应视频本次未选择");
-        if (video == null || duplicateVideos.contains(video.episodeNumber()))
-            return file.entry("UNKNOWN", null, null, "字幕无法唯一对应正片");
+        if (video == null || duplicateVideos.contains(video.episodeNumber())
+                || !adult && !series && !movieSubtitleMatches(name))
+            return file.entry(adult ? "UNKNOWN" : "RETAIN", null, null, "字幕无法唯一对应正片，保留原字幕");
         var normalized = SubtitleFilenamePlanner.automaticName(video.baseName(), name);
-        return keep(file, "SUBTITLE", normalized.orElse(name), video.episodeNumber(),
-                normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记");
+        String destination = normalized.orElse(name);
+        String reason = normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记";
+        if (adult) return keep(file, "SUBTITLE", destination, video.episodeNumber(), reason);
+        if (destination.startsWith(".") && destination.indexOf('.', 1) < 0)
+            return file.entry("RETAIN", null, null, "字幕目标名称无效，保留原字幕");
+        return file.entry("SUBTITLE", destination, video.episodeNumber(), reason);
+    }
+
+    private void planSubtitles() {
+        var counts = new HashMap<String, Integer>();
+        for (File file : subtitles) {
+            var entry = subtitle(file);
+            entries.set(file.ordinal() - 1, entry);
+            if (entry.targetName() != null) counts.merge(subtitleKey(entry), 1, Integer::sum);
+        }
+        if (adult) return;
+        // 同名目标全部留存，不能按遍历顺序决定采用哪一条字幕。
+        for (File file : subtitles) {
+            var entry = entries.get(file.ordinal() - 1);
+            if (entry.targetName() == null) continue;
+            if (subtitleTableChanged || counts.get(subtitleKey(entry)) > 1)
+                entries.set(file.ordinal() - 1, file.entry("RETAIN", null, null,
+                        subtitleTableChanged ? "实收字幕清单变化，保留原字幕" : "字幕目标重名，保留全部原件"));
+        }
+    }
+
+    private String subtitleKey(Entry entry) {
+        return java.text.Normalizer.normalize(entry.targetName(), java.text.Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
     }
 
     Result finish() {
@@ -602,18 +643,18 @@ final class ManualReleaseFiles {
         if (receiving && !assignments.isEmpty())
             episodeConflicts.add("未收到所选集号 " + new java.util.TreeSet<>(assignments.values()) + "，继续交付其余正片");
         else if (!assignments.isEmpty()) conflict("指定文件已变化或集号已识别，请重新匹配");
-        for (File file : subtitles) entries.set(file.ordinal() - 1, subtitle(file));
+        expected.forEach((file, count) -> {
+            if (count != 0 && !adult && rename.isSubtitle(file.name())) subtitleTableChanged = true;
+            else if (count != 0) conflict("受理文件表与实收清单不一致");
+        });
+        if (subtitleTableChanged) warnings.add("实收字幕清单变化，本次跳过字幕，可后续补充");
+        planSubtitles();
         if (!adult && !receiving) {
             // 未选正片、对应字幕和特典不参与后续整季清理。
             entries.replaceAll(entry -> "DISCARD".equals(entry.kind())
                     ? new Entry(entry.ordinal(), entry.sourcePath(), null, entry.bytes(), null, "RETAIN",
                             entry.reason() + "，原件留在暂存区") : entry);
         }
-        if (receiving) {
-            expected.forEach((file, count) -> {
-                if (count > 0) warnings.add("未收到原字幕或大小变化：" + file.name());
-            });
-        } else if (expected.values().stream().anyMatch(count -> count != 0)) conflict("受理文件表与实收清单不一致");
         long unknown = entries.stream().filter(entry -> "UNKNOWN".equals(entry.kind())).count();
         long discarded = entries.stream().filter(entry -> "DISCARD".equals(entry.kind())).count();
         long retained = entries.stream().filter(entry -> "RETAIN".equals(entry.kind())).count();

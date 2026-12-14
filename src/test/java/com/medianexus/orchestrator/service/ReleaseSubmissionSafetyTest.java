@@ -444,4 +444,35 @@ class ReleaseSubmissionSafetyTest {
                 .containsExactlyInAnyOrder("VIDEO", "VIDEO", "RETAIN", "RETAIN");
         assertThat(planner.plan("/stage", "/library", files.subList(0, 3), input).verdict()).isEqualTo("STOP");
     }
+
+    @Test void optionalSeasonSubtitlesRequireIsolationAndNeverPolluteTheLibrary() {
+        var target = new ReleaseTarget(List.of("Severance"), null, 1, null, 9);
+        String title = "Severance S01 1080p";
+        var paths = new java.util.ArrayList<String>();
+        for (int ep = 1; ep <= 9; ep++) {
+            String stem = "Severance.S01E%02d.1080p.WEBRip.x265-RARBG".formatted(ep);
+            paths.add(stem + ".mp4");
+            for (int track = 1; track <= 42; track++)
+                paths.add("Subs/" + stem + "/%02d_tam.srt".formatted(track));
+        }
+        cacheTable(title, paths.toArray(String[]::new));
+        var preview = safety.preview(MAGNET, target, client.cached(MAGNET).orElseThrow());
+        assertThat(preview.status()).as(preview.reason()).isEqualTo("RECOMMENDABLE");
+        assertThat(preview.inventory().files()).filteredOn(f -> "RETAIN".equals(f.kind())).hasSize(378);
+        var record = safety.checkSeries(null, MAGNET, target, ReleaseIngestMetadata.manual());
+        assertThat(record).startsWith("ISOLATED;");
+        assertThatThrownBy(() -> ReleaseSubmissionSafety.requireDirectDelivery(record)).hasMessageContaining("独立暂存区");
+        var aliases = mock(SeriesReleaseAliases.class);
+        when(aliases.enrich(eq(18), any())).thenReturn(target);
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, aliases);
+        var input = new ManualIngestPlanner.Input("TV", 18, "Severance", null, null, 1, title, record);
+        var files = paths.stream().map(path -> new OpenListFileInfo(path.substring(path.lastIndexOf('/') + 1),
+                104857600L, false, path.contains("/") ? "/stage/" + path.substring(0, path.lastIndexOf('/')) : "/stage")).toList();
+        var result = planner.plan("/stage", "/library", files, input).forNewSeason();
+        assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).hasSize(9).allMatch(name -> name.endsWith(".mp4"));
+        assertThat(result.plan().publication().entries()).filteredOn(e -> "RETAIN".equals(e.kind())).hasSize(378);
+        assertThat(planner.plan("/stage", "/library", files.subList(0, files.size() - 1), input).verdict()).isEqualTo("PASS");
+        assertThat(planner.plan("/stage", "/library", files.subList(1, files.size()), input).verdict()).isEqualTo("STOP");
+    }
 }

@@ -76,8 +76,7 @@ public class ReleaseFileAssessment {
                 confirm, files.identityConflict());
         var videos = entries.stream().filter(file -> file.key() != null).toList();
         var episodes = videos.stream().map(ReleaseFileEvidence.File::episode).filter(java.util.Objects::nonNull).toList();
-        var unknown = entries.stream().filter(file -> "UNKNOWN".equals(file.kind()) && file.key() == null)
-                .filter(file -> !file.reason().contains("字幕无法唯一")).findFirst();
+        var unknown = entries.stream().filter(file -> "UNKNOWN".equals(file.kind()) && file.key() == null).findFirst();
         String status = "UNSUITABLE";
         String reason;
         if (table.rootName().lines().count() != 1 || table.files().stream().anyMatch(file -> file.path().lines().count() != 1))
@@ -194,6 +193,11 @@ public class ReleaseFileAssessment {
         return "PASS".equals(review.result().verdict()) ? null : review.evidence().reason();
     }
 
+    boolean hasSeasonContent(TorrentFileTable table) {
+        return table.files().stream().anyMatch(file -> !rename.isSubtitle(file.path())
+                && !tags.explicitSeasonTags(file.path()).isEmpty());
+    }
+
     public Assessment assess(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table) {
         var shared = review(target, sourceTitles, table, Map.of());
         for (String title : sourceTitles) {
@@ -207,7 +211,7 @@ public class ReleaseFileAssessment {
         if (rootConflict != null) return assessment("UNSUITABLE", rootConflict, table, null, null, false, false, List.of());
         if (target.season() == null && (sourceTitles.stream().anyMatch(title -> !tags.explicitSeasonTags(title).isEmpty())
                 || !tags.explicitSeasonTags(table.rootName()).isEmpty()
-                || table.files().stream().anyMatch(file -> !tags.explicitSeasonTags(file.path()).isEmpty()))) {
+                || hasSeasonContent(table))) {
             return assessment("UNSUITABLE", "来源或文件表明确为季度内容，与目标电影身份冲突", table, null, null, false, false, List.of());
         }
         var mappedEpisodes = shared.result().entries().stream()

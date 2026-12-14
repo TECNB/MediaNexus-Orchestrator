@@ -196,7 +196,7 @@ public class ReleaseSubmissionSafety {
             throw rejected("文件表存在明确枪版声明");
         }
         if (target.season() == null && (!tags.explicitSeasonTags(table.rootName()).isEmpty()
-                || table.files().stream().anyMatch(file -> !tags.explicitSeasonTags(file.path()).isEmpty()))) {
+                || assessment.hasSeasonContent(table))) {
             unsafeTargets.put(targetKey, "文件表明确为季度内容，与目标电影身份冲突");
             throw rejected("文件表明确为季度内容，与目标电影身份冲突");
         }
