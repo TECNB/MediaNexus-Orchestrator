@@ -140,7 +140,7 @@ public class BgmWishlistTaskGateway {
         }
         return releases.recommendWeComSeries(new SeriesReleaseRecommendationRequest(
                 null, target.tmdbId(), null, target.title(), target.originalTitle(), target.seasonNumber(), "2160p"),
-                "SERIES".equals(target.ingestCategory()), progress).items();
+                progress).items();
     }
 
     public com.medianexus.orchestrator.dto.bgm.BgmWishlistOperationContract.Task currentTask(String type, String id) {

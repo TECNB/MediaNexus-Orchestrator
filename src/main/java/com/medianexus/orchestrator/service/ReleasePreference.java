@@ -13,7 +13,18 @@ final class ReleasePreference {
     private static final Pattern CODEC = Pattern.compile("(?i)(?:[hx][ .-]?26[45]|hevc|av1)");
     private static final Pattern ENGLISH = Pattern.compile("英文字幕|英字");
 
+    private static final long PREFERRED_MOVIE_BYTES = 20_000_000_000L;
+
     private ReleasePreference() {}
+
+    static boolean preferredMovieSize(ProwlarrReleaseItemResponse item) {
+        Long bytes = item.evidence().targetBytes();
+        return bytes != null && bytes > 0 && bytes <= PREFERRED_MOVIE_BYTES;
+    }
+
+    static Comparator<ProwlarrReleaseItemResponse> ranking(ReleaseTarget target) {
+        return target.season() == null ? MOVIE : SERIES;
+    }
 
     static int subtitles(String title) {
         if (BILINGUAL.matcher(title).find()) return 2;
@@ -38,9 +49,14 @@ final class ReleasePreference {
     }
 
     // 相同偏好保留原有画质、动态范围等排序。网页只更改推荐指针。
-    static final Comparator<ProwlarrReleaseItemResponse> SERIES = Comparator
+    private static final Comparator<ProwlarrReleaseItemResponse> BASE = Comparator
             .comparing((ProwlarrReleaseItemResponse item) -> item.evidence().preview())
-            .thenComparing(item -> item.seeders() != null && item.seeders() <= 0)
+            .thenComparing(item -> item.seeders() != null && item.seeders() <= 0);
+
+    private static final Comparator<ProwlarrReleaseItemResponse> MOVIE = BASE
+            .thenComparing(item -> !preferredMovieSize(item));
+
+    private static final Comparator<ProwlarrReleaseItemResponse> SERIES = BASE
             .thenComparing(item -> subtitles(item.title()) == 0)
             .thenComparingInt(ReleasePreference::sizeBand)
             .thenComparingInt(item -> -subtitles(item.title()))

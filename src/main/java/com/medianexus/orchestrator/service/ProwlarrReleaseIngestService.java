@@ -103,8 +103,8 @@ public class ProwlarrReleaseIngestService {
     }
 
     ProwlarrReleaseRecommendationResponse recommendWeComSeries(
-            SeriesReleaseRecommendationRequest request, boolean regularSeries, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendPreferredSeries(request, regularSeries, progress);
+            SeriesReleaseRecommendationRequest request, java.util.function.Consumer<ReleaseSearchProgress> progress) {
+        return comparisons.recommendPreferredSeries(request, progress);
     }
 
     public ProwlarrReleaseRecommendationResponse refreshMovieReleaseRecommendation(

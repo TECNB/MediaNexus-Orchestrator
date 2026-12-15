@@ -81,14 +81,6 @@ public class SeriesReleaseAliases {
         }
     }
 
-    // 使用 enrich 已核实并缓存的目录，不为网页增加上游请求。类型未知时保持原推荐。
-    boolean regularSeries(Integer id) {
-        CatalogNames names = id == null ? null : cache.getIfPresent(id);
-        if (names == null || !names.local().path("genres").isArray()) return false;
-        for (JsonNode genre : names.local().path("genres")) if (genre.path("id").asInt() == 16) return false;
-        return true;
-    }
-
     private Integer firstAirYear(CatalogNames names) {
         String date = names.local().path("first_air_date").asText("");
         if (!date.matches("(?:19|20)\\d{2}-\\d{2}-\\d{2}") || !date.equals(names.english().path("first_air_date").asText("")))
