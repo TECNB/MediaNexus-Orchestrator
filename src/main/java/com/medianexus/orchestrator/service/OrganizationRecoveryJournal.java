@@ -122,7 +122,7 @@ public class OrganizationRecoveryJournal {
             if (patOrganizer == null) throw new IllegalStateException("PAT 整理器不可用");
             return patOrganizer;
         }
-        if (AUTOMATIC_PROVIDER.equals(snapshot.provider())) return organizer;
+        if (CloudDrive2LibraryOrganizer.isAutomaticProvider(snapshot.provider())) return organizer;
         if (!"CD2".equals(snapshot.provider())) throw new IllegalStateException("未知 journal provider，禁止写入");
         if (patOrganizer != null && patOrganizer.matches(snapshot.plan().targetDirectory()))
             throw new IllegalStateException("旧 CD2 journal 与 PAT 路由重叠；保留原提供方并暂停写入");
@@ -227,7 +227,7 @@ public class OrganizationRecoveryJournal {
                 payload.organized(), payload.skipped(), payload.videos());
     }
 
-    /** Explicit reconciliation only after the frozen provider confirms each final file identity. */
+    /** Only confirm planned writes, never adopt a coincidental same-size destination. */
     public RecoveryStatus confirmEpisodeFiles(String id) {
         Row row=mapper.get("anime",id);
         if(row==null || "MANUAL".equals(row.phase())) throw new IllegalStateException("单集恢复记录不存在");
@@ -235,6 +235,15 @@ public class OrganizationRecoveryJournal {
         if(!supportsFileClaims(payload.snapshot())
                 || !Set.of("FILES","REFRESH","VERIFY").contains(row.phase())
                 || Set.of("COMPLETE","ISOLATED").contains(row.status())) return status("anime",id);
+        if (AUTOMATIC_PROVIDER.equals(payload.snapshot().provider())) {
+            for (var file : payload.snapshot().files()) {
+                if (!file.originalPath().equals(file.renamedPath())
+                        && !payload.actions().containsKey(file.originalPath() + " -> " + file.renamedPath())
+                        || !file.renamedPath().equals(file.finalPath())
+                        && !payload.actions().containsKey(file.renamedPath() + " -> " + file.finalPath()))
+                    throw new IllegalStateException("原单集缺少写入登记，禁止认领目标文件");
+            }
+        }
         filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
         if(!payload.directory().equals(openList.offlineDirectoryForPath(payload.snapshot().plan().targetDirectory())))
             throw new IllegalStateException("原单集目标映射已变化");
@@ -372,7 +381,7 @@ public class OrganizationRecoveryJournal {
 
     // Legacy CD2 rows own the whole directory. New CD2 and frozen PAT rows retain exact episode paths.
     private static boolean supportsFileClaims(Snapshot snapshot) {
-        return AUTOMATIC_PROVIDER.equals(snapshot.provider()) || "PIKPAK_PAT".equals(snapshot.provider());
+        return CloudDrive2LibraryOrganizer.isAutomaticProvider(snapshot.provider()) || "PIKPAK_PAT".equals(snapshot.provider());
     }
 
     private boolean useFileClaims(String type, Payload payload) {
@@ -526,7 +535,8 @@ public class OrganizationRecoveryJournal {
                                     + file.providerFileId() + "\n" + key).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
                     Map<String, Object> fields = new LinkedHashMap<>();
                     fields.put("provider", payload.snapshot().provider()); fields.put("result", state.name());
-                    fields.put("operation_id", operation); fields.put("file_id", file.providerFileId());
+                    fields.put("operation_id", operation);
+                    if (file.providerFileId() != null) fields.put("file_id", file.providerFileId());
                     fields.put("source_path", source); fields.put("target_path", target);
                     String parent = payload.snapshot().directoryIds().get(LibraryOrganizationPlan.parentPath(target));
                     if (parent != null) fields.put("parent_id", parent);

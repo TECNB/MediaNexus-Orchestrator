@@ -107,6 +107,11 @@ public class OpenListProperties {
     @DurationMin(seconds = 1)
     private Duration offlineTimeout;
 
+    /** 仅用于 AutoBangumi 新番追更，补集沿用普通下载超时。 */
+    @NotNull
+    @DurationMin(seconds = 1)
+    private Duration autobangumiFollowTimeout;
+
     /**
      * Adult 离线下载任务最长等待时间，死种较多时使用更短窗口。
      */
@@ -230,6 +235,14 @@ public class OpenListProperties {
 
     public void setOfflineTimeout(Duration offlineTimeout) {
         this.offlineTimeout = offlineTimeout;
+    }
+
+    public Duration getAutobangumiFollowTimeout() {
+        return autobangumiFollowTimeout;
+    }
+
+    public void setAutobangumiFollowTimeout(Duration autobangumiFollowTimeout) {
+        this.autobangumiFollowTimeout = autobangumiFollowTimeout;
     }
 
     public Duration getAdultOfflineTimeout() {

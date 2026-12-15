@@ -153,6 +153,7 @@ medianexus:
     timeout: ${MEDIANEXUS_OPENLIST_TIMEOUT:120s}
     poll-interval: ${MEDIANEXUS_OPENLIST_POLL_INTERVAL:10s}
     offline-timeout: ${MEDIANEXUS_OPENLIST_OFFLINE_TIMEOUT:10m}
+    autobangumi-follow-timeout: ${MEDIANEXUS_OPENLIST_AUTOBANGUMI_FOLLOW_TIMEOUT:8h}
     adult-offline-timeout: ${MEDIANEXUS_ADULT_OPENLIST_OFFLINE_TIMEOUT:2m}
     retry-limit: ${MEDIANEXUS_OPENLIST_RETRY_LIMIT:5}
   manual-ingest:

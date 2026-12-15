@@ -749,9 +749,12 @@ public class AnimeMagnetIngestTaskService {
         try (var timing = IngestStageTiming.task("anime", taskId)) {
             AnimeMagnetIngestTask task = getExistingTask(taskId);
             boolean staged = manualPaths != null && manualPaths.staged(taskId, task.getTempPath());
+            boolean bridge = "AUTOBANGUMI".equals(task.getSourceType());
+            boolean follow = bridge && (task.getReleaseGuid() == null || !task.getReleaseGuid().startsWith("anime-backfill:"));
             offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(),
-                    "AUTOBANGUMI".equals(task.getSourceType()) ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
-                    openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
+                    bridge ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
+                    follow ? openListProperties.getAutobangumiFollowTimeout() : openListProperties.getOfflineTimeout(),
+                    openListProperties.getPollInterval(),
                     new OfflineIngestScheduler.Download() {
                         public OfflineIngestScheduler.ReplacementTarget replacementTarget(OpenListClient.OfflineDirectory directory) {
                             return staged ? new OfflineIngestScheduler.ReplacementTarget(task.getTmdbId(),

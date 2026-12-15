@@ -251,6 +251,17 @@ class OrganizationRecoveryJournalTest {
         verify(acceptance, never()).refresh(anyString(), anyString());
     }
 
+    @Test void manifestConfirmationCannotAdoptUnregisteredMove() {
+        var file = new FileEvidence("/library/tmp/video.mkv", "/library/tmp/video.mkv", "/library/video.mkv", null, null, 100);
+        when(files.captureAutomatic(plan)).thenReturn(new Snapshot(plan, "mapping", snapshot.cloudPaths(),
+                List.of(file), AUTOMATIC_PROVIDER, Map.of(), "account:root"));
+        doThrow(new IllegalStateException("before send")).when(files).resume(any(), anyMap(), any());
+        journal.organize("anime", "id", plan, 1, 0, 1, 1, 1, "hash", evidence);
+        assertThatThrownBy(() -> journal.confirmEpisodeFiles("id")).hasMessageContaining("缺少写入登记");
+        verify(db, never()).confirmObservedFiles(any(), anyString());
+        verify(acceptance, never()).refresh(anyString(), anyString());
+    }
+
     @Test void unknownAnimeCd2SentRetainsParentClaim() {
         patFiles();
         doAnswer(call -> {

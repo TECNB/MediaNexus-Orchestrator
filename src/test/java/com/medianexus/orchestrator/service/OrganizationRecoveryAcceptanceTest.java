@@ -206,7 +206,7 @@ class OrganizationRecoveryAcceptanceTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"CD2_STAGED", "CD2_AUTOMATIC"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"CD2_STAGED", "CD2_AUTOMATIC", "CD2_MANIFEST"})
     void verifiesPublicationWithLiveMountInsteadOfRegisteredAlias(String provider) {
         var original = payload.snapshot();
         var staged = new Snapshot(original.plan(), "mapping", original.cloudPaths(), original.files(),

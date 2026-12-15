@@ -496,7 +496,7 @@ class AnimeMagnetIngestTaskServiceTest {
         ReflectionTestUtils.setField(setup.worker(), "manualPaths", new ManualIngestPaths(false, null, null, null));
         ReflectionTestUtils.invokeMethod(setup.worker(), "runTask", task.getId());
         var callback = ArgumentCaptor.forClass(OfflineIngestScheduler.Download.class);
-        verify(scheduler).scheduleTask(eq("PENDING"), eq(null), eq(task.getSavePath()), eq("hash"), any(), any(), callback.capture());
+        verify(scheduler).scheduleTask(eq("PENDING"), eq(null), eq(task.getSavePath()), eq("hash"), eq(java.time.Duration.ofMinutes(9)), any(), callback.capture());
         var download = callback.getValue();
         download.prepare();
         verify(setup.journal()).prepareManual("anime", task.getId(), task.getTempPath(), task.getSavePath(), "ANIME");
@@ -715,7 +715,7 @@ class AnimeMagnetIngestTaskServiceTest {
         assertThat(claim.getValue().getParamNameValuePairs().values()).contains(status, setup.task().getId(), "PENDING");
         setup.task().setStatus("PENDING"); // 模拟调度线程重新读取已认领的持久任务。
         ReflectionTestUtils.invokeMethod(setup.worker(),"runTask",setup.task().getId());
-        verify(scheduler).scheduleTask(eq("PENDING"),eq(null),eq(setup.task().getTempPath()),eq("hash"),any(),any(),any());
+        verify(scheduler).scheduleTask(eq("PENDING"),eq(null),eq(setup.task().getTempPath()),eq("hash"),eq(java.time.Duration.ofHours(8)),any(),any());
         verify(setup.client(),never()).addOfflineDownload(anyString(),anyString());
     }
 
@@ -732,7 +732,7 @@ class AnimeMagnetIngestTaskServiceTest {
         taskExecutor.runImmediately = true;
         setup.worker().resumeBackfills();
         verify(scheduler).scheduleTask(eq("DOWNLOADING"), eq("remote-download"), eq(task.getTempPath()),
-                eq("hash"), any(), any(), any());
+                eq("hash"), eq(java.time.Duration.ofMinutes(9)), any(), any());
         verify(setup.client(), never()).addOfflineDownload(anyString(), anyString());
         verify(taskMapper, never()).insert(any(AnimeMagnetIngestTask.class));
     }
@@ -782,6 +782,8 @@ class AnimeMagnetIngestTaskServiceTest {
     private EpisodePlanner episodePlanner(List<String> names) {
         var properties = new OpenListProperties(); properties.setAnimeRenameTemplate("{title} S{seasonFormat}E{episodeFormat}");
         properties.setAnimeExcludePatterns("");
+        properties.setAutobangumiFollowTimeout(java.time.Duration.ofHours(8));
+        properties.setOfflineTimeout(java.time.Duration.ofMinutes(9));
         var client = mock(OpenListClient.class);
         when(client.normalizePath(anyString())).thenAnswer(call -> normalizePath(call.getArgument(0)));
         when(client.joinPath(anyString(), anyString())).thenAnswer(call -> normalizePath(call.getArgument(0) + "/" + call.getArgument(1)));

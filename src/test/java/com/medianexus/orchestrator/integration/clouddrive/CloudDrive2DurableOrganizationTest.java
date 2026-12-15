@@ -53,9 +53,10 @@ class CloudDrive2DurableOrganizationTest {
         var cd2 = automaticOrganizer();
         source();
         var snapshot = cd2.captureAutomatic(plan);
-        assertThat(snapshot.provider()).isEqualTo("CD2_AUTOMATIC");
-        assertThat(snapshot.directoryIds()).containsEntry("/pikpak/movie/sub", "source")
-                .containsEntry("/pikpak/movie", "target");
+        assertThat(snapshot.provider()).isEqualTo("CD2_MANIFEST");
+        assertThat(snapshot.directoryIds()).isEmpty();
+        assertThat(snapshot.files().get(0).providerFileId()).isNull();
+        assertThat(snapshot.files().get(0).gcid()).isNull();
         Map<String, DurableLibraryOrganizer.ActionState> states = new HashMap<>();
         doAnswer(call -> {
             visible.clear();
@@ -74,6 +75,36 @@ class CloudDrive2DurableOrganizationTest {
         verify(files).move(List.of("/Cloud/movie/sub/new.mkv"), "/Cloud/movie");
         verify(files, never()).delete(anyList());
         assertThat(states.values()).containsOnly(DurableLibraryOrganizer.ActionState.DONE);
+        verify(identities, never()).readIdentity(anyString());
+        verify(identities, never()).organizationDirectoryId(anyString());
+        verify(identities, never()).identityRound();
+    }
+
+    @Test void automaticManifestRejectsUnregisteredDestinationEvenWithSameSize() {
+        var cd2 = automaticOrganizer();
+        source();
+        var snapshot = cd2.captureAutomatic(plan);
+        visible.clear();
+        visible.put("/Cloud/movie/new.mkv", new CloudDrive2FileEntry("new.mkv", "/Cloud/movie/new.mkv", 100, false));
+        assertThatThrownBy(() -> cd2.resume(snapshot, Map.of(), (key, state) -> fail("unexpected checkpoint")))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        verify(files, never()).rename(anyList());
+        verify(files, never()).move(anyList(), anyString());
+    }
+
+    @Test void automaticManifestRejectsCollisionAndChangedSize() {
+        var cd2 = automaticOrganizer();
+        source();
+        var snapshot = cd2.captureAutomatic(plan);
+        visible.put("/Cloud/movie/new.mkv", new CloudDrive2FileEntry("new.mkv", "/Cloud/movie/new.mkv", 100, false));
+        assertThatThrownBy(() -> cd2.resume(snapshot, Map.of(), (key, state) -> fail("unexpected checkpoint")))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        visible.clear();
+        visible.put("/Cloud/movie/sub/old.mkv", new CloudDrive2FileEntry("old.mkv", "/Cloud/movie/sub/old.mkv", 99, false));
+        assertThatThrownBy(() -> cd2.resume(snapshot, Map.of(), (key, state) -> fail("unexpected checkpoint")))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        verify(files, never()).rename(anyList());
+        verify(files, never()).move(anyList(), anyString());
     }
 
     @Test void changedAutomaticCloudMappingStopsBeforeCd2Write() {
@@ -90,7 +121,9 @@ class CloudDrive2DurableOrganizationTest {
     @Test void changedAutomaticSourceDirectoryStopsBeforeCd2Write() {
         var cd2 = automaticOrganizer();
         source();
-        var snapshot = cd2.captureAutomatic(plan);
+        var previous = cd2.capture(plan);
+        var snapshot = new DurableLibraryOrganizer.Snapshot(plan, previous.namespaceProof(), previous.cloudPaths(),
+                previous.files(), "CD2_AUTOMATIC", Map.of("/pikpak/movie/sub", "source", "/pikpak/movie", "target"), "account:root");
         when(identities.organizationDirectoryId("/pikpak/movie/sub")).thenReturn("another-folder");
         assertThatThrownBy(() -> cd2.resume(snapshot, Map.of(), (key, state) -> fail("unexpected write")))
                 .isInstanceOf(CloudDrive2ClientException.class);
