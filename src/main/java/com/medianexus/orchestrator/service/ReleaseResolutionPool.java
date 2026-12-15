@@ -56,5 +56,9 @@ final class ReleaseResolutionPool implements AutoCloseable {
     synchronized int concurrency() { return limit; }
 
     private synchronized void leave() { active--; notifyAll(); }
+    void purge() {
+        if (workers instanceof ThreadPoolExecutor pool) pool.purge();
+    }
+
     @Override public void close() { workers.shutdownNow(); }
 }

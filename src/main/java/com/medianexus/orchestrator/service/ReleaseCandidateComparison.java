@@ -36,14 +36,12 @@ public class ReleaseCandidateComparison implements AutoCloseable {
 
     @org.springframework.beans.factory.annotation.Autowired
     public void shareSubmissionEvidence(ReleaseSubmissionSafety submissionSafety) { this.submissionSafety = submissionSafety; }
-    private final Cache<String, Comparison> comparisons = CacheBuilder.newBuilder().maximumSize(200).expireAfterAccess(1, TimeUnit.HOURS).build();
+    // 运行中快照不可被历史结果挤出。容量沿用现有快照预算，避免慢源造成无界积压。
+    private static final int SNAPSHOT_CAPACITY = 200;
+    private final Map<String, Comparison> running = new ConcurrentHashMap<>();
+    private final Cache<String, Comparison> comparisons = CacheBuilder.newBuilder().maximumSize(SNAPSHOT_CAPACITY).expireAfterAccess(1, TimeUnit.HOURS).build();
     private final ReleaseResolutionPool resolutions = new ReleaseResolutionPool();
     private final ExecutorService sources = Executors.newFixedThreadPool(8);
-    private final ExecutorService rounds = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(32), runnable -> {
-                Thread thread = new Thread(runnable, "release-comparison"); thread.setDaemon(true); return thread;
-            }, new ThreadPoolExecutor.AbortPolicy());
-
     public ReleaseCandidateComparison(ReleaseCandidateDiscovery discovery, ReleaseTitleTagParser tags,
             ReleaseFileTables fileTables, ReleaseFileAssessment assessment, AuthService auth) {
         this.discovery = discovery; this.tags = tags; this.fileTables = fileTables; this.assessment = assessment; this.auth = auth;
@@ -118,7 +116,8 @@ public class ReleaseCandidateComparison implements AutoCloseable {
 
     private Comparison owned(String id) {
         Long user = auth.requireCurrentUser().getId();
-        Comparison comparison = comparisons.getIfPresent(id);
+        Comparison comparison = running.get(id);
+        if (comparison == null) comparison = comparisons.getIfPresent(id);
         if (comparison == null || !Objects.equals(user, comparison.owner)) throw new NoMatchingReleaseException("COMPARISON_EXPIRED", "比较快照不存在或已过期，请重新搜索");
         return comparison;
     }
@@ -127,14 +126,25 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         Comparison comparison = new Comparison(target, refresh, auth.requireCurrentUser().getId());
         if (alias != null && !alias.isBlank() && !alias.strip().equals(target.titles().get(0)))
             comparison.panSouAlias = alias.strip();
-        comparisons.put(comparison.id, comparison);
         enqueue(comparison);
         return comparison;
     }
 
     private void enqueue(Comparison comparison) {
-        try { comparison.round = rounds.submit(new InteractiveSearch(comparison)::run); }
-        catch (RejectedExecutionException exception) { pause(comparison, "比较队列繁忙；请稍后重试，尚未执行新解析"); }
+        synchronized (comparison) {
+            if (comparison.cancelled) return;
+            synchronized (running) {
+                if (running.size() >= SNAPSHOT_CAPACITY) {
+                    pause(comparison, "资源匹配繁忙，请稍后重试");
+                    comparisons.put(comparison.id, comparison);
+                    return;
+                }
+                running.put(comparison.id, comparison);
+            }
+            comparisons.invalidate(comparison.id);
+            comparison.round = new InteractiveSearch(comparison);
+            comparison.round.start();
+        }
     }
 
     private ProwlarrReleaseRecommendationResponse recommend(ReleaseTarget target, boolean refresh, Consumer<ReleaseSearchProgress> progress) {
@@ -162,7 +172,8 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         Comparison comparison = owned(id);
         synchronized (comparison) {
             comparison.cancelled = true;
-            if (comparison.round != null) comparison.round.cancel(true);
+            if (comparison.round != null) comparison.round.stop();
+            running.remove(id);
             comparisons.invalidate(id);
         }
     }
@@ -183,10 +194,9 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         return plan;
     }
 
-    /** 单一协调线程写入快照。工作线程只读取候选副本，慢来源不能覆盖后来合并的冲突证据。 */
+    /** 按快照串行合并回调，网络请求只处理副本。等待核验时不占用搜索线程。 */
     private final class InteractiveSearch {
         final Comparison state;
-        final BlockingQueue<Runnable> events = new LinkedBlockingQueue<>();
         final ResolveBudget budget = ResolveBudget.continuous(resolutions::report);
         final Map<Discovered, Future<?>> active = new HashMap<>();
         final List<Future<?>> searches = new ArrayList<>();
@@ -195,50 +205,57 @@ public class ReleaseCandidateComparison implements AutoCloseable {
 
         InteractiveSearch(Comparison state) { this.state = state; }
 
-        void run() {
-            try {
-                synchronized (state) {
-                    for (SearchQuery query : interactivePlan(state)) {
-                        if (state.cancelled || !state.queries.add(query.key())) continue;
-                        searching++;
-                        searches.add(sources.submit(() -> search(query)));
-                    }
-                    state.searching = searching > 0;
-                    prioritize();
+        void start() {
+            update(() -> {
+                for (SearchQuery query : interactivePlan(state)) {
+                    if (!state.queries.add(query.key())) continue;
+                    searching++;
+                    searches.add(sources.submit(() -> search(query)));
                 }
-                while (!state.cancelled) {
-                    synchronized (state) {
-                        while (!state.cancelled && active.size() < 4 && !waiting.isEmpty()) {
-                            Discovered candidate = waiting.remove();
-                            if (!pending(candidate) || active.containsKey(candidate)) continue;
-                            Discovered copy = new Discovered(candidate);
-                            active.put(candidate, resolutions.submit(() -> state.cancelled, () -> resolve(candidate, copy)));
-                        }
-                        if (searching == 0 && active.isEmpty()) {
-                            state.discovered.clear();
-                            boolean failed = !state.failedQueries.isEmpty() || !state.retryable.isEmpty();
-                            state.status = failed ? "BLOCKED" : "COMPLETE";
-                            state.message = failed ? "已保留结果，可重试失败部分" : "核验完成";
-                            return;
-                        }
+                state.searching = searching > 0;
+                prioritize();
+            });
+        }
+
+        void update(Runnable event) {
+            synchronized (state) {
+                if (state.cancelled || state.round != this) return;
+                try {
+                    event.run();
+                    while (active.size() < 4 && !waiting.isEmpty()) {
+                        Discovered candidate = waiting.remove();
+                        if (!pending(candidate) || active.containsKey(candidate)) continue;
+                        Discovered copy = new Discovered(candidate);
+                        active.put(candidate, resolutions.submit(() -> state.cancelled, () -> resolve(candidate, copy)));
                     }
-                    Runnable event = events.take();
-                    synchronized (state) { if (!state.cancelled) event.run(); }
+                    if (searching > 0 || !active.isEmpty()) return;
+                    state.discovered.clear();
+                    boolean failed = !state.failedQueries.isEmpty() || !state.retryable.isEmpty();
+                    state.status = failed ? "BLOCKED" : "COMPLETE";
+                    state.message = failed ? "已保留结果，可重试失败部分" : "核验完成";
+                    state.round = null;
+                } catch (RuntimeException failure) {
+                    stop();
+                    pause(state, "部分核验中断，已保留结果");
                 }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (RuntimeException failure) {
-                pause(state, "部分核验中断，已保留结果");
-            } finally {
-                searches.forEach(task -> task.cancel(true));
-                active.values().forEach(task -> task.cancel(false));
+                state.searching = false;
+                comparisons.put(state.id, state);
+                running.remove(state.id);
             }
+        }
+
+        void stop() {
+            state.round = null;
+            searches.forEach(task -> task.cancel(true));
+            active.values().forEach(task -> task.cancel(false));
+            if (sources instanceof ThreadPoolExecutor pool) pool.purge();
+            resolutions.purge();
         }
 
         void search(SearchQuery query) {
             try {
                 var entries = query.search().call();
-                events.add(() -> {
+                update(() -> {
                     state.searching = --searching > 0;
                     for (var entry : entries) {
                         try { merge(entry, query.key()); }
@@ -257,7 +274,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                     prioritize();
                 });
             } catch (Exception failed) {
-                events.add(() -> {
+                update(() -> {
                     state.searching = --searching > 0;
                     state.failedQueries.add(query.key());
                 });
@@ -343,10 +360,10 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             try {
                 Checked checked = evaluate(state, copy, budget);
                 resolutions.report(checked.failure);
-                events.add(() -> accept(candidate, checked));
+                update(() -> accept(candidate, checked));
             } catch (RuntimeException failure) {
                 var unavailable = new GuangyaException(GuangyaException.Reason.UNAVAILABLE, "暂无法核验");
-                events.add(() -> accept(candidate, new Checked(copy, copy.item.withEvidence(
+                update(() -> accept(candidate, new Checked(copy, copy.item.withEvidence(
                         ReleaseFileEvidence.unverified(unavailable.getMessage()), copy.item.resolutionTags()), unavailable)));
             }
         }
@@ -736,7 +753,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         return id == null ? target : seriesAliases.enrich(id, target);
     }
 
-    @PreDestroy @Override public void close() { rounds.shutdownNow(); sources.shutdownNow(); resolutions.close(); }
+    @PreDestroy @Override public void close() { sources.shutdownNow(); resolutions.close(); }
 
     private final class Comparison {
         final String id = UUID.randomUUID().toString();
@@ -760,7 +777,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
         String status = "RUNNING";
         String message = "正在发现候选并按文件表渐进比较";
         int resolveRequests;
-        Future<?> round;
+        InteractiveSearch round;
         Consumer<ReleaseSearchProgress> progress = NO_PROGRESS;
         Comparison(ReleaseTarget target, boolean refresh, Long owner) {
             this.target = target; this.refresh = refresh; this.owner = owner; resetDeadline();

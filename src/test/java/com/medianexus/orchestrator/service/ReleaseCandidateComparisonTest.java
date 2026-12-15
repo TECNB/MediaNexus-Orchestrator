@@ -293,6 +293,31 @@ class ReleaseCandidateComparisonTest {
         assertThat(recommendation.comparison().pending()).isZero();
     }
 
+    @Test void thirdSearchPublishesCandidatesWhileEarlierFilesStillResolving() throws Exception {
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        when(client.searchMagnets(any())).thenAnswer(call -> {
+            String title = call.<PanSouSearchCommand>getArgument(0).keyword().split(" ")[0];
+            int id = title.equals("Alpha") ? 1 : title.equals("Beta") ? 2 : 3;
+            return new PanSouSearchResult(List.of(entry(id, title + " S01 1080p", null)));
+        });
+        doAnswer(call -> {
+            entered.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return table(call.getArgument(0), "Show", "Show.S01E01.mkv");
+        }).when(guangya).resolve(anyString(), any());
+        try {
+            for (String title : List.of("Alpha", "Beta"))
+                search.searchSeries(new SeriesReleaseSearchRequest(null, null, null, title, null, 1, "1080p"));
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            String id = search.searchSeries(request).comparison().id();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (search.comparison(id).items().isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+            assertThat(search.comparison(id).items()).isNotEmpty();
+            search.cancel(id);
+        } finally { release.countDown(); }
+    }
+
     @Test void searchReturnsBeforeFileResolutionAndPublishesProgressWithoutAutoContinuation() throws Exception {
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show", null))));
