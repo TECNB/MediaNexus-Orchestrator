@@ -95,12 +95,12 @@ public class LocalSubtitleImport {
         return prepare(user, type, work, video, oldId, fallback, uploads);
     }
 
-    synchronized Outcome fillMissing(User user, Work work, Set<String> missing, MultipartFile file) throws IOException {
-        var preview = prepare(user, work.library(), work.id(), missing.iterator().next(), "", "und", List.of(file));
+    synchronized Outcome fillMissing(User user, Work work, Set<String> missing, SubhdSubtitles.Card card, MultipartFile file) throws IOException {
+        var preview = prepare(user, work.library(), work.id(), missing.iterator().next(), "", card.fallbackLanguage(), List.of(file));
         try {
             List<Integer> selected = new ArrayList<>();
             for (String video : missing) {
-                for (String language : List.of("zh-CN", "zh-TW", "zh")) {
+                for (String language : List.of("zh-CN", "zh", "zh-TW")) {
                     var matches = preview.files().stream().filter(c -> video.equals(c.video())
                             && language.equals(c.language())).toList();
                     if (matches.isEmpty()) continue;

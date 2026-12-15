@@ -151,9 +151,11 @@ public class SubtitleFollowup {
             var file = sources.primaryPackage(job.owner(), card);
             issue = "字幕写入未完全确认，请核对已有字幕";
             if (jobs.transition(job, "RUNNING", "正在匹配字幕与视频", workId) != 1) return;
-            var result = imports.fillMissing(users.selectById(job.owner()), work, missing, file);
+            var result = imports.fillMissing(users.selectById(job.owner()), work, missing, card, file);
             boolean ok = result.completed() == missing.size() && result.warnings().isEmpty();
-            String message = "已补充 " + result.completed() + "/" + missing.size();
+            String message = result.completed() == 0
+                    ? (result.warnings().isEmpty() ? "已找到字幕包，未能自动配对" : "已匹配字幕，未能确认写入")
+                    : "已补充 " + result.completed() + "/" + missing.size();
             jobs.transition(job, ok ? "DONE" : "MANUAL", ok ? message : message + "，请手动核对", workId);
         } catch (RuntimeException | IOException failure) {
             jobs.transition(job, "MANUAL", issue, workId);

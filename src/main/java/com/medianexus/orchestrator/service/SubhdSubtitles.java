@@ -29,6 +29,13 @@ public class SubhdSubtitles {
     private record Scope(Long owner, String type, String work, String video) {}
     record Query(String title, String original, String year, int season, String version, boolean anime) {}
     record Card(String id, String name, String title, String summary, String revision, String filename, long size) {
+        String fallbackLanguage() {
+            if (summary.matches(".*(英|日语|韩语|双语|雙語|多语).*")) return "und";
+            if (summary.contains("简体") && !summary.contains("繁体")) return "zh-CN";
+            if (summary.contains("繁体") && !summary.contains("简体")) return "zh-TW";
+            return "und";
+        }
+
         Card(String id, String name, String title, String summary, String revision) {
             this(id, name, title, summary, revision, "", 0);
         }
@@ -116,10 +123,8 @@ public class SubhdSubtitles {
         var key = new PackageKey(scope.owner(), primary, card.id(), card.revision());
         if (!primary && automatic) throw conflict("SubHD 需手动点击下载并预览");
         var file = primary ? primaryPackage(scope.owner(), card) : packages.get(key, () -> download(query, card, limits.snapshot().getMaxUploadSize().toBytes()));
-        String language = card.summary().contains("简体") && !card.summary().matches(".*(繁体|英语|日语|韩语).*")
-                ? "zh-CN" : card.summary().contains("繁体") && !card.summary().matches(".*(简体|英语|日语|韩语).*") ? "zh-TW" : "und";
         try {
-            return subtitles.preview(type, work, video, "", language, List.of(file));
+            return subtitles.preview(type, work, video, "", card.fallbackLanguage(), List.of(file));
         } catch (SubtitleArchiveExtractor.DisabledFormat unsupported) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, unsupported.getMessage(), HttpStatus.UNSUPPORTED_MEDIA_TYPE);
         }

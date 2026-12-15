@@ -293,7 +293,7 @@ class LocalSubtitleImportTest {
             }
         }
         var outcome = imports.fillMissing(admin, library.work("tv", "2"), java.util.Set.of(video),
-                new SubhdSubtitles.Download("subs.zip", data.toByteArray()));
+                new SubhdSubtitles.Card("1","","剧","简体","0"), new SubhdSubtitles.Download("subs.zip", data.toByteArray()));
         assertEquals(0, outcome.completed());
         assertTrue(imports.list("tv","2").get(0).files().isEmpty());
     }
@@ -313,11 +313,50 @@ class LocalSubtitleImportTest {
         }
         var file = new SubhdSubtitles.Download("subs.zip", data.toByteArray());
         when(auth.requireCurrentUser()).thenThrow(new AssertionError("后台不得使用登录会话"));
-        assertEquals(1, imports.fillMissing(admin, work, java.util.Set.of(second), file).completed());
-        assertEquals(0, imports.fillMissing(admin, work, java.util.Set.of(second), file).completed());
+        assertEquals(1, imports.fillMissing(admin, work, java.util.Set.of(second), new SubhdSubtitles.Card("1","","剧","简体","0"), file).completed());
+        assertEquals(0, imports.fillMissing(admin, work, java.util.Set.of(second), new SubhdSubtitles.Card("1","","剧","简体","0"), file).completed());
         assertTrue(Files.exists(dir.resolve("Show.S01E02.zh-CN.srt")));
         assertFalse(Files.exists(dir.resolve("Show.S01E02.zh-TW.srt")));
         assertFalse(Files.exists(dir.resolve("Show.S01E01.zh-CN.srt")));
+    }
+
+    @Test void karmaUsesSameLanguageAsManualPreview() throws Exception {
+        var card = new SubhdSubtitles.Card("1", "", "恶缘", "简体 · Subrip(srt) · 包内 6 个文件", "0");
+        var data = new java.io.ByteArrayOutputStream();
+        var episodes = new java.util.ArrayList<com.fasterxml.jackson.databind.JsonNode>();
+        try (var zip = new java.util.zip.ZipOutputStream(data)) {
+            for (int ep = 1; ep <= 6; ep++) {
+                String name = "Karma.S01E0" + ep + ".2025.1080p.NF.WEB-DL.x264.DDP.5.1.Atmos-CMCTV";
+                var path = Files.writeString(dir.resolve(name + ".strm"), "video");
+                var item = new ObjectMapper().createObjectNode().put("SeriesId","2").put("Id","ep"+ep)
+                        .put("ParentIndexNumber",1).put("IndexNumber",ep).put("Path",path.toString());
+                item.putArray("MediaSources").addObject().put("Id","s"+ep).put("Path","/cloud/video.mp4");
+                episodes.add(item);
+                zip.putNextEntry(new java.util.zip.ZipEntry(name + ".srt"));
+                zip.write(SRT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        when(emby.subtitleItems(isNull(),eq("2"),eq("Episode"),anyString())).thenReturn(episodes);
+        var ids = imports.list("tv","2").stream().map(v -> v.id()).collect(java.util.stream.Collectors.toSet());
+        var pack = new SubhdSubtitles.Download("subs.zip", data.toByteArray());
+        var provider = mock(AssrtSubtitles.class);
+        when(provider.search(any())).thenReturn(List.of(card));
+        when(provider.download(eq(card), anyLong())).thenReturn(pack);
+        var service = new SubhdSubtitles(java.net.URI.create("http://127.0.0.1"), new ObjectMapper(), auth, library,
+                imports, new SubtitleUploadProperties(), provider);
+        var firstId = ids.iterator().next();
+        var ref = service.search("tv","2",firstId,true).get(0).id();
+        var preview = service.preview("tv","2",firstId,ref,true,true);
+        assertEquals(6, preview.files().size());
+        var work = library.work("tv","2");
+        var mixed = new SubhdSubtitles.Card("2","","恶缘","简体 繁体","0");
+        assertEquals(0, imports.fillMissing(admin, work, ids, mixed, pack).completed());
+        assertEquals(6, imports.fillMissing(admin, work, ids, card, pack).completed());
+        for (var row : preview.files()) {
+            assertEquals("zh-CN", row.language());
+            assertTrue(Files.exists(dir.resolve(row.target())));
+        }
     }
 
     @Test void assrtSeasonReuse() throws Exception {

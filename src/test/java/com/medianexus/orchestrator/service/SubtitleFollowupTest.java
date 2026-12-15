@@ -72,7 +72,7 @@ class SubtitleFollowupTest {
         when(sources.primaryCards(eq(5L),any())).thenReturn(List.of(hit));
         var pack = new SubhdSubtitles.Download("subs.zip", new byte[1]);
         when(sources.primaryPackage(5L,hit)).thenReturn(pack);
-        when(imports.fillMissing(eq(user),any(),eq(java.util.Set.of("v")),eq(pack)))
+        when(imports.fillMissing(eq(user),any(),eq(java.util.Set.of("v")),eq(hit),eq(pack)))
                 .thenReturn(new com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Outcome(1,List.of()));
         service.process(job);
         verify(jobs).transition(running,"DONE","已补充 1/1","22");
