@@ -7,6 +7,7 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFileSrvGrpc;
+import com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFileSrvGrpc.CloudDriveFileSrvBlockingStub;
 import com.medianexus.orchestrator.integration.clouddrive.proto.CreateFolderRequest;
 import com.medianexus.orchestrator.integration.clouddrive.proto.FileOperationResult;
 import com.medianexus.orchestrator.integration.clouddrive.proto.ListSubFileRequest;
@@ -32,6 +33,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
@@ -51,7 +53,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
 
     private final CloudDrive2Properties properties;
     private final ManagedChannel channel;
-    private final CloudDriveFileSrvGrpc.CloudDriveFileSrvBlockingStub blockingStub;
+    private final CloudDriveFileSrvBlockingStub blockingStub;
     private final ExecutorService fileMutationRequests = Executors.newFixedThreadPool(MAX_MUTATION_REQUESTS);
 
     CloudDrive2GrpcClient(CloudDrive2Properties properties) {
@@ -106,11 +108,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
     @Override
     public void createFolder(String parentPath, String folderName) {
         var request = CreateFolderRequest.newBuilder().setParentPath(parentPath).setFolderName(folderName).build();
-        try {
-            requireSuccess("createFolder", stub().createFolder(request).getResult());
-        } catch (StatusRuntimeException exception) {
-            throw grpcFailure("CloudDrive2 新建目录失败", exception);
-        }
+        executeMutation("createFolder", 1, request, (client, folder) -> client.createFolder(folder).getResult());
     }
 
     @Override
@@ -136,15 +134,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
             RenameFilesRequest.Builder request = RenameFilesRequest.newBuilder();
             batch.forEach(operation -> request.addRenameFiles(RenameFileRequest.newBuilder()
                     .setTheFilePath(operation.sourcePath()).setNewName(operation.targetName()).build()));
-            long started = System.nanoTime();
-            try {
-                requireSuccess("rename", stub().renameFiles(request.build()));
-            } catch (StatusRuntimeException exception) {
-                throw grpcFailure("CloudDrive2 rename failed", exception);
-            } finally {
-                log.info("CD2 batch operation=rename count={} elapsedMs={}", batch.size(),
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-            }
+            executeMutation("rename", batch.size(), request.build(), CloudDriveFileSrvBlockingStub::renameFiles);
         });
     }
 
@@ -160,13 +150,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         executeMutationBatches(sourcePaths, independent ? MAX_MUTATION_REQUESTS : 1, MAX_MUTATION_ITEMS, batch -> {
             MoveFileRequest request = MoveFileRequest.newBuilder().addAllTheFilePaths(batch)
                     .setDestPath(targetDirectory).setConflictPolicy(MoveFileRequest.ConflictPolicy.Skip).build();
-            long started = System.nanoTime();
-            try {
-                moveRequest(request, started);
-            } finally {
-                log.info("CD2 batch operation=move count={} elapsedMs={}", batch.size(),
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-            }
+            moveRequest(request);
         });
     }
 
@@ -177,30 +161,45 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 .setDestPath(targetDirectory)
                 .setConflictPolicy(MoveFileRequest.ConflictPolicy.Rename)
                 .build();
-        return moveRequest(request, System.nanoTime()).getResultFilePathsList();
+        return moveRequest(request).getResultFilePathsList();
     }
 
-    private FileOperationResult moveRequest(MoveFileRequest request, long started) {
-        int count = request.getTheFilePathsCount();
-        try {
-            FileOperationResult reply = stub().moveFile(request);
-            if (!reply.getSuccess())
-                throw CloudDrive2MoveFailure.recordFailure(null, reply.getErrorMessage(), count, started);
-            return reply;
-        } catch (StatusRuntimeException exception) {
-            throw CloudDrive2MoveFailure.recordFailure(exception, exception.getStatus().getDescription(), count, started);
-        }
+    private FileOperationResult moveRequest(MoveFileRequest request) {
+        return executeMutation("move", request.getTheFilePathsCount(), request, CloudDriveFileSrvBlockingStub::moveFile);
     }
 
     @Override
     public void delete(List<String> paths) {
-        if (paths.isEmpty()) {
-            return;
-        }
+        if (paths.isEmpty()) return;
+        var request = MultiFileRequest.newBuilder().addAllPath(paths).build();
+        executeMutation("delete", paths.size(), request, CloudDriveFileSrvBlockingStub::deleteFiles);
+    }
+
+    /** 每个物理写请求只提交一次。回执仅证明 CD2 受理，文件是否落位仍由调用方核对。 */
+    private <T> FileOperationResult executeMutation(String operation, int count, T request,
+            BiFunction<CloudDriveFileSrvBlockingStub, T, FileOperationResult> write) {
+        long started = System.nanoTime();
+        String outcome = "FAILED";
         try {
-            requireSuccess("delete", stub().deleteFiles(MultiFileRequest.newBuilder().addAllPath(paths).build()));
+            FileOperationResult reply = write.apply(stub(), request);
+            if (!reply.getSuccess()) {
+                outcome = "REJECTED";
+                if (request instanceof MoveFileRequest)
+                    throw CloudDrive2MoveFailure.recordFailure(null, reply.getErrorMessage(), count, started);
+                throw new CloudDrive2ClientException("CloudDrive2 " + operation + " rejected");
+            }
+            outcome = "ACCEPTED";
+            return reply;
         } catch (StatusRuntimeException exception) {
-            throw grpcFailure("CloudDrive2 delete failed", exception);
+            var status = exception.getStatus();
+            outcome = status.getCode().name();
+            if (request instanceof MoveFileRequest)
+                throw CloudDrive2MoveFailure.recordFailure(exception, status.getDescription(), count, started);
+            throw new CloudDrive2ClientException("CloudDrive2 " + operation + " failed [" + outcome + "]",
+                    status.getCode(), exception);
+        } finally {
+            log.info("CD2 batch operation={} count={} elapsedMs={} result={}", operation, count,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), outcome);
         }
     }
 
@@ -268,20 +267,12 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         return first.equals(second) || first.startsWith(second + "/") || second.startsWith(first + "/");
     }
 
-    private CloudDriveFileSrvGrpc.CloudDriveFileSrvBlockingStub stub() {
+    private CloudDriveFileSrvBlockingStub stub() {
         if (!properties.isOrganizationEnabled()) {
             throw new CloudDrive2ClientException("CloudDrive2 媒体整理已停用");
         }
         Duration timeout = properties.getOperationTimeout();
         return blockingStub.withDeadlineAfter(timeout.toMillis(), TimeUnit.MILLISECONDS);
-    }
-
-    private void requireSuccess(String operation, FileOperationResult operationResult) {
-        if (!operationResult.getSuccess()) {
-            throw new CloudDrive2ClientException(
-                    "CloudDrive2 " + operation + " rejected: " + operationResult.getErrorMessage()
-            );
-        }
     }
 
     private CloudDrive2ClientException grpcFailure(String message, StatusRuntimeException exception) {

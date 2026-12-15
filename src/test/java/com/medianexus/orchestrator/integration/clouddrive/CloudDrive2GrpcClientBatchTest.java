@@ -5,12 +5,95 @@ import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.clouddrive.proto.*;
 import io.grpc.ServerBuilder;
 import io.grpc.stub.StreamObserver;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class CloudDrive2GrpcClientBatchTest {
+    @Test void onlyPhysicalWriterDependsOnCd2MutationRequests() throws Exception {
+        // 检查编译后的类型引用，覆盖方法引用、通配符导入和内部类，排除协议生成代码。
+        Path root = Path.of(CloudDrive2GrpcClient.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path app = root.resolve("com/medianexus/orchestrator");
+        Path protocol = app.resolve("integration/clouddrive/proto");
+        Path writer = app.resolve("integration/clouddrive/CloudDrive2GrpcClient.class");
+        Path onboarding = app.resolve("integration/onboarding/CloudDriveAccountClient.class");
+        var requests = List.of(CreateFolderRequest.class, RenameFileRequest.class, RenameFilesRequest.class,
+                MoveFileRequest.class, MultiFileRequest.class);
+        var used = new java.util.HashSet<Class<?>>();
+        try (var classes = Files.walk(app)) {
+            for (Path file : classes.filter(path -> !path.startsWith(protocol) && path.toString().endsWith(".class")).toList()) {
+                String bytes = new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.ISO_8859_1);
+                for (Class<?> request : requests) {
+                    if (!bytes.contains(request.getName().replace('.', '/'))) continue;
+                    // 账号接入只允许用单条 RenameFile 重命名刚创建的云盘根。
+                    if (file.equals(onboarding) && request == RenameFileRequest.class) continue;
+                    assertThat(file).as(request.getSimpleName()).isEqualTo(writer);
+                    used.add(request);
+                }
+            }
+        }
+        assertThat(used).containsExactlyInAnyOrderElementsOf(requests);
+    }
+
+    @Test void allPhysicalWritesShareOneReceiptAndNeverRetryOrLogPrivateData() throws Exception {
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var accepted = FileOperationResult.newBuilder().setSuccess(true).build();
+        var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {
+            @Override public void createFolder(CreateFolderRequest request, StreamObserver<CreateFolderResult> response) {
+                calls.add("create");
+                response.onNext(CreateFolderResult.newBuilder().setResult(accepted).build());
+                response.onCompleted();
+            }
+            @Override public void renameFiles(RenameFilesRequest request, StreamObserver<FileOperationResult> response) {
+                calls.add("rename");
+                response.onNext(FileOperationResult.newBuilder().setErrorMessage("private-value").build());
+                response.onCompleted();
+            }
+            @Override public void moveFile(MoveFileRequest request, StreamObserver<FileOperationResult> response) {
+                calls.add(request.getConflictPolicy().name());
+                response.onNext(accepted.toBuilder().addResultFilePaths("/private/moved").build());
+                response.onCompleted();
+            }
+            @Override public void deleteFiles(MultiFileRequest request, StreamObserver<FileOperationResult> response) {
+                calls.add("delete");
+                response.onError(io.grpc.Status.UNAVAILABLE.withDescription("private-value").asRuntimeException());
+            }
+        }).build().start();
+        var properties = new CloudDrive2Properties();
+        properties.setOrganizationEnabled(true);
+        properties.setHost("127.0.0.1"); properties.setPort(server.getPort()); properties.setApiToken("test");
+        var client = new CloudDrive2GrpcClient(properties);
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(CloudDrive2GrpcClient.class);
+        var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            client.createFolder("/private", "folder");
+            assertThatThrownBy(() -> client.rename(List.of(new CloudDrive2RenameOperation("/private/a", "b"))))
+                    .isInstanceOf(CloudDrive2ClientException.class).hasMessage("CloudDrive2 rename rejected");
+            client.move(List.of("/private/a"), "/private/folder");
+            assertThat(client.moveKeepingBoth("/private/b", "/private/folder")).containsExactly("/private/moved");
+            assertThatThrownBy(() -> client.delete(List.of("/private/c")))
+                    .isInstanceOfSatisfying(CloudDrive2ClientException.class, failure -> {
+                        assertThat(failure.getStatusCode()).isEqualTo(io.grpc.Status.Code.UNAVAILABLE);
+                        assertThat(failure.getMessage()).doesNotContain("private");
+                    });
+            assertThat(calls).containsExactly("create", "rename", "Skip", "Rename", "delete");
+            assertThat(logs.list).extracting(event -> event.getFormattedMessage())
+                    .allSatisfy(line -> assertThat(line).contains("count=1", "elapsedMs=").doesNotContain("private"))
+                    .extracting(line -> line.substring(line.indexOf("result=")))
+                    .containsExactly("result=ACCEPTED", "result=REJECTED", "result=ACCEPTED", "result=ACCEPTED", "result=UNAVAILABLE");
+        } finally {
+            logger.detachAppender(logs);
+            logs.stop();
+            client.close();
+            server.shutdownNow();
+        }
+    }
+
     @Test void distinguishesRpcFailureFromRejectedMoveWithoutLeakingRemoteText() throws Exception {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {
