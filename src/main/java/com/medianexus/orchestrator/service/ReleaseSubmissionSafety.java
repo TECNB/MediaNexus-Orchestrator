@@ -236,6 +236,11 @@ public class ReleaseSubmissionSafety {
         }
     }
 
+    static String requireWholeSeason(String record) {
+        // 保持旧整理恢复记录的整季语义，只有已核实的整包声明才改变标记。
+        return record.startsWith("MANUAL;") ? "ISOLATED;" + record.substring("MANUAL;".length()) : record;
+    }
+
     static boolean requiresIsolation(String record) {
         return record != null && record.startsWith("ISOLATED;");
     }

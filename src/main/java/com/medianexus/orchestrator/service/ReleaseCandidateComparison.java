@@ -101,21 +101,43 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                 view.items(), view.comparison());
     }
     ProwlarrReleaseRecommendationResponse recommendPreferredMovie(MovieReleaseRecommendationRequest request, Consumer<ReleaseSearchProgress> progress) {
-        return automaticSearch(movieTarget(request.tmdbId(), ReleaseTarget.of(request.title(), request.originalTitle(),
-                null, request.year(), null, request.quality())), false, progress);
+        return automaticMovie(request, null, true, progress);
+    }
+
+    ProwlarrReleaseRecommendationResponse automaticMovie(MovieReleaseRecommendationRequest request, String alias,
+            boolean stopOnIdeal, Consumer<ReleaseSearchProgress> progress) {
+        var target = movieTarget(request.tmdbId(), ReleaseTarget.of(request.title(), request.originalTitle(),
+                alias, request.year(), null, request.quality()));
+        return automaticSearch(target, false, alias, stopOnIdeal, progress);
     }
 
     ProwlarrReleaseRecommendationResponse recommendPreferredSeries(SeriesReleaseRecommendationRequest request,
             boolean regularSeries, Consumer<ReleaseSearchProgress> progress) {
-        return automaticSearch(seriesTarget(request.tmdbId(), ReleaseTarget.of(request.title(), request.originalTitle(),
-                null, null, request.seasonNumber(), request.quality())), regularSeries, progress);
+        return automaticSearch(recommendationTarget(request, null), regularSeries, progress);
+    }
+
+    ProwlarrReleaseRecommendationResponse automaticSeries(SeriesReleaseRecommendationRequest request, String alias,
+            Consumer<ReleaseSearchProgress> progress) {
+        var target = recommendationTarget(request, alias);
+        boolean regular = seriesAliases != null && seriesAliases.regularSeries(request.tmdbId());
+        return automaticSearch(target, regular, alias, false, progress);
+    }
+
+    private ReleaseTarget recommendationTarget(SeriesReleaseRecommendationRequest request, String alias) {
+        return seriesTarget(request.tmdbId(), ReleaseTarget.of(request.title(), request.originalTitle(),
+                alias, null, request.seasonNumber(), request.quality()));
     }
 
     /** 复用网页的并行发现、去重与渐进核验。只有操作线程写操作记录，回调线程不访问会话。 */
     ProwlarrReleaseRecommendationResponse automaticSearch(ReleaseTarget target, boolean regularSeries,
             Consumer<ReleaseSearchProgress> progress) {
-        var state = new Comparison(target, false, null);
-        state.regularSeries = regularSeries;
+        return automaticSearch(target, regularSeries, null, true, progress);
+    }
+
+    private ProwlarrReleaseRecommendationResponse automaticSearch(ReleaseTarget target, boolean regularSeries,
+            String alias, boolean stopOnIdeal, Consumer<ReleaseSearchProgress> progress) {
+        var state = interactive(target, false, null, alias, regularSeries);
+        state.stopOnIdeal = stopOnIdeal;
         state.events = new LinkedBlockingQueue<>();
         try {
             enqueue(state);
@@ -170,11 +192,16 @@ public class ReleaseCandidateComparison implements AutoCloseable {
     }
 
     private Comparison start(ReleaseTarget target, boolean refresh, String alias, boolean regularSeries) {
-        Comparison comparison = new Comparison(target, refresh, auth.requireCurrentUser().getId());
+        var comparison = interactive(target, refresh, auth.requireCurrentUser().getId(), alias, regularSeries);
+        enqueue(comparison);
+        return comparison;
+    }
+
+    private Comparison interactive(ReleaseTarget target, boolean refresh, Long owner, String alias, boolean regularSeries) {
+        Comparison comparison = new Comparison(target, refresh, owner);
         comparison.regularSeries = regularSeries;
         if (alias != null && !alias.isBlank() && !alias.strip().equals(target.titles().get(0)))
             comparison.panSouAlias = alias.strip();
-        enqueue(comparison);
         return comparison;
     }
 
@@ -278,7 +305,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                 if (state.cancelled || state.round != this) return;
                 try {
                     event.run();
-                    if (state.events != null && state.candidates.values().stream().anyMatch(c -> ideal(c.item))) {
+                    if (state.stopOnIdeal && state.candidates.values().stream().anyMatch(c -> ideal(c.item))) {
                         state.cancelled = true;
                         stop();
                         state.searching = false;
@@ -852,6 +879,7 @@ public class ReleaseCandidateComparison implements AutoCloseable {
 
     private final class Comparison {
         boolean regularSeries;
+        boolean stopOnIdeal;
         BlockingQueue<ReleaseSearchProgress> events;
         final String id = UUID.randomUUID().toString();
         final String snapshotAt = Instant.now().toString();

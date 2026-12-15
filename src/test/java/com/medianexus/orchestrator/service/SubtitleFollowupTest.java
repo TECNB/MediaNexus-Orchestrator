@@ -22,7 +22,7 @@ class SubtitleFollowupTest {
     final SubhdSubtitles sources = mock(SubhdSubtitles.class);
     final SubtitleFollowup service = new SubtitleFollowup(jobs, null, series, null, delivery, users, library, files, imports, sources);
 
-    @Test void onlyUnmarkedAndNonBlocking() {
+    @Test void releaseTitleNeverSubstitutesForExternalInspection() {
         var task = new SeriesMagnetIngestTask();
         task.setTitle("剧");
         task.setCreatedByUserId(5L);
@@ -32,7 +32,14 @@ class SubtitleFollowupTest {
             task.setReleaseTitle(title);
             service.delivered(event);
         }
+        task.setReleaseTitle(null);
+        service.delivered(event);
+        verify(jobs, times(5)).enqueue(argThat(j -> j.kind().equals("series") && j.owner() == 5));
+        clearInvocations(jobs);
+        task.setSourceType("AUTOBANGUMI");
+        service.delivered(event);
         verifyNoInteractions(jobs);
+        task.setSourceType("PROWLARR_RELEASE");
         task.setReleaseTitle("Show.English");
         doThrow(new IllegalStateException()).when(jobs).enqueue(any());
         assertDoesNotThrow(() -> service.delivered(event));

@@ -456,21 +456,29 @@ public class MagnetIngestService {
         if (!manualEnabled()) mediaLibraryPresenceService.requireMovieAbsent(plan.tmdbId());
         ReleaseIngestMetadata releaseMetadata = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
 
-        var replaceable = manualEnabled() ? offlineScheduler.replaceableIds("movie", plan.tmdbId(), null, plan.savePath()) : List.<String>of();
+        return createPlannedMovieTask(user, plan, releaseMetadata, Admission.INTERACTIVE);
+    }
+
+    // 后台调用不能复用他人的任务、继承网页替换许可或跳过整包复核。下载方式只由统一配置决定。
+    private enum Admission { INTERACTIVE, BACKGROUND }
+
+    private MovieMagnetIngestTaskResponse createPlannedMovieTask(User user, MovieTaskPlan plan,
+            ReleaseIngestMetadata releaseMetadata, Admission admission) {
+        var replaceable = admission == Admission.INTERACTIVE && manualEnabled() ? offlineScheduler.replaceableIds("movie", plan.tmdbId(), null, plan.savePath()) : List.<String>of();
         MovieMagnetIngestTask activeTask = movieTaskMapper.selectOne(new LambdaQueryWrapper<MovieMagnetIngestTask>()
                 .eq(MovieMagnetIngestTask::getMagnetHash, plan.magnetHash())
                 .in(MovieMagnetIngestTask::getStatus, ACTIVE_STATUSES)
                 .notIn(!replaceable.isEmpty(), MovieMagnetIngestTask::getId, replaceable)
                 .last("LIMIT 1"));
         if (activeTask != null) {
-            if (canAccessMovieTask(user, activeTask)) {
+            if (admission == Admission.INTERACTIVE && canAccessMovieTask(user, activeTask)) {
                 writeMovieLog(activeTask.getId(), "INFO", activeTask.getStage(), "发现相同 magnet 正在处理，返回已有任务", null);
                 return toMovieResponse(activeTask);
             }
             throw badRequest("相同 magnet 正在处理中，请稍后再试");
         }
 
-        return insertMovieTask(user, plan, releaseMetadata, null, manualEnabled());
+        return insertMovieTask(user, plan, releaseMetadata, null, admission);
     }
 
     /** BGM 已核实目录、状态及在库结果后，以配置成员复用现有任务和额度链路。 */
@@ -485,13 +493,7 @@ public class MagnetIngestService {
             MovieMagnetIngestRequest request, ReleaseIngestMetadata metadata, User owner
     ) {
         MovieTaskPlan plan = buildMoviePlan(request);
-        MovieMagnetIngestTask active = movieTaskMapper.selectOne(new LambdaQueryWrapper<MovieMagnetIngestTask>()
-                .eq(MovieMagnetIngestTask::getMagnetHash, plan.magnetHash())
-                .in(MovieMagnetIngestTask::getStatus, ACTIVE_STATUSES).last("LIMIT 1"));
-        if (active != null) {
-            throw badRequest("相同 magnet 正在处理中，请稍后再试");
-        }
-        return insertMovieTask(owner, plan, metadata, null, false);
+        return createPlannedMovieTask(owner, plan, metadata, Admission.BACKGROUND);
     }
 
     SeriesMagnetIngestTaskResponse createAnimeSeasonTaskForOwner(
@@ -509,25 +511,13 @@ public class MagnetIngestService {
     SeriesMagnetIngestTaskResponse createConfirmedAnimeSeasonTaskForOwner(
             SeriesMagnetIngestRequest request, ReleaseIngestMetadata metadata, User owner
     ) {
-        return insertOwnerSeriesTask(buildAnimeSeasonSeriesPlan(request), metadata, owner, ANIME_PRODUCT_TYPE);
+        return createPlannedSeriesTask(owner, buildAnimeSeasonSeriesPlan(request), metadata, ANIME_PRODUCT_TYPE, Admission.BACKGROUND);
     }
 
     SeriesMagnetIngestTaskResponse createConfirmedSeriesTaskForOwner(
             SeriesMagnetIngestRequest request, ReleaseIngestMetadata metadata, User owner
     ) {
-        return insertOwnerSeriesTask(buildSeriesPlan(request), metadata, owner, SERIES_PRODUCT_TYPE);
-    }
-
-    private SeriesMagnetIngestTaskResponse insertOwnerSeriesTask(
-            SeriesTaskPlan plan, ReleaseIngestMetadata metadata, User owner, String productType
-    ) {
-        SeriesMagnetIngestTask active = seriesTaskMapper.selectOne(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
-                .eq(SeriesMagnetIngestTask::getMagnetHash, plan.magnetHash())
-                .in(SeriesMagnetIngestTask::getStatus, ACTIVE_STATUSES).last("LIMIT 1"));
-        if (active != null) {
-            throw badRequest("相同 magnet 正在处理中，请稍后再试");
-        }
-        return insertSeriesTask(owner, plan, metadata, productType, null, false);
+        return createPlannedSeriesTask(owner, buildSeriesPlan(request), metadata, SERIES_PRODUCT_TYPE, Admission.BACKGROUND);
     }
 
     public MovieMagnetIngestTaskResponse createMovieRetryTask(
@@ -567,7 +557,7 @@ public class MagnetIngestService {
                 targetRegistry.rootForExistingPath("MOVIE", originalTask.getSavePath(), cleanConfigValue(openListProperties.getMovieRootPath())),
                 originalTask.getSavePath()
         );
-        return insertMovieTask(user, plan, releaseMetadata, retryReference, manualEnabled());
+        return insertMovieTask(user, plan, releaseMetadata, retryReference, Admission.INTERACTIVE);
     }
 
     /** A read-only admission check; FAILED alone is never evidence that upstream writes stopped. */
@@ -629,7 +619,7 @@ public class MagnetIngestService {
         var plan = new MovieTaskPlan(normalizeMagnet(magnet), hash, original.getTitle(), original.getOriginalTitle(),
                 original.getYear(), original.getTmdbId(), targetRegistry.rootForExistingPath("MOVIE", original.getSavePath(),
                 cleanConfigValue(openListProperties.getMovieRootPath())), original.getSavePath());
-        return insertMovieTask(owner, plan, metadata.withUnverifiedRisk(false), reference, false);
+        return insertMovieTask(owner, plan, metadata.withUnverifiedRisk(false), reference, Admission.BACKGROUND);
     }
 
     SeriesMagnetIngestTaskResponse createSeriesAlternativeForOwner(String id, String magnet, ReleaseIngestMetadata metadata, User owner) {
@@ -650,7 +640,7 @@ public class MagnetIngestService {
         else targetRegistry.rootForExistingPath("TV", original.getSavePath(), cleanConfigValue(openListProperties.getTvRootPath()));
         var plan = new SeriesTaskPlan(normalizeMagnet(magnet), hash, original.getTitle(), original.getOriginalTitle(),
                 original.getSeasonNumber(), original.getTmdbId(), original.getSeriesName(), original.getSeasonFolder(), original.getSavePath());
-        return insertSeriesTask(owner, plan, metadata.withUnverifiedRisk(false), seriesTaskProductType(original), reference, false);
+        return insertSeriesTask(owner, plan, metadata.withUnverifiedRisk(false), seriesTaskProductType(original), reference, Admission.BACKGROUND);
     }
 
     private void requireAutomaticAlternativeAbsent(BgmWishlistTaskGateway.Target target) {
@@ -694,23 +684,43 @@ public class MagnetIngestService {
                 .stream().noneMatch(attempt -> hash.equals(alternativeHash(attempt.getMagnet())));
     }
 
+    private record Intake(String id, String tempPath, String evidence) {}
+
+    private Intake prepareIntake(String category, Integer tmdbId, Integer season, String destination,
+                                 String magnet, ReleaseTarget target, ReleaseIngestMetadata release, Admission admission) {
+        boolean movie = "MOVIE".equals(category);
+        String id = UUID.randomUUID().toString();
+        if (!manualEnabled()) {
+            String evidence = movie ? submissionSafety.checkMovie(tmdbId, magnet, target, release)
+                    : submissionSafety.checkSeries(tmdbId, magnet, target, release);
+            ReleaseSubmissionSafety.requireDirectDelivery(evidence);
+            return new Intake(id, destination, evidence);
+        }
+        if (tmdbId == null || tmdbId <= 0) throw badRequest("独立暂存需要有效的 TMDB ID");
+        mediaLibraryPresenceService.requireManualDestination(category, tmdbId, season, destination);
+        boolean background = admission == Admission.BACKGROUND;
+        if (background) {
+            release = release.withUnverifiedRisk(release.acceptUnverifiedRisk());
+            if (!release.acceptUnverifiedRisk()) release = release.selectedRelease(null);
+        }
+        String evidence = movie ? submissionSafety.checkManualMovie(tmdbId, magnet, target, release)
+                : submissionSafety.checkManualSeries(tmdbId, magnet, target, release);
+        // 自动选择的是整季，保留下载后完整集号检查。网页选集与替换版本不改变。
+        if (background && !movie) evidence = ReleaseSubmissionSafety.requireWholeSeason(evidence);
+        return new Intake(id, manualPaths.media(id, category, destination), evidence);
+    }
+
     private MovieMagnetIngestTaskResponse insertMovieTask(
             User user,
             MovieTaskPlan plan,
             ReleaseIngestMetadata releaseMetadata,
-            TaskRetryReference retryReference, boolean staged
+            TaskRetryReference retryReference, Admission admission
     ) {
         var target = ReleaseTarget.of(plan.title(), plan.originalTitle(), null, plan.year(), null, null);
-        if (staged) mediaLibraryPresenceService.requireManualDestination("MOVIE", plan.tmdbId(), null, plan.savePath());
-        String safetyRecord = staged ? submissionSafety.checkManualMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
-                : submissionSafety.checkMovie(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
-        String taskId = UUID.randomUUID().toString();
-        if (ReleaseSubmissionSafety.requiresIsolation(safetyRecord)) {
-            if (!manualEnabled() || plan.tmdbId() == null) ReleaseSubmissionSafety.requireDirectDelivery(safetyRecord);
-            mediaLibraryPresenceService.requireManualDestination("MOVIE", plan.tmdbId(), null, plan.savePath());
-            staged = true;
-        }
-        String tempPath = staged ? manualPaths.media(taskId, "MOVIE", plan.savePath()) : plan.savePath();
+        var intake = prepareIntake("MOVIE", plan.tmdbId(), null, plan.savePath(), plan.magnet(), target, releaseMetadata, admission);
+        String taskId = intake.id();
+        String safetyRecord = intake.evidence();
+        String tempPath = intake.tempPath();
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         LocalDateTime now = LocalDateTime.now();
 
@@ -773,7 +783,7 @@ public class MagnetIngestService {
         SeriesTaskPlan plan = buildSeriesPlan(request);
         if (!manualEnabled()) mediaLibraryPresenceService.requireSeriesSeasonAbsent(plan.tmdbId(), plan.seasonNumber());
         ReleaseIngestMetadata releaseMetadata = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
-        return createPlannedSeriesTask(user, plan, releaseMetadata, SERIES_PRODUCT_TYPE);
+        return createPlannedSeriesTask(user, plan, releaseMetadata, SERIES_PRODUCT_TYPE, Admission.INTERACTIVE);
     }
 
     public SeriesMagnetIngestTaskResponse createAnimeSeasonSeriesTask(
@@ -784,7 +794,7 @@ public class MagnetIngestService {
         SeriesTaskPlan plan = buildAnimeSeasonSeriesPlan(request);
         if (!manualEnabled()) mediaLibraryPresenceService.requireSeriesSeasonAbsent(plan.tmdbId(), plan.seasonNumber());
         ReleaseIngestMetadata releaseMetadata = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
-        return createPlannedSeriesTask(user, plan, releaseMetadata, ANIME_PRODUCT_TYPE);
+        return createPlannedSeriesTask(user, plan, releaseMetadata, ANIME_PRODUCT_TYPE, Admission.INTERACTIVE);
     }
 
     public SeriesMagnetIngestTaskResponse createSeriesRetryTask(
@@ -845,7 +855,7 @@ public class MagnetIngestService {
                 plan,
                 releaseMetadata,
                 seriesTaskProductType(originalTask),
-                retryReference, manualEnabled()
+                retryReference, Admission.INTERACTIVE
         );
     }
 
@@ -853,16 +863,16 @@ public class MagnetIngestService {
             User user,
             SeriesTaskPlan plan,
             ReleaseIngestMetadata releaseMetadata,
-            String persistedProductType
+            String persistedProductType, Admission admission
     ) {
-        var replaceable = manualEnabled() ? offlineScheduler.replaceableIds("series", plan.tmdbId(), plan.seasonNumber(), plan.savePath()) : List.<String>of();
+        var replaceable = admission == Admission.INTERACTIVE && manualEnabled() ? offlineScheduler.replaceableIds("series", plan.tmdbId(), plan.seasonNumber(), plan.savePath()) : List.<String>of();
         SeriesMagnetIngestTask activeTask = seriesTaskMapper.selectOne(new LambdaQueryWrapper<SeriesMagnetIngestTask>()
                 .eq(SeriesMagnetIngestTask::getMagnetHash, plan.magnetHash())
                 .in(SeriesMagnetIngestTask::getStatus, ACTIVE_STATUSES)
                 .notIn(!replaceable.isEmpty(), SeriesMagnetIngestTask::getId, replaceable)
                 .last("LIMIT 1"));
         if (activeTask != null) {
-            if (canAccessSeriesTask(user, activeTask)) {
+            if (admission == Admission.INTERACTIVE && canAccessSeriesTask(user, activeTask)) {
                 if (releaseMetadata.episodeMatches() != null && !releaseMetadata.episodeMatches().isEmpty())
                     throw badRequest("该资源已有进行中的任务，不能改写原任务的集号匹配");
                 writeSeriesLog(activeTask.getId(), "INFO", activeTask.getStage(), "发现相同 magnet 正在处理，返回已有任务", null);
@@ -871,7 +881,7 @@ public class MagnetIngestService {
             throw badRequest("相同 magnet 正在处理中，请稍后再试");
         }
 
-        return insertSeriesTask(user, plan, releaseMetadata, persistedProductType, null, manualEnabled());
+        return insertSeriesTask(user, plan, releaseMetadata, persistedProductType, null, admission);
     }
 
     private SeriesMagnetIngestTaskResponse insertSeriesTask(
@@ -879,20 +889,14 @@ public class MagnetIngestService {
             SeriesTaskPlan plan,
             ReleaseIngestMetadata releaseMetadata,
             String persistedProductType,
-            TaskRetryReference retryReference, boolean staged
+            TaskRetryReference retryReference, Admission admission
     ) {
         var target = ReleaseTarget.of(plan.title(), plan.originalTitle(), null, null, plan.seasonNumber(), null);
         String category = ANIME_PRODUCT_TYPE.equals(persistedProductType) ? "ANIME" : "TV";
-        if (staged) mediaLibraryPresenceService.requireManualDestination(category, plan.tmdbId(), plan.seasonNumber(), plan.savePath());
-        String safetyRecord = staged ? submissionSafety.checkManualSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata)
-                : submissionSafety.checkSeries(plan.tmdbId(), plan.magnet(), target, releaseMetadata);
-        String taskId = UUID.randomUUID().toString();
-        if (ReleaseSubmissionSafety.requiresIsolation(safetyRecord)) {
-            if (!manualEnabled() || plan.tmdbId() == null) ReleaseSubmissionSafety.requireDirectDelivery(safetyRecord);
-            mediaLibraryPresenceService.requireManualDestination(category, plan.tmdbId(), plan.seasonNumber(), plan.savePath());
-            staged = true;
-        }
-        String tempPath = staged ? manualPaths.media(taskId, category, plan.savePath()) : plan.savePath();
+        var intake = prepareIntake(category, plan.tmdbId(), plan.seasonNumber(), plan.savePath(), plan.magnet(), target, releaseMetadata, admission);
+        String taskId = intake.id();
+        String safetyRecord = intake.evidence();
+        String tempPath = intake.tempPath();
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
         LocalDateTime now = LocalDateTime.now();
 

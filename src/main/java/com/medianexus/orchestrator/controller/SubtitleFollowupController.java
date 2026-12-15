@@ -7,6 +7,8 @@ import com.medianexus.orchestrator.service.TaskReminders;
 import io.swagger.v3.oas.annotations.Operation;
 import org.springframework.web.bind.annotation.*;
 import java.util.Locale;
+import java.time.LocalDateTime;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 @RestController
 @RequestMapping("/api/v1/task-center/subtitles")
@@ -19,7 +21,8 @@ public class SubtitleFollowupController {
         this.followup = followup;
     }
 
-    public record Progress(String state, String message, String path) {}
+    public record Progress(String state, String message, String path,
+                           @JsonProperty("updated_at") LocalDateTime updatedAt) {}
 
     @GetMapping("/{kind}/{id}")
     @Operation(summary = "查询磁力入库后的独立字幕处理进度")
@@ -28,6 +31,7 @@ public class SubtitleFollowupController {
         var job = followup.get(kind.toLowerCase(Locale.ROOT), id);
         if (job == null || (job.owner() != user.getId() && !"ADMIN".equalsIgnoreCase(user.getRole())))
             return ApiResponse.success(null);
-        return ApiResponse.success(new Progress(job.state().startsWith("PROBE") ? "WAITING" : job.state(), job.message(), TaskReminders.subtitlePath(job)));
+        return ApiResponse.success(new Progress(job.state().startsWith("PROBE") ? "WAITING" : job.state(),
+                job.message(), TaskReminders.subtitlePath(job), job.updatedAt()));
     }
 }

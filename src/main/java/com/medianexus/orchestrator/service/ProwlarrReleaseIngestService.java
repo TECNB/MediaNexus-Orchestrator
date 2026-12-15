@@ -84,17 +84,17 @@ public class ProwlarrReleaseIngestService {
     }
 
     ProwlarrReleaseRecommendationResponse recommendMovieReleaseForAutomation(MovieReleaseRecommendationRequest request) {
-        return comparisons.recommendMovie(request);
+        return comparisons.automaticMovie(request, null, false, ignored -> {});
     }
 
     ProwlarrReleaseRecommendationResponse recommendMovieReleaseForAutomation(
             MovieReleaseRecommendationRequest request, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendMovie(request, progress);
+        return comparisons.automaticMovie(request, null, false, progress);
     }
 
     ProwlarrReleaseRecommendationResponse recommendMovieReleaseForAutomation(MovieReleaseRecommendationRequest request,
             String bangumiTitle, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendMovie(request, bangumiTitle, progress);
+        return comparisons.automaticMovie(request, bangumiTitle, false, progress);
     }
 
     ProwlarrReleaseRecommendationResponse recommendWeComMovie(
@@ -130,17 +130,17 @@ public class ProwlarrReleaseIngestService {
     }
 
     ProwlarrReleaseRecommendationResponse recommendSeriesReleaseForAutomation(SeriesReleaseRecommendationRequest request) {
-        return comparisons.recommendSeries(request);
+        return comparisons.automaticSeries(request, null, ignored -> {});
     }
 
     ProwlarrReleaseRecommendationResponse recommendSeriesReleaseForAutomation(
             SeriesReleaseRecommendationRequest request, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendSeries(request, progress);
+        return comparisons.automaticSeries(request, null, progress);
     }
 
     ProwlarrReleaseRecommendationResponse recommendSeriesReleaseForAutomation(SeriesReleaseRecommendationRequest request,
             String bangumiTitle, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendSeries(request, bangumiTitle, progress);
+        return comparisons.automaticSeries(request, bangumiTitle, progress);
     }
 
     public ProwlarrReleaseRecommendationResponse refreshSeriesReleaseRecommendation(

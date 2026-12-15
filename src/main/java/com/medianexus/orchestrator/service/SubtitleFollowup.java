@@ -72,15 +72,15 @@ public class SubtitleFollowup {
             switch (c.type()) {
                 case "series" -> {
                     var t = series.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber(), t.getReleaseTitle());
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber());
                 }
                 case "movie" -> {
                     var t = movies.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), null, t.getReleaseTitle());
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), null);
                 }
                 case "anime" -> {
                     var t = anime.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber(), t.getReleaseTitle());
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber());
                 }
             }
         } catch (RuntimeException failure) {
@@ -88,8 +88,9 @@ public class SubtitleFollowup {
         }
     }
 
-    private void enqueue(StrmDeliveryService.Completion c, Long owner, String title, Integer season, String release) {
-        if (owner == null || release == null || release.isBlank() || CHINESE.matcher(release).find()) return;
+    private void enqueue(StrmDeliveryService.Completion c, Long owner, String title, Integer season) {
+        // 发布标题和内封轨道都不能证明本次交付已有中文外挂，按实收视频逐个核对。
+        if (owner == null) return;
         initialize();
         jobs.enqueue(new Job(c.type(), c.taskId(), owner, title, season, "WAITING", "等待搜寻字幕", null, null));
     }

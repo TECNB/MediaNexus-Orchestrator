@@ -42,6 +42,18 @@ class ReleaseCandidateComparisonTest {
     }
     @AfterEach void close() { search.close(); }
 
+    @Test void backgroundSearchUsesWebSourcesAndKeepsTheRequestedAlias() {
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Arrival 2016 1080p", null))));
+        when(guangya.resolve(eq(magnet(1)), any())).thenReturn(table(magnet(1), "Arrival 2016 1080p", "Arrival.2016.1080p.mkv"));
+        var progress = new ArrayList<ProwlarrReleaseIngestService.ReleaseSearchProgress>();
+        var result = search.automaticMovie(new MovieReleaseRecommendationRequest(null, null,
+                "Arrival", "Original", 2016, "1080p"), "降临", false, progress::add);
+        assertThat(result.item().downloadRef()).isEqualTo(magnet(1));
+        assertThat(progress).extracting(ProwlarrReleaseIngestService.ReleaseSearchProgress::source)
+                .containsExactlyInAnyOrder("PanSou", "PanSou", "Prowlarr", "Prowlarr");
+        verify(client).searchMagnets(argThat(command -> "降临".equals(command.keyword())));
+    }
+
     @Test void weComMovieUsesBothSourcesAndReportsPackageWithoutEpisodeCount() {
         when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Arrival 2016 1080p", null))));
         when(guangya.resolve(eq(magnet(1)), any())).thenReturn(table(magnet(1), "Arrival 2016 1080p", "Arrival.2016.1080p.mkv"));

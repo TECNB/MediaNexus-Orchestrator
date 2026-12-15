@@ -46,9 +46,9 @@ class ProwlarrReleaseIngestServiceTest {
             service.recommendSeriesReleaseForAutomation(series);
         }
         verify(comparisons, times(2)).previewMovie(movie);
-        verify(comparisons, times(2)).recommendMovie(movie);
+        verify(comparisons, times(2)).automaticMovie(eq(movie), isNull(), eq(false), any());
         verify(comparisons, times(2)).previewSeries(series);
-        verify(comparisons, times(2)).recommendSeries(series);
+        verify(comparisons, times(2)).automaticSeries(eq(series), isNull(), any());
         verifyNoInteractions(client);
     }
 

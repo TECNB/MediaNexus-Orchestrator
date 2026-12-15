@@ -14,6 +14,9 @@ import com.medianexus.orchestrator.dto.resources.request.MovieReleaseOpenListIng
 import com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest;
 import com.medianexus.orchestrator.dto.taskcenter.request.OpenListReleaseRetryRequest;
 import com.medianexus.orchestrator.integration.guangya.GuangyaClient;
+import com.medianexus.orchestrator.integration.guangya.TorrentFileTable;
+import com.medianexus.orchestrator.integration.pansou.PanSouMagnetIdentity;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.integration.guangya.GuangyaException;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.prowlarr.ProwlarrClient;
@@ -143,6 +146,7 @@ class ReleaseSubmissionAcceptanceTest {
         when(staging.enabled()).thenReturn(true);
         when(staging.media(anyString(), eq("MOVIE"), anyString())).thenAnswer(call -> "/MediaNexus-Ingest/" + call.getArgument(0));
         ReflectionTestUtils.setField(ingest, "manualPaths", staging);
+        when(safety.checkManualMovie(eq(42), eq(MAGNET), any(), any())).thenReturn("MANUAL; reason=正片已核验");
         ingest.createMovieTaskForOwner(request, ReleaseIngestMetadata.manual(), owner);
         var saved = ArgumentCaptor.forClass(MovieMagnetIngestTask.class);
         verify(movies).insert(saved.capture());
@@ -150,6 +154,69 @@ class ReleaseSubmissionAcceptanceTest {
                 .isNotEqualTo(saved.getValue().getSavePath());
         verify(quota).consumeDailyContentCreate(eq(owner), any());
         verify(downloads, never()).addOfflineDownload(anyString(), anyString());
+    }
+
+    @Test
+    void webAndBackgroundUseSameStagingForOrdinarySeriesAndAnime() {
+        when(downloads.normalizePath(anyString())).thenAnswer(call -> call.getArgument(0));
+        var staging = mock(ManualIngestPaths.class);
+        when(staging.enabled()).thenReturn(true);
+        when(staging.media(anyString(), anyString(), anyString())).thenAnswer(call -> "/MediaNexus-Ingest/" + call.getArgument(0));
+        ReflectionTestUtils.setField(ingest, "manualPaths", staging);
+        ReflectionTestUtils.setField(ingest, "offlineScheduler", mock(OfflineIngestScheduler.class));
+        var safety = mock(ReleaseSubmissionSafety.class);
+        when(safety.checkManualSeries(eq(42), eq(MAGNET), any(), any())).thenReturn("MANUAL; reason=已齐集");
+        ReflectionTestUtils.setField(ingest, "submissionSafety", safety);
+        var request = new SeriesMagnetIngestRequest(MAGNET, "Show", null, 1, 42);
+        var release = ReleaseIngestMetadata.manual().selectedRelease(null);
+        ingest.createSeriesTask(request, release);
+        ingest.createSeriesTaskForOwner(request, release, owner);
+        ingest.createAnimeSeasonSeriesTask(request, release);
+        ingest.createAnimeSeasonTaskForOwner(request, release, owner);
+        var saved = ArgumentCaptor.forClass(SeriesMagnetIngestTask.class);
+        verify(series, times(4)).insert(saved.capture());
+        var tasks = saved.getAllValues();
+        assertThat(tasks).extracting(SeriesMagnetIngestTask::getTempPath).doesNotHaveDuplicates();
+        assertThat(tasks).allSatisfy(task -> assertThat(task.getTempPath())
+                .isEqualTo("/MediaNexus-Ingest/" + task.getId()).isNotEqualTo(task.getSavePath()));
+        assertThat(tasks.get(0).getSavePath()).isEqualTo(tasks.get(1).getSavePath());
+        assertThat(tasks.get(2).getSavePath()).isEqualTo(tasks.get(3).getSavePath());
+        verify(safety, times(4)).checkManualSeries(eq(42), eq(MAGNET), any(),
+                argThat(m -> m.episodeMatches() != null && !m.acceptUnverifiedRisk()));
+        verify(safety, never()).checkSeries(any(), any(), any(), any());
+    }
+
+    @Test
+    void wholeSeasonUsesWebEvidenceAndRechecksActualFilesBeforePublishing() {
+        var tables = mock(ReleaseFileTables.class);
+        var rename = new MovieSeriesFileRenameService();
+        var tags = new ReleaseTitleTagParser();
+        var safety = new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(rename, tags));
+        var aliases = mock(SeriesReleaseAliases.class);
+        var target = ReleaseTarget.of("Show", null, null, null, 1, null);
+        when(aliases.enrich(42, target)).thenReturn(new ReleaseTarget(List.of("Show"), null, 1, null, 2));
+        ReflectionTestUtils.setField(safety, "seriesAliases", aliases);
+        var release = new ReleaseIngestMetadata("PANSOU", "Show S01 1080p", null, null, null, MAGNET,
+                List.of("1080p"), List.of()).selectedRelease(null);
+        when(tables.resolve(eq(MAGNET), any())).thenThrow(new GuangyaException(GuangyaException.Reason.UNAVAILABLE, "超时"));
+        assertThatThrownBy(() -> safety.checkManualSeries(42, MAGNET, target, release))
+                .hasMessageContaining("未取得文件清单");
+        long size = 104857600L;
+        var entries = List.of(new TorrentFileTable.Entry("Show S01/Show.S01E01.mkv", size),
+                new TorrentFileTable.Entry("Show S01/Show.S01E02.mkv", size));
+        var table = new TorrentFileTable(PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), "Show S01", entries, size * 2);
+        doReturn(new ReleaseFileTables.Evidence(table, "test")).when(tables).resolve(eq(MAGNET), any());
+        String evidence = safety.checkManualSeries(42, MAGNET, target, release);
+        var planner = new ManualIngestPlanner(rename, tags, mock(MovieReleaseAliases.class), aliases);
+        var receipt = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, "Show S01 1080p",
+                ReleaseSubmissionSafety.requireWholeSeason(evidence));
+        var files = List.of(new OpenListFileInfo("Show.S01E01.mkv", size, false, "/stage/Show S01"),
+                new OpenListFileInfo("Show.S01E02.mkv", size, false, "/stage/Show S01"));
+        var web = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, "Show S01 1080p", evidence);
+        var actual = planner.plan("/stage", "/target", files, receipt);
+        assertThat(actual.verdict()).isEqualTo("PASS");
+        assertThat(actual.plan()).isEqualTo(planner.plan("/stage", "/target", files, web).plan());
+        assertThat(planner.plan("/stage", "/target", files.subList(0, 1), receipt).verdict()).isEqualTo("STOP");
     }
 
     @Test
