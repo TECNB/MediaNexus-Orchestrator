@@ -55,6 +55,7 @@ class ReleaseCandidateComparisonTest {
     }
 
     @Test void weComMovieUsesBothSourcesAndReportsPackageWithoutEpisodeCount() {
+        search.shareSubmissionEvidence(new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags)));
         when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Arrival 2016 1080p", null))));
         when(guangya.resolve(eq(magnet(1)), any())).thenReturn(table(magnet(1), "Arrival 2016 1080p", "Arrival.2016.1080p.mkv"));
         var progress = new ArrayList<ProwlarrReleaseIngestService.ReleaseSearchProgress>();
@@ -137,6 +138,7 @@ class ReleaseCandidateComparisonTest {
     }
 
     @Test void weComAcceptsUnmarkedCompletePackButRejectsMissingEpisode() {
+        search.shareSubmissionEvidence(new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags)));
         when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show S01 1080p", 104857600L))));
         var result = search.automaticSearch(new ReleaseTarget(List.of("Show"), null, 1, "2160p", 1), true, ignored -> {});
         assertThat(ReleasePreference.summary(result.item(), true)).contains("未标注中文字幕");

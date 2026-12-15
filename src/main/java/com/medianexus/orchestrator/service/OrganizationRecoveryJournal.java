@@ -71,7 +71,7 @@ public class OrganizationRecoveryJournal {
         if (row == null || !"MANUAL".equals(row.phase())) return null;
         var result = manual.status(row);
         if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()
-                || parkedInspection(row)) return result;
+                || parkedInspection(row) || manual.read(row).stoppedReceipt(row)) return result;
         return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
                 result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount(), result.batches(), null);
     }
@@ -106,8 +106,10 @@ public class OrganizationRecoveryJournal {
         Row row = mapper.get(type, id);
         if (stopping || row == null || !"MANUAL".equals(row.phase()) || row.version() != revision)
             throw new IllegalStateException("任务状态已变化，请刷新后重试");
-        if (!process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken())) {
-            if (!"RECHECK".equals(action) || !parkedInspection(row))
+        boolean receipt = "COMPLETE".equals(row.status()) && "RECHECK".equals(action)
+                && manual.read(row).stoppedReceipt(row);
+        if (!process.equals(row.ownerToken()) && (receipt || !priorProcessGone(row.ownerToken()))) {
+            if (!receipt && (!"RECHECK".equals(action) || !parkedInspection(row)))
                 throw new IllegalStateException("原执行进程尚未确认退出");
             if (mapper.claim(row, process) != 1) throw new IllegalStateException("核查已由其他执行者受理");
             row = mapper.get(type, id);

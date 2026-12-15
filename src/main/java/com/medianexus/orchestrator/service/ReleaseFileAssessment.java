@@ -101,7 +101,7 @@ public class ReleaseFileAssessment {
             else if (!"PASS".equals(review.result().checks().get(3).result()) || !"PASS".equals(review.result().checks().get(2).result())) {
                 status = "UNSUITABLE";
                 reason = review.evidence().reason();
-            } else if (episodes.size() < inventory.expected()) reason = "缺 " + missing(inventory).size() + " 集";
+            } else if (episodes.size() < inventory.expected()) reason = missingReason(missing(inventory));
             else {
                 reason = "已齐集";
                 status = "RECOMMENDABLE";
@@ -114,7 +114,12 @@ public class ReleaseFileAssessment {
 
     ReleaseFileEvidence selectedSeries(ReleaseTarget target, List<String> titles, TorrentFileTable table,
             com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection choice) {
-        var preview = seriesPreview(target, titles, table);
+        return selectedSeries(target, titles, table, choice, seriesPreview(target, titles, table));
+    }
+
+    ReleaseFileEvidence selectedSeries(ReleaseTarget target, List<String> titles, TorrentFileTable table,
+            com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection choice,
+            ReleaseFileEvidence preview) {
         var inventory = preview.inventory();
         if ("UNSUITABLE".equals(preview.status())) return preview;
         if (choice.overrideIdentity() && !inventory.identityConflict())
@@ -173,6 +178,11 @@ public class ReleaseFileAssessment {
         return IntStream.rangeClosed(1, inventory.expected()).filter(n -> !found.contains(n)).boxed().toList();
     }
 
+    private String missingReason(List<Integer> missing) {
+        return missing.size() > 4 ? "缺 " + missing.size() + " 集"
+                : "缺第 " + missing.stream().map(String::valueOf).collect(Collectors.joining("、")) + " 集";
+    }
+
     private String rejection(ReleaseTarget target, Review review, ReleaseFileEvidence.Inventory inventory) {
         var identity = review.result().checks().get(0);
         if ("CONFLICT".equals(identity.result())) return identity.reason();
@@ -186,8 +196,7 @@ public class ReleaseFileAssessment {
             if (pending > 0) return pending + " 个视频未识别集号，无法确认齐集";
             if ("PASS".equals(review.result().verdict())) {
                 var missing = missing(inventory);
-                if (!missing.isEmpty()) return missing.size() > 4 ? "缺 " + missing.size() + " 集"
-                        : "缺第 " + missing.stream().map(String::valueOf).collect(Collectors.joining("、")) + " 集";
+                if (!missing.isEmpty()) return missingReason(missing);
             }
         }
         return "PASS".equals(review.result().verdict()) ? null : review.evidence().reason();

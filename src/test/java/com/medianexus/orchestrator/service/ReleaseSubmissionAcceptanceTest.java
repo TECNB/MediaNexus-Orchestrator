@@ -203,8 +203,9 @@ class ReleaseSubmissionAcceptanceTest {
                 .hasMessageContaining("未取得文件清单");
         long size = 104857600L;
         var entries = List.of(new TorrentFileTable.Entry("Show S01/Show.S01E01.mkv", size),
-                new TorrentFileTable.Entry("Show S01/Show.S01E02.mkv", size));
-        var table = new TorrentFileTable(PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), "Show S01", entries, size * 2);
+                new TorrentFileTable.Entry("Show S01/Show.S01E02.mkv", size),
+                new TorrentFileTable.Entry("最新域名及域名找回.txt", 619L));
+        var table = new TorrentFileTable(PanSouMagnetIdentity.fromUrl(MAGNET).orElseThrow(), "Show S01", entries, size * 2 + 619);
         doReturn(new ReleaseFileTables.Evidence(table, "test")).when(tables).resolve(eq(MAGNET), any());
         String evidence = safety.checkManualSeries(42, MAGNET, target, release);
         var planner = new ManualIngestPlanner(rename, tags, mock(MovieReleaseAliases.class), aliases);
@@ -212,7 +213,13 @@ class ReleaseSubmissionAcceptanceTest {
                 ReleaseSubmissionSafety.requireWholeSeason(evidence));
         var files = List.of(new OpenListFileInfo("Show.S01E01.mkv", size, false, "/stage/Show S01"),
                 new OpenListFileInfo("Show.S01E02.mkv", size, false, "/stage/Show S01"));
-        var web = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, "Show S01 1080p", evidence);
+        var choice = new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
+                java.util.Map.of(ManualReleaseFiles.fileKey("Show.S01E01.mkv", size), 1,
+                        ManualReleaseFiles.fileKey("Show.S01E02.mkv", size), 2), false, false);
+        var selected = safety.checkManualSeries(42, MAGNET, target, release.forSelection(choice, null));
+        assertThat(evidence.lines().skip(1).toList()).isEqualTo(selected.lines().skip(1).toList());
+        assertThat(evidence).contains("assigned=1", "assigned=2");
+        var web = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, "Show S01 1080p", selected);
         var actual = planner.plan("/stage", "/target", files, receipt);
         assertThat(actual.verdict()).isEqualTo("PASS");
         assertThat(actual.plan()).isEqualTo(planner.plan("/stage", "/target", files, web).plan());

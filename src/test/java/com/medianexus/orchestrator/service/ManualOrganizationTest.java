@@ -77,6 +77,27 @@ class ManualOrganizationTest {
         when(cd2.readStaging(temp)).thenReturn(List.of(new OpenListFileInfo("film.mkv", 123L, false, temp)));
     }
 
+    @Test void receiptRecheckOnlyReopensUnwrittenOriginalAndReadsAgain() {
+        when(paths.media("task", "TV", target)).thenReturn(temp);
+        var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, "Show S01",
+                "ISOLATED; reason=已齐集; file_table_source=test\noriginal_file=01.mkv; bytes=123; preview=false; camera=false");
+        var stopped = new ManualIngestPlanner.Decision(plan, List.of(new ManualIngestPlanner.Check(
+                "identity", "身份", "CONFLICT", "受理文件表与实收清单不一致")), "STOP");
+        when(planner.plan(eq(temp), eq(target), anyList(), eq(series))).thenReturn(stopped);
+        manual.start("series", "task", "hash", 1L, temp, target, series, "owner");
+        assertThat(manual.status(row).actions()).containsExactly("RECHECK");
+        var state = manual.read(row);
+        state.milestones.put("T4", 1L);
+        assertThat(state.stoppedReceipt(row)).isFalse();
+        when(mapper.reopenReceipt("task", 1L, "hash", temp, target, 42, 1)).thenReturn(1);
+        manual.decide(row, "RECHECK", row.version());
+        assertThat(manual.read(row).decision).isNull();
+        manual.run(row);
+        verify(cd2, times(2)).readStaging(temp);
+        assertThat(manual.status(row).actions()).isEmpty();
+        verifyNoInteractions(replacement, delivery);
+    }
+
     private void start(String verdict) {
         when(planner.plan(eq(temp), eq(target), anyList(), eq(input)))
                 .thenReturn(new ManualIngestPlanner.Decision(plan, List.of(), verdict));

@@ -71,8 +71,9 @@ public class ManualIngestPlanner {
         var inventory = new ManualReleaseFiles(rename, tags, target, input.category(), fileTitle);
         if (input.season() != null && input.submissionEvidence() != null
                 && (input.submissionEvidence().startsWith("SELECTED_SERIES;")
+                    || input.submissionEvidence().startsWith("WHOLE_SERIES;")
                     || input.submissionEvidence().startsWith("SELECTED_ADMIN;"))) {
-            inventory.receiveSelection();
+            inventory.receiveSelection(ReleaseSubmissionSafety.requiresIsolation(input.submissionEvidence()));
         }
         inventory.declaration(input.releaseTitle(), "发布标题");
         if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());
@@ -91,8 +92,8 @@ public class ManualIngestPlanner {
             inventory.add(path, path.substring(root.length() + 1), file.size());
         }
         if (input.season() != null && ReleaseSubmissionSafety.requiresIsolation(input.submissionEvidence())
-                && target.expectedEpisodes() != null && !inventory.completeSeason())
-            inventory.conflict("自动整季实收未覆盖完整集号，已保留暂存文件");
+                && !inventory.completeSeason())
+            inventory.invalidTable("自动整季实收未覆盖完整集号，已保留暂存文件");
         var result = inventory.finish();
         return new Decision(LibraryOrganizationPlan.publish(root, targetDirectory, result.entries()),
                 result.checks(), result.verdict(), inventory.seasonExtras());
@@ -117,12 +118,17 @@ public class ManualIngestPlanner {
         }
         if (!header.contains("; file_table_source=")) return;
         if (!lines.hasNext()) inventory.invalidTable("受理文件表缺失");
+        var originals = new java.util.ArrayList<java.util.regex.Matcher>();
         while (lines.hasNext()) {
             var original = ORIGINAL.matcher(lines.next());
             if (!original.matches()) {
                 inventory.invalidTable("受理文件表不完整或含枪版声明");
                 return;
             }
+            originals.add(original);
+        }
+        inventory.prepareExpected(originals.stream().map(m -> m.group(1)).toList());
+        for (var original : originals) {
             inventory.expect(original.group(1), original.group(2), original.group(3));
         }
     }

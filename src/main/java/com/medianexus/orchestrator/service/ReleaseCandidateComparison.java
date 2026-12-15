@@ -728,23 +728,15 @@ public class ReleaseCandidateComparison implements AutoCloseable {
     }
 
     private ProwlarrReleaseItemResponse inspect(Comparison comparison, Discovered candidate, ReleaseFileTables.Evidence resolved) {
-        if (comparison.owner != null && submissionSafety != null) {
+        if (submissionSafety != null) {
             var evidence = submissionSafety.preview(candidate.magnet, comparison.target, resolved.table());
+            if (comparison.owner == null)
+                evidence = new ReleaseFileEvidence(evidence.status(), evidence.reason(), evidence.totalBytes(),
+                        evidence.targetBytes(), evidence.targetFiles(), evidence.preview(), evidence.camera(), null,
+                        resolved.table().files().size());
             var resolutions = resolved.table().files().stream().flatMap(file -> tags.parse(file.path()).resolutionTags().stream())
                     .distinct().toList();
             return candidate.item.withEvidence(evidence, resolutions.isEmpty() ? candidate.item.resolutionTags() : resolutions);
-        }
-        if (comparison.events != null && comparison.target.season() != null) {
-            if (comparison.target.expectedEpisodes() == null)
-                return candidate.item.withEvidence(ReleaseFileEvidence.unverified("目录集数不可核实"), candidate.item.resolutionTags());
-            // 微信不能替用户确认季号、冲突或重复版本，预检通过后仍须满足整包自动受理约束。
-            if (submissionSafety != null) {
-                var preview = submissionSafety.preview(candidate.magnet, comparison.target, resolved.table());
-                if (!"RECOMMENDABLE".equals(preview.status())) {
-                    return candidate.item.withEvidence(new ReleaseFileEvidence(preview.status(), preview.reason(), preview.totalBytes(),
-                            preview.targetBytes(), preview.targetFiles(), preview.preview(), preview.camera()), candidate.item.resolutionTags());
-                }
-            }
         }
         var assessed = assessment.assess(comparison.target, List.copyOf(candidate.titles), resolved.table());
         var evidence = assessed.evidence();

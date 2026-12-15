@@ -94,6 +94,23 @@ class ManualOrganization {
                     || step == Step.VERIFY && "REVIEW".equals(phase));
         }
 
+        boolean stoppedReceipt(Row row) {
+            return "series".equals(row.taskType()) && "MANUAL".equals(row.phase()) && "COMPLETE".equals(row.status())
+                    && row.nextCheck() == Long.MAX_VALUE && "STOPPED".equals(phase) && step == Step.INSPECT
+                    && snapshot == null && existing == null && supplement == null && predecessor == null
+                    && actions.isEmpty() && batches.isEmpty() && milestones.keySet().equals(Set.of("T3"))
+                    && decision != null && "STOP".equals(decision.verdict()) && decision.plan() != null
+                    && decision.checks().stream().filter(c -> "CONFLICT".equals(c.result()))
+                        .map(ManualIngestPlanner.Check::reason).toList().equals(List.of("受理文件表与实收清单不一致"))
+                    && input != null && input.season() != null && input.submissionEvidence() != null
+                    && input.submissionEvidence().startsWith("ISOLATED; reason=")
+                    && input.submissionEvidence().contains("; file_table_source=")
+                    && input.submissionEvidence().contains("\noriginal_file=")
+                    && temp != null && temp.equals(decision.plan().publication().stagingDirectory())
+                    && target != null && target.equals(decision.plan().targetDirectory())
+                    && hash != null && userId != null && directory != null;
+        }
+
         List<Integer> missing() { return existing == null ? List.of() : existing.missingEpisodes(); }
         List<String> choices() {
             return switch (phase) {
@@ -160,7 +177,7 @@ class ManualOrganization {
         if (saved != null && saved.registered() == live.registered() && saved.confirmed() == null) {
             s.batches.put(live.key(), live);
         }
-        return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones,
+        return new ManualStatus(s.decision, phase, s.message, s.stoppedReceipt(row) ? List.of("RECHECK") : s.choices(), row.version(), s.missing(), s.milestones,
                 s.existing == null ? null : s.existing.pointers().size(), List.copyOf(s.batches.values()),
                 "RUNNING".equals(row.status()) ? cd2.verification(s.temp) : null);
     }
@@ -228,6 +245,23 @@ class ManualOrganization {
     private void applyDecision(Row row, String action, long revision) {
         Session session = new Session(row);
         State s = session.s;
+        if (row.version() == revision && "RECHECK".equals(action) && s.stoppedReceipt(row)) {
+            session.mapping();
+            s.step = Step.PLAN;
+            s.decision = null;
+            s.milestones.remove("T3");
+            s.milestones.put("CHECK_ACCEPTED", System.currentTimeMillis());
+            s.phase = "ORGANIZING";
+            s.message = "正在重新核对原任务暂存文件";
+            tx.executeWithoutResult(ignored -> {
+                session.save(0);
+                if (mapper.reopenReceipt(row.taskId(), s.userId, s.hash, s.temp, s.target,
+                        s.input.tmdbId(), s.input.season()) != 1)
+                    throw new IllegalStateException("原任务已变化或已有后续尝试");
+            });
+            session.log("organizing", s.message);
+            return;
+        }
         if (row.version() != revision || !s.choices().contains(action))
             throw new IllegalStateException("任务状态已变化，请刷新后重试");
         if ("REJECT".equals(action)) {

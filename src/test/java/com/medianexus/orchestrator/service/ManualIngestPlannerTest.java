@@ -87,6 +87,25 @@ class ManualIngestPlannerTest {
                 .extracting(Entry::kind).containsExactly("RETAIN", "SUBTITLE");
     }
 
+    @Test void frozenLegacySeasonRequiresOnlyItsActualEpisodes() {
+        var target = new ReleaseTarget(List.of("照明商店", "Light Shop"), null, 1, null, 8, true);
+        when(aliases.enrich(org.mockito.ArgumentMatchers.eq(42), org.mockito.ArgumentMatchers.any())).thenReturn(target);
+        var names = java.util.stream.IntStream.rangeClosed(1, 8)
+                .mapToObj(i -> "照明商店.Light.Shop.2024.EP%02d.HD1080P.X264.AAC.Korean.CHS.XLYS.mp4".formatted(i)).toList();
+        String evidence = "ISOLATED; reason=已齐集; root=照明商店; sourceTitles=[照明商店]; file_table_source=test"
+                + "\noriginal_file=最新域名及域名找回.txt; bytes=619; preview=false; camera=false"
+                + names.stream().map(n -> "\noriginal_file=" + n + "; bytes=" + BYTES + "; preview=false; camera=false")
+                    .collect(java.util.stream.Collectors.joining());
+        var request = new Input("TV", 42, "照明商店", "조명가게", null, 1, "照明商店", evidence);
+        var result = plan(request, names.toArray(String[]::new));
+        assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).hasSize(8);
+        assertThat(plan(request, names.subList(0, 7).toArray(String[]::new)).verdict()).isEqualTo("STOP");
+        var unsafe = new java.util.ArrayList<>(names);
+        unsafe.add("setup.exe.txt");
+        assertThat(plan(request, unsafe.toArray(String[]::new)).verdict()).isEqualTo("STOP");
+    }
+
     @Test void submissionRootResolvesIdentityOnlyForMatchingFilesAndBytes() {
         String evidence = "MANUAL; reason=受理; preview=false; camera=false; root=Show S01; sourceTitles=[]; file_table_source=缓存"
                 + "\noriginal_file=Show S01/01.mkv; bytes=" + BYTES + "; preview=false; camera=false";

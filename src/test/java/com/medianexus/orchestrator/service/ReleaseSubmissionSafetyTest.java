@@ -384,7 +384,7 @@ class ReleaseSubmissionSafetyTest {
         cacheTable(title, java.util.Arrays.copyOf(names, 7));
         assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("缺");
         cacheTable("Light Shop S02", names);
-        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("季编号");
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("S02").hasMessageContaining("目标第 1 季冲突");
     }
 
     @Test void selectedSeasonNeverTreatsMissingOrUnknownAsComplete() {

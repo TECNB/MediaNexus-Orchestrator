@@ -47,6 +47,20 @@ public interface OrganizationJournalMapper {
     int manualStage(@Param("type") String type, @Param("id") String id, @Param("stage") String stage,
                     @Param("status") String status, @Param("error") String error);
 
+    @Update("""
+        UPDATE series_magnet_ingest_tasks t
+        LEFT JOIN series_magnet_ingest_tasks n ON n.id != t.id AND
+          (n.retry_of_task_id=t.id OR (n.attempt_group_id=t.attempt_group_id AND n.created_at>=t.created_at)
+           OR (n.save_path=t.save_path AND n.created_at>=t.created_at))
+        SET t.stage='organizing', t.status='ORGANIZING', t.error_message=NULL, t.finished_at=NULL, t.updated_at=NOW()
+        WHERE t.id=#{id} AND t.created_by_user_id=#{user} AND t.magnet_hash=#{hash}
+          AND t.temp_path=#{temp} AND t.save_path=#{target} AND t.tmdb_id=#{tmdb} AND t.season_number=#{season}
+          AND t.status='FAILED' AND t.stage='stopped' AND n.id IS NULL
+        """)
+    int reopenReceipt(@Param("id") String id, @Param("user") Long user, @Param("hash") String hash,
+                      @Param("temp") String temp, @Param("target") String target,
+                      @Param("tmdb") Integer tmdb, @Param("season") Integer season);
+
     /** 通知回执不改变确认版本，也不能覆盖并发确认后的调度时间。 */
     @Update("""
         UPDATE library_organization_journal SET next_check=9223372036854775807

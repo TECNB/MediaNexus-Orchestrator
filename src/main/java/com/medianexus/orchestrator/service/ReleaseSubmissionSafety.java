@@ -96,16 +96,27 @@ public class ReleaseSubmissionSafety {
     private String checkManual(String magnet, ReleaseTarget target, ReleaseIngestMetadata metadata) {
         String hash = PanSouMagnetIdentity.fromUrl(magnet).orElseThrow(() -> rejected("磁力缺少唯一有效 BTIH")).btih();
         var release = metadata == null ? ReleaseIngestMetadata.manual() : metadata;
-        if (release.selection() != null) {
+        boolean whole = target.season() != null && release.selection() == null
+                && release.episodeMatches() != null && release.episodeMatches().isEmpty();
+        if (release.selection() != null || whole) {
             var sources = recordedTitles(magnet, release);
             if (sources.stream().anyMatch(name -> name.lines().count() != 1))
                 throw rejected("发布标题含换行，无法安全记录清单");
             var selected = resolveSubmission(hash, magnet, release, sources);
             if (selected.table() == null) throw rejected("未取得文件清单，无法核实所选文件");
-            var evidence = assessment.selectedSeries(target, sources, selected.table(), release.selection());
+            var choice = release.selection();
+            var preview = assessment.seriesPreview(target, sources, selected.table());
+            if (whole) {
+                if (!"RECOMMENDABLE".equals(preview.status())) throw rejected(preview.reason());
+                var matches = preview.inventory().files().stream().filter(f -> "VIDEO".equals(f.kind()))
+                        .collect(java.util.stream.Collectors.toMap(ReleaseFileEvidence.File::key, ReleaseFileEvidence.File::episode));
+                choice = new com.medianexus.orchestrator.dto.resources.request.SeriesReleaseOpenListIngestRequest.Selection(
+                        matches, false, false);
+            }
+            var evidence = assessment.selectedSeries(target, sources, selected.table(), choice, preview);
             if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
             return recordSelection(release, tableRecord(sources, selected.table(), selected.source(),
-                    release.selection().overrideIdentity() ? "SELECTED_ADMIN" : "SELECTED_SERIES", evidence, release.episodeMatches()));
+                    choice.overrideIdentity() ? "SELECTED_ADMIN" : "SELECTED_SERIES", whole ? preview : evidence, choice.files()));
         }
         var submission = resolveSubmission(hash, magnet, release, manualTitles(magnet, target, release));
         if (submission.table() == null) {
@@ -237,12 +248,13 @@ public class ReleaseSubmissionSafety {
     }
 
     static String requireWholeSeason(String record) {
-        // 保持旧整理恢复记录的整季语义，只有已核实的整包声明才改变标记。
+        if (record.startsWith("SELECTED_SERIES; reason="))
+            return "WHOLE_SERIES;" + record.substring("SELECTED_SERIES;".length());
         return record.startsWith("MANUAL;") ? "ISOLATED;" + record.substring("MANUAL;".length()) : record;
     }
 
     static boolean requiresIsolation(String record) {
-        return record != null && record.startsWith("ISOLATED;");
+        return record != null && (record.startsWith("ISOLATED;") || record.startsWith("WHOLE_SERIES;"));
     }
 
     static void requireDirectDelivery(String record) {
