@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFileSrvGrpc;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.service.ManualIngestPlanner;
@@ -69,6 +70,12 @@ class CloudDrive2PublicationTest {
 
     private LibraryOrganizationPlan plan(Entry... entries) {
         return LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(entries));
+    }
+
+    @Test void organizerProtocolExcludesInstanceWideTaskCounts() {
+        assertThat(CloudDriveFileSrvGrpc.getServiceDescriptor().getMethods())
+                .extracting(method -> method.getBareMethodName())
+                .doesNotContain("GetAllTasksCount");
     }
 
     @Test void aliasPublishesThroughActualCd2RootAndRejectsRemappedRecovery() {
@@ -622,7 +629,6 @@ class CloudDrive2PublicationTest {
 
         int writes() { return moves.size() + renames.size() + deleted.size() + created.size(); }
 
-        @Override public void requireWritersQuiet() {}
 
         @Override public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
             reads.add((forceRefresh ? "F " : "N ") + path);

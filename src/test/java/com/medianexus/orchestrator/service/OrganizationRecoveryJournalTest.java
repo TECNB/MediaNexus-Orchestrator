@@ -200,7 +200,7 @@ class OrganizationRecoveryJournalTest {
         assertThat(row.get().status()).isEqualTo("COMPLETE");
     }
 
-    @Test void newCd2SentChecksCd2QueueWithoutBlockingOnOtherPatDownloads() {
+    @Test void newCd2SentDoesNotDependOnOtherDownloads() {
         var pat = patFiles();
         doThrow(new IllegalStateException("other directory downloading")).when(openList).requireOrganizationQueuesQuiet(anyString());
         doAnswer(c -> { Checkpoint checkpoint = c.getArgument(2);
@@ -212,7 +212,6 @@ class OrganizationRecoveryJournalTest {
         assertThat(row.get().phase()).isEqualTo("REFRESH");
         verify(openList, never()).requireOrganizationQueuesQuiet(anyString());
         verify(openList, never()).requireOrganizationQueuesQuiet();
-        verify(files).requireRecoveryWritersQuiet();
         verifyNoInteractions(pat);
         verify(lane).retainOrganizationRecovery(eq("movie:id"), any(OpenListClient.OfflineDirectory.class), eq("hash"));
     }
@@ -283,14 +282,6 @@ class OrganizationRecoveryJournalTest {
         verify(files,never()).resume(any(),anyMap(),any());
         verify(db).confirmObservedFiles(any(),anyString());
         assertThat(row.get().phase()).isEqualTo(phase.equals("FILES") ? "REFRESH" : phase);
-    }
-
-    @Test void explicitEpisodeConfirmationWaitsForCd2WritersBeforeTakingOwnership() throws Exception {
-        existingJournal("anime", AUTOMATIC_PROVIDER, "FILES", Map.of("move", ActionState.SENT));
-        doThrow(new IllegalStateException("queue busy")).when(files).requireRecoveryWritersQuiet();
-        assertThatThrownBy(() -> journal.confirmEpisodeFiles("id")).hasMessage("queue busy");
-        verify(files, never()).verifyFiles(any());
-        verify(db, never()).confirmObservedFiles(any(), anyString());
     }
 
     @Test void explicitEpisodeConfirmationWithUnverifiedFileDoesNotClaimOrAdvance() {
@@ -997,7 +988,7 @@ class OrganizationRecoveryJournalTest {
         assertThat(journal.status("movie", "id").lastError()).isEqualTo("OWNER_NOT_RETIRED");
     }
 
-    @Test void retirementRequiresDrainAndBothRemoteQueuesQuietForLegacyCd2() throws Exception {
+    @Test void legacyCd2RetirementRequiresDrainAndOriginalOpenListCheck() throws Exception {
         existingJournal("movie", "CD2", "REFRESH", Map.of());
         when(lane.quiesceOrganizationRecovery()).thenReturn(true);
         when(db.unfinished()).thenAnswer(call -> List.of(row.get()));
@@ -1006,7 +997,6 @@ class OrganizationRecoveryJournalTest {
         order.verify(lane).quiesceOrganizationRecovery();
         order.verify(db).unfinished();
         order.verify(openList).requireOrganizationQueuesQuiet();
-        order.verify(files).requireRecoveryWritersQuiet();
         order.verify(db).retireOwner(row.get().ownerToken());
         assertThatThrownBy(this::organize).hasMessageContaining("停止");
     }
@@ -1016,14 +1006,13 @@ class OrganizationRecoveryJournalTest {
         when(lane.quiesceOrganizationRecovery()).thenReturn(false);
         journal.retireAfterQuiescence();
         verify(db, never()).retireOwner(anyString());
-        verify(files, never()).requireRecoveryWritersQuiet();
     }
 
-    @Test void remoteQueueReadFailureNeverPersistsRetirement() {
-        organize();
+    @Test void legacyOpenListQueueReadFailureNeverPersistsRetirement() throws Exception {
+        existingJournal("movie", "CD2", "REFRESH", Map.of());
         when(lane.quiesceOrganizationRecovery()).thenReturn(true);
         when(db.unfinished()).thenAnswer(call -> List.of(row.get()));
-        doThrow(new IllegalStateException("queue unknown")).when(files).requireRecoveryWritersQuiet();
+        doThrow(new IllegalStateException("queue unknown")).when(openList).requireOrganizationQueuesQuiet();
         journal.retireAfterQuiescence();
         verify(db, never()).retireOwner(anyString());
     }
@@ -1048,10 +1037,6 @@ class OrganizationRecoveryJournalTest {
         assertThat(journal.manualStatus("series","id").actions()).isEmpty();
         state.step = ManualOrganization.Step.INSPECT;
         assertThat(journal.manualStatus("series","id").actions()).containsExactly("RECHECK");
-        verify(db, never()).claim(any(), anyString());
-        doThrow(new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException("busy"))
-                .doNothing().when(files).requireRecoveryWritersQuiet();
-        assertThatThrownBy(() -> journal.decide("series","id","RECHECK",5)).hasMessageContaining("未接管");
         verify(db, never()).claim(any(), anyString());
         when(db.claim(eq(pending),anyString())).thenAnswer(call -> {
             row.set(new Row("series","id","snapshot","MANUAL","WAITING",6,call.getArgument(1),Long.MAX_VALUE,0,null));

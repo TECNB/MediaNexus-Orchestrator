@@ -109,11 +109,6 @@ public class OrganizationRecoveryJournal {
         if (!process.equals(row.ownerToken()) && !priorProcessGone(row.ownerToken())) {
             if (!"RECHECK".equals(action) || !parkedInspection(row))
                 throw new IllegalStateException("原执行进程尚未确认退出");
-            try {
-                organizer.requireRecoveryWritersQuiet();
-            } catch (com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException unavailable) {
-                throw new IllegalStateException("整理队列尚未确认空闲，未接管核查", unavailable);
-            }
             if (mapper.claim(row, process) != 1) throw new IllegalStateException("核查已由其他执行者受理");
             row = mapper.get(type, id);
             if (row == null || !process.equals(row.ownerToken()) || row.version() != revision + 1 || stopping)
@@ -133,10 +128,10 @@ public class OrganizationRecoveryJournal {
             throw new IllegalStateException("旧 CD2 journal 与 PAT 路由重叠；保留原提供方并暂停写入");
         return organizer;
     }
-    private void quiet(Snapshot snapshot) {
+    private void requireOriginalProvider(Snapshot snapshot) {
         if ("PIKPAK_PAT".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet(snapshot.plan().targetDirectory());
         else if ("CD2".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet();
-        filesFor(snapshot).requireRecoveryWritersQuiet();
+        filesFor(snapshot); // 保留历史记录的提供方与路径归属校验。
     }
     private void milestone(Row row, String stage, String message, String detail) {
         if (events != null) events.milestone(row.taskType(), row.taskId(), stage, message, detail);
@@ -240,7 +235,6 @@ public class OrganizationRecoveryJournal {
         if(!supportsFileClaims(payload.snapshot())
                 || !Set.of("FILES","REFRESH","VERIFY").contains(row.phase())
                 || Set.of("COMPLETE","ISOLATED").contains(row.status())) return status("anime",id);
-        if (AUTOMATIC_PROVIDER.equals(payload.snapshot().provider())) quiet(payload.snapshot());
         filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
         if(!payload.directory().equals(openList.offlineDirectoryForPath(payload.snapshot().plan().targetDirectory())))
             throw new IllegalStateException("原单集目标映射已变化");
@@ -426,12 +420,10 @@ public class OrganizationRecoveryJournal {
         if (!scheduler.quiesceOrganizationRecovery()) return;
         synchronized (active) { if (!active.isEmpty()) return; }
         try {
-            // Avoid querying a disabled CD2 integration when this process owns no durable work.
             List<Row> owned = mapper.unfinished().stream().filter(row -> process.equals(row.ownerToken())).toList();
             if (owned.isEmpty()) return;
             for (Row row : owned) {
-                if ("MANUAL".equals(row.phase())) organizer.requireRecoveryWritersQuiet();
-                else quiet(decode(row.payload()).snapshot());
+                if (!"MANUAL".equals(row.phase())) requireOriginalProvider(decode(row.payload()).snapshot());
             }
             mapper.retireOwner(process);
         } catch (RuntimeException uncertain) {
@@ -466,8 +458,7 @@ public class OrganizationRecoveryJournal {
             Row row = mapper.get(type, id);
             if (row == null || Set.of("COMPLETE", "ISOLATED").contains(row.status())) return;
             if (!process.equals(row.ownerToken()) && priorProcessGone(row.ownerToken())) {
-                if ("MANUAL".equals(row.phase())) organizer.requireRecoveryWritersQuiet();
-                else quiet(decode(row.payload()).snapshot());
+                if (!"MANUAL".equals(row.phase())) requireOriginalProvider(decode(row.payload()).snapshot());
                 if (mapper.claim(row, process) != 1) return;
                 row = mapper.get(type, id);
             }
@@ -480,7 +471,7 @@ public class OrganizationRecoveryJournal {
                 if (!session.payload.directory().equals(openList.offlineDirectoryForPath(session.path())))
                     throw new IllegalStateException("目标账号或根目录映射已变化");
                 if (row.phase().equals("FILES") && (!"PIKPAK_PAT".equals(session.payload.snapshot().provider())
-                        || session.payload.actions().containsValue(ActionState.SENT)) || !process.equals(row.ownerToken())) quiet(session.payload.snapshot());
+                        || session.payload.actions().containsValue(ActionState.SENT)) || !process.equals(row.ownerToken())) requireOriginalProvider(session.payload.snapshot());
                 if (!process.equals(row.ownerToken())) {
                     // Never checkpoint on behalf of a live/unknown owner: even read-only observation cannot fence it.
                     filesFor(session.payload.snapshot()).verifyFiles(session.payload.snapshot());
@@ -504,7 +495,7 @@ public class OrganizationRecoveryJournal {
             save("FILES", "RUNNING", null);
             filesFor(payload.snapshot()).resume(payload.snapshot(), payload.actions(), (key, state) -> {
                 if (state == ActionState.SENT) {
-                    if (!"PIKPAK_PAT".equals(payload.snapshot().provider())) quiet(payload.snapshot());
+                    if (!"PIKPAK_PAT".equals(payload.snapshot().provider())) requireOriginalProvider(payload.snapshot());
                     if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
                         throw new IllegalStateException("目标账号映射已变化");
                 }
@@ -594,7 +585,7 @@ public class OrganizationRecoveryJournal {
                     save("VERIFY", "RUNNING", "EMBY_REPAIR_SENT");
                     // Once intent commits, even a lost response only permits observation on re-entry.
                     filesFor(payload.snapshot()).verifyFiles(payload.snapshot());
-                    quiet(payload.snapshot());
+                    requireOriginalProvider(payload.snapshot());
                     if (!payload.directory().equals(openList.offlineDirectoryForPath(path())))
                         throw new OrganizationVerificationException("EMBY_REPAIR_MAPPING_CHANGED", true);
                     try { acceptance.applyMovieRepair(payload, mismatch.movie(), mismatch.paths(), candidate); }

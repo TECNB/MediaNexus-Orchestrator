@@ -5,8 +5,6 @@ import java.util.Map;
 
 /** Capture is read-only; checkpoint must commit before returning permission to write. */
 public interface DurableLibraryOrganizer extends LibraryOrganizer {
-    void requireRecoveryWritersQuiet();
-
     Snapshot capture(LibraryOrganizationPlan plan);
 
     void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint);

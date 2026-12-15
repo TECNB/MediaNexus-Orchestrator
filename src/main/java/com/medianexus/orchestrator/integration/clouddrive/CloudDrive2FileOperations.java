@@ -4,8 +4,6 @@ import java.util.List;
 
 interface CloudDrive2FileOperations {
 
-    void requireWritersQuiet();
-
     List<CloudDrive2FileEntry> list(String path, boolean forceRefresh);
 
     void createFolder(String parentPath, String folderName);

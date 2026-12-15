@@ -880,9 +880,6 @@ class CloudDrive2LibraryOrganizerTest {
         private boolean rejectMixedSourceParents;
 
         @Override
-        public void requireWritersQuiet() { }
-
-        @Override
         public void createFolder(String parentPath, String folderName) {
             throw new AssertionError("历史整理不能新建目录");
         }

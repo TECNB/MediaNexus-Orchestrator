@@ -201,7 +201,6 @@ class ManualReplacementArchive {
             requireOriginal(old);
             requireManifest(old, original);
             if (!files.list(cloud(task), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
-            organizer.requireRecoveryWritersQuiet();
             var paths = targets.organizationPaths(original.toString(), properties);
             String destination = paths.fromIngest(task.toString());
             checkpoint.save(MOVE, SENT);
@@ -266,7 +265,6 @@ class ManualReplacementArchive {
                 if (!Files.notExists(saved, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版指针备份仍在，未重发清理");
                 if (actions.get(key) != DONE) checkpoint.save(key, DONE);
             }
-            organizer.requireRecoveryWritersQuiet();
             if (!archiveRoot.equals(cloud(task))) throw new Conflict("备份挂载源已变化，禁止清理");
             checkpoint.save(DELETE, SENT);
             files.delete(List.of(archiveRoot));

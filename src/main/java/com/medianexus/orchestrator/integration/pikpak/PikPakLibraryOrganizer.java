@@ -21,9 +21,6 @@ public class PikPakLibraryOrganizer implements DurableLibraryOrganizer {
     @Override public void organize(LibraryOrganizationPlan plan, LibraryOrganizationProgressObserver observer) {
         throw new IllegalStateException("PAT 整理必须先持久化 journal");
     }
-    @Override public void requireRecoveryWritersQuiet() {
-        // Per-path PAT queues are checked by the journal; there is no CD2 writer involved.
-    }
     @Override public Snapshot capture(LibraryOrganizationPlan plan) {
         try (var round = pat.readRound()) {
         String root = plan.targetDirectory();

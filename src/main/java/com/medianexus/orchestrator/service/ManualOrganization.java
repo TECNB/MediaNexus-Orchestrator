@@ -183,8 +183,7 @@ class ManualOrganization {
 
     private static String verificationDiagnostic(RuntimeException failure) {
         if (failure instanceof com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException cd2) {
-            if (cd2.getStatusCode() == io.grpc.Status.Code.FAILED_PRECONDITION
-                    || "CD2 写入/传输队列未结清".equals(cd2.getMessage()))
+            if (cd2.getStatusCode() == io.grpc.Status.Code.FAILED_PRECONDITION)
                 return OpenListIngestExecution.safe(cd2.getMessage());
             return "云盘读取未确认 · " + cd2.getStatusCode();
         }

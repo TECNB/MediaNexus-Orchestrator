@@ -84,10 +84,6 @@ final class CloudDrive2Publication implements AutoCloseable {
             } catch (CloudDrive2ClientException failure) {
                 if (!stalePath(failure)) throw failure;
             }
-            await(() -> {
-                files.requireWritersQuiet();
-                return Boolean.TRUE;
-            }, "创建目录前传输队列繁忙，未发起下载");
             if (fresh("mkdirGuard").directoryPresent(parent, name)) continue;
             writeAndConfirm("mkdir", () -> files.createFolder(parent, name),
                     view -> verified(() -> view.check(parent,
@@ -119,7 +115,6 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     Snapshot capture(LibraryOrganizationPlan plan, Map<String, Long> retained) {
-        files.requireWritersQuiet();
         String proof = registry.organizationNamespaceProof();
         String stage = plan.publication().stagingDirectory();
         String account = accountProof(stage, plan.targetDirectory());
@@ -152,7 +147,6 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
         var layout = validated(snapshot);
-        files.requireWritersQuiet();
         var expected = new LinkedHashMap<>(layout.initial());
         int next = replay(layout, actions, expected);
         if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
@@ -168,10 +162,6 @@ final class CloudDrive2Publication implements AutoCloseable {
         for (int i = next; i < layout.steps().size(); i++) {
             var step = layout.steps().get(i);
             requireMapping(snapshot);
-            await(() -> {
-                files.requireWritersQuiet();
-                return Boolean.TRUE;
-            }, "传输队列尚未结清，稍后可从原断点继续");
             var after = new LinkedHashMap<>(expected);
             step.apply(after);
             var touched = changedParents(expected, after);
@@ -214,7 +204,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                 || now - permit.registered() < properties.getOperationTimeout().toMillis() + visibility) return false;
         if (matches(layout.roots(), after, fresh("recheckResult"))) return true;
 
-        // 仅接受完整、稳定的写前状态。队列为空本身不能证明 MoveFile 已终止。
+        // 仅接受完整、稳定的写前状态。
         var identities = retryEvidence(snapshot, layout, before, permit);
         pause();
         if (!identities.equals(retryEvidence(snapshot, layout, before, permit)))
@@ -231,7 +221,6 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     private Map<String, String> retryEvidence(Snapshot snapshot, CloudDrive2PublicationSteps layout,
                                               Map<String, Long> before, CloudDrive2LibraryOrganizer.RetryPermit permit) {
-        files.requireWritersQuiet();
         permit.verifyBackup().run();
         requireMapping(snapshot);
         var view = fresh("retrySource");
@@ -242,7 +231,6 @@ final class CloudDrive2Publication implements AutoCloseable {
             if (entry.fullPath().equals(root) || entry.fullPath().startsWith(root + "/"))
                 identities.put(entry.fullPath(), entry.id());
         }));
-        files.requireWritersQuiet();
         return identities;
     }
 
@@ -300,7 +288,6 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
         String delta = verified(() -> difference(layout.roots(), expected, fresh("inspect")));
         if (delta != null) return step + " · " + delta;
-        files.requireWritersQuiet();
         return step + " · 源与目标清单吻合，已核对 " + snapshot.files().size() + " 个文件，未执行写入";
     }
 
@@ -628,7 +615,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                 T result = read.get();
                 if (result != null) return result;
             } catch (CloudDrive2ClientException failure) {
-                lastDifference = "目录或队列读取异常 " + failure.getStatusCode();
+                lastDifference = "目录读取异常 " + failure.getStatusCode();
                 if (!Set.of(Status.Code.NOT_FOUND, Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED,
                         Status.Code.INTERNAL, Status.Code.UNKNOWN).contains(failure.getStatusCode())) throw failure;
             }

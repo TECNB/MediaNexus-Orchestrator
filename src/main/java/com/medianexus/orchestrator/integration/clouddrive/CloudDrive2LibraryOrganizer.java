@@ -191,11 +191,6 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         progressObserver.record("CD2 整理结果已完整可见", plan.targetDirectory());
     }
 
-    @Override
-    public void requireRecoveryWritersQuiet() {
-        fileOperations.requireWritersQuiet();
-    }
-
     /** Existing in-place layouts keep their per-file plans; CD2 alone may mutate them. */
     public Snapshot captureAutomatic(LibraryOrganizationPlan plan) {
         if (plan.publication() != null) throw blocked();
@@ -227,7 +222,6 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             }
         }
         validatePlanMapping(plan);
-        fileOperations.requireWritersQuiet();
         var account = openList.offlineDirectoryForPath(plan.targetDirectory());
         if (account.account().equals("unknown") || account.rootId().isBlank()) throw blocked();
         Map<String, String> originals = new LinkedHashMap<>();
@@ -293,7 +287,6 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             return;
         }
         validateDurableMapping(snapshot);
-        fileOperations.requireWritersQuiet();
         // A previous RPC may still be running remotely. Settle every SENT before issuing any untouched action.
         for (FileEvidence file : snapshot.files()) {
             String location = durableLocation(file);
@@ -329,7 +322,6 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
             checkpoint.save(key, ActionState.DONE);
             return;
         }
-        fileOperations.requireWritersQuiet();
         if (!location.equals(source) || actions.containsKey(key)) throw blocked();
         checkpoint.save(key, ActionState.SENT);
         // The committed SENT is deliberately not a retry permit, including crash-before-call.
