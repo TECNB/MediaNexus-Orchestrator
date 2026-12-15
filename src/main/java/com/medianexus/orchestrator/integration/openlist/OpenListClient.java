@@ -90,6 +90,7 @@ public class OpenListClient {
                 return submitted;
             }
         }
+        OfflineSubmissionRate.awaitTurn();
         JsonNode data = post("fs/add_offline_download", Map.of(
                 "path", normalizePath(path),
                 "urls", List.of(magnet),

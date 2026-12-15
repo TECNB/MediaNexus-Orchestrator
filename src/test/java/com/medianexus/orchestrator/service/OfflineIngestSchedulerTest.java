@@ -12,6 +12,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class OfflineIngestSchedulerTest {
+    @Test void sixIndependentDownloadsRemainActiveWithoutWaitingForCompletion() throws Exception {
+        var client = mappedClient();
+        when(client.offlineTaskInfo(anyString())).thenAnswer(call -> snapshot(call.getArgument(0), 1));
+        var started = new CountDownLatch(6);
+        try (var scheduler = new OfflineIngestScheduler(client)) {
+            for (int i = 0; i < 6; i++) {
+                scheduler.enqueue("/item-" + i, "hash-" + i, Duration.ofSeconds(10), Duration.ofMillis(20),
+                        submission("id-" + i, started));
+            }
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            for (int i = 0; i < 6; i++) {
+                verify(client, timeout(2000).atLeastOnce()).offlineTaskInfo("id-" + i);
+                assertThat(scheduler.alternativeReleaseAvailable("/item-" + i, "other")).isFalse();
+            }
+        }
+    }
+
     @Test void manualCancelRetriesUpstreamFailureAndStopsScheduledPolls() throws Exception {
         var client = mappedClient();
         var download = mock(OfflineIngestScheduler.Download.class);
@@ -216,7 +233,7 @@ class OfflineIngestSchedulerTest {
     }
 
     @Test
-    void blockedOrganizationReleasesDownloadSlotButKeepsDirectoryAndHashClaims() throws Exception {
+    void blockedOrganizationOnlyBlocksConflictingDirectoryAndHash() throws Exception {
         OpenListClient client = mappedClient();
         when(client.offlineTaskInfo("first")).thenReturn(snapshot("first", 2));
         when(client.offlineTaskInfo("second")).thenReturn(snapshot("second", 1));
@@ -245,7 +262,7 @@ class OfflineIngestSchedulerTest {
             verify(client, timeout(2000).atLeast(2)).offlineTaskInfo("third");
             assertThat(sameDirectory.getCount()).isEqualTo(1);
             assertThat(sameHash.getCount()).isEqualTo(1);
-            assertThat(fourth.getCount()).isEqualTo(1);
+            assertThat(fourth.await(2, TimeUnit.SECONDS)).isTrue();
             release.countDown();
         } finally { release.countDown(); }
     }
@@ -674,14 +691,12 @@ class OfflineIngestSchedulerTest {
                     snapshot("upstream", 1))) {
                 observed.set(invalid);
                 assertThat(settlementAttempted.await(40, TimeUnit.MILLISECONDS)).isFalse();
-                assertThat(two.getCount()).isEqualTo(1);
             }
             observed.set(snapshot("upstream", 2));
             assertThat(settlementAttempted.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(two.await(80, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(two.await(2, TimeUnit.SECONDS)).isTrue();
             persisted.set(true);
             assertThat(settled.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(two.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(blocked.await(80, TimeUnit.MILLISECONDS)).isFalse();
             verify(client, times(1)).offlineDirectoryForPath("/old");
             verify(client, times(1)).cancelOfflineTask("upstream");
@@ -691,7 +706,7 @@ class OfflineIngestSchedulerTest {
     }
 
     @Test
-    void immediateCancelCompletionUsesDurableCallbackBeforeReleasingSlot() throws Exception {
+    void immediateCancelCompletionRetainsClaimsWithoutBlockingOtherDownloads() throws Exception {
         var client = mappedClient();
         var canceled = new java.util.concurrent.atomic.AtomicBoolean();
         var persisted = new java.util.concurrent.atomic.AtomicBoolean();
@@ -714,9 +729,9 @@ class OfflineIngestSchedulerTest {
             scheduler.enqueue("/one", "one", Duration.ofSeconds(5), Duration.ofMillis(5), submission("one", one));
             scheduler.enqueue("/two", "two", Duration.ofSeconds(5), Duration.ofMillis(5), submission("two", two));
             assertThat(one.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(two.await(80, TimeUnit.MILLISECONDS)).isFalse();
-            persisted.set(true);
             assertThat(two.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(scheduler.alternativeReleaseAvailable("/old", "other")).isFalse();
+            persisted.set(true);
             verify(client, times(1)).cancelOfflineTask("upstream");
         }
     }

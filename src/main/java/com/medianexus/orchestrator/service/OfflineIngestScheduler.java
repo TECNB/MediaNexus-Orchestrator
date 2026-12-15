@@ -23,7 +23,6 @@ import org.springframework.stereotype.Service;
 @Service
 public class OfflineIngestScheduler implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(OfflineIngestScheduler.class);
-    private static final int CAPACITY = 2;
     private static final int QUEUE_LIMIT = 128;
     private static final int CHECKPOINT_ATTEMPTS = 3;
     private static final long[] EARLY_POLL_OFFSETS = {
@@ -139,7 +138,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 request.timeout(), request.interval(), request.download(), directoryOwner,
                 request.acceptedUpstreamId(), request.finishedOrganization())).toList();
         for (Job job : jobs) {
-            recordStage(job, "等待共享下载名额（全局/保守账号桶各 2），并认领目录和 hash");
+            recordStage(job, "等待目录和资源认领，新下载全局每秒最多提交 2 个");
         }
         waiting.addAll(jobs);
         for (Job job : jobs) submissions.execute(() -> resolveDirectory(job));
@@ -278,7 +277,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         newRecoveryAdmissions.remove(previous);
         for (Job job : claimed) {
             if (owner.equals(jobOwner(job)) && normalizedHash.equals(job.hash) && job.organizationStarted
-                    && !job.downloadSlot && !job.failureCheckpointPending) job.organizationDirectories = scopes;
+                    && !job.downloadActive && !job.failureCheckpointPending) job.organizationDirectories = scopes;
         }
         drain();
     }
@@ -472,7 +471,6 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private synchronized void drain() {
         if (closed) return;
-        // ponytail: all accounts share the conservative bucket; mount/category IDs prove no account separation.
         for (int i = 0; i < waiting.size();) {
             Job job = waiting.get(i);
             // Isolated journals never run in the dispatcher. Only reject work with no prior receipt.
@@ -484,7 +482,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                         "历史整理任务已隔离，仍占用相同资源或目标目录。未提交下载，请先核实原任务和在库文件。")));
                 continue;
             }
-            if ((activeDownloads >= CAPACITY && job.finishedOrganization == null) || !job.directoryResolved
+            if (!job.directoryResolved
                     || restartConflict(jobOwner(job), job.hash, job.path, job.directory)
                     || claimed.stream().anyMatch(other -> conflicts(job, other))
                     || organizationRecoveryClaims.stream().anyMatch(other -> blocks(job, other))) {
@@ -502,7 +500,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                     finally { release(job); }
                 });
             } else {
-                job.downloadSlot = true;
+                job.downloadActive = true;
                 activeDownloads++;
                 submissions.execute(() -> submit(job));
             }
@@ -540,6 +538,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
     }
 
     private void submit(Job job) {
+        if (closed) return;
         if (job.upstreamId != null) {
             job.startedAt = System.nanoTime();
             try (var binding = IngestStageTiming.bind(job.timingContext)) {
@@ -550,7 +549,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             return;
         }
         try (var binding = IngestStageTiming.bind(job.timingContext)) {
-            recordStage(job, "已取得共享下载名额；排队耗时 ms=" + elapsed(job.enqueuedAt));
+            recordStage(job, "已认领下载目录和资源；排队耗时 ms=" + elapsed(job.enqueuedAt));
             client.requireOfflineResourceAvailable(job.path, job.hash);
             job.download.prepare();
         } catch (RuntimeException exception) {
@@ -573,7 +572,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             job.queueTiming.finish("ACCEPTED", "upstreamId=" + job.upstreamId + ";scheduler enqueue-to-upstream acceptance; task insertion event provides earlier boundary");
         } catch (RuntimeException exception) {
             hold(job, "提交结果未知，保留目录/hash 认领；禁止自动重发", exception);
-            releaseUnknownDownloadSlot(job);
+            stopTrackingUnknownDownload(job);
             return;
         }
         checkpointSubmitted(job);
@@ -591,18 +590,18 @@ public class OfflineIngestScheduler implements AutoCloseable {
                 scheduleCheckpoint(job, () -> checkpointSubmitted(job), job.submittedAttempts);
             } else {
                 hold(job, "上游已受理但身份检查点未确认；保留目录/hash，禁止重发", exception);
-                releaseUnknownDownloadSlot(job);
+                stopTrackingUnknownDownload(job);
             }
             return;
         }
         scheduleQuery(job);
     }
 
-    private synchronized void releaseUnknownDownloadSlot(Job job) {
-        // Keep the resource exclusions without charging an unobservable write a permanent global slot.
-        if (job.downloadSlot) {
+    private synchronized void stopTrackingUnknownDownload(Job job) {
+        // Keep resource claims for unknown outcomes, but stop counting the download as active.
+        if (job.downloadActive) {
             activeDownloads--;
-            job.downloadSlot = false;
+            job.downloadActive = false;
         }
         drain();
     }
@@ -648,7 +647,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         try {
             // 与本任务的轮询、超时取消和转整理互斥，不占用全局调度锁。
             synchronized (job) {
-                if (closed || !job.polling || !job.downloadSlot || job.cancelRequested || job.completion.isDone())
+                if (closed || !job.polling || !job.downloadActive || job.cancelRequested || job.completion.isDone())
                     throw new IllegalStateException();
                 if (!job.cancelAcknowledged) {
                     client.cancelActiveDownload(upstreamId);
@@ -711,7 +710,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
                     + ";state=2;actual transfer start/end UNKNOWN; derive observation bounds from download_poll");
             synchronized (this) {
                 activeDownloads--;
-                job.downloadSlot = false;
+                job.downloadActive = false;
                 drain();
             }
             // Record observation time before queueing, even when another job holds the organization lane.
@@ -730,7 +729,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         } catch (RuntimeException exception) {
             if (!isTransientJdbcFailure(exception)) {
                 hold(job, "进度检查点异常，保留认领待核实", exception);
-                releaseUnknownDownloadSlot(job);
+                stopTrackingUnknownDownload(job);
                 return;
             }
             log.warn("Offline progress telemetry unavailable; continuing deadline and polling");
@@ -745,7 +744,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             try { result = discardable.discard(job.upstreamId); }
             catch (RuntimeException failure) { result = "cleanup=FAILED; " + failure.getMessage(); }
             fail(job, new OpenListClientException("[DOWNLOAD_TIMEOUT] 下载超时，已结束本次尝试；" + result));
-            releaseUnknownDownloadSlot(job);
+            stopTrackingUnknownDownload(job);
             return;
         }
         job.cancelRequested = true;
@@ -753,7 +752,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
             client.cancelOfflineTask(job.upstreamId);
         } catch (RuntimeException exception) {
             hold(job, "离线下载超时，取消请求结果未知；保留源文件、目录/hash 认领", exception);
-            releaseUnknownDownloadSlot(job);
+            stopTrackingUnknownDownload(job);
             scheduleHeldRecheck(job);
             return;
         }
@@ -766,12 +765,12 @@ public class OfflineIngestScheduler implements AutoCloseable {
             }
         } catch (RuntimeException exception) {
             hold(job, "离线下载超时，取消未确认；保留源文件、目录/hash 认领", exception);
-            releaseUnknownDownloadSlot(job);
+            stopTrackingUnknownDownload(job);
             scheduleHeldRecheck(job);
             return;
         }
         hold(job, "离线下载超时，取消未确认；保留源文件、目录/hash 认领", null);
-        releaseUnknownDownloadSlot(job);
+        stopTrackingUnknownDownload(job);
         scheduleHeldRecheck(job);
     }
 
@@ -928,9 +927,9 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private synchronized void release(Job job) {
         if (job.failureCheckpointPending || job.unresolved) return;
-        if (job.downloadSlot) {
+        if (job.downloadActive) {
             activeDownloads--;
-            job.downloadSlot = false;
+            job.downloadActive = false;
         }
         boolean batchWaiting = waiting.stream().anyMatch(other -> other.directoryOwner == job.directoryOwner);
         boolean batchUnfinished = claimed.stream().anyMatch(other -> other.directoryOwner == job.directoryOwner
@@ -1015,7 +1014,7 @@ public class OfflineIngestScheduler implements AutoCloseable {
         Long patAcceptedAt;
         long downloadCompletedAt;
         volatile String upstreamId;
-        boolean downloadSlot;
+        boolean downloadActive;
         boolean unresolved;
         boolean cancelRequested;
         volatile boolean polling;

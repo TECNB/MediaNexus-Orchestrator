@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.OpenListProperties;
 import com.medianexus.orchestrator.config.PikPakPatProperties;
+import com.medianexus.orchestrator.integration.openlist.OfflineSubmissionRate;
 import com.medianexus.orchestrator.integration.openlist.OpenListClientException;
 import com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo;
 import com.medianexus.orchestrator.integration.openlist.OpenListStorageStatus;
@@ -82,11 +83,13 @@ public class PikPakPatClient {
         if (url == null || url.isBlank()) {
             throw new OpenListClientException("离线链接为空");
         }
-        HttpResult result = send("POST", "/drive/v1/files", account.token, write(Map.of(
+        String body = write(Map.of(
                 "kind", "drive#file",
                 "upload_type", "UPLOAD_TYPE_URL",
                 "url", Map.of("url", url),
-                "parent_id", resolveParent(account, path))));
+                "parent_id", resolveParent(account, path)));
+        OfflineSubmissionRate.awaitTurn();
+        HttpResult result = send("POST", "/drive/v1/files", account.token, body);
         if (result.status < 200 || result.status >= 300 || result.body == null) {
             throw new OpenListClientException("PikPak PAT 提交离线任务失败: " + errorText(result));
         }

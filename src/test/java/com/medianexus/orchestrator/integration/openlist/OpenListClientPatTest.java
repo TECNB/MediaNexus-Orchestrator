@@ -35,6 +35,7 @@ class OpenListClientPatTest {
     private final ConcurrentHashMap<String, String> phases = new ConcurrentHashMap<>();
     private final AtomicInteger fileLists = new AtomicInteger();
     private final AtomicInteger folderCreates = new AtomicInteger();
+    private final List<Long> submitTimes = new CopyOnWriteArrayList<>();
     private final AtomicInteger openListSubmits = new AtomicInteger();
     private final AtomicInteger storageLists = new AtomicInteger();
     private final AtomicInteger deletes = new AtomicInteger();
@@ -83,6 +84,23 @@ class OpenListClientPatTest {
         assertThatThrownBy(() -> client.cancelActiveDownload("pat:media-b:r"))
                 .isInstanceOf(OpenListClientException.class);
         assertThat(fileWrites).isEmpty();
+    }
+
+    @Test
+    void pacesOfflinePostsAcrossAccountsAndFallback() {
+        var client = client("media-b-token", "adult-token");
+        var paths = List.of("/pikpak/Media", "/pikpak-282b8752-5946-422a-8e52-d17a2be03fff/Media",
+                "/quark/Movies", "/quark/Shows");
+        var requests = paths.stream().map(path -> java.util.concurrent.CompletableFuture.runAsync(
+                () -> client.addOfflineDownload(path, "magnet:?xt=movie"))).toList();
+        requests.forEach(java.util.concurrent.CompletableFuture::join);
+        assertThat(offlineBodies).hasSize(2);
+        assertThat(openListSubmits).hasValue(2);
+        assertThat(submitTimes).hasSize(4);
+        // Server timestamps include loopback and handler jitter.
+        for (int i = 1; i < submitTimes.size(); i++) {
+            assertThat(submitTimes.get(i) - submitTimes.get(i - 1)).isGreaterThanOrEqualTo(450_000_000L);
+        }
     }
 
     @Test
@@ -436,6 +454,7 @@ class OpenListClientPatTest {
         byte[] request = exchange.getRequestBody().readAllBytes();
         String auth = exchange.getRequestHeaders().getFirst("Authorization");
         if ("/api/fs/add_offline_download".equals(path)) {
+            submitTimes.add(System.nanoTime());
             openListSubmits.incrementAndGet();
             respond(exchange, 200, "{\"code\":200,\"data\":{\"tasks\":[{\"id\":\"ol-task\"}]}}");
         } else if (path.startsWith("/api/task/offline_download/info")) {
@@ -556,6 +575,7 @@ class OpenListClientPatTest {
             respond(exchange, 200, "{\"file\":{\"id\":\"" + id + "\",\"kind\":\"drive#folder\",\"name\":\"" + name + "\"}}");
             return;
         }
+        submitTimes.add(System.nanoTime());
         offlineBodies.add(body);
         offlineAuths.add(auth);
         String url = body.path("url").path("url").asText();
