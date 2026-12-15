@@ -21,10 +21,71 @@ final class CloudDrive2PublicationTiming {
     private final Map<String, Cost> readsByReason = new LinkedHashMap<>();
     private final Map<String, Cost> writesByOperation = new LinkedHashMap<>();
 
-    CloudDrive2PublicationTiming(String staging, String phase) {
+    private final Map<String, CloudDrive2PublicationTiming> checking;
+    private final String staging;
+    private String operation;
+    private String label;
+    private String location;
+    private String error;
+    private Long timeoutMs;
+    private long checkStarted;
+    private int rounds;
+    private int refreshes;
+    private int matched;
+    private int total;
+
+    CloudDrive2PublicationTiming(String staging, String phase, Map<String, CloudDrive2PublicationTiming> checking) {
+        this.staging = staging;
+        this.checking = checking;
         String id = staging == null ? "" : fileName(staging);
         task = id.matches("[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:-[0-9]+)?") ? id : "unknown";
         this.phase = phase;
+    }
+
+    synchronized CloudDrive2LibraryOrganizer.Verification current() {
+        return operation == null ? null : new CloudDrive2LibraryOrganizer.Verification(operation, label, location,
+                checkStarted, timeoutMs, rounds, refreshes, error, matched, total);
+    }
+
+    synchronized void begin(String operation, String label, Long timeoutMs) {
+        if (staging == null || phase.equals("inspect")) return;
+        this.operation = operation;
+        this.label = label;
+        this.timeoutMs = timeoutMs;
+        checkStarted = System.currentTimeMillis();
+        location = error = null;
+        rounds = refreshes = matched = total = 0;
+        checking.put(staging, this);
+    }
+
+    synchronized void round() {
+        rounds++;
+        matched = total = 0;
+        location = null;
+    }
+
+    synchronized void reading(String path, boolean force) {
+        location = path.contains("/.medianexus-empty-") ? "暂移的空目录"
+                : path.contains("/MediaNexus-Ingest/") ? "暂存目录"
+                : path.endsWith("/MediaNexus-Ingest") ? "暂存区上级目录" : "目标目录及上级路径";
+        if (force) refreshes++;
+        rounds = Math.max(1, rounds);
+    }
+
+    synchronized void files(int matched, int total) {
+        this.matched = matched;
+        this.total = total;
+    }
+
+    synchronized void issue(String error) { this.error = error; }
+
+    synchronized void end() {
+        operation = null;
+        if (staging != null) checking.remove(staging, this);
+    }
+
+    void retainedParked() {
+        log.warn("CD2_STAGED taskId={} preservedParkedDirectory=true reason=non207", task);
     }
 
     void read(boolean refresh, String reason, long start) {
@@ -49,6 +110,7 @@ final class CloudDrive2PublicationTiming {
     }
 
     void report() {
+        end();
         log.info("CD2_STAGED taskId={} phase={} elapsedMs={} ordinaryCount={} ordinaryMs={} forcedCount={} forcedMs={} "
                         + "verifyCount={} verifyMs={} writeCount={} writeMs={} readsByReason={} writesByOperation={}",
                 task, phase, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),

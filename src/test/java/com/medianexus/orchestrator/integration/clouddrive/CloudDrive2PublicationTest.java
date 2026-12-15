@@ -779,6 +779,8 @@ class CloudDrive2PublicationTest {
         boolean wrongSize;
         int omitMoves;
         String omitDestination;
+        boolean parkedUnreadable;
+        Runnable onList = () -> {};
         boolean skip;
         boolean loseReceipt;
 
@@ -791,6 +793,9 @@ class CloudDrive2PublicationTest {
 
 
         @Override public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
+            onList.run();
+            if (parkedUnreadable && path.contains("/.medianexus-empty-"))
+                throw new CloudDrive2ClientException("list response code not 207", Status.Code.INTERNAL, null);
             if (staleRepair && renames.size() == 2 && !forceRefresh && path.equals(CLOUD)) {
                 staleRepair = false;
                 return List.of();
@@ -885,15 +890,80 @@ class CloudDrive2PublicationTest {
                 new Entry(2, STAGE + "/Pack/next.mkv", "S01E02.mkv", 512, 2, "VIDEO", "")));
     }
 
-    @Test void emptySeasonPublishesOneDirectory() throws Exception {
+    private Snapshot legacyVacate() {
+        var original = emptySeason();
+        return new Snapshot(original.plan(), original.namespaceProof(), original.cloudPaths(), original.files(),
+                original.provider(), original.directoryIds(), original.accountProof(), original.retainedFiles(), true, true);
+    }
+
+    @Test void legacyVacatedSeasonPreservesUnreadableParkedDirectory() {
+        var snapshot = legacyVacate();
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            states.put(key, state);
+            if (key.endsWith(":vacate") && state == DONE) throw new IllegalStateException("exit");
+        })).hasMessage("exit");
+        int renames = drive.renames.size();
+        drive.parkedUnreadable = true;
+        organizer().resume(snapshot, states, states::put);
+        organizer().resume(snapshot, states, states::put);
+        assertThat(drive.renames).hasSize(renames);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Season 01"));
+        assertThat(drive.deleted).containsExactly(CLOUD);
+        assertThat(drive.tree).containsKey(parentPath(FINAL) + "/.medianexus-empty-" + fileName(CLOUD));
+        assertThat(organizer.published(snapshot)).isTrue();
+    }
+
+    @Test void publishGateShowsLiveRetryWithoutRegisteringMove() {
+        var snapshot = organizer.capture(plan(source(1, "pack/main.mkv", "main.mkv", "VIDEO", 42)));
+        var seen = new ArrayList<CloudDrive2LibraryOrganizer.Verification>();
+        organizer.resume(snapshot, states, (key, state) -> {
+            states.put(key, state);
+            if (key.endsWith(":directory") && state == DONE) {
+                drive.staleRenameRefreshes = 1;
+                drive.onList = () -> {
+                    var live = organizer.verification(STAGE);
+                    if (live != null && live.label().equals("移入前核对源与目标")) {
+                        assertThat(drive.moves).isEmpty();
+                        seen.add(live);
+                    }
+                };
+            }
+        });
+        assertThat(seen).anyMatch(v -> v.rounds() == 2 && v.forced() > 1 && v.error() != null);
+        assertThat(organizer.verification(STAGE)).isNull();
+    }
+
+    @Test void liveChecksTrackActualReadsAndClearAfterExit() {
+        drive.put(CLOUD + "/main.mkv", 12);
+        var observations = new ArrayList<CloudDrive2LibraryOrganizer.Verification>();
+        drive.onList = () -> {
+            observations.add(organizer.verification(STAGE));
+            assertThat(organizer.verification(STAGE + "-other")).isNull();
+        };
+        organizer.readStaging(STAGE);
+        assertThat(observations).hasSize(2);
+        var latest = observations.get(1);
+        assertThat(latest.label()).isEqualTo("核对下载清单");
+        assertThat(latest.forced()).isEqualTo(2);
+        assertThat(latest.rounds()).isEqualTo(2);
+        assertThat(latest.timeoutMs()).isEqualTo(80);
+        assertThat(organizer.verification(STAGE)).isNull();
+        drive.onList = () -> { throw new IllegalStateException("exit"); };
+        assertThatThrownBy(() -> organizer.readStaging(STAGE)).hasMessage("exit");
+        assertThat(organizer.verification(STAGE)).isNull();
+    }
+
+    @Test void emptySeasonReusesExistingDirectory() throws Exception {
         var json = new ObjectMapper();
         var saved = json.readValue(json.writeValueAsBytes(emptySeason()), Snapshot.class);
         organizer.resume(saved, states, states::put);
         organizer().resume(saved, states, states::put);
-        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Season 01"));
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/Pack/S01E01.mkv", CLOUD + "/Pack/S01E02.mkv"));
+        assertThat(drive.renames).hasSize(1);
+        assertThat(states.keySet()).noneMatch(key -> key.endsWith(":vacate") || key.endsWith(":cleanupEmpty"));
         assertThat(drive.tree).containsEntry(FINAL + "/S01E01.mkv", 1024L)
                 .containsEntry(FINAL + "/S01E02.mkv", 512L);
-        assertThat(drive.deleted).containsExactly(CLOUD, parentPath(FINAL) + "/.medianexus-empty-" + fileName(CLOUD));
+        assertThat(drive.deleted).containsExactly(CLOUD);
         assertThat(organizer.published(saved)).isTrue();
     }
 
@@ -903,11 +973,11 @@ class CloudDrive2PublicationTest {
         assertThat(drive.writes()).isZero();
     }
 
-    @Test void lateFileInEmptySeasonStopsVacating() {
+    @Test void lateFileInEmptySeasonStopsMove() {
         var snapshot = emptySeason();
         assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
             states.put(key, state);
-            if (key.endsWith(":vacate") && state == SENT) drive.put(FINAL + "/late.nfo", 80);
+            if (key.endsWith(":supplement") && state == SENT) drive.put(FINAL + "/late.nfo", 80);
         })).hasMessageContaining("清单已改变");
         assertThat(drive.tree).containsEntry(FINAL + "/late.nfo", 80L);
         assertThat(drive.moves).isEmpty();
@@ -915,7 +985,7 @@ class CloudDrive2PublicationTest {
     }
 
     @Test void parkedSeasonWithLateFileCannotBeCleaned() {
-        var snapshot = emptySeason();
+        var snapshot = legacyVacate();
         String late = parentPath(FINAL) + "/.medianexus-empty-" + fileName(CLOUD) + "/late.srt";
         assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
             states.put(key, state);

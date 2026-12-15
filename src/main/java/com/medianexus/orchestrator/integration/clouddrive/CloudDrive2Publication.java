@@ -96,7 +96,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         requireStaging(staging);
         // 下载刚完成时可能只能看到部分子目录。连续两次定向强刷一致后才交给识别器。
         var previous = new LinkedHashMap<String, Long>();
-        return await(() -> {
+        return await("handoff", "核对下载清单", () -> {
             Tree tree = verified(() -> readTree(staging, fresh("patHandoff")));
             if (!tree.manifest().equals(previous)) {
                 previous.clear();
@@ -122,21 +122,24 @@ final class CloudDrive2Publication implements AutoCloseable {
         List<FileEvidence> evidence = evidence(plan);
         var expected = new LinkedHashMap<String, Long>();
         plan.publication().entries().forEach(entry -> expected.put(entry.sourcePath(), entry.bytes()));
-        Tree source = await(() -> {
+        Tree source = await("handoff", "核对暂存文件与大小", () -> {
             Tree tree = verified(() -> readTree(stage, fresh("sourceCapture")));
             for (var item : tree.manifest().entrySet()) {
                 if (item.getValue() != DIRECTORY && !expected.containsKey(item.getKey()))
                     throw blocked("暂存区有计划外文件");
             }
-            return tree.manifest().entrySet().containsAll(expected.entrySet()) ? tree : null;
+            int matched = (int) expected.entrySet().stream().filter(tree.manifest().entrySet()::contains).count();
+            timing.files(matched, expected.size());
+            return matched == expected.size() ? tree : null;
         }, "CD2 暂存源文件或大小与计划不符");
+        timing.begin("publish", "核验目标目录及已有文件", null);
         String destination = paths.fromIngest(plan.targetDirectory());
         var baseline = fresh("targetCapture");
         boolean emptySeason = retained.isEmpty() && plan.publication().entries().stream()
                 .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
                 && baseline.directoryPresent(parentPath(destination), fileName(destination));
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
-                source.directoryIds(), account, retained, emptySeason, emptySeason);
+                source.directoryIds(), account, retained, emptySeason, false);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
         // 同一轮捕获只枚举一次暂存树，额外核验根的归属和正式目标。
         if (!layout.initial().entrySet().containsAll(source.manifest().entrySet())
@@ -146,8 +149,32 @@ final class CloudDrive2Publication implements AutoCloseable {
         return snapshot;
     }
 
-    void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
+    private CloudDrive2PublicationSteps recoveryLayout(Snapshot snapshot, Map<String, ActionState> actions) {
         var layout = validated(snapshot);
+        if (!snapshot.vacateEmptySeason()) return layout;
+        var last = layout.steps().get(layout.steps().size() - 1);
+        if (!last.operation().equals("cleanupEmpty") || actions.containsKey(last.key())) return layout;
+        var vacated = layout.steps().stream().anyMatch(step -> step.operation().equals("vacate")
+                && actions.get(step.key()) == ActionState.DONE);
+        if (!vacated) return layout;
+        String parked = last.sources().get(0);
+        String mapped = paths.fromIngest(parked);
+        timing.begin("vacate", "核查旧任务暂移的空目录", null);
+        if (!fresh("parkedParent").directoryPresent(parentPath(mapped), fileName(mapped))) return layout;
+        try {
+            read(mapped, true, "parkedCheck");
+        } catch (CloudDrive2ClientException failure) {
+            // 非 207 不证明为空。保留这个已隔离的旧目录，绝不把读取异常当作删除许可。
+            if (failure.getStatusCode() != Status.Code.INTERNAL || !String.valueOf(failure.getMessage()).contains("list response code not 207"))
+                throw failure;
+            layout.preserveParkedDirectory(parked);
+            timing.retainedParked();
+        }
+        return layout;
+    }
+
+    void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        var layout = recoveryLayout(snapshot, actions);
         var recorded = new RecordedFileActions(actions, checkpoint);
         var expected = new LinkedHashMap<>(layout.initial());
         int next = replay(layout, actions, expected);
@@ -156,6 +183,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             var before = new LinkedHashMap<>(expected);
             pending.apply(expected);
             var result = expected;
+            timing.begin(pending.operation(), "续接前核对" + operationLabel(pending.operation()), null);
             recorded.confirm(pending.key(), () -> {
                 if (pending.write() instanceof FileBatch batch) {
                     new FileWave(snapshot, layout, pending, batch, result).recheck(checkpoint);
@@ -176,6 +204,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             // 建目录、改名或上一波移动后，强刷可能短暂落后于普通列表。首波已在循环前取证。
             if (i > next && (step.operation().equals("publish") || step.publishesFiles()))
                 awaitManifest(layout, expected, step.operation() + "Gate");
+            timing.begin(step.operation(), operationLabel(step.operation()) + "前核验", null);
             checkpoint.scope(step.key(), step.operation(), step.sources(), step.targets());
             var before = expected;
             recorded.start(step.key(), () -> {
@@ -184,6 +213,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                     checkpoint.blockedBeforeWrite(step.key());
                     throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
                 }
+                timing.end();
                 if (step.write() instanceof FileBatch batch) {
                     new FileWave(snapshot, layout, step, batch, after).execute(checkpoint);
                     return;
@@ -239,6 +269,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         void execute(Checkpoint checkpoint) {
             var failure = submit(step.operation(), batch);
             if (failure == null) checkpoint.returned(step.key());
+            timing.begin(step.operation(), "核对" + operationLabel(step.operation()) + "结果", null);
             var check = ordinary();
             if (check != null && check.complete()) {
                 if (step.publishesFiles() || failure != null) finish("普通读取已齐，双端复核未通过", failure, check);
@@ -278,7 +309,10 @@ final class CloudDrive2Publication implements AutoCloseable {
 
         private CloudDrive2ClientException submitRepair(FileCheck check) {
             requireMapping(snapshot);
-            return submit(step.operation() + "Repair", () -> batch.writeSelection().accept(check.remaining()));
+            timing.end();
+            var failure = submit(step.operation() + "Repair", () -> batch.writeSelection().accept(check.remaining()));
+            timing.begin(step.operation(), "核对" + verb + "结果", null);
+            return failure;
         }
 
         private CloudDrive2ClientException submit(String operation, Runnable write) {
@@ -377,6 +411,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                         differences.add("源和目标均未找到");
                     } else differences.add("文件大小或类型不符");
                 }
+                timing.files(step.sources().size() - pending.size(), step.sources().size());
                 boolean consistent = actual.equals(planned);
                 if (!consistent && remaining.size() == pending.size()) differences.add("目录还有其他清单差异");
                 return new FileCheck(remaining, pending, consistent, String.join("、", differences));
@@ -487,7 +522,7 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     String inspect(Snapshot snapshot, Map<String, ActionState> actions) {
-        var layout = validated(snapshot);
+        var layout = recoveryLayout(snapshot, actions);
         var expected = new LinkedHashMap<>(layout.initial());
         int next = replay(layout, actions, expected);
         String step = "最终验收";
@@ -511,14 +546,23 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     void verifyFiles(Snapshot snapshot) {
+        timing.begin("final", "终验正式清单", null);
         var layout = validated(snapshot);
-        if (!matches(layout.roots(), layout.complete(), new View())) throw blocked("CD2 最终清单不符 · " + lastDifference);
+        // 旧版隔离目录独立于交付清单。删除结果仍由 cleanupEmpty 自己的断点核实。
+        var roots = new LinkedHashSet<>(layout.roots());
+        if (snapshot.vacateEmptySeason()) layout.steps().stream().filter(step -> step.operation().equals("cleanupEmpty"))
+                .forEach(step -> roots.removeAll(step.sources()));
+        if (!matches(roots, layout.complete(), new View())) throw blocked("CD2 最终清单不符 · " + lastDifference);
     }
 
     private List<CloudDrive2FileEntry> read(String path, boolean force, String reason) {
         long start = System.nanoTime();
         try {
+            timing.reading(path, force);
             return files.list(path, force);
+        } catch (CloudDrive2ClientException failure) {
+            timing.issue("目录读取异常 · " + failure.getStatusCode());
+            throw failure;
         } finally {
             timing.read(force, reason, start);
         }
@@ -656,12 +700,21 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     private void awaitManifest(CloudDrive2PublicationSteps layout, Map<String, Long> expected, String reason) {
-        await(() -> matches(layout.roots(), expected, fresh(reason)) ? Boolean.TRUE : null,
+        String operation = reason.endsWith("Gate") && !reason.equals("sourceGate")
+                ? reason.substring(0, reason.length() - 4) : "handoff";
+        String label = switch (reason) {
+            case "sourceGate" -> "核对发布前源清单";
+            case "sentRecovery" -> "核对上次写入结果";
+            case "resume" -> "续接前核对源与目标";
+            default -> "移入前核对源与目标";
+        };
+        await(operation, label, () -> matches(layout.roots(), expected, fresh(reason)) ? Boolean.TRUE : null,
                 "CD2 写入结果未结清或清单不符，禁止重发");
     }
 
     private boolean matches(Iterable<String> roots, Map<String, Long> expected, View view) {
         lastDifference = verified(() -> difference(roots, expected, view));
+        if (lastDifference != null) timing.issue("目录清单与计划不一致");
         return lastDifference == null;
     }
 
@@ -723,10 +776,15 @@ final class CloudDrive2Publication implements AutoCloseable {
             var siblings = children.get(parentPath(path));
             if (siblings != null) siblings.put(fileName(path), size);
         });
+        int total = (int) children.values().stream().flatMap(items -> items.values().stream()).filter(size -> size != DIRECTORY).count();
+        int matched = 0;
+        timing.files(0, total);
         for (var group : children.entrySet()) {
             String mapped = paths.fromIngest(group.getKey());
             String delta = view.check(mapped, entries -> compareChildren(mapped, entries, group.getValue()));
             if (delta != null) return delta;
+            matched += (int) group.getValue().values().stream().filter(size -> size != DIRECTORY).count();
+            timing.files(matched, total);
         }
         return null;
     }
@@ -806,7 +864,21 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
     }
 
+    private static String operationLabel(String operation) {
+        return switch (operation) {
+            case "rename" -> "文件重命名";
+            case "directory" -> "目录重命名";
+            case "vacate" -> "暂移空目录";
+            case "gather" -> "暂存归拢";
+            case "supplement", "publishFiles" -> "文件移入";
+            case "publish" -> "整目录移入";
+            case "discard", "cleanup", "cleanupEmpty" -> "清理";
+            default -> "目录创建";
+        };
+    }
+
     private void writeAndConfirm(String operation, Runnable write, Predicate<View> confirmed) {
+        timing.end();
         CloudDrive2ClientException uncertain = null;
         long start = System.nanoTime();
         try {
@@ -819,20 +891,30 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
         try {
             if (uncertain == null) {
-                await(() -> confirmed.test(new View()) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+                await(operation, "核对" + operationLabel(operation) + "结果", () -> confirmed.test(new View()) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
                 return;
             }
-            await(() -> confirmed.test(fresh("uncertain")) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+            await(operation, "核对" + operationLabel(operation) + "结果", () -> confirmed.test(fresh("uncertain")) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
         } catch (CloudDrive2ClientException failure) {
             if (uncertain != null) failure.addSuppressed(uncertain);
             throw failure;
         }
     }
 
-    private <T> T await(Supplier<T> read, String message) {
+    private <T> T await(String operation, String label, Supplier<T> read, String message) {
+        timing.begin(operation, label, properties.getVisibilityTimeout().toMillis());
+        try {
+            return poll(read, message);
+        } finally {
+            timing.end();
+        }
+    }
+
+    private <T> T poll(Supplier<T> read, String message) {
         Instant deadline = Instant.now().plus(properties.getVisibilityTimeout());
         do {
             try {
+                timing.round();
                 T result = read.get();
                 if (result != null) return result;
             } catch (CloudDrive2ClientException failure) {
@@ -842,7 +924,9 @@ final class CloudDrive2Publication implements AutoCloseable {
             }
             pause();
         } while (Instant.now().isBefore(deadline));
-        throw blocked(message + (lastDifference == null ? "" : " · " + lastDifference));
+        var progress = timing.current();
+        String context = progress == null ? "" : progress.label() + " · 已强刷 " + progress.forced() + " 次 · ";
+        throw blocked(context + message + (lastDifference == null ? "" : " · " + lastDifference));
     }
 
     private void pause() {

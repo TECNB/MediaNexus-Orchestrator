@@ -122,6 +122,7 @@ class OpenListIngestExecution {
         if (manual != null) milestones.putAll(manual.milestones());
         if (evidence != null) milestones.putAll(evidence.milestones());
         String phase = phase(task, manual, evidence);
+        var live = manual == null ? null : manual.verification();
         return new OpenListIngestExecutionResponse(poster(task), task.season(), hint(task.hashes()), safe(task.target()),
                 phase, message(task, manual, phase), ops.actions(), ops.revision(),
                 manual == null ? List.of() : manual.missingEpisodes(),
@@ -132,7 +133,9 @@ class OpenListIngestExecution {
                         batch.returned(), batch.confirmed(), batch.blocked())).toList(),
                 evidence == null ? Map.of() : evidence.observations(),
                 evidence != null && evidence.error() != null && evidence.error().matches("DELIVERY_[A-Z_]+")
-                        ? evidence.error() : null);
+                        ? evidence.error() : null,
+                live == null ? null : new OpenListIngestExecutionResponse.Verification(live.operation(), live.label(),
+                        live.location(), live.started(), live.timeoutMs(), live.rounds(), live.forced(), live.error(), live.matched(), live.total()));
     }
 
     private String phase(Task task, ManualStatus manual, Evidence evidence) {

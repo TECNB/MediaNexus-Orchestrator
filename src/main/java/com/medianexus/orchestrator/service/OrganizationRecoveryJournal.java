@@ -45,11 +45,11 @@ public class OrganizationRecoveryJournal {
     public record ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
                                List<String> actions, long revision, List<Integer> missingEpisodes,
                                Map<String, Long> milestones, Integer previousVideoCount,
-                               List<PublicationBatch> batches) {
+                               List<PublicationBatch> batches, CloudDrive2LibraryOrganizer.Verification verification) {
         public ManualStatus(ManualIngestPlanner.Decision decision, String phase, String message,
                 List<String> actions, long revision, List<Integer> missingEpisodes,
                 Map<String, Long> milestones, Integer previousVideoCount) {
-            this(decision, phase, message, actions, revision, missingEpisodes, milestones, previousVideoCount, List.of());
+            this(decision, phase, message, actions, revision, missingEpisodes, milestones, previousVideoCount, List.of(), null);
         }
     }
 
@@ -73,7 +73,7 @@ public class OrganizationRecoveryJournal {
         if (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken()) || result.actions().isEmpty()
                 || parkedInspection(row)) return result;
         return new ManualStatus(result.decision(), "REVIEW", "原执行进程尚未确认退出", List.of(),
-                result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount(), result.batches());
+                result.revision(), result.missingEpisodes(), result.milestones(), result.previousVideoCount(), result.batches(), null);
     }
 
     public void prepareManual(String type, String id, String temp, String target, String category) {

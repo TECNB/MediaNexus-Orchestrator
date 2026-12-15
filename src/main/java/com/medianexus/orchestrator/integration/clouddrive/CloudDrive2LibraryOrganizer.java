@@ -44,6 +44,17 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         return AUTOMATIC_PROVIDER.equals(provider) || LEGACY_AUTOMATIC.equals(provider);
     }
 
+    public record Verification(String operation, String label, String location, long started, Long timeoutMs,
+                               int rounds, int forced, String error, int matched, int total) {}
+
+    // 只读进度只在当前整理调用存活期间可见，不写入恢复记录，也不改变决策版本。
+    private final Map<String, CloudDrive2PublicationTiming> checking = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public Verification verification(String staging) {
+        var timing = staging == null ? null : checking.get(staging);
+        return timing == null ? null : timing.current();
+    }
+
     private final IngestTargetRegistry targetRegistry;
     private final CloudDrive2FileOperations fileOperations;
     private final CloudDrive2Properties properties;
@@ -63,7 +74,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     private CloudDrive2Publication publication(String path, String staging, String phase) {
         return new CloudDrive2Publication(fileOperations, properties, targetRegistry, openList,
-                targetRegistry.organizationPaths(path, properties), new CloudDrive2PublicationTiming(staging, phase));
+                targetRegistry.organizationPaths(path, properties), new CloudDrive2PublicationTiming(staging, phase, checking));
     }
 
     private CloudDrive2Publication publication(LibraryOrganizationPlan plan, String phase) {

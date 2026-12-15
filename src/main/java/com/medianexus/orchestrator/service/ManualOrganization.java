@@ -157,7 +157,8 @@ class ManualOrganization {
             s.batches.put(live.key(), live);
         }
         return new ManualStatus(s.decision, phase, s.message, s.choices(), row.version(), s.missing(), s.milestones,
-                s.existing == null ? null : s.existing.pointers().size(), List.copyOf(s.batches.values()));
+                s.existing == null ? null : s.existing.pointers().size(), List.copyOf(s.batches.values()),
+                "RUNNING".equals(row.status()) ? cd2.verification(s.temp) : null);
     }
 
     String inspectPublication(Row row) {

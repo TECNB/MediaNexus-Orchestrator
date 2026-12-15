@@ -30,8 +30,18 @@ public record OpenListIngestExecutionResponse(
         @Schema(description = "最近扫描尝试 scan、核验 mount、strm、emby，通知受理 notified，预查通过 existing、indexed 的 Unix 毫秒时间，未记录则省略")
         Map<String, Long> observations,
         @Schema(description = "最近的交付核查代码，没有记录时为 null", nullable = true)
-        @JsonProperty("delivery_error") String deliveryError
+        @JsonProperty("delivery_error") String deliveryError,
+        @Schema(description = "当前 CD2 清单核验进度，仅执行期间有值", nullable = true)
+        Verification verification
 ) {
+    public record Verification(String operation, String label, String location,
+            @Schema(description = "本次核验开始时间，Unix 毫秒") long started,
+            @JsonProperty("timeout_ms") @Schema(description = "轮询预算毫秒，单次核验没有轮询预算", nullable = true) Long timeoutMs,
+            int rounds, @Schema(description = "本次核验已发起的强制目录读取次数") int forced, String error,
+            @Schema(description = "本轮已匹配的文件数") int matched,
+            @Schema(description = "本轮计划核对文件数，无文件计数时为 0") int total) {}
+
+
     @Schema(description = "整理批次，来源与目标按下标对应，目录操作只记目录。时间为 Unix 毫秒")
     public record Batch(String key, String operation, List<String> sources, List<String> targets,
                         long registered,

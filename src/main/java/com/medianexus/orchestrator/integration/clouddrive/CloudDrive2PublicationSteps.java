@@ -272,6 +272,15 @@ final class CloudDrive2PublicationSteps {
         return parentPath(sourceCloud) + path.substring(parentPath(stage).length());
     }
 
+    // 旧任务已腾空，隐藏目录不可枚举时不再操作它。仅允许略过未登记的最后一个清理动作。
+    void preserveParkedDirectory(String parked) {
+        Step last = steps.get(steps.size() - 1);
+        if (!last.operation().equals("cleanupEmpty") || !last.sources().equals(List.of(parked)))
+            throw blocked("旧空季目录断点不一致");
+        steps.remove(steps.size() - 1);
+        roots.remove(parked);
+    }
+
     List<Step> steps() { return steps; }
     Set<String> roots() { return roots; }
     Map<String, Long> initial() { return initial; }
