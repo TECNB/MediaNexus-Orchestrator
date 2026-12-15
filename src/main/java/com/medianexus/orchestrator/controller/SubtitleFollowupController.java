@@ -28,6 +28,6 @@ public class SubtitleFollowupController {
         var job = followup.get(kind.toLowerCase(Locale.ROOT), id);
         if (job == null || (job.owner() != user.getId() && !"ADMIN".equalsIgnoreCase(user.getRole())))
             return ApiResponse.success(null);
-        return ApiResponse.success(new Progress(job.state(), job.message(), TaskReminders.subtitlePath(job)));
+        return ApiResponse.success(new Progress(job.state().startsWith("PROBE") ? "WAITING" : job.state(), job.message(), TaskReminders.subtitlePath(job)));
     }
 }

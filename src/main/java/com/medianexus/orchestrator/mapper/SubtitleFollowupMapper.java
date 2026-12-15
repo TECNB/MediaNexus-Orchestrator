@@ -29,7 +29,10 @@ public interface SubtitleFollowupMapper {
 
     String COLUMNS = "s.kind,s.task_id AS taskId,s.owner,s.title,s.season,s.state,s.message,s.work_id AS workId,s.updated_at AS updatedAt";
 
-    @Select("SELECT " + COLUMNS + " FROM subtitle_followups s WHERE s.state='WAITING' "
+    @Select("SELECT " + COLUMNS + " FROM subtitle_followups s WHERE (s.state='WAITING' "
+            + "OR (s.state='PROBE1' AND s.updated_at <= NOW(3) - INTERVAL 12 SECOND) "
+            + "OR (s.state='PROBE2' AND s.updated_at <= NOW(3) - INTERVAL 30 SECOND) "
+            + "OR (s.state='PROBE3' AND s.updated_at <= NOW(3) - INTERVAL 60 SECOND)) "
             + "AND EXISTS (SELECT 1 FROM strm_delivery d WHERE d.task_type IN (s.kind,CONCAT('manual_',s.kind)) "
             + "AND d.task_id=s.task_id AND d.phase='COMPLETE') AND ("
             + "(s.kind='series' AND EXISTS (SELECT 1 FROM series_magnet_ingest_tasks t WHERE t.id=s.task_id AND t.status='SUCCEEDED')) OR "
@@ -43,6 +46,11 @@ public interface SubtitleFollowupMapper {
 
     @Select("SELECT " + COLUMNS + " FROM subtitle_followups s WHERE owner=#{owner} AND state='MANUAL' ORDER BY updated_at DESC")
     List<Job> reminders(long owner);
+
+    @Select("SELECT " + COLUMNS + " FROM subtitle_followups s WHERE state='MANUAL' AND work_id IS NOT NULL "
+            + "AND message LIKE '已补充 0/%' AND updated_at BETWEEN NOW() - INTERVAL 1 DAY AND NOW() - INTERVAL 3 MINUTE "
+            + "ORDER BY updated_at DESC LIMIT 20")
+    List<Job> recentUnfilled();
 
     @Update("""
         UPDATE subtitle_followups SET state=#{state},message=#{message},work_id=#{work},updated_at=NOW(3)

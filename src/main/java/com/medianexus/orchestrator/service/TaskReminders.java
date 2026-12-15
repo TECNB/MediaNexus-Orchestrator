@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.mapper.TaskReminderReadMapper;
+import com.medianexus.orchestrator.dto.taskcenter.response.OpenListIngestTaskCenterItemResponse;
 import io.swagger.v3.oas.annotations.media.Schema;
 import com.medianexus.orchestrator.mapper.SubtitleFollowupMapper.Job;
 import java.net.URLEncoder;
@@ -88,6 +89,16 @@ public class TaskReminders {
                 + (job.season() == null ? "" : "&season=" + job.season());
     }
 
+    private static boolean actionable(Entry<?> entry) {
+        return entry.task() instanceof SubtitleNotice || (entry.task() instanceof OpenListIngestTaskCenterItemResponse item
+                && item.display() != null && "WAITING".equals(item.display().state()));
+    }
+
+    private static LocalDateTime actionTime(Entry<?> entry) {
+        if (entry.task() instanceof SubtitleNotice notice) return notice.updatedAt();
+        return actionable(entry) && entry.task() instanceof OpenListIngestTaskCenterItemResponse item ? item.updatedAt() : null;
+    }
+
     private Stream<Entry<?>> entries(Source source, Set<String> seen) {
         if (source == Source.QUARK) {
             return quark.attentionItems().stream().map(task -> entry(task, seen, task.detailPath(),
@@ -100,7 +111,9 @@ public class TaskReminders {
         });
         return Stream.concat(magnet.listOpenListIngestTasks("NEEDS_ATTENTION", "ALL", "ALL", null, 1, Integer.MAX_VALUE)
                 .items().stream().map(task -> entry(task, seen, task.detailPath(),
-                        task.stage(), task.status(), task.updatedAt())), warnings);
+                        task.stage(), task.status(), task.updatedAt())), warnings)
+                .sorted(Comparator.comparing(TaskReminders::actionable).reversed()
+                        .thenComparing(TaskReminders::actionTime, Comparator.nullsLast(Comparator.reverseOrder())));
     }
 
     private static <T> Entry<T> entry(T task, Set<String> seen, String path, String stage,

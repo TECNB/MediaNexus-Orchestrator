@@ -36,11 +36,16 @@ class TaskRemindersTest {
         when(followup.reminders(42L)).thenReturn(List.of(job));
         var reads = mock(TaskReminderReadMapper.class);
         var service = new TaskReminders(auth, magnet, mock(QuarkTaskCenterService.class), reads, followup);
+        var earlier = mock(OpenListIngestTaskCenterItemResponse.class);
+        when(earlier.updatedAt()).thenReturn(job.updatedAt().minusMinutes(1));
+        when(earlier.display()).thenReturn(new com.medianexus.orchestrator.dto.taskcenter.response.IngestDisplay("WAITING","CREATE"));
+        when(page.items()).thenReturn(java.util.Collections.nCopies(201, earlier));
         var row = service.list(MAGNET,1).items().get(0);
         assertThat(((TaskReminders.SubtitleNotice) row.task()).detailPath())
                 .isEqualTo("/subtitles?type=tv&q=Show+%26+More&work=123&season=2");
         service.mark(MAGNET,row.key());
         verify(reads).mark(42L, List.of(row.key()));
+        when(page.items()).thenReturn(List.of());
         user.setId(43L);
         assertThat(service.list(MAGNET,1).total()).isZero();
     }
