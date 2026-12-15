@@ -27,6 +27,16 @@ final class AssrtSubtitles {
     private static final Pattern SEASON = Pattern.compile("(?i)(?<![a-z0-9])S(\\d{1,2})(?=E|[^a-z0-9]|$)|第([一二三四五六七八九十0-9]+)[季期]");
     private static final Pattern EPISODE = Pattern.compile("(?i)(?<![a-z])(?:E[P]?\\d{1,3}(?!\\d)|第\\d{1,3}集)");
     private static final Pattern YEAR = Pattern.compile("(?<!\\d)(?:19|20)\\d{2}(?!\\d)");
+    private static final List<String> VERSION_TAGS = List.of("bluray", "web-dl", "2160p", "1080p", "uhdtv", ".nf.");
+
+    // 只有参与排序的片源标签影响搜索结果，集号和完整文件名仍保留在各自的预览票据里。
+    static Query searchKey(Query query) {
+        String version = query.version().toLowerCase(Locale.ROOT);
+        var tags = VERSION_TAGS.stream().filter(version::contains).toList();
+        return new Query(query.title(), query.original(), query.year(), query.season(),
+                String.join(" ", tags), query.anime());
+    }
+
     private final String encrypted;
     private final SettingsCipher cipher;
     private final ObjectMapper json;
@@ -124,7 +134,7 @@ final class AssrtSubtitles {
             if (marked) score += 10;
             String version = q.version().toLowerCase(Locale.ROOT);
             List<String> tags = new ArrayList<>();
-            for (String tag : List.of("bluray", "web-dl", "2160p", "1080p", "uhdtv", ".nf."))
+            for (String tag : VERSION_TAGS)
                 if (all.toString().toLowerCase(Locale.ROOT).contains(tag)) {
                     boolean same = version.contains(tag);
                     if (same) score += 12;

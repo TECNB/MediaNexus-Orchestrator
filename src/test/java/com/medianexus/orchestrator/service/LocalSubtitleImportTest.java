@@ -283,6 +283,25 @@ class LocalSubtitleImportTest {
         service.reserve(now.plusSeconds(60));
     }
 
+    @Test void assrtSeasonReuse() throws Exception {
+        var provider = mock(AssrtSubtitles.class);
+        when(provider.search(any())).thenReturn(List.of(new SubhdSubtitles.Card("1", "", "剧 S01", "简体", "0")));
+        var service = new SubhdSubtitles(java.net.URI.create("http://127.0.0.1"), new ObjectMapper(), auth, library,
+                imports, new SubtitleUploadProperties(), provider);
+        var other = imports.list("tv","2").get(1).id();
+        var firstTicket = service.search("tv", "2", video, true).get(0).id();
+        var secondTicket = service.search("tv", "2", other, true).get(0).id();
+        verify(provider).search(any());
+        assertNotEquals(firstTicket, secondTicket);
+        assertThrows(BusinessException.class, () -> service.preview("tv", "2", other, firstTicket, true, true));
+        verify(provider, never()).download(any(), anyLong());
+        var hd = new SubhdSubtitles.Query("剧", "", "", 1, "S01E01.NF.1080p.WEB-DL", false);
+        var next = new SubhdSubtitles.Query("剧", "", "", 1, "S01E02.nf.1080P.web-dl", false);
+        var uhd = new SubhdSubtitles.Query("剧", "", "", 1, "S01E02.NF.2160p.WEB-DL", false);
+        assertEquals(AssrtSubtitles.searchKey(hd), AssrtSubtitles.searchKey(next));
+        assertNotEquals(AssrtSubtitles.searchKey(hd), AssrtSubtitles.searchKey(uhd));
+    }
+
     @Test void assrtReuse() throws Exception {
         var provider = mock(AssrtSubtitles.class);
         var card = new SubhdSubtitles.Card("665789", "", "剧 S01", "简体 · SRT", "0");

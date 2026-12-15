@@ -66,7 +66,7 @@ public class SubhdSubtitles {
                 "movies".equals(type) ? -1 : selected.season(), selected.name(), "anime".equals(type));
         List<Card> cards;
         if (primary) {
-            cards = searches.get(new Search(scope.owner(), query), () -> assrt.search(query));
+            cards = searches.get(new Search(scope.owner(), AssrtSubtitles.searchKey(query)), () -> assrt.search(query));
         } else {
             var reply = request("/search", query, 256 * 1024);
             try {
