@@ -446,6 +446,59 @@ class CloudDrive2PublicationTest {
         organizer.verifyFiles(snapshot);
     }
 
+    @Test void renameRepairsOnlyMissingItems() {
+        var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3),
+                source(2, "2.mkv", "b.mkv", "VIDEO", 4)));
+        drive.omitLast = 1;
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.renames.get(1)).containsExactly(new CloudDrive2RenameOperation(CLOUD + "/2.mkv", "b.mkv"));
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void renameFallsBackToOneRefreshAfterRepair() {
+        var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3)));
+        drive.omitLast = 1;
+        drive.staleRepair = true;
+        organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":rename")) {
+                if (state == SENT) drive.reads.clear();
+                else assertThat(drive.reads).containsExactly("N " + CLOUD, "F " + CLOUD);
+            }
+            states.put(key, state);
+        });
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void renameRejectsSizeMismatch() {
+        var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3)));
+        drive.wrongSize = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .isInstanceOf(CloudDrive2RenameReview.class).hasMessageContaining("未自动补改");
+        assertThat(drive.renames).hasSize(1);
+        assertThat(drive.moves).isEmpty();
+    }
+
+    @Test void renameReviewReportsRemainingEpisodesAndRechecksOnce() {
+        drive.put(CLOUD + "/2.mkv", 4);
+        var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3),
+                new Entry(2, STAGE + "/2.mkv", "b.mkv", 4, 19, "VIDEO", "测试清单")));
+        drive.omitLast = 2;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .isInstanceOf(CloudDrive2RenameReview.class).hasMessageContaining("1/2")
+                .hasMessageContaining("已自动补改一次").hasMessageContaining("第19集");
+        assertThat(organizer().inspectPublication(snapshot, states)).contains("第19集", "未执行写入").doesNotContain("计划外");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("未重复提交");
+        assertThat(drive.renames).hasSize(2);
+        assertThat(drive.moves).isEmpty();
+        organizer().resume(snapshot, states, new CloudDrive2LibraryOrganizer.PublishRecheck() {
+            public void save(String key, ActionState state) { states.put(key, state); }
+            public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> sources, List<String> targets) { return null; }
+            public boolean consumeRenameRecheck(String key, List<String> sources, List<String> targets) { return true; }
+        });
+        assertThat(drive.renames.get(2)).containsExactly(new CloudDrive2RenameOperation(CLOUD + "/2.mkv", "b.mkv"));
+        organizer.verifyFiles(snapshot);
+    }
+
     @Test void partialRenameNeverResendsOrPublishesUntilEntireWaveIsObserved() {
         var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3),
                 source(2, "2.mkv", "b.mkv", "VIDEO", 4)));
@@ -619,6 +672,9 @@ class CloudDrive2PublicationTest {
         String delayed;
         boolean stale;
         boolean partial;
+        int omitLast;
+        boolean staleRepair;
+        boolean wrongSize;
         boolean skip;
         boolean loseReceipt;
 
@@ -631,6 +687,10 @@ class CloudDrive2PublicationTest {
 
 
         @Override public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
+            if (staleRepair && renames.size() == 2 && !forceRefresh && path.equals(CLOUD)) {
+                staleRepair = false;
+                return List.of();
+            }
             reads.add((forceRefresh ? "F " : "N ") + path);
             if (forceRefresh && path.equals(CLOUD) && staleRenameRefreshes > 0) {
                 staleRenameRefreshes--;
@@ -667,6 +727,14 @@ class CloudDrive2PublicationTest {
 
         @Override public void rename(List<CloudDrive2RenameOperation> operations) {
             renames.add(operations);
+            if (wrongSize) {
+                tree.put(operations.get(0).sourcePath(), 999L);
+                return;
+            }
+            if (omitLast > 0) {
+                omitLast--;
+                operations = operations.subList(0, operations.size() - 1);
+            }
             for (var op : operations) {
                 relocate(op.sourcePath(), join(parentPath(op.sourcePath()), op.targetName()));
                 if (partial) throw new CloudDrive2ClientException("timeout");

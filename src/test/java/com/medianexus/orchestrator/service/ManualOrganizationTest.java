@@ -115,6 +115,33 @@ class ManualOrganizationTest {
         order.verify(scheduler).releaseSuperseded("movie:old");
     }
 
+    @Test void renameReviewExplainsProgressAndConsumesOnlyExplicitRecheck() {
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of()));
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            var cp = call.<CloudDrive2LibraryOrganizer.PublishRecheck>getArgument(2);
+            var sources = List.of(temp + "/film.mkv");
+            var targets = List.of(temp + "/Arrival.mkv");
+            String key = "CD2_STAGED:0:rename";
+            if (attempts.incrementAndGet() == 1) {
+                cp.scope(key, "rename", sources, targets);
+                cp.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
+            } else {
+                assertThat(cp.consumeRenameRecheck(key, List.of("other"), targets)).isFalse();
+                assertThat(cp.consumeRenameRecheck(key, sources, targets)).isTrue();
+            }
+            assertThat(cp.consumeRenameRecheck(key, sources, targets)).isFalse();
+            throw new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2RenameReview(
+                    "本批已确认 0/1 个文件，已自动补改一次，仍显示原名（Arrival.mkv）");
+        }).when(cd2).resume(any(), anyMap(), any());
+        start("PASS");
+        assertThat(manual.status(row).message()).contains("重命名待核查", "0/1", "已自动补改一次", "Arrival.mkv",
+                "已暂停发布", "无需重新下载", "核查并继续").doesNotContain("计划外");
+        assertThat(manual.status(row).actions()).containsExactly("RECHECK");
+        continueWith("RECHECK");
+        assertThat(attempts.get()).isEqualTo(2);
+    }
+
     @Test void publicationObservationsNeverPromoteReceiptToDone() {
         when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of()));
         doAnswer(call -> {

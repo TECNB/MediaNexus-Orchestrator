@@ -113,16 +113,6 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
 
     @Override
     public void rename(List<CloudDrive2RenameOperation> operations) {
-        rename(operations, MAX_MUTATION_ITEMS);
-    }
-
-    @Override
-    public void renameStaged(List<CloudDrive2RenameOperation> operations) {
-        // 同一请求的后续改名可能未生效。保留原日志波次，波内每个文件独立发一次。
-        rename(operations, 1);
-    }
-
-    private void rename(List<CloudDrive2RenameOperation> operations, int batchSize) {
         if (operations.isEmpty()) {
             return;
         }
@@ -130,7 +120,7 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         List<String> targets = operations.stream()
                 .map(operation -> join(parentPath(operation.sourcePath()), operation.targetName())).toList();
         int requestWidth = independentRenames(sources, targets) ? MAX_MUTATION_REQUESTS : 1;
-        executeMutationBatches(operations, requestWidth, batchSize, batch -> {
+        executeMutationBatches(operations, requestWidth, MAX_MUTATION_ITEMS, batch -> {
             RenameFilesRequest.Builder request = RenameFilesRequest.newBuilder();
             batch.forEach(operation -> request.addRenameFiles(RenameFileRequest.newBuilder()
                     .setTheFilePath(operation.sourcePath()).setNewName(operation.targetName()).build()));
