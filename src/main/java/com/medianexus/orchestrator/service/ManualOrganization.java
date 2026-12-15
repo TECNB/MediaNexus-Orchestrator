@@ -68,6 +68,8 @@ class ManualOrganization {
         public ManualReplacement.Existing existing;
         public ManualReplacement.Existing supplement;
         public String predecessor;
+        public long identityWaitStarted;
+        public String seriesRepairItem;
 
         OfflineIngestScheduler.ReplacementTarget replacementTarget() {
             return new OfflineIngestScheduler.ReplacementTarget(input.tmdbId(), input.season(), target, directory);
@@ -468,7 +470,7 @@ class ManualOrganization {
                     videos.size(), skipped, videos.size(), tmdb, input.season(), true, evidence);
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
                 cd2.verifyFiles(s.snapshot);
-                if (tmdb > 0) acceptance.verify(row.taskType(), payload);
+                if (tmdb > 0 && !verifyIdentity(payload)) return;
                 if (s.existing != null) {
                     acceptance.verifyReplacementSources(row.taskType(), payload);
                     replacement.verifyPublished(input, plan);
@@ -487,6 +489,43 @@ class ManualOrganization {
             });
             if (s.predecessor != null) scheduler.releaseSuperseded(s.predecessor);
             release();
+        }
+
+        boolean verifyIdentity(OrganizationRecoveryJournal.Payload payload) {
+            try {
+                acceptance.verify(row.taskType(), payload);
+                if (s.seriesRepairItem != null) acceptance.verifyRepairedSeries(payload, s.seriesRepairItem);
+                return true;
+            } catch (OrganizationVerificationException failure) {
+                if (s.step != Step.VERIFY || !"series".equals(row.taskType())) throw failure;
+                long now = System.currentTimeMillis();
+                if (s.identityWaitStarted == 0) s.identityWaitStarted = now;
+                long elapsed = now - s.identityWaitStarted;
+                boolean conflict = "EMBY_SERIES_IDENTITY_CONFLICT".equals(failure.reason());
+                if (!conflict && !"EMBY_SERIES_INDEX_OR_IDENTITY_PENDING".equals(failure.reason())) throw failure;
+                if (elapsed >= OrganizationRecoveryJournal.EMBY_IDENTITY_WAIT_MILLIS) throw failure;
+                if (conflict && s.seriesRepairItem == null && elapsed >= 60_000) {
+                    if (s.existing != null || s.supplement != null || s.predecessor != null
+                            || !"TV".equals(s.input.category()) || !"PASS".equals(s.decision.verdict())
+                            || s.decision.checks().stream().noneMatch(c -> "identity".equals(c.key()) && "PASS".equals(c.result()))
+                            || s.decision.checks().stream().noneMatch(c -> "episodes".equals(c.key()) && "PASS".equals(c.result())))
+                        throw failure;
+                    var repair = acceptance.prepareSeriesRepair(payload);
+                    // Persist before Apply. A lost acknowledgement can only lead to read-back.
+                    s.seriesRepairItem = repair.itemId();
+                    s.identityWaitStarted = now;
+                    save(now + 3000);
+                    mapping();
+                    cd2.verifyFiles(s.snapshot);
+                    try { repair.apply().run(); }
+                    catch (com.medianexus.orchestrator.integration.emby.EmbyClientException unknown) {
+                        log("strm_delivery", "Emby 纠正结果待回读，不重复提交");
+                    }
+                }
+                s.message = s.seriesRepairItem == null ? "等待 Emby 剧集身份写入，自动复核中" : "正在回读 Emby 剧集纠正结果";
+                save(System.currentTimeMillis() + 3000);
+                return false;
+            }
         }
 
         void retirePredecessor() {

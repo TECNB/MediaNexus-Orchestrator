@@ -82,6 +82,35 @@ class OrganizationRecoveryAcceptanceTest {
         when(links.resolveOwnedMediaSourcePath(anyString())).thenReturn("/source/unrelated.mkv");
         assertThatThrownBy(() -> acceptance.verify("movie", payload)).hasMessageContaining("STRM");
     }
+    @Test void seriesRepairRechecksExactSnapshotBeforeApplyingOnlyOnce() {
+        String dir = "/ingest/Show/Season 1";
+        String file = "Show.S01E01.mkv";
+        String link = "/strm/Show/Season 1/video.strm";
+        when(targets.bindingForPath("TV", dir)).thenReturn(Optional.of(new IngestTargetRegistry.CategoryBinding(
+                "target", "B", "TV", "/ingest", "uuid", "{}", "/strm", "library")));
+        when(links.strmFiles(Path.of("/strm/Show/Season 1"))).thenReturn(List.of(link));
+        when(links.resolveOwnedMediaSourcePath(link)).thenReturn("/source/video.mkv");
+        var plan = LibraryOrganizationPlan.publish("/temp", dir, List.of(
+                new LibraryOrganizationPlan.Entry(1, "/temp/" + file, "video.mkv", 100, 1, "VIDEO", "")));
+        var snapshot = new Snapshot(plan, "mapping", Map.of(dir + "/video.mkv", "/cloud/video.mkv"),
+                List.of(new FileEvidence("/temp/" + file, "/temp/video.mkv", dir + "/video.mkv", "official", "a".repeat(40), 100)));
+        var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence("Show", "Show", null, 42, 1, "Show S01",
+                "SELECTED_SERIES; root=Show S01\noriginal_file=" + file + "; bytes=100; preview=false; camera=false; assigned=1");
+        var task = new OrganizationRecoveryJournal.Payload(snapshot, Map.of(), "hash", payload.directory(),
+                1, 0, 1, 42, 1, true, evidence);
+        var before = new EmbyClient.SeriesIdentity("7", "99", Map.of("7", "v1"), Map.of(link, "/source/video.mkv"));
+        var changed = new EmbyClient.SeriesIdentity("7", "99", Map.of("7", "v2"), before.sources());
+        when(emby.organizationSeriesIdentity("library", "/strm/Show/Season 1", 1, Map.of(link, 1)))
+                .thenReturn(before, changed, before, before);
+        var candidate = mock(EmbyRemoteSearchCandidate.class);
+        when(emby.findOrganizationSeriesCandidate("7", 42, "Show")).thenReturn(candidate);
+        var stale = acceptance.prepareSeriesRepair(task);
+        assertThatThrownBy(stale.apply()::run).hasMessage("EMBY_REPAIR_ITEM_CHANGED");
+        verify(emby, never()).applyRemoteMetadata(any(), any(), anyBoolean());
+        acceptance.prepareSeriesRepair(task).apply().run();
+        verify(emby).applyRemoteMetadata("7", candidate, false);
+    }
+
     @Test void wrongEmbyIdentityCannotCompleteOrAutoOverride() {
         doThrow(new EmbyClientException("identity mismatch")).when(emby).requireOrganizationIdentity("id", 1171145, null);
         assertThatThrownBy(() -> acceptance.verify("movie", payload)).isInstanceOf(EmbyClientException.class);

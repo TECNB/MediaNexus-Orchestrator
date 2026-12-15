@@ -317,6 +317,19 @@ class ReleaseSubmissionSafetyTest {
         assertThat(safety.checkManualSeries(null, MAGNET, target, metadata(title, false).selectedRelease(null))).contains("已齐集");
     }
 
+    @Test void selectedTitleKeepsCommaSeparatedCreditsTogether() {
+        var target = new ReleaseTarget(List.of("Adolescence"), null, 1, null, 1);
+        cacheTable("Adolescence S01", "Adolescence.S01E01.mkv");
+        String title = "Adolescence S01 1080p HDrezka, TVShows, LostFilm";
+        safety.rememberSourceTitles(MAGNET, List.of(title));
+        var record = safety.checkManualSeries(null, MAGNET, target, metadata(title, false).selectedRelease(null));
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
+        var input = new ManualIngestPlanner.Input("TV", null, "Adolescence", null, null, 1, title, record);
+        var decision = planner.plan("/stage", "/library", List.of(
+                new OpenListFileInfo("Adolescence.S01E01.mkv", 104857600L, false, "/stage")), input);
+        assertThat(decision.checks().get(0).result()).as(decision.checks().get(0).reason()).isEqualTo("PASS");
+    }
+
     @Test void selectedMappingSurvivesStagingAndRejectsStaleOrDuplicateChoices() {
         var target = new ReleaseTarget(List.of("Show"), null, 1, null, 2);
         cacheTable("Show S01", "01.mkv", "video_04.mkv");

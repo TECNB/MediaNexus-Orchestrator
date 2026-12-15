@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service;
 /** Persistent write authority has no expiring lease. Only an explicitly rechecked, parked pre-write inspection may change owner without retirement. */
 @Service
 public class OrganizationRecoveryJournal {
-    private static final long EMBY_IDENTITY_WAIT_MILLIS = 5 * 60_000L;
+    static final long EMBY_IDENTITY_WAIT_MILLIS = 5 * 60_000L;
     private final OrganizationJournalMapper mapper;
     private final ObjectMapper json;
     private final OfflineIngestScheduler scheduler;

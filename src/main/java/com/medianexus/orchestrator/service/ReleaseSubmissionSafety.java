@@ -248,6 +248,9 @@ public class ReleaseSubmissionSafety {
 
     private String tableRecord(List<String> titles, TorrentFileTable table, String tableSource, String permission,
                                ReleaseFileEvidence evidence, java.util.Map<String, Integer> matches) {
+        // Legacy evidence separates titles with comma-space. Keep embedded commas inside their title.
+        if ("SELECTED_SERIES".equals(permission))
+            titles = titles.stream().map(title -> title.replace(", ", "， ")).toList();
         StringBuilder record = new StringBuilder(permission).append("; reason=").append(evidence.reason())
                 .append("; preview=").append(evidence.preview()).append("; camera=").append(evidence.camera())
                 .append("; root=").append(table.rootName()).append("; sourceTitles=").append(titles);

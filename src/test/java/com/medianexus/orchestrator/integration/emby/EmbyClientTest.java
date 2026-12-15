@@ -255,9 +255,49 @@ class EmbyClientTest {
         var client = new EmbyClient(properties, new ObjectMapper());
         client.requireOrganizationIdentity("movie", 1171145, null);
         client.requireOrganizationIdentity("season", 1171145, 1);
+        provider.set("");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requireOrganizationIdentity("season", 1171145, 1))
+                .hasMessage("剧集身份尚未写入");
         provider.set("999");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requireOrganizationIdentity("season", 1171145, 1))
+                .hasMessageContaining("身份冲突");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requireOrganizationIdentity("season", 1171145, 2))
+                .hasMessage("季度身份冲突");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.requireOrganizationIdentity("movie", 1171145, null))
                 .isInstanceOf(EmbyClientException.class);
+    }
+
+    @Test void seriesRepairRejectsExtraSeasonAndLockedOrUnrelatedEpisodes() {
+        String series = """
+                {"TotalRecordCount":1,"Items":[{"Type":"Series","Id":"7","Path":"/TV/Show","ParentId":"3",
+                "ProviderIds":{"Tmdb":"99"},"LockData":false,"LockedFields":[],"Etag":"v1"}]}""";
+        String tree = """
+                {"TotalRecordCount":2,"Items":[{"Type":"Season","Id":"8","ParentId":"7","IndexNumber":1,
+                "Path":"/TV/Show/S1","LockData":false,"LockedFields":[],"Etag":"v2"},
+                {"Type":"Episode","Id":"9","ParentId":"8","IndexNumber":1,"ParentIndexNumber":1,
+                "Path":"/TV/Show/S1/1.strm","MediaSources":[{"Path":"/media/1.mkv"}],
+                "LockData":false,"LockedFields":[],"Etag":"v3"}]}""";
+        var children = new AtomicReference<>(tree);
+        server.createContext("/Items", exchange -> {
+            String query = exchange.getRequestURI().getQuery();
+            String response = query.contains("Ids=3")
+                    ? "{\"Items\":[{\"Id\":\"3\",\"Type\":\"Folder\",\"Path\":\"/TV\"}]}"
+                    : query.contains("ParentId=1") ? series : children.get();
+            byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var client = new EmbyClient(properties(), new ObjectMapper());
+        var paths = java.util.Map.of("/TV/Show/S1/1.strm", 1);
+        assertThat(client.organizationSeriesIdentity("1", "/TV/Show/S1", 1, paths).id()).isEqualTo("7");
+        for (String invalid : List.of(tree.replace("Count\":2", "Count\":3"), tree.replace("false", "true"),
+                tree.replace("1.strm", "2.strm"), tree.replace("Number\":1", "Number\":2"))) {
+            children.set(invalid);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.organizationSeriesIdentity("1", "/TV/Show/S1", 1, paths))
+                    .isInstanceOf(EmbyClientException.class);
+        }
     }
 
     @Test void physicalFolderResolutionUsesScopedCompletePaginationAndExactPath() {

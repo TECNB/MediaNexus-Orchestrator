@@ -282,6 +282,53 @@ class ManualOrganizationTest {
         verify(replacement, never()).backup(any(), anyMap(), any());
     }
 
+    @Test void pendingSeriesResumesAtVerificationWithoutConfirmation() {
+        startSeason();
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
+        doThrow(new OrganizationVerificationException("EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", false))
+                .doNothing().when(acceptance).verify(eq("series"), any());
+        continueWith("CONFIRM_MISSING");
+        assertThat(row.status()).isEqualTo("RUNNING");
+        assertThat(row.nextCheck()).isPositive();
+        verify(replacement, never()).cleanup(any(), anyMap(), any());
+        manual.run(row);
+        verify(cd2).resume(any(), anyMap(), any());
+        verify(acceptance, never()).prepareSeriesRepair(any());
+        verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
+    }
+
+    @Test void seriesRepairPersistsIntentAndOnlyObservesAfterLostResponse() throws Exception {
+        var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 2, null, null);
+        when(paths.media("task", "TV", target)).thenReturn(temp);
+        when(planner.plan(eq(temp), eq(target), anyList(), eq(series)))
+                .thenReturn(new ManualIngestPlanner.Decision(plan, List.of(
+                        new ManualIngestPlanner.Check("identity", "", "PASS", ""),
+                        new ManualIngestPlanner.Check("episodes", "", "PASS", "")), "PASS"));
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
+        var conflict = new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true);
+        doThrow(conflict).doThrow(conflict).doThrow(conflict).doNothing().when(acceptance).verify(eq("series"), any());
+        var apply = mock(Runnable.class);
+        when(acceptance.prepareSeriesRepair(any())).thenReturn(new OrganizationRecoveryAcceptance.SeriesRepair("7", apply));
+        doAnswer(call -> {
+            assertThat(manual.read(row).seriesRepairItem).isEqualTo("7");
+            throw new com.medianexus.orchestrator.integration.emby.EmbyClientException("timeout");
+        }).when(apply).run();
+        manual.start("series", "task", "hash", 17L, temp, target, series, "owner");
+        var state = manual.read(row);
+        state.identityWaitStarted -= 61000;
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        manual.run(row);
+        manual.run(row);
+        verify(acceptance, never()).recordCompletion(any(), any(), any());
+        manual.run(row);
+        verify(apply).run();
+        verify(acceptance).verifyRepairedSeries(any(), eq("7"));
+        verify(cd2).resume(any(), anyMap(), any());
+        verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
+    }
+
     @Test void confirmedSeasonRetainsBackupUntilExactDeliveryAndResumesOnlyVerification() {
         startSeason();
         when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));

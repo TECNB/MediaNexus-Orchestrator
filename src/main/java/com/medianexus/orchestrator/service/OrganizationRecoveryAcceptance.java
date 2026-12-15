@@ -287,21 +287,88 @@ public class OrganizationRecoveryAcceptance {
         }
         try { emby.requireOrganizationPathUnconflicted(paths.binding().embyLibraryId(), paths.directory().toString(), payload.tmdbId(), payload.season()); }
         catch (EmbyClientException conflict) {
-            if (Set.of("Emby 身份冲突；禁止自动覆盖", "季度身份冲突", "缺少剧集父身份").contains(conflict.getMessage()))
-                throw new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true);
-            throw conflict;
+            throw seriesFailure(conflict);
         }
         Set<String> embyPaths = new HashSet<>();
         for (var series : emby.findSeriesByTmdbId(payload.tmdbId())) {
             for (var season : emby.listSeriesSeasons(series.id())) {
                 if (!Objects.equals(season.indexNumber(), payload.season()) || !paths.directory().toString().equals(season.path())) continue;
                 try { emby.requireOrganizationIdentity(season.id(), payload.tmdbId(), payload.season()); }
-                catch (EmbyClientException conflict) { throw new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true); }
+                catch (EmbyClientException conflict) { throw seriesFailure(conflict); }
                 for (var episode : emby.listSeasonEpisodesForDeletion(season.id()))
                     if (paths.localPaths().contains(episode.path())) embyPaths.add(episode.path());
             }
         }
         if (!embyPaths.equals(paths.localPaths())) throw new OrganizationVerificationException("EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", false);
+    }
+
+    private RuntimeException seriesFailure(EmbyClientException failure) {
+        return switch (String.valueOf(failure.getMessage())) {
+            case "剧集身份尚未写入", "缺少剧集父身份" ->
+                    new OrganizationVerificationException("EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", false);
+            case "Emby 身份冲突；禁止自动覆盖", "季度身份冲突" ->
+                    new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true);
+            default -> failure;
+        };
+    }
+
+    record SeriesRepair(String itemId, Runnable apply) {}
+
+    SeriesRepair prepareSeriesRepair(OrganizationRecoveryJournal.Payload payload) {
+        var evidence = payload.taskEvidence();
+        if (evidence == null || evidence.tmdbId() != payload.tmdbId() || payload.season() == null
+                || !payload.season().equals(evidence.season()) || evidence.releaseFileEvidence() == null
+                || !evidence.releaseFileEvidence().startsWith("SELECTED_SERIES;"))
+            throw new OrganizationVerificationException("EMBY_REPAIR_PROVENANCE_INCOMPLETE", true);
+        var target = ReleaseTarget.of(evidence.title(), evidence.originalTitle(), null, evidence.year(), payload.season(), null);
+        var paths = verifiedPaths("series", payload);
+        Map<String, Integer> episodes = new HashMap<>();
+        for (var entry : payload.snapshot().plan().publication().entries()) {
+            if (!"VIDEO".equals(entry.kind())) continue;
+            String file = Path.of(entry.sourcePath()).getFileName().toString();
+            String name = entry.targetName();
+            String link = paths.directory().resolve(name.substring(0, name.lastIndexOf('.')) + ".strm").toString();
+            if (!target.matchesSeriesRelease(file) || entry.episode() == null || episodes.containsValue(entry.episode())
+                    || names.seriesVideo(file, evidence.title(), payload.season()).filter(
+                            video -> entry.episode().equals(video.episodeNumber())).isEmpty()
+                    || !ManualIngestPlanner.assignedOriginal(evidence.releaseFileEvidence(), file, entry.bytes(), entry.episode())
+                    || episodes.put(link, entry.episode()) != null)
+                throw new OrganizationVerificationException("EMBY_REPAIR_PROVENANCE_INCOMPLETE", true);
+        }
+        var before = seriesSnapshot(paths, payload, episodes);
+        var candidate = emby.findOrganizationSeriesCandidate(before.id(), payload.tmdbId(), evidence.title());
+        return new SeriesRepair(before.id(), () -> {
+            var current = verifiedPaths("series", payload);
+            if (!paths.cloudPaths().equals(current.cloudPaths()) || !before.equals(seriesSnapshot(current, payload, episodes)))
+                throw new OrganizationVerificationException("EMBY_REPAIR_ITEM_CHANGED", true);
+            emby.applyRemoteMetadata(before.id(), candidate, false);
+        });
+    }
+
+    void verifyRepairedSeries(OrganizationRecoveryJournal.Payload payload, String itemId) {
+        var paths = verifiedPaths("series", payload);
+        var root = paths.directory().getParent().toString();
+        var matches = emby.findSeriesByTmdbId(payload.tmdbId()).stream()
+                .filter(series -> root.equals(series.path())).toList();
+        if (matches.size() != 1 || !itemId.equals(matches.get(0).id()))
+            throw new OrganizationVerificationException("EMBY_REPAIR_ITEM_CHANGED", true);
+    }
+
+    private EmbyClient.SeriesIdentity seriesSnapshot(VerificationPaths paths, OrganizationRecoveryJournal.Payload payload,
+                                                      Map<String, Integer> episodes) {
+        if (!paths.directory().getParent().getParent().equals(Path.of(paths.binding().strmRootPath()))
+                || !episodes.keySet().equals(paths.localPaths()) || !emby.findSeriesByTmdbId(payload.tmdbId()).isEmpty())
+            throw new OrganizationVerificationException("EMBY_REPAIR_ITEM_CHANGED", true);
+        var series = emby.organizationSeriesIdentity(paths.binding().embyLibraryId(), paths.directory().toString(),
+                payload.season(), episodes);
+        if (Integer.toString(payload.tmdbId()).equals(series.tmdb()))
+            throw new OrganizationVerificationException("EMBY_REPAIR_ITEM_CHANGED", true);
+        series.sources().forEach((link, source) -> {
+            String expected = strm.resolveOwnedMediaSourcePath(link);
+            if (!link.equals(source) && !expected.equals(source))
+                throw new OrganizationVerificationException("EMBY_MEDIA_SOURCES_CONFLICT", true);
+        });
+        return series;
     }
 
     private void requireMediaPaths(EmbyMovieIdentitySnapshot movie, VerificationPaths paths) {

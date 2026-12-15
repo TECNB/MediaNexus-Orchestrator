@@ -674,6 +674,9 @@ public class EmbyClient {
             String parent = item.path("ParentId").asText("");
             if (parent.isBlank()) throw new EmbyClientException("缺少剧集父身份");
             identity = organizationItem(parent);
+            if ("Series".equals(identity.path("Type").asText())
+                    && identity.path("ProviderIds").path("Tmdb").asText("").isBlank())
+                throw new EmbyClientException("剧集身份尚未写入");
         }
         if (!(season == null ? "Movie" : "Series").equals(identity.path("Type").asText())
                 || !Integer.toString(tmdbId).equals(identity.path("ProviderIds").path("Tmdb").asText()))
@@ -778,6 +781,81 @@ public class EmbyClient {
             if (evidence.isTextual() && !evidence.asText().isBlank()) revision.put(field, evidence.asText());
         }
         String revisionEvidence = revision.isEmpty() ? null : writeJson(revision);
+        boolean repairAllowed = organizationUnlocked(item) && completeSources && tmdbId != null && revisionEvidence != null;
+        JsonNode year = item.path("ProductionYear");
+        return new EmbyMovieIdentitySnapshot(itemId, path.asText(), tmdbId,
+                year.isIntegralNumber() && year.canConvertToInt() ? year.intValue() : null,
+                mediaPaths, repairAllowed, revisionEvidence);
+    }
+
+    public record SeriesIdentity(String id, String tmdb, Map<String, String> revisions, Map<String, String> sources) {}
+
+    /** Re-identifying a Series affects every child. Require an exhaustive single-season tree. */
+    public SeriesIdentity organizationSeriesIdentity(String library, String directory, int season,
+                                                       Map<String, Integer> episodes) {
+        String root = directory.substring(0, directory.lastIndexOf('/'));
+        String fields = "Path,ParentId,ProviderIds,Settings,LockedFields,LockData,IsLocked,Etag,MediaSources";
+        JsonNode parents = get("/Items", Map.of("ParentId", library, "Recursive", "true", "Path", root,
+                "IncludeItemTypes", "Series", "Fields", fields, "Limit", "2"));
+        requireSeriesCount(parents, 1);
+        JsonNode series = parents.path("Items").get(0);
+        Map<String, String> revisions = new HashMap<>();
+        String id = unlockedItem(series, revisions);
+        String tmdb = organizationTmdbId(series.path("ProviderIds"));
+        if (!"Series".equals(series.path("Type").asText()) || !root.equals(series.path("Path").asText())
+                || tmdb == null || episodes.isEmpty())
+            throw new EmbyClientException("剧集所属媒体库或身份不唯一");
+        // Emby returns the physical Folder as parent even when queried via a CollectionFolder.
+        String parent = series.path("ParentId").asText("");
+        if (!parent.matches("[0-9]+")) throw new EmbyClientException("缺少剧集父目录");
+        JsonNode folder = organizationItem(parent);
+        if (!"Folder".equals(folder.path("Type").asText())
+                || !root.substring(0, root.lastIndexOf('/')).equals(folder.path("Path").asText()))
+            throw new EmbyClientException("剧集父目录与目标不符");
+        JsonNode tree = get("/Items", Map.of("ParentId", id, "Recursive", "true", "Fields", fields,
+                "GroupItemsIntoCollections", "false", "Limit", Integer.toString(episodes.size() + 2)));
+        requireSeriesCount(tree, episodes.size() + 1);
+        String seasonId = null;
+        for (JsonNode child : tree.path("Items")) {
+            if (!"Season".equals(child.path("Type").asText())) continue;
+            if (seasonId != null || !directory.equals(child.path("Path").asText())
+                    || !id.equals(child.path("ParentId").asText()) || child.path("IndexNumber").asInt(-1) != season)
+                throw new EmbyClientException("季度身份冲突");
+            seasonId = unlockedItem(child, revisions);
+        }
+        if (seasonId == null) throw new EmbyClientException("缺少剧集季度");
+        Map<String, String> sources = new HashMap<>();
+        for (JsonNode child : tree.path("Items")) {
+            if (seasonId.equals(child.path("Id").asText()) && "Season".equals(child.path("Type").asText())) continue;
+            unlockedItem(child, revisions);
+            String path = child.path("Path").asText();
+            JsonNode media = child.path("MediaSources");
+            if (!"Episode".equals(child.path("Type").asText()) || !seasonId.equals(child.path("ParentId").asText())
+                    || child.path("ParentIndexNumber").asInt(-1) != season || !episodes.containsKey(path)
+                    || child.path("IndexNumber").asInt(-1) != episodes.get(path) || child.hasNonNull("IndexNumberEnd")
+                    || !media.isArray() || media.size() != 1 || media.get(0).path("Path").asText("").isBlank()
+                    || sources.put(path, media.get(0).path("Path").asText()) != null)
+                throw new EmbyClientException("剧集文件与本次发布清单不一致");
+        }
+        return new SeriesIdentity(id, tmdb, Map.copyOf(revisions), Map.copyOf(sources));
+    }
+
+    private void requireSeriesCount(JsonNode page, int count) {
+        if (!page.path("Items").isArray() || page.path("Items").size() != count
+                || page.path("TotalRecordCount").asInt(-1) != count)
+            throw new EmbyClientException("剧集范围不唯一或不完整");
+    }
+
+    private String unlockedItem(JsonNode item, Map<String, String> revisions) {
+        String id = item.path("Id").asText("");
+        String revision = item.path("Etag").asText("");
+        if (!id.matches("[0-9]+") || revision.isBlank() || !organizationUnlocked(item)
+                || revisions.put(id, revision) != null)
+            throw new EmbyClientException("剧集条目已锁定或版本不完整");
+        return id;
+    }
+
+    private boolean organizationUnlocked(JsonNode item) {
         JsonNode locked = item.path("IsLocked");
         JsonNode lockData = item.path("LockData");
         JsonNode lockedFields = item.path("LockedFields");
@@ -786,13 +864,7 @@ public class EmbyClient {
                 || lockData.isBoolean() && !lockData.booleanValue())
                 && (locked.isMissingNode() || locked.isBoolean() && !locked.booleanValue())
                 && (lockData.isMissingNode() || lockData.isBoolean() && !lockData.booleanValue());
-        boolean repairAllowed = explicitlyUnlocked
-                && lockedFields.isArray() && lockedFields.isEmpty()
-                && completeSources && tmdbId != null && revisionEvidence != null;
-        JsonNode year = item.path("ProductionYear");
-        return new EmbyMovieIdentitySnapshot(itemId, path.asText(), tmdbId,
-                year.isIntegralNumber() && year.canConvertToInt() ? year.intValue() : null,
-                mediaPaths, repairAllowed, revisionEvidence);
+        return explicitlyUnlocked && lockedFields.isArray() && lockedFields.isEmpty();
     }
 
     private String organizationTmdbId(JsonNode providerIds) {
@@ -1228,8 +1300,17 @@ public class EmbyClient {
     public EmbyRemoteSearchCandidate findOrganizationMovieCandidate(
             String itemId, int expectedTmdbId, String title, Integer year
     ) {
+        return organizationCandidate("Movie", itemId, expectedTmdbId, title, year);
+    }
+
+    public EmbyRemoteSearchCandidate findOrganizationSeriesCandidate(String itemId, int tmdbId, String title) {
+        return organizationCandidate("Series", itemId, tmdbId, title, null);
+    }
+
+    private EmbyRemoteSearchCandidate organizationCandidate(String type, String itemId, int expectedTmdbId,
+                                                            String title, Integer year) {
         if (!StringUtils.hasText(itemId) || itemId.contains(",") || expectedTmdbId <= 0 || !StringUtils.hasText(title)) {
-            throw new EmbyClientException("Emby 电影候选查询身份无效");
+            throw new EmbyClientException("Emby 候选查询身份无效");
         }
         Map<String, Object> searchInfo = new LinkedHashMap<>();
         searchInfo.put("Name", title);
@@ -1237,7 +1318,7 @@ public class EmbyClient {
         searchInfo.put("ProviderIds", Map.of("Tmdb", Integer.toString(expectedTmdbId)));
         searchInfo.put("IsAutomated", false);
         if (year != null) searchInfo.put("Year", year);
-        JsonNode root = postJson("/Items/RemoteSearch/Movie", Map.of(), writeJson(Map.of(
+        JsonNode root = postJson("/Items/RemoteSearch/" + type, Map.of(), writeJson(Map.of(
                 "SearchInfo", searchInfo, "ItemId", numericItemId(itemId), "IncludeDisabledProviders", false)));
         if (!root.isArray()) throw new EmbyClientException("EMBY_REPAIR_CANDIDATE_INVALID_RESPONSE");
         JsonNode exact = null;

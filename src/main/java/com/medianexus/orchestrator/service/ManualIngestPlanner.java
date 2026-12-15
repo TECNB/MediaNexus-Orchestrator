@@ -98,6 +98,13 @@ public class ManualIngestPlanner {
                 result.checks(), result.verdict(), inventory.seasonExtras());
     }
 
+    static boolean assignedOriginal(String evidence, String file, long bytes, int episode) {
+        return evidence.lines().skip(1).map(ORIGINAL::matcher).filter(java.util.regex.Matcher::matches)
+                .filter(match -> file.equals(LibraryOrganizationPlan.fileName(match.group(1)))
+                        && Long.toString(bytes).equals(match.group(2)) && Integer.toString(episode).equals(match.group(3)))
+                .count() == 1;
+    }
+
     private void readSubmission(ManualReleaseFiles inventory, String evidence) {
         var lines = evidence.lines().iterator();
         if (!lines.hasNext()) return;
