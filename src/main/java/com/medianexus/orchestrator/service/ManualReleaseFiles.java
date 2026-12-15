@@ -211,7 +211,8 @@ final class ManualReleaseFiles {
     }
 
     Map<String, String> pending() { return Map.copyOf(pending); }
-    boolean seasonDeclared() { return seasonDeclared; }
+    // 预览和整包提交都允许目录已核实的唯一正季。文件自身的冲突、缺集仍独立拦截。
+    boolean needsSeasonConfirmation() { return series && !seasonDeclared && !target.uniqueSeason(); }
 
     ManualReleaseFiles(MovieSeriesFileRenameService rename, ReleaseTitleTagParser tags, ReleaseTarget target,
                        String category, String fileTitle) {

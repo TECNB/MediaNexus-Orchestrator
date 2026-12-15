@@ -20,15 +20,8 @@ import static org.mockito.Mockito.*;
 class BgmWishlistOperationTest {
     @Test void weComSendsFoundBeforeCreationEvenWithoutChineseTitle() {
         Fixture f = new Fixture();
-        var identity = new Identity("SERIES", 1, 1, "作品", "Original", 2024, "SERIES");
-        var release = f.release("Original 1080p").withEvidence(new com.medianexus.orchestrator.dto.resources.response.ReleaseFileEvidence(
-                "RECOMMENDABLE", "完整", 2300000000L, 2000000000L, 2, false, false), List.of("1080p"));
-        when(f.wishlist.evaluateWeComTarget(any())).thenAnswer(call -> {
-            Item item = call.getArgument(0);
-            return new Item(item.subjectId(), item.title(), item.originalTitle(), item.coverUrl(), item.year(), item.updatedAt(),
-                    item.identity(), "ABSENT", "AVAILABLE", true, List.of(), null, false, "NOT_CHECKED", null, null, false);
-        });
-        when(f.tasks.weComCandidates(any(), any())).thenReturn(List.of(release));
+        var release = prepareWeComSeries(f);
+        var identity = weComSeries();
         when(f.tasks.createSeries(any(), any(), eq(f.owner))).thenReturn(new BgmWishlistTaskGateway.ActiveTask("SERIES", "task", "PENDING"));
         f.service.openWeCom("found", f.owner, "作品 S01");
         f.service.enqueueWeCom("found", identity, null);
@@ -37,6 +30,39 @@ class BgmWishlistOperationTest {
         order.verify(f.notifications).sendToWeComUser(eq(1L), contains(":found:"), contains("已找到资源"), contains("2 集"), anyString());
         order.verify(f.tasks).createSeries(any(), eq(release), eq(f.owner));
         assertEquals("CREATED", f.rows.get("found").entries().get(0).status());
+    }
+
+    private Identity weComSeries() {
+        return new Identity("SERIES", 1, 1, "作品", "Original", 2024, "SERIES");
+    }
+
+    private ProwlarrReleaseItemResponse prepareWeComSeries(Fixture f) {
+        var release = f.release("Original 1080p").withEvidence(new com.medianexus.orchestrator.dto.resources.response.ReleaseFileEvidence(
+                "RECOMMENDABLE", "完整", 2300000000L, 2000000000L, 2, false, false), List.of("1080p"));
+        when(f.wishlist.evaluateWeComTarget(any())).thenAnswer(call -> {
+            Item item = call.getArgument(0);
+            return new Item(item.subjectId(), item.title(), item.originalTitle(), item.coverUrl(), item.year(), item.updatedAt(),
+                    item.identity(), "ABSENT", "AVAILABLE", true, List.of(), null, false, "NOT_CHECKED", null, null, false);
+        });
+        when(f.tasks.weComCandidates(any(), any())).thenReturn(List.of(release));
+        return release;
+    }
+
+    @Test void weComReportsSeasonRejectionInsteadOfGenericFailure() {
+        Fixture f = new Fixture();
+        prepareWeComSeries(f);
+        when(f.tasks.createSeries(any(), any(), eq(f.owner)))
+                .thenThrow(new ReleaseSubmissionSafety.Rejected("未标明季度，无法确认目标季"));
+        f.service.openWeCom("season", f.owner, "作品 S01");
+        f.service.enqueueWeCom("season", weComSeries(), null);
+        f.executor.runPending();
+        var entry = f.rows.get("season").entries().get(0);
+        assertEquals("SKIPPED", entry.status());
+        assertEquals("REJECTED", entry.reason().code());
+        assertNull(entry.task());
+        verify(f.notifications).sendToWeComUser(eq(1L), contains(":REJECTED:"), anyString(),
+                eq("未创建入库任务：未标明季度，无法确认目标季"), anyString());
+        assertFalse(new ReleaseSubmissionSafety.Rejected("/private/filename").notice().contains("filename"));
     }
 
     @Test void riskContractBindsSnakeCaseAndDefaultsLegacyConstructorsToFalse() throws Exception {

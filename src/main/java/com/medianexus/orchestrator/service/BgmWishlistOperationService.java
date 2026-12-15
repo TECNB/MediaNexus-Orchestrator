@@ -467,7 +467,11 @@ public class BgmWishlistOperationService {
                         : tasks.create(target, selected.release(), owner);
             }
         }
-        catch (BusinessException exception) {
+        catch (ReleaseSubmissionSafety.Rejected rejected) {
+            updateEntry(id, subjectId, previous -> outcome(previous, "SKIPPED",
+                    reason("REJECTED", "未创建入库任务：" + rejected.notice())));
+            return false;
+        } catch (BusinessException exception) {
             if (exception.getCode().equals(ErrorCode.TOO_MANY_REQUESTS.getCode())) {
                 updateEntry(id, subjectId, previous -> outcome(previous, "SKIPPED", reason("QUOTA_EXHAUSTED", "任务归属成员今日创建次数已耗尽")));
                 return false;

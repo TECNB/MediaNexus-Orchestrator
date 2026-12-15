@@ -450,7 +450,23 @@ public class ReleaseSubmissionSafety {
         return new ArrayList<>(titles);
     }
 
+    static final class Rejected extends BusinessException {
+        private final String notice;
+
+        Rejected(String reason) {
+            super(ErrorCode.BAD_REQUEST, "提交安全检查拒绝：" + reason, HttpStatus.BAD_REQUEST);
+            // 核验详情可能包含上游路径和文件名，微信只转述可公开的原因。
+            notice = switch (String.valueOf(reason)) {
+                case "未标明季度，无法确认目标季", "未取得 TMDB 本季集数", "未取得文件清单，无法确认入库内容",
+                     "文件表季编号与目标季冲突", "发布季编号与目标季冲突", "无法确认作品名称" -> reason;
+                default -> "资源未通过提交前核验，请在网页核对作品和文件清单";
+            };
+        }
+
+        String notice() { return notice; }
+    }
+
     private static BusinessException rejected(String reason) {
-        return new BusinessException(ErrorCode.BAD_REQUEST, "提交安全检查拒绝：" + reason, HttpStatus.BAD_REQUEST);
+        return new Rejected(reason);
     }
 }

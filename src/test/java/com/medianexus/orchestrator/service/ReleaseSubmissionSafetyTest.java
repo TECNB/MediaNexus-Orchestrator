@@ -357,6 +357,36 @@ class ReleaseSubmissionSafetyTest {
         }
     }
 
+    @Test void singleSeasonWithoutSeasonTagUsesSameRuleFromPreviewToReceipt() {
+        String title = "照明商店.Light.Shop.2024.EP01-08.HD1080P.X264.AAC.Korean.CHS";
+        var names = java.util.stream.IntStream.rangeClosed(1, 8)
+                .mapToObj(i -> "Light.Shop.2024.EP%02d.1080p.mkv".formatted(i)).toArray(String[]::new);
+        cacheTable(title, names);
+        var target = new ReleaseTarget(List.of("照明商店", "Light Shop"), null, 1, null, 8, true);
+        var table = client.cached(MAGNET).orElseThrow();
+        var release = metadata(title, false).selectedRelease(null);
+        assertThat(safety.preview(MAGNET, target, table).status()).isEqualTo("RECOMMENDABLE");
+        var evidence = safety.checkManualSeries(null, MAGNET, target, release);
+        var aliases = mock(SeriesReleaseAliases.class);
+        when(aliases.enrich(any(), any())).thenReturn(target);
+        var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(),
+                mock(MovieReleaseAliases.class), aliases);
+        var input = new ManualIngestPlanner.Input("TV", 42, "照明商店", "Light Shop", null, 1, title,
+                ReleaseSubmissionSafety.requireWholeSeason(evidence));
+        var files = table.files().stream().map(file -> new OpenListFileInfo(file.path(), file.sizeBytes(), false, "/stage")).toList();
+        var result = planner.plan("/stage", "/library", files, input);
+        assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+        assertThat(result.plan().expectedTargetNames()).hasSize(8);
+        assertThat(planner.plan("/stage", "/library", files.subList(0, 7), input).verdict()).isEqualTo("STOP");
+        var ambiguous = new ReleaseTarget(target.titles(), null, 1, null, 8, false);
+        assertThat(safety.preview(MAGNET, ambiguous, table).inventory().confirmSeason()).isTrue();
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, ambiguous, release)).hasMessageContaining("季度");
+        cacheTable(title, java.util.Arrays.copyOf(names, 7));
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("缺");
+        cacheTable("Light Shop S02", names);
+        assertThatThrownBy(() -> safety.checkManualSeries(null, MAGNET, target, release)).hasMessageContaining("季编号");
+    }
+
     @Test void selectedSeasonNeverTreatsMissingOrUnknownAsComplete() {
         var target = new ReleaseTarget(List.of("Show"), null, 1, null, 10);
         var release = metadata("Show", true).selectedRelease(null);

@@ -68,7 +68,7 @@ public class ReleaseFileAssessment {
         var files = new ManualReleaseFiles(rename, tags, target, "TV", target.titles().get(0));
         files.previewSeries();
         var review = inspect(target, titles, table, Map.of(), files);
-        boolean confirm = files.unsafeReason().isEmpty() && !files.seasonDeclared() && !target.uniqueSeason();
+        boolean confirm = files.unsafeReason().isEmpty() && files.needsSeasonConfirmation();
         var entries = inventory(target, review).files().stream().map(file -> "VIDEO".equals(file.kind())
                 ? new ReleaseFileEvidence.File(file.path(), file.bytes(), file.kind(), file.episode(), file.reason(),
                         ManualReleaseFiles.fileKey(file.path(), file.bytes())) : file).toList();
@@ -176,7 +176,7 @@ public class ReleaseFileAssessment {
     private String rejection(ReleaseTarget target, Review review, ReleaseFileEvidence.Inventory inventory) {
         var identity = review.result().checks().get(0);
         if ("CONFLICT".equals(identity.result())) return identity.reason();
-        if (target.season() != null && !review.inventory().seasonDeclared()) return "未标明季度，无法确认目标季";
+        if (review.inventory().needsSeasonConfirmation()) return "未标明季度，无法确认目标季";
         if (!"PASS".equals(identity.result())) return "无法确认作品名称";
         if (target.season() != null) {
             if (inventory.expected() == null) return "未取得 TMDB 本季集数";
