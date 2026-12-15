@@ -28,7 +28,11 @@ public class SubhdSubtitles {
     public record Source(String id, String title, String summary) {}
     private record Scope(Long owner, String type, String work, String video) {}
     record Query(String title, String original, String year, int season, String version, boolean anime) {}
-    record Card(String id, String name, String title, String summary, String revision) {}
+    record Card(String id, String name, String title, String summary, String revision, String filename, long size) {
+        Card(String id, String name, String title, String summary, String revision) {
+            this(id, name, title, summary, revision, "", 0);
+        }
+    }
     private record Ticket(Scope scope, Query query, Card card, Instant expires, boolean assrt) {}
     private record Search(Long owner, Query query) {}
     private record PackageKey(Long owner, boolean assrt, String id, String revision) {}
@@ -66,7 +70,7 @@ public class SubhdSubtitles {
                 "movies".equals(type) ? -1 : selected.season(), selected.name(), "anime".equals(type));
         List<Card> cards;
         if (primary) {
-            cards = searches.get(new Search(scope.owner(), AssrtSubtitles.searchKey(query)), () -> assrt.search(query));
+            cards = primaryCards(scope.owner(), query);
         } else {
             var reply = request("/search", query, 256 * 1024);
             try {
@@ -89,6 +93,15 @@ public class SubhdSubtitles {
         return sources;
     }
 
+    List<Card> primaryCards(Long owner, Query query) {
+        return searches.get(new Search(owner, AssrtSubtitles.searchKey(query)), () -> assrt.search(query));
+    }
+
+    Download primaryPackage(Long owner, Card card) {
+        long limit = limits.snapshot().getMaxUploadSize().toBytes();
+        return packages.get(new PackageKey(owner, true, card.id(), card.revision()), () -> assrt.download(card, limit));
+    }
+
     public Preview preview(String type, String work, String video, String id, boolean primary, boolean automatic) throws IOException {
         var scope = new Scope(auth.requireCurrentUser().getId(), type, work, video);
         Ticket ticket;
@@ -101,9 +114,8 @@ public class SubhdSubtitles {
             throw conflict("作品已变化，请重新搜索");
         var card = ticket.card();
         var key = new PackageKey(scope.owner(), primary, card.id(), card.revision());
-        long limit = limits.snapshot().getMaxUploadSize().toBytes();
         if (!primary && automatic) throw conflict("SubHD 需手动点击下载并预览");
-        var file = packages.get(key, () -> primary ? assrt.download(card, limit) : download(query, card, limit));
+        var file = primary ? primaryPackage(scope.owner(), card) : packages.get(key, () -> download(query, card, limits.snapshot().getMaxUploadSize().toBytes()));
         String language = card.summary().contains("简体") && !card.summary().matches(".*(繁体|英语|日语|韩语).*")
                 ? "zh-CN" : card.summary().contains("繁体") && !card.summary().matches(".*(简体|英语|日语|韩语).*") ? "zh-TW" : "und";
         try {

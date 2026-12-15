@@ -41,6 +41,7 @@ final class AssrtSubtitles {
     private final SettingsCipher cipher;
     private final ObjectMapper json;
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final AssrtWeb web = new AssrtWeb(client);
     private final Deque<Instant> calls = new ArrayDeque<>();
     private Instant blockedUntil = Instant.MIN;
 
@@ -59,12 +60,22 @@ final class AssrtSubtitles {
         var hits = lookup(q, text.strip());
         // 有些整季包只标了年份和全 N 集，带 S01 搜索会漏掉。
         if (hits.isEmpty() && q.title().length() >= 3 && !text.strip().equals(q.title()))
-            return lookup(q, q.title());
+            hits = lookup(q, q.title());
+        if (hits.isEmpty() && q.original() != null && q.original().length() >= 3
+                && !normalized(q.original()).equals(normalized(q.title())))
+            hits = lookup(q, q.original());
         return hits;
     }
 
     private List<Card> lookup(Query q, String text) {
-        return rank(q, api("sub/search?filelist=1&q=" + URLEncoder.encode(text, UTF_8)));
+        String encoded = URLEncoder.encode(text, UTF_8);
+        try {
+            return rank(q, api("sub/search?filelist=1&q=" + encoded));
+        } catch (BusinessException failure) {
+            if (failure.getHttpStatus() != HttpStatus.TOO_MANY_REQUESTS
+                    && !(failure instanceof SearchUnavailable)) throw failure;
+            return rank(q, web.search(encoded));
+        }
     }
 
     private static String normalized(String text) {
@@ -145,12 +156,53 @@ final class AssrtSubtitles {
                     + (episodes.isEmpty() ? "" : " · 预计 " + episodes.size() + " 集")
                     + (tags.isEmpty() ? "" : " · " + String.join(" / ", tags));
             String revision = row.path("revision").asText("0");
-            matches.add(new Match(new Card(id, "", title, summary, revision), score));
+            matches.add(new Match(new Card(id, row.path("webPath").asText(""), title, summary, revision, file, row.path("size").asLong()), score));
         }
         return matches.stream().sorted(Comparator.comparingInt(Match::score).reversed()).limit(12).map(Match::card).toList();
     }
 
+    // 手动列表允许宽松命中。后台必须有完整片名、正确年份（电影）或明确季度。
+    static boolean automaticMatch(Query query, Card card) {
+        String names = card.title() + " " + card.filename();
+        String text = " " + ReleaseTarget.comparable(names) + " ";
+        boolean title = java.util.stream.Stream.of(query.title(), query.original())
+                .map(ReleaseTarget::comparable).filter(t -> t.length() >= 2)
+                .anyMatch(t -> text.contains(" " + t + " "));
+        if (!title) return false;
+        var years = YEAR.matcher(names);
+        if (query.season() < 0) {
+            if (query.year().isBlank() || !years.find() || !years.group().equals(query.year())) return false;
+            while (years.find()) if (!years.group().equals(query.year())) return false;
+            return true;
+        }
+        if (query.season() == 1 && !query.year().isBlank() && years.find() && !names.contains(query.year())) return false;
+        var seasons = SEASON.matcher(names);
+        if (!seasons.find()) return false;
+        do {
+            String number = seasons.group(1) == null ? seasons.group(2) : seasons.group(1);
+            if (number.length() > 3 || seasonNumber(number) != query.season()) return false;
+        } while (seasons.find());
+        return true;
+    }
+
     Download download(Card card, long limit) {
+        if (!card.name().isEmpty() || (card.id().length() >= 4 && !card.filename().isBlank())) {
+            if (card.size() > limit) throw unavailable("伪射手字幕包超过大小限制");
+            String path = card.name();
+            if (path.isEmpty()) {
+                try { path = web.detailPath(card.id(), card.filename()); }
+                catch (BusinessException unavailable) {
+                    if (Thread.currentThread().isInterrupted()) throw unavailable;
+                    // 只允许在尚未触发取包前改查 API，仍由 API 校验原修订号。
+                    return apiDownload(card, limit);
+                }
+            }
+            return fetch(card, limit, card.filename().replace('/', '_'), card.size(), web.file(card.id(), path));
+        }
+        return apiDownload(card, limit);
+    }
+
+    private Download apiDownload(Card card, long limit) {
         var row = api("sub/detail?id=" + card.id()).path(0);
         if (!card.id().equals(row.path("id").asText()) || !card.revision().equals(row.path("revision").asText("0")))
             throw unavailable("伪射手条目已变化，请重新搜索");
@@ -160,9 +212,13 @@ final class AssrtSubtitles {
         URI url;
         try { url = URI.create(row.path("url").asText()); }
         catch (IllegalArgumentException e) { throw unavailable("伪射手未返回有效文件地址"); }
+        return fetch(card, limit, filename, size, url);
+    }
+
+    private Download fetch(Card card, long limit, String filename, long size, URI url) {
         if (url.getHost() == null || !url.getHost().matches("file[0-9]+\\.assrt\\.net") || url.getPort() != -1
                 || url.getUserInfo() != null || !("https".equals(url.getScheme()) || "http".equals(url.getScheme()))
-                || !url.getPath().startsWith("/download/" + card.id() + "/"))
+                || url.getPath().contains("/../") || url.getPath().contains("/./") || !url.getPath().startsWith("/download/" + card.id() + "/"))
             throw unavailable("伪射手未返回受支持的文件地址");
         // 文件服务返回短期签名地址，凭据只发往 HTTPS API，文件请求不携带授权头或跟随跳转。
         byte[] bytes = get(HttpRequest.newBuilder(url), limit, false);
@@ -185,6 +241,10 @@ final class AssrtSubtitles {
         throw limited();
     }
 
+    private static final class SearchUnavailable extends BusinessException {
+        SearchUnavailable() { super(ErrorCode.BAD_GATEWAY, "伪射手接口暂时不可用", HttpStatus.BAD_GATEWAY); }
+    }
+
     private JsonNode api(String path) {
         if (encrypted.isBlank()) throw unavailable("伪射手尚未配置");
         String token = cipher.decrypt("subtitles.assrt.token", encrypted);
@@ -196,6 +256,7 @@ final class AssrtSubtitles {
             int code = result.path("status").asInt(-1);
             if (code == 30900) throttle();
             if (code == 20001) throw unavailable("伪射手授权失效，请联系管理员");
+            if (code == 30002 || code == 30300 || code == 30000 || code == 30001) throw new SearchUnavailable();
             if (code != 0) throw unavailable("伪射手接口暂时不可用");
             return result.path("sub").path("subs");
         } catch (IOException e) { throw unavailable("伪射手返回的内容无法读取"); }
