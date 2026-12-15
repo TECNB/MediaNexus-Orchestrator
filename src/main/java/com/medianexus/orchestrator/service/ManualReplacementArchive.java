@@ -1,7 +1,6 @@
 package com.medianexus.orchestrator.service;
 
 import static com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.DONE;
-import static com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
@@ -12,6 +11,7 @@ import com.medianexus.orchestrator.service.ManualReplacement.Existing;
 import com.medianexus.orchestrator.service.ManualReplacement.Pointer;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
+import com.medianexus.orchestrator.service.organization.RecordedFileActions;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -195,47 +195,46 @@ class ManualReplacementArchive {
         Path original = Path.of(old.directory());
         Path backup = Path.of(old.backupDirectory());
         Path task = backup.getParent();
-        if (!actions.containsKey(MOVE)) {
-            prepare(task, actions, checkpoint, "replacement:root");
-            prepare(backup, actions, checkpoint, "replacement:task");
+        var recorded = new RecordedFileActions(actions, checkpoint);
+        if (recorded.unregistered(MOVE)) {
+            prepare(task, recorded, "replacement:root");
+            prepare(backup, recorded, "replacement:task");
             requireOriginal(old);
             requireManifest(old, original);
             if (!files.list(cloud(task), true).isEmpty()) throw new Conflict("本任务备份目录已被占用");
-            var paths = targets.organizationPaths(original.toString(), properties);
-            String destination = paths.fromIngest(task.toString());
-            checkpoint.save(MOVE, SENT);
-            files.move(paths.fromIngest(original.toString()), destination);
         }
-        if (present(original.getParent(), original) || !present(task, backup))
-            throw new IllegalStateException("旧版目录移动结果待核实，未重发移动");
-        requireManifest(old, backup);
-        if (actions.get(MOVE) != DONE) checkpoint.save(MOVE, DONE);
+        recorded.execute(MOVE, () -> {
+            var paths = targets.organizationPaths(original.toString(), properties);
+            files.move(paths.fromIngest(original.toString()), paths.fromIngest(task.toString()));
+        }, () -> {
+            if (present(original.getParent(), original) || !present(task, backup))
+                throw new IllegalStateException("旧版目录移动结果待核实，未重发移动");
+            requireManifest(old, backup);
+        });
         for (int i = 0; i < old.pointers().size(); i++) {
             Pointer pointer = old.pointers().get(i);
             String key = "replacement:save:" + i;
             Path from = Path.of(pointer.path());
             Path to = saved(old, pointer);
-            if (!actions.containsKey(key)) {
-                if (!originalMatches(pointer) || !Files.notExists(to, NOFOLLOW_LINKS))
-                    throw new IllegalStateException("旧版 STRM 已变化，保留目录备份");
-                checkpoint.save(key, SENT);
+            if (recorded.unregistered(key) && (!originalMatches(pointer) || !Files.notExists(to, NOFOLLOW_LINKS)))
+                throw new IllegalStateException("旧版 STRM 已变化，保留目录备份");
+            recorded.execute(key, () -> {
                 try { Files.move(from, to); }
                 catch (IOException failure) { throw new IllegalStateException("旧版 STRM 备份结果待核实"); }
-            }
-            if (!Files.notExists(from, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版 STRM 仍在，未重发备份");
-            requireSaved(old, pointer);
-            if (actions.get(key) != DONE) checkpoint.save(key, DONE);
+            }, () -> {
+                if (!Files.notExists(from, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版 STRM 仍在，未重发备份");
+                requireSaved(old, pointer);
+            });
         }
     }
 
-    private void prepare(Path child, Map<String, ActionState> actions, Checkpoint checkpoint, String key) {
+    private void prepare(Path child, RecordedFileActions recorded, String key) {
         Path directory = child.getParent();
-        if (!actions.containsKey(key) && !present(directory.getParent(), directory)) {
-            checkpoint.save(key, SENT);
-            organizer.prepareParent(child.toString());
-        }
-        if (!present(directory.getParent(), directory)) throw new IllegalStateException("备份父目录创建结果待核实");
-        if (actions.get(key) != DONE) checkpoint.save(key, DONE);
+        Runnable verify = () -> {
+            if (!present(directory.getParent(), directory)) throw new IllegalStateException("备份父目录创建结果待核实");
+        };
+        if (recorded.unregistered(key) && present(directory.getParent(), directory)) recorded.confirm(key, verify);
+        else recorded.execute(key, () -> organizer.prepareParent(child.toString()), verify);
     }
 
     /** 仅由交付验收成功的原任务调用。清理期间原路径可能已由新版占用。 */
@@ -245,32 +244,40 @@ class ManualReplacementArchive {
         if (actions.get(MOVE) != DONE) throw new IllegalStateException("旧版目录备份未确认，不能清理");
         Path backup = Path.of(old.backupDirectory());
         Path task = backup.getParent();
-        if (!actions.containsKey(DELETE)) {
-            String archiveRoot = cloud(task);
-            if (files.list(archiveRoot, true).size() != 1 || !present(task, backup))
-                throw new IllegalStateException("备份目录内容已变化，停止清理");
-            requireManifest(old, backup);
-            for (int i = 0; i < old.pointers().size(); i++) {
-                if (actions.get("replacement:save:" + i) != DONE) throw new IllegalStateException("指针备份未确认，不能清理");
-                if (!actions.containsKey("replacement:remove:" + i)) requireSaved(old, old.pointers().get(i));
-            }
-            for (int i = 0; i < old.pointers().size(); i++) {
-                String key = "replacement:remove:" + i;
-                Path saved = saved(old, old.pointers().get(i));
-                if (!actions.containsKey(key)) {
-                    checkpoint.save(key, SENT);
-                    try { Files.delete(saved); }
-                    catch (IOException failure) { throw new IllegalStateException("旧版 STRM 备份清理结果待核实"); }
-                }
-                if (!Files.notExists(saved, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版指针备份仍在，未重发清理");
-                if (actions.get(key) != DONE) checkpoint.save(key, DONE);
-            }
-            if (!archiveRoot.equals(cloud(task))) throw new Conflict("备份挂载源已变化，禁止清理");
-            checkpoint.save(DELETE, SENT);
-            files.delete(List.of(archiveRoot));
+        var recorded = new RecordedFileActions(actions, checkpoint);
+        Runnable verify = () -> {
+            if (present(task.getParent(), task)) throw new IllegalStateException("旧版目录备份清理结果待核实，未重发清理");
+        };
+        if (!recorded.unregistered(DELETE)) {
+            recorded.confirm(DELETE, verify);
+            return;
         }
-        if (present(task.getParent(), task)) throw new IllegalStateException("旧版目录备份清理结果待核实，未重发清理");
-        checkpoint.save(DELETE, DONE);
+        String archiveRoot = cloud(task);
+        requireArchive(old, task, backup, archiveRoot);
+        for (int i = 0; i < old.pointers().size(); i++) {
+            if (actions.get("replacement:save:" + i) != DONE) throw new IllegalStateException("指针备份未确认，不能清理");
+            if (recorded.unregistered("replacement:remove:" + i)) requireSaved(old, old.pointers().get(i));
+        }
+        for (int i = 0; i < old.pointers().size(); i++) {
+            Path saved = saved(old, old.pointers().get(i));
+            recorded.execute("replacement:remove:" + i, () -> {
+                try { Files.delete(saved); }
+                catch (IOException failure) { throw new IllegalStateException("旧版 STRM 备份清理结果待核实"); }
+            }, () -> {
+                if (!Files.notExists(saved, NOFOLLOW_LINKS)) throw new IllegalStateException("旧版指针备份仍在，未重发清理");
+            });
+        }
+        // 本地指针逐条提交期间，其他写入可能改变备份子树。只复核本任务目录。
+        requireMapping(old);
+        requireArchive(old, task, backup, archiveRoot);
+        recorded.execute(DELETE, () -> files.delete(List.of(archiveRoot)), verify);
+    }
+
+    private void requireArchive(Existing old, Path task, Path backup, String archiveRoot) {
+        if (!archiveRoot.equals(cloud(task))) throw new Conflict("备份挂载源已变化，禁止清理");
+        if (files.list(archiveRoot, true).size() != 1 || !present(task, backup))
+            throw new IllegalStateException("备份目录内容已变化，停止清理");
+        requireManifest(old, backup);
     }
 
     private void requireMapping(Existing old) {

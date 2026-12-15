@@ -7,6 +7,7 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.organization.RecordedFileActions;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.MoveOperation;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan.RenameOperation;
@@ -288,6 +289,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         }
         validateDurableMapping(snapshot);
         // A previous RPC may still be running remotely. Settle every SENT before issuing any untouched action.
+        var recorded = new RecordedFileActions(actions, checkpoint);
         for (FileEvidence file : snapshot.files()) {
             String location = durableLocation(file);
             String renameKey = file.originalPath() + " -> " + file.renamedPath();
@@ -298,14 +300,14 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         // No cleanup/deletion is replayed. Each file has at most one rename and one move intent.
         for (FileEvidence file : snapshot.files()) {
             if (!file.originalPath().equals(file.renamedPath())) {
-                durableAction(snapshot, file, file.originalPath(), file.renamedPath(), actions, checkpoint,
+                durableAction(snapshot, file, file.originalPath(), file.renamedPath(), recorded,
                         () -> fileOperations.rename(List.of(new CloudDrive2RenameOperation(
                                 snapshot.cloudPaths().get(file.originalPath()), fileName(file.renamedPath())))));
             }
         }
         for (FileEvidence file : snapshot.files()) {
             if (!file.renamedPath().equals(file.finalPath())) {
-                durableAction(snapshot, file, file.renamedPath(), file.finalPath(), actions, checkpoint,
+                durableAction(snapshot, file, file.renamedPath(), file.finalPath(), recorded,
                         () -> fileOperations.move(List.of(snapshot.cloudPaths().get(file.renamedPath())),
                                 parentPath(snapshot.cloudPaths().get(file.finalPath()))));
             }
@@ -314,23 +316,21 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
     }
 
     private void durableAction(Snapshot snapshot, FileEvidence file, String source, String target,
-                               Map<String, ActionState> actions, Checkpoint checkpoint, Runnable write) {
+                               RecordedFileActions recorded, Runnable write) {
         validateDurableMapping(snapshot);
         String key = source + " -> " + target;
         String location = durableLocation(file);
-        if (location.equals(target) || location.equals(file.finalPath())) {
-            checkpoint.save(key, ActionState.DONE);
+        if (!location.equals(source)) {
+            recorded.confirm(key, () -> {
+                if (!location.equals(target) && !location.equals(file.finalPath())) throw blocked();
+            });
             return;
         }
-        if (!location.equals(source) || actions.containsKey(key)) throw blocked();
-        checkpoint.save(key, ActionState.SENT);
-        // The committed SENT is deliberately not a retry permit, including crash-before-call.
-        write.run();
-        awaitCondition(() -> {
+        if (!recorded.unregistered(key)) throw blocked();
+        recorded.execute(key, write, () -> awaitCondition(() -> {
             try { return durableLocation(file).equals(target); }
             catch (RuntimeException notVisible) { return false; }
-        }, "持久整理结果尚不可确认", Set.of(target));
-        checkpoint.save(key, ActionState.DONE);
+        }, "持久整理结果尚不可确认", Set.of(target)));
     }
 
     @Override

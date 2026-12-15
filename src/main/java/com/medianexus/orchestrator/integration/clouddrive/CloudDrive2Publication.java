@@ -8,6 +8,7 @@ import static com.medianexus.orchestrator.service.organization.LibraryOrganizati
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.service.organization.RecordedFileActions;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Checkpoint;
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.FileEvidence;
@@ -147,15 +148,18 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
         var layout = validated(snapshot);
+        var recorded = new RecordedFileActions(actions, checkpoint);
         var expected = new LinkedHashMap<>(layout.initial());
         int next = replay(layout, actions, expected);
         if (next < layout.steps().size() && actions.get(layout.steps().get(next).key()) == ActionState.SENT) {
             var pending = layout.steps().get(next++);
             var before = new LinkedHashMap<>(expected);
             pending.apply(expected);
-            if (!retryPublish(snapshot, layout, pending, before, expected, checkpoint))
-                awaitManifest(layout, expected, "sentRecovery");
-            checkpoint.save(pending.key(), ActionState.DONE);
+            var result = expected;
+            recorded.confirm(pending.key(), () -> {
+                if (!retryPublish(snapshot, layout, pending, before, result, checkpoint))
+                    awaitManifest(layout, result, "sentRecovery");
+            });
         } else {
             awaitManifest(layout, expected, next == 0 ? "sourceGate" : "resume");
         }
@@ -169,21 +173,22 @@ final class CloudDrive2Publication implements AutoCloseable {
             if (i > next && (step.operation().equals("publish") || FILE_PUBLICATIONS.contains(step.operation())))
                 awaitManifest(layout, expected, step.operation() + "Gate");
             checkpoint.scope(step.key(), step.operation(), step.sources(), step.targets());
-            checkpoint.save(step.key(), ActionState.SENT);
-            // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
-            if (step.affectsTree() && !safeToWrite(layout, step, expected, after, touched)) {
-                checkpoint.blockedBeforeWrite(step.key());
-                throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
-            }
-            writeAndConfirm(step.operation(), () -> {
-                step.write().run();
-                checkpoint.returned(step.key());
-            }, view -> {
-                if (!step.affectsTree() && view.ordinary()) return matchesDirectories(touched, after, view);
-                return matches(layout.roots(), after, view);
+            var before = expected;
+            recorded.start(step.key(), () -> {
+                // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
+                if (step.affectsTree() && !safeToWrite(layout, step, before, after, touched)) {
+                    checkpoint.blockedBeforeWrite(step.key());
+                    throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
+                }
+                writeAndConfirm(step.operation(), () -> {
+                    step.write().run();
+                    checkpoint.returned(step.key());
+                }, view -> {
+                    if (!step.affectsTree() && view.ordinary()) return matchesDirectories(touched, after, view);
+                    return matches(layout.roots(), after, view);
+                });
             });
             expected = after;
-            checkpoint.save(step.key(), ActionState.DONE);
         }
     }
 

@@ -260,6 +260,20 @@ class ManualReplacementTest {
         return old;
     }
 
+    @Test void lateBackupEntryDuringPointerCleanupBlocksCloudDelete() throws IOException {
+        Existing old = removedPrivatePointers();
+        Files.createDirectories(folder);
+        for (var pointer : old.pointers())
+            Files.writeString(Path.of(pointer.path() + ".bak-task"), pointer.source());
+        assertThatThrownBy(() -> replacement.cleanup(old, actions, (key, state) -> {
+            actions.put(key, state);
+            if (key.equals("replacement:remove:1") && state == ActionState.DONE)
+                directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/foreign")));
+        })).hasMessageContaining("备份目录内容已变化");
+        assertThat(actions).doesNotContainKey("replacement:delete");
+        verify(cd2, never()).delete(List.of(TASK));
+    }
+
     @Test void rebuildsOnlyMissingPrivatePointersAfterPermitAndCleansNormally() throws IOException {
         Existing old = removedPrivatePointers();
         replacement.requireBackup(old, actions, STAGE, "TV", false);
