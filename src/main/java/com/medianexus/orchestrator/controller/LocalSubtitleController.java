@@ -52,8 +52,8 @@ public class LocalSubtitleController {
     @GetMapping
     @Operation(summary = "按当前账号可见媒体库搜索，每页 24 部")
     public ApiResponse<Page> list(@RequestParam(defaultValue = "all") String type,
-            @RequestParam(defaultValue = "") String query, @RequestParam(defaultValue = "1") @Min(1) int page) {
-        return ApiResponse.success(library.list(type, query, page));
+            @RequestParam(defaultValue = "") String query, @RequestParam(defaultValue = "") String workId, @RequestParam(defaultValue = "1") @Min(1) int page) {
+        return ApiResponse.success(library.list(type, query, page, workId));
     }
 
     @GetMapping("/poster/{id}")

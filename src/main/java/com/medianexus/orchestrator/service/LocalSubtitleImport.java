@@ -8,6 +8,7 @@ import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.service.LocalSubtitleFiles.*;
 import com.medianexus.orchestrator.service.SubtitleArchiveExtractor.*;
 import jakarta.annotation.PreDestroy;
+import com.medianexus.orchestrator.model.User;
 import java.io.IOException;
 import java.nio.file.*;
 import java.time.Instant;
@@ -91,6 +92,33 @@ public class LocalSubtitleImport {
     public synchronized Preview preview(String type, String work, String video, String oldId,
                                         String fallback, List<MultipartFile> uploads) throws IOException {
         var user = oldId.isEmpty() ? auth.requireCurrentUser() : auth.requireAdminUser();
+        return prepare(user, type, work, video, oldId, fallback, uploads);
+    }
+
+    synchronized Outcome fillMissing(User user, Work work, Set<String> missing, MultipartFile file) throws IOException {
+        var preview = prepare(user, work.library(), work.id(), missing.iterator().next(), "", "und", List.of(file));
+        try {
+            List<Integer> selected = new ArrayList<>();
+            for (String video : missing) {
+                for (String language : List.of("zh-CN", "zh-TW", "zh")) {
+                    var matches = preview.files().stream().filter(c -> video.equals(c.video())
+                            && language.equals(c.language())).toList();
+                    if (matches.isEmpty()) continue;
+                    if (matches.size() == 1 && matches.get(0).reason().isEmpty()
+                            && !ambiguousLanguage(matches.get(0).original())) selected.add(matches.get(0).index());
+                    break;
+                }
+            }
+            if (selected.isEmpty()) return new Outcome(0, List.of());
+            return apply(user, new Selection(preview.id(), selected), missing);
+        } finally {
+            var plan = pending.remove(preview.id());
+            if (plan != null) plan.dirs().forEach(archives::deleteQuietly);
+        }
+    }
+
+    private Preview prepare(User user, String type, String work, String video, String oldId,
+                            String fallback, List<MultipartFile> uploads) throws IOException {
         if (!Set.of("zh-CN","zh-TW","zh","en","ja","ko","und").contains(fallback))
             throw new BusinessException(ErrorCode.BAD_REQUEST, "未知字幕语言");
         expire();
@@ -98,7 +126,7 @@ public class LocalSubtitleImport {
         if (uploads.isEmpty() || uploads.size() > limits.getMaxEntryCount()
                 || uploads.stream().mapToLong(MultipartFile::getSize).sum() > limits.getMaxUploadSize().toBytes())
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请检查上传文件数量和总大小");
-        var targets = inspect(type, work);
+        var targets = files.inspect(library.videos(user, type, work));
         var selected = single(targets, video);
         var old = oldId.isEmpty() ? null : selected.require(oldId);
         var scope = old == null ? scope(type, targets, video) : List.of(selected);
@@ -236,7 +264,10 @@ public class LocalSubtitleImport {
     }
 
     public synchronized Outcome commit(Selection selection) throws IOException {
-        var user = auth.requireCurrentUser();
+        return apply(auth.requireCurrentUser(), selection, Set.of());
+    }
+
+    private Outcome apply(User user, Selection selection, Set<String> automatic) throws IOException {
         expire();
         Pending p = pending.get(selection.id());
         if (p == null || !p.owner().equals(user.getId())) throw conflict("预览失效，请重新选择字幕");
@@ -252,7 +283,7 @@ public class LocalSubtitleImport {
                         || replacements.put(r.index(), r.file()) != null) throw conflict("无效的替换目标");
             }
         }
-        var targets = inspect(p.type(), p.work());
+        var targets = files.inspect(library.videos(user, p.type(), p.work()));
         Set<String> occupied = new HashSet<>();
         List<Plan> ready = new ArrayList<>();
         for (Integer i : picked) {
@@ -263,6 +294,8 @@ public class LocalSubtitleImport {
             if ((id == null && !plan.row().reason().isEmpty()) || !occupied.add(plan.videoId() + ":" + plan.language()))
                 throw conflict("每个视频的同一种语言只能选择一份可用字幕");
             Target t = single(targets, plan.videoId());
+            if (!automatic.isEmpty() && (!automatic.contains(t.id()) || !SubtitleFollowup.missing(t)))
+                throw conflict("字幕状态已变化，请手动检查");
             var old = id != null ? t.require(id) : p.oldId().isEmpty() ? null : t.require(p.oldId());
             if (id != null) {
                 var current = t.files().stream().filter(f -> f.language().equals(plan.language())).toList();

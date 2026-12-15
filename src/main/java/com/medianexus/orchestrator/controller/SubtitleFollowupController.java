@@ -1,0 +1,33 @@
+package com.medianexus.orchestrator.controller;
+
+import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.service.AuthService;
+import com.medianexus.orchestrator.service.SubtitleFollowup;
+import com.medianexus.orchestrator.service.TaskReminders;
+import io.swagger.v3.oas.annotations.Operation;
+import org.springframework.web.bind.annotation.*;
+import java.util.Locale;
+
+@RestController
+@RequestMapping("/api/v1/task-center/subtitles")
+public class SubtitleFollowupController {
+    private final AuthService auth;
+    private final SubtitleFollowup followup;
+
+    public SubtitleFollowupController(AuthService auth, SubtitleFollowup followup) {
+        this.auth = auth;
+        this.followup = followup;
+    }
+
+    public record Progress(String state, String message, String path) {}
+
+    @GetMapping("/{kind}/{id}")
+    @Operation(summary = "查询磁力入库后的独立字幕处理进度")
+    public ApiResponse<Progress> progress(@PathVariable String kind, @PathVariable String id) {
+        var user = auth.requireCurrentUser();
+        var job = followup.get(kind.toLowerCase(Locale.ROOT), id);
+        if (job == null || (job.owner() != user.getId() && !"ADMIN".equalsIgnoreCase(user.getRole())))
+            return ApiResponse.success(null);
+        return ApiResponse.success(new Progress(job.state(), job.message(), TaskReminders.subtitlePath(job)));
+    }
+}

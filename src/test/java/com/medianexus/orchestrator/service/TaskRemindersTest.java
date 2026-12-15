@@ -22,6 +22,30 @@ import org.junit.jupiter.api.Test;
 
 class TaskRemindersTest {
     @Test
+    void subtitleReminderUsesOwnerAndSeason() {
+        var auth = mock(AuthService.class);
+        var user = new User();
+        user.setId(42L);
+        when(auth.requireCurrentUser()).thenReturn(user);
+        var magnet = mock(OpenListIngestTaskCenterService.class);
+        var page = mock(OpenListIngestTaskCenterListResponse.class);
+        when(magnet.listOpenListIngestTasks("NEEDS_ATTENTION","ALL","ALL",null,1,Integer.MAX_VALUE)).thenReturn(page);
+        var followup = mock(SubtitleFollowup.class);
+        var job = new com.medianexus.orchestrator.mapper.SubtitleFollowupMapper.Job(
+                "series","x",42,"Show & More",2,"MANUAL","待处理","123",java.time.LocalDateTime.now());
+        when(followup.reminders(42L)).thenReturn(List.of(job));
+        var reads = mock(TaskReminderReadMapper.class);
+        var service = new TaskReminders(auth, magnet, mock(QuarkTaskCenterService.class), reads, followup);
+        var row = service.list(MAGNET,1).items().get(0);
+        assertThat(((TaskReminders.SubtitleNotice) row.task()).detailPath())
+                .isEqualTo("/subtitles?type=tv&q=Show+%26+More&work=123&season=2");
+        service.mark(MAGNET,row.key());
+        verify(reads).mark(42L, List.of(row.key()));
+        user.setId(43L);
+        assertThat(service.list(MAGNET,1).total()).isZero();
+    }
+
+    @Test
     void marksOnlyVisibleVersionsAcrossSourcesAndPagesForCurrentAccount() {
         AuthService auth = mock(AuthService.class);
         User user = new User();
@@ -51,7 +75,7 @@ class TaskRemindersTest {
             return item;
         }).toList();
         when(quark.attentionItems()).thenReturn(tasks);
-        var service = new TaskReminders(auth, magnet, quark, reads);
+        var service = new TaskReminders(auth, magnet, quark, reads, mock(SubtitleFollowup.class));
         String key = service.list(MAGNET, 1).items().get(0).key();
         service.mark(MAGNET, key);
         assertThat(service.list(MAGNET, 1).unread()).isZero();

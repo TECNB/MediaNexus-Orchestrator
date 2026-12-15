@@ -82,6 +82,10 @@ public class SubtitleLibrary {
     }
 
     public Page list(String type, String query, int page) {
+        return list(type, query, page, "");
+    }
+
+    public Page list(String type, String query, int page, String exactId) {
         String viewer = viewer(auth.requireCurrentUser());
         String term = query.strip().toLowerCase(Locale.ROOT);
         var entries = catalog(type, viewer);
@@ -89,6 +93,7 @@ public class SubtitleLibrary {
                 java.util.stream.Collectors.counting()));
         var matches = entries.stream().filter(row -> {
             Work w = row.work();
+            if (!exactId.isBlank()) return w.id().equals(exactId);
             return (w.title() + " " + w.original() + " " + w.year()).toLowerCase(Locale.ROOT).contains(term);
         }).sorted(Comparator.comparing(Entry::added).reversed().thenComparing(e -> e.work().id())).toList();
         var works = matches.stream().skip((page - 1L) * 24).limit(24)
@@ -117,7 +122,19 @@ public class SubtitleLibrary {
     }
 
     List<VideoSource> videos(String type, String id) {
-        String viewer = viewer(auth.requireCurrentUser());
+        return videos(auth.requireCurrentUser(), type, id);
+    }
+
+    Work deliveredWork(User owner, String type, List<String> delivered) {
+        var matches = catalog(type, viewer(owner)).stream().filter(e -> !e.path().isBlank()
+                && delivered.stream().allMatch(path -> "movies".equals(type)
+                ? e.path().equals(path) : Path.of(path).startsWith(Path.of(e.path())))).toList();
+        if (matches.size() != 1) throw new BusinessException(ErrorCode.CONFLICT, "无法唯一定位本次交付作品");
+        return matches.get(0).work();
+    }
+
+    List<VideoSource> videos(User ownerUser, String type, String id) {
+        String viewer = viewer(ownerUser);
         var selected = entry(type, id, viewer);
         var library = selected.library();
         boolean movie = "movies".equals(type);

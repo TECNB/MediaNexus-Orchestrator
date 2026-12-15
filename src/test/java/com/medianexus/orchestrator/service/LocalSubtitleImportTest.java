@@ -283,6 +283,41 @@ class LocalSubtitleImportTest {
         service.reserve(now.plusSeconds(60));
     }
 
+    @Test void ambiguousChineseSubtitlesDoNotPublish() throws Exception {
+        var data = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(data)) {
+            for (String name : List.of("A.S01E01.chs.srt", "B.S01E01.chs.srt", "S01E01.cht.srt")) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(name));
+                zip.write(SRT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        var outcome = imports.fillMissing(admin, library.work("tv", "2"), java.util.Set.of(video),
+                new SubhdSubtitles.Download("subs.zip", data.toByteArray()));
+        assertEquals(0, outcome.completed());
+        assertTrue(imports.list("tv","2").get(0).files().isEmpty());
+    }
+
+    @Test void automaticOnlyFillsDeliveredEpisode() throws Exception {
+        var work = library.work("tv", "2");
+        var second = imports.list("tv", "2").get(1).id();
+        var data = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(data)) {
+            for (String n : List.of("S01E01.chs.srt", "S01E02.chs.srt", "S01E02.cht.srt")) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(n));
+                zip.write(SRT.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        var file = new SubhdSubtitles.Download("subs.zip", data.toByteArray());
+        when(auth.requireCurrentUser()).thenThrow(new AssertionError("后台不得使用登录会话"));
+        assertEquals(1, imports.fillMissing(admin, work, java.util.Set.of(second), file).completed());
+        assertEquals(0, imports.fillMissing(admin, work, java.util.Set.of(second), file).completed());
+        assertTrue(Files.exists(dir.resolve("Show.S01E02.zh-CN.srt")));
+        assertFalse(Files.exists(dir.resolve("Show.S01E02.zh-TW.srt")));
+        assertFalse(Files.exists(dir.resolve("Show.S01E01.zh-CN.srt")));
+    }
+
     @Test void assrtSeasonReuse() throws Exception {
         var provider = mock(AssrtSubtitles.class);
         when(provider.search(any())).thenReturn(List.of(new SubhdSubtitles.Card("1", "", "剧 S01", "简体", "0")));

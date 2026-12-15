@@ -5,6 +5,8 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.mapper.TaskReminderReadMapper;
 import io.swagger.v3.oas.annotations.media.Schema;
+import com.medianexus.orchestrator.mapper.SubtitleFollowupMapper.Job;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -25,9 +27,11 @@ public class TaskReminders {
     private final QuarkTaskCenterService quark;
     private final TaskReminderReadMapper reads;
     private boolean ready;
+    private final SubtitleFollowup subtitles;
 
     public TaskReminders(AuthService auth, OpenListIngestTaskCenterService magnet,
-                         QuarkTaskCenterService quark, TaskReminderReadMapper reads) {
+                         QuarkTaskCenterService quark, TaskReminderReadMapper reads, SubtitleFollowup subtitles) {
+        this.subtitles = subtitles;
         this.auth = auth;
         this.magnet = magnet;
         this.quark = quark;
@@ -74,15 +78,29 @@ public class TaskReminders {
         if (!keys.isEmpty()) reads.mark(user, keys);
     }
 
+    public record SubtitleNotice(@JsonProperty("task_type") String taskType, String title, Integer season,
+            String message, @JsonProperty("detail_path") String detailPath, @JsonProperty("updated_at") LocalDateTime updatedAt) {}
+
+    public static String subtitlePath(Job job) {
+        return "/subtitles?type=" + SubtitleFollowup.libraryType(job.kind())
+                + "&q=" + URLEncoder.encode(job.title(), StandardCharsets.UTF_8)
+                + (job.workId() == null ? "" : "&work=" + URLEncoder.encode(job.workId(), StandardCharsets.UTF_8))
+                + (job.season() == null ? "" : "&season=" + job.season());
+    }
+
     private Stream<Entry<?>> entries(Source source, Set<String> seen) {
         if (source == Source.QUARK) {
             return quark.attentionItems().stream().map(task -> entry(task, seen, task.detailPath(),
                     task.stage(), task.status(), task.updatedAt()));
         }
         // 复用 V7 的权限、尝试链折叠和确认优先排序，读取全部后再按已读状态分页。
-        return magnet.listOpenListIngestTasks("NEEDS_ATTENTION", "ALL", "ALL", null, 1, Integer.MAX_VALUE)
+        Stream<Entry<?>> warnings = subtitles.reminders(auth.requireCurrentUser().getId()).stream().map(job -> {
+            var notice = new SubtitleNotice("SUBTITLE", job.title(), job.season(), job.message(), subtitlePath(job), job.updatedAt());
+            return entry(notice, seen, notice.detailPath(), job.taskId(), "SUBTITLE", job.updatedAt());
+        });
+        return Stream.concat(magnet.listOpenListIngestTasks("NEEDS_ATTENTION", "ALL", "ALL", null, 1, Integer.MAX_VALUE)
                 .items().stream().map(task -> entry(task, seen, task.detailPath(),
-                        task.stage(), task.status(), task.updatedAt()));
+                        task.stage(), task.status(), task.updatedAt())), warnings);
     }
 
     private static <T> Entry<T> entry(T task, Set<String> seen, String path, String stage,

@@ -269,6 +269,13 @@ public class StrmDeliveryService {
         return "VERIFIED";
     }
 
+    List<String> completedPaths(String type, String taskId) {
+        Row row = mapper.get(type, taskId);
+        if (row == null || !"COMPLETE".equals(row.phase())) return List.of();
+        var payload = decode(row);
+        return List.copyOf(payload.paths());
+    }
+
     public Evidence evidence(String type, String taskId) {
         Row row = mapper.get(type, taskId);
         if (row == null) return null;
