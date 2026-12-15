@@ -27,8 +27,17 @@ public record MovieReleaseOpenListIngestRequest(
         Integer tmdbId,
         @Schema(description = "显式接受未核验风险；默认 false，已知冲突及整理不安全不可绕过")
         @JsonProperty("accept_unverified_risk")
-        boolean acceptUnverifiedRisk
+        boolean acceptUnverifiedRisk,
+        @JsonProperty("replacement_version")
+        @jakarta.validation.constraints.Pattern(regexp = "[a-f0-9]{64}") String replacementVersion
 ) {
+    public MovieReleaseOpenListIngestRequest(String title, String originalTitle, Integer year,
+            String releaseTitle, String indexer, Long size, Integer indexerId, String downloadRef,
+            List<String> resolutionTags, List<String> dynamicRangeTags, Integer tmdbId, boolean risk) {
+        this(title, originalTitle, year, releaseTitle, indexer, size, indexerId,
+                downloadRef, resolutionTags, dynamicRangeTags, tmdbId, risk, null);
+    }
+
 
     public MovieReleaseOpenListIngestRequest(String title, String originalTitle, Integer year, String releaseTitle,
             String indexer, Long size, Integer indexerId, String downloadRef, List<String> resolutionTags,

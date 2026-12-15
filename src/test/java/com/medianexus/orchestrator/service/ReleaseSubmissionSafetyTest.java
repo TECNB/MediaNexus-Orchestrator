@@ -322,7 +322,10 @@ class ReleaseSubmissionSafetyTest {
         cacheTable("Adolescence S01", "Adolescence.S01E01.mkv");
         String title = "Adolescence S01 1080p HDrezka, TVShows, LostFilm";
         safety.rememberSourceTitles(MAGNET, List.of(title));
-        var record = safety.checkManualSeries(null, MAGNET, target, metadata(title, false).selectedRelease(null));
+        var record = safety.checkManualSeries(null, MAGNET, target, metadata(title, false).selectedRelease(null)
+                .withReplacementVersion("a".repeat(64)));
+        assertThat(ReleaseSubmissionSafety.replacementVersion(record)).isEqualTo("a".repeat(64));
+        assertThat(ReleaseSubmissionSafety.replacementVersion("MANUAL; reason=" + record)).isNull();
         var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
         var input = new ManualIngestPlanner.Input("TV", null, "Adolescence", null, null, 1, title, record);
         var decision = planner.plan("/stage", "/library", List.of(
@@ -402,7 +405,8 @@ class ReleaseSubmissionSafetyTest {
         var matches = Map.of(files.get(1).key(), 7, files.get(2).key(), 8);
         var release = metadata("Show 07-09", false).forSelection(
                 new SeriesReleaseOpenListIngestRequest.Selection(matches, false, false), null);
-        var evidence = safety.checkManualSeries(null, MAGNET, target, release);
+        var evidence = safety.checkManualSeries(null, MAGNET, target, release.withReplacementVersion("b".repeat(64)));
+        assertThat(ReleaseSubmissionSafety.replacementVersion(evidence)).isEqualTo("b".repeat(64));
         var planner = new ManualIngestPlanner(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser(), null, null);
         var input = new ManualIngestPlanner.Input("TV", null, "Show", null, null, 1, "Show 07-09", evidence);
         var received = files.stream().map(file -> new OpenListFileInfo(file.path(), file.bytes(), false, "/stage")).toList();

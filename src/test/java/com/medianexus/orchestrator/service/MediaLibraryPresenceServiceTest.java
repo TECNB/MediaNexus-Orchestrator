@@ -38,9 +38,10 @@ class MediaLibraryPresenceServiceTest {
     void manualPreviewAndAdmissionRefuseConflictOrUnavailableEvidence() {
         var replacement = mock(ManualReplacement.class);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "replacement", replacement);
-        when(replacement.preview("TV", 42, 2)).thenReturn(true).thenThrow(new ManualReplacement.Conflict("禁止跨盘替换"));
+        when(replacement.previewVersion("TV", 42, 2)).thenReturn("a".repeat(64)).thenThrow(new ManualReplacement.Conflict("禁止跨盘替换"));
         var allowed = service.checkManual("series", 42, null, 2, "TV");
         assertThat(allowed.exists()).isTrue();
+        assertThat(allowed.replacementVersion()).isEqualTo("a".repeat(64));
         assertThat(allowed.manualReplacementEnabled()).isTrue();
         var refused = service.checkManual("series", 42, null, 2, "TV");
         assertThat(refused.replacementConflict()).contains("跨盘");

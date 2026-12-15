@@ -49,8 +49,8 @@ public class MediaLibraryPresenceService {
         Integer id = resolveTmdbId(tmdbId, bgmId);
         if (id == null) return new MediaLibraryPresenceResponse(false, false, null, null, season);
         try {
-            boolean exists = replacement.preview(category, id, season);
-            return new MediaLibraryPresenceResponse(true, exists, id, null, season, true);
+            String version = replacement.previewVersion(category, id, season);
+            return new MediaLibraryPresenceResponse(true, version != null, id, null, season, true, null, version);
         } catch (ManualReplacement.Conflict conflict) {
             return new MediaLibraryPresenceResponse(false, false, id, null, season, false, conflict.getMessage());
         } catch (EmbyClientException | IllegalStateException unavailable) {

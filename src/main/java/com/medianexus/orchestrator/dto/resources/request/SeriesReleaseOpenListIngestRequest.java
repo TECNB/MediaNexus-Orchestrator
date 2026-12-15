@@ -36,8 +36,18 @@ public record SeriesReleaseOpenListIngestRequest(
         @JsonProperty("episode_matches")
         @Schema(description = "预检返回的待确认文件标识到集号，缺省不指定", nullable = true, requiredMode = Schema.RequiredMode.NOT_REQUIRED)
         java.util.Map<String, Integer> episodeMatches,
-        @jakarta.validation.Valid @JsonProperty("selection") Selection selection
+        @jakarta.validation.Valid @JsonProperty("selection") Selection selection,
+        @JsonProperty("replacement_version")
+        @jakarta.validation.constraints.Pattern(regexp = "[a-f0-9]{64}") String replacementVersion
 ) {
+    public SeriesReleaseOpenListIngestRequest(String title, String originalTitle, Integer seasonNumber, String taskProductType,
+            String releaseTitle, String indexer, Long size, Integer indexerId, String downloadRef,
+            List<String> resolutionTags, List<String> dynamicRangeTags, Integer tmdbId, boolean risk,
+            java.util.Map<String, Integer> matches, Selection selection) {
+        this(title, originalTitle, seasonNumber, taskProductType, releaseTitle, indexer, size, indexerId,
+                downloadRef, resolutionTags, dynamicRangeTags, tmdbId, risk, matches, selection, null);
+    }
+
     @Schema(description = "明确选中的文件及目标集号，按本次选择整理")
     public record Selection(@jakarta.validation.constraints.NotEmpty java.util.Map<String, @Positive Integer> files,
                             @JsonProperty("confirm_season") boolean confirmSeason,

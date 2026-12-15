@@ -233,8 +233,7 @@ class ManualOrganization {
         if ("REJECT".equals(action)) {
             session.transition("REJECTED", "已拒绝，原版与暂存文件均已保留");
         } else if ("CONFIRM_REPLACE".equals(action) && !s.missing().isEmpty()) {
-            session.transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请再次确认是否替换");
-            session.notifyMissing();
+            session.confirmMissing();
         } else {
             if ("RECHECK".equals(action)) {
                 s.milestones.put("CHECK_ACCEPTED", System.currentTimeMillis());
@@ -355,6 +354,17 @@ class ManualOrganization {
         void log(String stage, String message) {
             events.milestone(row.taskType(), row.taskId(), stage, message, null);
         }
+        void confirmMissing() {
+            transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请确认是否替换");
+            notifyMissing();
+        }
+
+        boolean replacementSelected() {
+            String version = ReleaseSubmissionSafety.replacementVersion(s.input.submissionEvidence());
+            return version != null && s.predecessor == null && "PASS".equals(s.decision.verdict())
+                    && version.equals(ManualReplacement.version(s.existing.id(), s.existing.directory(), s.existing.pointers()));
+        }
+
         // 确认关口先落库。进程在通知前退出时，调度器只补通知，沿用企微事件键去重。
         void notifyMissing() {
             String result = notices.sendToWeComUser(s.userId, "missing:" + row.taskId(), "替换后将缺集",
@@ -404,10 +414,14 @@ class ManualOrganization {
                 if (s.existing == null && s.supplement == null && s.predecessor == null && input.season() != null)
                     s.decision = s.decision.forNewSeason();
                 s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
-                if (s.existing != null) {
+                if (s.existing != null && !replacementSelected()) {
                     transition("REPLACE_CONFIRM", (s.predecessor == null ? "已找到同盘旧版，" :
                             "旧版媒体验收异常，已按历史记录和实际目录核对文件。") + "请确认是否替换" +
                             ("MOVIE".equals(input.category()) ? "整部电影" : "第 " + input.season() + " 季"));
+                    return;
+                }
+                if (!s.missing().isEmpty()) {
+                    confirmMissing();
                     return;
                 }
                 save(0);

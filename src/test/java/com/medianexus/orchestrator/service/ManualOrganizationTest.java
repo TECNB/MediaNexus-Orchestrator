@@ -211,6 +211,51 @@ class ManualOrganizationTest {
         assertThat(attempts.get()).isEqualTo(3);
     }
 
+    private void selectedMovie(String oldId) {
+        var old = new ManualReplacement.Existing(oldId, target, "/backup", "proof", Map.of(), List.of(), List.of());
+        String version = ManualReplacement.version("old", target, List.of());
+        var selected = new ManualIngestPlanner.Input("MOVIE", 42, "Arrival", null, 2016, null, null,
+                "MANUAL; replacementVersion=" + version + "; reason=ok");
+        when(planner.plan(eq(temp), eq(target), anyList(), eq(selected)))
+                .thenReturn(new ManualIngestPlanner.Decision(plan, List.of(), "PASS"));
+        when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
+        manual.start("movie", "task", "hash", 1L, temp, target, selected, "owner");
+    }
+
+    @Test void selectedMovieSkipsDuplicateConfirmation() {
+        selectedMovie("old");
+        assertThat(manual.status(row).phase()).isEqualTo("COMPLETE");
+        verify(replacement, times(2)).inspect("MOVIE", 42, null, plan);
+        verify(replacement).backup(any(), anyMap(), any());
+        verifyNoInteractions(notices);
+    }
+
+    @Test void changedVersionRequiresConfirmation() {
+        selectedMovie("changed");
+        assertThat(manual.status(row).phase()).isEqualTo("REPLACE_CONFIRM");
+        verify(replacement, never()).backup(any(), anyMap(), any());
+    }
+
+    @Test void selectedSeasonStopsOnlyForMissingEpisodes() {
+        var seasonPlan = LibraryOrganizationPlan.publish(temp, target, List.of(
+                new LibraryOrganizationPlan.Entry(1, temp + "/one.mkv", "S02E01.mkv", 123, 1, "VIDEO", "正片")));
+        var pointers = List.of(new ManualReplacement.Pointer("one", "one.strm", "one.mkv", 1, null));
+        String version = ManualReplacement.version("old", target, pointers);
+        var selected = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 2, null,
+                "SELECTED_SERIES; replacementVersion=" + version + "; reason=ok");
+        when(paths.media("task", "TV", target)).thenReturn(temp);
+        when(planner.plan(eq(temp), eq(target), anyList(), eq(selected)))
+                .thenReturn(new ManualIngestPlanner.Decision(seasonPlan, List.of(), "PASS"));
+        when(replacement.inspect("TV", 42, 2, seasonPlan)).thenReturn(new ManualReplacement.Existing(
+                "old", target, "/backup", "proof", Map.of(), pointers, List.of(2, 4)));
+        manual.start("series", "task", "hash", 17L, temp, target, selected, "owner");
+        assertThat(manual.status(row).phase()).isEqualTo("MISSING_CONFIRM");
+        verify(notices).sendToWeComUser(eq(17L), eq("missing:task"), anyString(), contains("[2, 4]"), anyString());
+        verify(replacement, never()).backup(any(), anyMap(), any());
+    }
+
     @Test void movieRequiresOneExplicitChoiceBeforeBackup() {
         var old = new ManualReplacement.Existing("old", target, "/backup", "proof", Map.of(), List.of(), List.of());
         when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(old);

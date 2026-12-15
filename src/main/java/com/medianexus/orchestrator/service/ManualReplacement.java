@@ -166,14 +166,31 @@ public class ManualReplacement {
     private record Scope(String id, Path directory, List<Pointer> pointers, Set<String> names, Set<Integer> episodes) {}
 
     /** 下载前只读定位。预览按当前创建盘，实际接单按最终保存路径（重试可能仍在原盘）。 */
-    boolean preview(String category, int tmdbId, Integer season) {
-        return existingAt(category, tmdbId, season, targets.creationRoot(category, null));
+    String previewVersion(String category, int tmdbId, Integer season) {
+        Scope old = locateAt(category, tmdbId, season, targets.creationRoot(category, null));
+        return old == null ? null : version(old.id(), old.directory().toString(), old.pointers());
     }
 
+    // 只绑定搜索时已核实的 Emby 条目和有序指针，备份前仍按完整清单复查。
+    static String version(String id, String directory, List<Pointer> pointers) {
+        try {
+            byte[] data = VERSION_JSON.writeValueAsBytes(List.of(id, directory, pointers));
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (JsonProcessingException | java.security.NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("无法核实旧版标识", failure);
+        }
+    }
+
+    private static final ObjectMapper VERSION_JSON = new ObjectMapper();
+
     boolean existingAt(String category, int tmdbId, Integer season, String destination) {
+        return locateAt(category, tmdbId, season, destination) != null;
+    }
+
+    private Scope locateAt(String category, int tmdbId, Integer season, String destination) {
         var binding = targets.bindingForPath(category, destination)
                 .orElseThrow(() -> new Conflict("未登记目标媒体库，无法核实同盘范围"));
-        return locate(binding, tmdbId, season) != null;
+        return locate(binding, tmdbId, season);
     }
 
     private Scope locate(CategoryBinding binding, Integer tmdbId, Integer season) {

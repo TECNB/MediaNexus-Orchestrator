@@ -200,7 +200,7 @@ public class ProwlarrReleaseIngestService {
                         request.downloadRef(),
                         request.resolutionTags(),
                         request.dynamicRangeTags()
-                ).selectedRelease(null)
+                ).selectedRelease(null).withReplacementVersion(request.replacementVersion())
         );
     }
 
@@ -284,6 +284,8 @@ public class ProwlarrReleaseIngestService {
             if (request.episodeMatches() != null && !request.episodeMatches().isEmpty()) throw badRequest("不能同时提交两套文件匹配");
             releaseMetadata = releaseMetadata.forSelection(request.selection(), group);
         }
+        if (group == null && (request.selection() == null || !request.selection().overrideIdentity()))
+            releaseMetadata = releaseMetadata.withReplacementVersion(request.replacementVersion());
         if (requiresAnimeSeriesTask(request.taskProductType())) {
             return magnetIngestService.createAnimeSeasonSeriesTask(ingestRequest, releaseMetadata);
         }

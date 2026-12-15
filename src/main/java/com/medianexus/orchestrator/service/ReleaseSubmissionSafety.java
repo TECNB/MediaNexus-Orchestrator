@@ -104,8 +104,8 @@ public class ReleaseSubmissionSafety {
             if (selected.table() == null) throw rejected("未取得文件清单，无法核实所选文件");
             var evidence = assessment.selectedSeries(target, sources, selected.table(), release.selection());
             if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
-            return tableRecord(sources, selected.table(), selected.source(),
-                    release.selection().overrideIdentity() ? "SELECTED_ADMIN" : "SELECTED_SERIES", evidence, release.episodeMatches());
+            return recordSelection(release, tableRecord(sources, selected.table(), selected.source(),
+                    release.selection().overrideIdentity() ? "SELECTED_ADMIN" : "SELECTED_SERIES", evidence, release.episodeMatches()));
         }
         var submission = resolveSubmission(hash, magnet, release, manualTitles(magnet, target, release));
         if (submission.table() == null) {
@@ -119,7 +119,8 @@ public class ReleaseSubmissionSafety {
         if (release.episodeMatches() != null) {
             var evidence = assessment.selected(target, submission.titles(), submission.table(), release.episodeMatches());
             if (!"RECOMMENDABLE".equals(evidence.status())) throw rejected(evidence.reason());
-            return tableRecord(submission.titles(), submission.table(), submission.source(), "MANUAL", evidence, release.episodeMatches());
+            return recordSelection(release, tableRecord(submission.titles(), submission.table(), submission.source(),
+                    "MANUAL", evidence, release.episodeMatches()));
         }
         var evidence = assessment.assessManual(target, submission.titles(), submission.table());
         if ("UNSUITABLE".equals(evidence.status())) {
@@ -127,6 +128,28 @@ public class ReleaseSubmissionSafety {
             throw rejected(evidence.reason());
         }
         return tableRecord(submission.titles(), submission.table(), submission.source(), "MANUAL", evidence);
+    }
+
+    // 仅从受理系统生成的固定表头读取，标题、文件名和核验原因均不能授予替换意图。
+    private static final java.util.regex.Pattern REPLACEMENT = java.util.regex.Pattern.compile(
+            "^(?:MANUAL|SELECTED_SERIES); replacementVersion=([a-f0-9]{64}); reason=");
+
+    private static String recordSelection(ReleaseIngestMetadata release, String record) {
+        String version = release.replacementVersion();
+        if (version == null || !version.matches("[a-f0-9]{64}") || release.combinationId() != null
+                || record.startsWith("SELECTED_ADMIN;")) return record;
+        return record.replaceFirst(";", "; replacementVersion=" + version + ";");
+    }
+
+    static String replacementVersion(String record) {
+        if (record == null) return null;
+        var match = REPLACEMENT.matcher(record);
+        return match.find() ? match.group(1) : null;
+    }
+
+    static String submissionMessage(String record, boolean movie) {
+        if (replacementVersion(record) == null) return "提交前安全检查通过";
+        return "新版下载完成并核验通过后，将自动替换旧版。" + (movie ? "" : "若存在缺集，将另行提醒。");
     }
 
     /** 比较端已发现的来源声明与受理共享；去掉 dn/发布标题不能抹掉同 hash 的冲突。 */

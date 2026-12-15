@@ -744,7 +744,7 @@ public class MagnetIngestService {
         MovieMagnetIngestTaskResponse response = toMovieResponse(task);
         try {
             writeMovieLog(taskId, "INFO", "created", "已创建电影磁力任务", "savePath=" + plan.savePath());
-            writeMovieLog(taskId, "INFO", "submission_safety", "提交前安全检查通过", safetyRecord);
+            writeMovieLog(taskId, "INFO", "submission_safety", ReleaseSubmissionSafety.submissionMessage(safetyRecord, true), safetyRecord);
             log.info(
                     "Created movie magnet ingest task taskId={} userId={} magnetHash={} savePath={}",
                     taskId,
@@ -933,7 +933,7 @@ public class MagnetIngestService {
         SeriesMagnetIngestTaskResponse response = toSeriesResponse(task);
         try {
             writeSeriesLog(taskId, "INFO", "created", "已创建磁力任务", "savePath=" + plan.savePath());
-            writeSeriesLog(taskId, "INFO", "submission_safety", "提交前安全检查通过", safetyRecord);
+            writeSeriesLog(taskId, "INFO", "submission_safety", ReleaseSubmissionSafety.submissionMessage(safetyRecord, false), safetyRecord);
             log.info(
                     "Created {} magnet ingest task taskId={} userId={} magnetHash={} savePath={}",
                     persistedProductType,

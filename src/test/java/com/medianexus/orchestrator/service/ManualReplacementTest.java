@@ -140,8 +140,8 @@ class ManualReplacementTest {
     void rejectsCrossDriveAndAmbiguousMoviesAtAdmission() {
         var movie = new ReplacementItem("m", "/strm/old/Movies/Film/v.strm", null, null, List.of("/mount/old/Movies/Film/v.mkv"));
         when(emby.replacementMovies(42)).thenReturn(List.of(), List.of(movie), List.of(movie, movie));
-        assertThat(replacement.preview("MOVIE", 42, null)).isFalse();
-        assertThatThrownBy(() -> replacement.preview("MOVIE", 42, null)).hasMessageContaining("跨盘");
+        assertThat(replacement.previewVersion("MOVIE", 42, null)).isNull();
+        assertThatThrownBy(() -> replacement.previewVersion("MOVIE", 42, null)).hasMessageContaining("跨盘");
         assertThatThrownBy(() -> replacement.existingAt("MOVIE", 42, null, "/new/Movies/Film")).hasMessageContaining("多个");
         verifyNoInteractions(cd2, organizer, mountedVideos);
     }
