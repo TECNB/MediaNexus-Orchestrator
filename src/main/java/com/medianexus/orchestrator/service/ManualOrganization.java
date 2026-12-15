@@ -20,6 +20,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** The scheduler owns execution. HTTP decisions only advance a versioned journal checkpoint. */
 @Component
 class ManualOrganization {
+    private static final long SERIES_IDENTITY_WAIT_MILLIS = 30_000L;
+    private static final long SERIES_RECHECK_MILLIS = 3_000L;
     private final String processId = UUID.randomUUID().toString();
     private final OrganizationJournalMapper mapper;
     private final ObjectMapper json;
@@ -500,11 +502,9 @@ class ManualOrganization {
                 if (s.step != Step.VERIFY || !"series".equals(row.taskType())) throw failure;
                 long now = System.currentTimeMillis();
                 if (s.identityWaitStarted == 0) s.identityWaitStarted = now;
-                long elapsed = now - s.identityWaitStarted;
                 boolean conflict = "EMBY_SERIES_IDENTITY_CONFLICT".equals(failure.reason());
                 if (!conflict && !"EMBY_SERIES_INDEX_OR_IDENTITY_PENDING".equals(failure.reason())) throw failure;
-                if (elapsed >= OrganizationRecoveryJournal.EMBY_IDENTITY_WAIT_MILLIS) throw failure;
-                if (conflict && s.seriesRepairItem == null && elapsed >= 60_000) {
+                if (conflict && s.seriesRepairItem == null) {
                     if (s.existing != null || s.supplement != null || s.predecessor != null
                             || !"TV".equals(s.input.category()) || !"PASS".equals(s.decision.verdict())
                             || s.decision.checks().stream().noneMatch(c -> "identity".equals(c.key()) && "PASS".equals(c.result()))
@@ -513,17 +513,22 @@ class ManualOrganization {
                     var repair = acceptance.prepareSeriesRepair(payload);
                     // Persist before Apply. A lost acknowledgement can only lead to read-back.
                     s.seriesRepairItem = repair.itemId();
-                    s.identityWaitStarted = now;
-                    save(now + 3000);
+                    s.identityWaitStarted = System.currentTimeMillis();
+                    save(s.identityWaitStarted + SERIES_RECHECK_MILLIS);
                     mapping();
                     cd2.verifyFiles(s.snapshot);
                     try { repair.apply().run(); }
                     catch (com.medianexus.orchestrator.integration.emby.EmbyClientException unknown) {
                         log("strm_delivery", "Emby 纠正结果待回读，不重复提交");
                     }
+                    // The write itself may be slow. Give read-back its own observation window.
+                    s.identityWaitStarted = System.currentTimeMillis();
                 }
                 s.message = s.seriesRepairItem == null ? "等待 Emby 剧集身份写入，自动复核中" : "正在回读 Emby 剧集纠正结果";
-                save(System.currentTimeMillis() + 3000);
+                long deadline = s.identityWaitStarted + SERIES_IDENTITY_WAIT_MILLIS;
+                long checkedAt = System.currentTimeMillis();
+                if (checkedAt >= deadline) throw failure;
+                save(Math.min(deadline, checkedAt + SERIES_RECHECK_MILLIS));
                 return false;
             }
         }

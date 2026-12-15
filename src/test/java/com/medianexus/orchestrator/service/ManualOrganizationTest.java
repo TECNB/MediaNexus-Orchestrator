@@ -298,6 +298,34 @@ class ManualOrganizationTest {
         verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
     }
 
+    @Test void pendingSeriesStopsAfterThirtySecondsWithoutWriting() throws Exception {
+        startSeason();
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
+        doThrow(new OrganizationVerificationException("EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", false))
+                .when(acceptance).verify(eq("series"), any());
+        continueWith("CONFIRM_MISSING");
+        var state = manual.read(row);
+        state.identityWaitStarted = System.currentTimeMillis() - 30_000;
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        manual.run(row);
+        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        verify(acceptance, never()).prepareSeriesRepair(any());
+        verify(replacement, never()).cleanup(any(), anyMap(), any());
+    }
+
+    @Test void replacementConflictNeverReidentifiesParent() {
+        startSeason();
+        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+        when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
+        doThrow(new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true))
+                .when(acceptance).verify(eq("series"), any());
+        continueWith("CONFIRM_MISSING");
+        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        verify(acceptance, never()).prepareSeriesRepair(any());
+        verify(replacement, never()).cleanup(any(), anyMap(), any());
+    }
+
     @Test void seriesRepairPersistsIntentAndOnlyObservesAfterLostResponse() throws Exception {
         var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 2, null, null);
         when(paths.media("task", "TV", target)).thenReturn(temp);
@@ -316,9 +344,7 @@ class ManualOrganizationTest {
             throw new com.medianexus.orchestrator.integration.emby.EmbyClientException("timeout");
         }).when(apply).run();
         manual.start("series", "task", "hash", 17L, temp, target, series, "owner");
-        var state = manual.read(row);
-        state.identityWaitStarted -= 61000;
-        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        verify(apply).run(); // The first confirmed mismatch triggers the only write.
         manual.run(row);
         manual.run(row);
         verify(acceptance, never()).recordCompletion(any(), any(), any());
