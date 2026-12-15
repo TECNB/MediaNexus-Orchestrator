@@ -4,7 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure;
-import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2RenameReview;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2FileReview;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
@@ -295,9 +295,9 @@ class ManualOrganization {
             org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
                     "整理核查 task={} step={} actions={} reason={} location={}", row.taskId(), s.step,
                     paused.s.actions, detail, Arrays.stream(failure.getStackTrace()).findFirst().orElse(null));
-            if (failure instanceof CloudDrive2RenameReview) {
-                paused.transition("REVIEW", "暂存文件重命名待核查 · " + detail
-                        + "。已暂停发布，文件已保留，无需重新下载。点击「核查并继续」重新核对，清单一致时仅补改仍为原名的文件");
+            if (failure instanceof CloudDrive2FileReview) {
+                paused.transition("REVIEW", detail
+                        + "。已暂停发布，未清理现场，无需重新下载。点击「核查并继续」重新核对，仅补齐能确认尚未完成的文件");
                 return;
             }
             paused.transition("REVIEW", reason + " · " + detail + "。已保留现场，手动核查后续接，无需重新下载");
@@ -501,10 +501,10 @@ class ManualOrganization {
                 throw new IllegalStateException("原隔离记录已变化，暂未释放认领");
         }
 
-        @Override public boolean consumeRenameRecheck(String key, List<String> sources, List<String> targets) {
+        @Override public boolean consumeFileRecheck(String key, String operation, List<String> sources, List<String> targets) {
             var batch = s.batches.get(key);
             if (!processId.equals(s.publishRecheckProcess) || s.step != Step.PUBLISH
-                    || s.actions.get(key) != ActionState.SENT || batch == null || !"rename".equals(batch.operation())
+                    || s.actions.get(key) != ActionState.SENT || batch == null || !key.equals(batch.key()) || !operation.equals(batch.operation())
                     || batch.blocked() || batch.confirmed() != null || !sources.equals(batch.sources())
                     || !targets.equals(batch.targets())) return false;
             mapping();

@@ -22,11 +22,22 @@ import java.util.function.Consumer;
 
 /** 由快照确定每一波写操作和清单变化。重启时不根据残余文件重新分组或重排步骤。 */
 final class CloudDrive2PublicationSteps {
+    /** 首次写入与补齐共用原批次的有序路径。归拢后的路径可能不在初始快照中。 */
+    record FileBatch(int count, Consumer<List<Integer>> writeSelection) implements Runnable {
+        @Override public void run() {
+            writeSelection.accept(java.util.stream.IntStream.range(0, count).boxed().toList());
+        }
+    }
+
     record Step(int index, String operation, List<String> sources, List<String> targets, Consumer<Map<String, Long>> change, Runnable write) {
         String key() { return PROVIDER + ":" + index + ":" + operation; }
 
         boolean affectsTree() {
-            return !operation.equals("rename") && !operation.equals("gather");
+            return !(write instanceof FileBatch) || publishesFiles();
+        }
+
+        boolean publishesFiles() {
+            return operation.equals("publishFiles") || operation.equals("supplement");
         }
 
         void apply(Map<String, Long> manifest) {
@@ -121,15 +132,7 @@ final class CloudDrive2PublicationSteps {
         var groups = new LinkedHashMap<String, List<String>>();
         for (var file : snapshot.files())
             groups.computeIfAbsent(parentPath(file.renamedPath()), ignored -> new ArrayList<>()).add(file.renamedPath());
-        for (var paths : groups.values()) {
-            for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
-                var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
-                var sources = wave.stream().map(this::cloud).toList();
-                add("publishFiles", List.copyOf(wave), wave.stream().map(path -> join(target, fileName(path))).toList(),
-                        manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
-                        () -> files.move(sources, targetCloud));
-            }
-        }
+        groups.values().forEach(paths -> moveFiles("publishFiles", paths, target, targetCloud));
     }
 
     private void existingTarget(Snapshot snapshot) {
@@ -150,13 +153,7 @@ final class CloudDrive2PublicationSteps {
     private void supplement(Snapshot snapshot, String common) {
         existingTarget(snapshot);
         var paths = snapshot.files().stream().map(file -> join(common, fileName(file.finalPath()))).toList();
-        for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
-            var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
-            var sources = wave.stream().map(this::cloud).toList();
-            add("supplement", List.copyOf(wave), wave.stream().map(path -> join(target, fileName(path))).toList(),
-                    manifest -> wave.forEach(path -> relocate(manifest, path, join(target, fileName(path)))),
-                    () -> files.move(sources, targetCloud));
-        }
+        moveFiles("supplement", paths, target, targetCloud);
         add("cleanup", List.of(stage), List.of(),
                 manifest -> manifest.keySet().removeIf(path -> path.equals(stage) || path.startsWith(stage + "/")),
                 () -> files.delete(List.of(sourceCloud)));
@@ -194,7 +191,7 @@ final class CloudDrive2PublicationSteps {
                     fileName(file.renamedPath()))).toList();
             add("rename", wave.stream().map(FileEvidence::originalPath).toList(), wave.stream().map(FileEvidence::renamedPath).toList(),
                     manifest -> wave.forEach(file -> relocate(manifest, file.originalPath(), file.renamedPath())),
-                    () -> files.renameStaged(operations));
+                    new FileBatch(wave.size(), indices -> files.renameStaged(indices.stream().map(operations::get).toList())));
         }
     }
 
@@ -204,14 +201,16 @@ final class CloudDrive2PublicationSteps {
             String parent = parentPath(file.renamedPath());
             if (!directory.equals(parent)) byParent.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(file.renamedPath());
         }
-        for (List<String> paths : byParent.values()) {
-            for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
-                var wave = paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size()));
-                var sources = wave.stream().map(this::cloud).toList();
-                add("gather", List.copyOf(wave), wave.stream().map(path -> join(directory, fileName(path))).toList(),
-                        manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
-                        () -> files.move(sources, cloud(directory)));
-            }
+        byParent.values().forEach(paths -> moveFiles("gather", paths, directory, cloud(directory)));
+    }
+
+    private void moveFiles(String operation, List<String> paths, String directory, String destination) {
+        for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
+            var wave = List.copyOf(paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size())));
+            var sources = wave.stream().map(this::cloud).toList();
+            add(operation, wave, wave.stream().map(path -> join(directory, fileName(path))).toList(),
+                    manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
+                    new FileBatch(wave.size(), indices -> files.move(indices.stream().map(sources::get).toList(), destination)));
         }
     }
 

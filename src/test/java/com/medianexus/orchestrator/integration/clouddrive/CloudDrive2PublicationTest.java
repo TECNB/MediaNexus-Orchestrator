@@ -446,6 +446,108 @@ class CloudDrive2PublicationTest {
         organizer.verifyFiles(snapshot);
     }
 
+    private Snapshot incompleteWave(String operation, int omissions) {
+        if ("rename".equals(operation)) {
+            drive.omitLast = omissions;
+            return organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3),
+                    source(2, "2.mkv", "b.mkv", "VIDEO", 4)));
+        }
+        drive.omitMoves = omissions;
+        drive.omitDestination = "gather".equals(operation) ? CLOUD : FINAL;
+        var a = source(1, "pack/a.mkv", "a.mkv", "VIDEO", 3);
+        var b = source(2, "pack/b.mkv", "b.mkv", "VIDEO", 4);
+        return switch (operation) {
+            case "gather" -> organizer.capture(plan(a, b, source(3, "c.mkv", "c.mkv", "VIDEO", 5)));
+            case "publishFiles" -> organizer.capture(plan(a, b, source(3, "notes.txt", null, "RETAIN", 5)));
+            case "supplement" -> {
+                drive.put(FINAL + "/old.mkv", 7);
+                yield organizer.captureSupplement(plan(a, b), Map.of("old.mkv", 7L));
+            }
+            default -> throw new AssertionError(operation);
+        };
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"rename", "gather", "publishFiles", "supplement"})
+    void fileWavesRepairOnlyTheMissingFile(String operation) {
+        var snapshot = incompleteWave(operation, 1);
+        organizer.resume(snapshot, states, states::put);
+        if ("rename".equals(operation)) {
+            assertThat(drive.renames.get(1)).containsExactly(new CloudDrive2RenameOperation(CLOUD + "/2.mkv", "b.mkv"));
+        } else {
+            assertThat(drive.moves.get(0)).containsExactly(CLOUD + "/pack/a.mkv", CLOUD + "/pack/b.mkv");
+            assertThat(drive.moves.get(1)).containsExactly(CLOUD + "/pack/b.mkv");
+        }
+        organizer.verifyFiles(snapshot);
+        assertThat(states.values()).containsOnly(DONE);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"rename", "gather", "publishFiles", "supplement"})
+    void fileWavesPauseThenResumeOnlyOnExplicitRecheck(String operation) {
+        var snapshot = incompleteWave(operation, 2);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .isInstanceOf(CloudDrive2FileReview.class).hasMessageContaining("1/2").hasMessageContaining("已自动补");
+        assertThat(drive.deleted).isEmpty();
+        int writes = drive.writes();
+        assertThat(organizer().inspectPublication(snapshot, states)).contains("1/2", "未执行写入");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("未重复提交");
+        assertThat(drive.writes()).isEqualTo(writes);
+        organizer().resume(snapshot, states, new CloudDrive2LibraryOrganizer.PublishRecheck() {
+            public void save(String key, ActionState state) { states.put(key, state); }
+            public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> sources, List<String> targets) { return null; }
+            public boolean consumeFileRecheck(String key, String op, List<String> sources, List<String> targets) {
+                assertThat(op).isEqualTo(operation);
+                assertThat(key).endsWith(":" + op);
+                return true;
+            }
+        });
+        if ("rename".equals(operation)) assertThat(drive.renames.get(2)).hasSize(1);
+        else assertThat(drive.moves.get(2)).containsExactly(CLOUD + "/pack/b.mkv");
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void supplementUsesGatheredSourceForRepair() {
+        drive.put(FINAL + "/old.mkv", 7);
+        var snapshot = organizer.captureSupplement(plan(source(1, "a.mkv", "a.mkv", "VIDEO", 3),
+                source(2, "pack/raw.mkv", "b.mkv", "VIDEO", 4)), Map.of("old.mkv", 7L));
+        drive.omitMoves = 1;
+        drive.omitDestination = FINAL;
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.moves.get(2)).containsExactly(CLOUD + "/b.mkv");
+        assertThat(drive.tree).containsEntry(FINAL + "/old.mkv", 7L);
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void contradictoryReadRecoversWithoutResending() {
+        var snapshot = incompleteWave("publishFiles", 0);
+        drive.staleMovedTargetRefreshes = 1;
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.moves).hasSize(1);
+        organizer.verifyFiles(snapshot);
+    }
+
+    @Test void sameSizeAtBothEndsNeverTriggersRepairOrCleanup() {
+        drive.put(FINAL + "/old.mkv", 7);
+        var snapshot = organizer.captureSupplement(plan(source(1, "main.mkv", "main.mkv", "VIDEO", 12)),
+                Map.of("old.mkv", 7L));
+        drive.skip = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .hasMessageContaining("源和目标同时存在").hasMessageContaining("未自动补移");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+        assertThat(drive.tree).containsEntry(CLOUD + "/main.mkv", 12L).containsEntry(FINAL + "/main.mkv", 12L);
+    }
+
+    @Test void moveTimeoutNeverTriggersAutomaticRepair() {
+        var snapshot = incompleteWave("supplement", 1);
+        drive.loseReceipt = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .hasMessageContaining("DEADLINE_EXCEEDED").hasMessageContaining("未自动补移");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+    }
+
     @Test void renameRepairsOnlyMissingItems() {
         var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3),
                 source(2, "2.mkv", "b.mkv", "VIDEO", 4)));
@@ -473,7 +575,7 @@ class CloudDrive2PublicationTest {
         var snapshot = organizer.capture(plan(source(1, "1.mkv", "a.mkv", "VIDEO", 3)));
         drive.wrongSize = true;
         assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
-                .isInstanceOf(CloudDrive2RenameReview.class).hasMessageContaining("未自动补改");
+                .isInstanceOf(CloudDrive2FileReview.class).hasMessageContaining("未自动补改");
         assertThat(drive.renames).hasSize(1);
         assertThat(drive.moves).isEmpty();
     }
@@ -484,7 +586,7 @@ class CloudDrive2PublicationTest {
                 new Entry(2, STAGE + "/2.mkv", "b.mkv", 4, 19, "VIDEO", "测试清单")));
         drive.omitLast = 2;
         assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
-                .isInstanceOf(CloudDrive2RenameReview.class).hasMessageContaining("1/2")
+                .isInstanceOf(CloudDrive2FileReview.class).hasMessageContaining("1/2")
                 .hasMessageContaining("已自动补改一次").hasMessageContaining("第19集");
         assertThat(organizer().inspectPublication(snapshot, states)).contains("第19集", "未执行写入").doesNotContain("计划外");
         assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("未重复提交");
@@ -493,7 +595,7 @@ class CloudDrive2PublicationTest {
         organizer().resume(snapshot, states, new CloudDrive2LibraryOrganizer.PublishRecheck() {
             public void save(String key, ActionState state) { states.put(key, state); }
             public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> sources, List<String> targets) { return null; }
-            public boolean consumeRenameRecheck(String key, List<String> sources, List<String> targets) { return true; }
+            public boolean consumeFileRecheck(String key, String operation, List<String> sources, List<String> targets) { return true; }
         });
         assertThat(drive.renames.get(2)).containsExactly(new CloudDrive2RenameOperation(CLOUD + "/2.mkv", "b.mkv"));
         organizer.verifyFiles(snapshot);
@@ -588,9 +690,9 @@ class CloudDrive2PublicationTest {
                 source(2, "B/sub.srt", "sub.srt", "SUBTITLE", 12),
                 source(3, "notes.doc", null, "RETAIN", 20)));
         drive.cachedFileMove = true;
-        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待核查");
         assertThat(states.values()).containsExactly(DONE, SENT);
-        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("待核查");
         assertThat(drive.moves).containsExactly(List.of(CLOUD + "/A/main.mkv"));
         assertThat(drive.tree).containsEntry(CLOUD + "/B/sub.srt", 12L).containsEntry(CLOUD + "/notes.doc", 20L);
         assertThat(drive.deleted).isEmpty();
@@ -617,8 +719,8 @@ class CloudDrive2PublicationTest {
         var snapshot = organizer.captureSupplement(plan(source(1, "new.mkv", "new.mkv", "VIDEO", 42)),
                 Map.of("old.mkv", 20L));
         drive.cachedFileMove = true;
-        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
-        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("禁止重发");
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待核查");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("待核查");
         assertThat(states.values()).containsExactly(SENT);
         assertThat(drive.moves).hasSize(1);
         assertThat(drive.deleted).isEmpty();
@@ -675,6 +777,8 @@ class CloudDrive2PublicationTest {
         int omitLast;
         boolean staleRepair;
         boolean wrongSize;
+        int omitMoves;
+        String omitDestination;
         boolean skip;
         boolean loseReceipt;
 
@@ -743,6 +847,10 @@ class CloudDrive2PublicationTest {
 
         @Override public void move(List<String> sources, String targetDirectory) {
             moves.add(sources);
+            if (omitMoves > 0 && targetDirectory.equals(omitDestination)) {
+                omitMoves--;
+                sources = sources.subList(0, sources.size() - 1);
+            }
             for (String source : sources) {
                 if (skip) put(FINAL + "/main.mkv", 12);
                 else relocate(source, join(targetDirectory, fileName(source)));
@@ -826,7 +934,7 @@ class CloudDrive2PublicationTest {
             states.put(key, state);
             if (key.endsWith(":supplement") && state == SENT) throw new IllegalStateException("interrupted");
         })).hasMessage("interrupted");
-        assertThatThrownBy(() -> organizer().resume(legacy, states, states::put)).hasMessageContaining("禁止重发");
+        assertThatThrownBy(() -> organizer().resume(legacy, states, states::put)).hasMessageContaining("待核查");
         assertThat(drive.moves).isEmpty();
         assertThat(drive.deleted).isEmpty();
     }

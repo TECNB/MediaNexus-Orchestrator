@@ -15,6 +15,7 @@ import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.
 import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.Snapshot;
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2PublicationSteps.FileBatch;
 import io.grpc.Status;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -34,7 +35,6 @@ import java.util.function.Supplier;
 final class CloudDrive2Publication implements AutoCloseable {
     private final CloudDrive2PublicationTiming timing;
     static final String PROVIDER = "CD2_STAGED";
-    private static final Set<String> FILE_PUBLICATIONS = Set.of("supplement", "publishFiles");
     private static final int MAX_TREE_ENTRIES = 20_000;
     private static final int MAX_TREE_DEPTH = 64;
     static final long DIRECTORY = -1;
@@ -157,8 +157,8 @@ final class CloudDrive2Publication implements AutoCloseable {
             pending.apply(expected);
             var result = expected;
             recorded.confirm(pending.key(), () -> {
-                if ("rename".equals(pending.operation())) {
-                    new RenameWave(snapshot, pending, result).recheck(layout, checkpoint);
+                if (pending.write() instanceof FileBatch batch) {
+                    new FileWave(snapshot, layout, pending, batch, result).recheck(checkpoint);
                     return;
                 }
                 if (!retryPublish(snapshot, layout, pending, before, result, checkpoint))
@@ -174,7 +174,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             step.apply(after);
             var touched = changedParents(expected, after);
             // 建目录、改名或上一波移动后，强刷可能短暂落后于普通列表。首波已在循环前取证。
-            if (i > next && (step.operation().equals("publish") || FILE_PUBLICATIONS.contains(step.operation())))
+            if (i > next && (step.operation().equals("publish") || step.publishesFiles()))
                 awaitManifest(layout, expected, step.operation() + "Gate");
             checkpoint.scope(step.key(), step.operation(), step.sources(), step.targets());
             var before = expected;
@@ -184,87 +184,101 @@ final class CloudDrive2Publication implements AutoCloseable {
                     checkpoint.blockedBeforeWrite(step.key());
                     throw blocked("写入前目录清单已改变，保留现场 · " + lastDifference);
                 }
-                if ("rename".equals(step.operation())) {
-                    new RenameWave(snapshot, step, after).execute(checkpoint);
+                if (step.write() instanceof FileBatch batch) {
+                    new FileWave(snapshot, layout, step, batch, after).execute(checkpoint);
                     return;
                 }
                 writeAndConfirm(step.operation(), () -> {
                     step.write().run();
                     checkpoint.returned(step.key());
-                }, view -> {
-                    if (!step.affectsTree() && view.ordinary()) return matchesDirectories(touched, after, view);
-                    return matches(layout.roots(), after, view);
-                });
+                }, view -> matches(layout.roots(), after, view));
             });
             expected = after;
         }
     }
 
-    /** 只在首次执行内自动补一次。重启后 SENT 仅核对，只有明确的人工核查才允许再次补改。 */
-    private final class RenameWave {
+    /** 只在首次执行内自动补一次。重启后 SENT 仅核对，只有明确的人工核查才允许再次补齐。 */
+    private final class FileWave {
         private final Snapshot snapshot;
+        private final CloudDrive2PublicationSteps layout;
+        private final FileBatch batch;
+        private final String title;
+        private final String verb;
         private final CloudDrive2PublicationSteps.Step step;
         private final Map<String, Long> after;
         private final Set<String> directories = new LinkedHashSet<>();
         private final Map<String, Long> expected = new LinkedHashMap<>();
         private final Map<String, String> labels = new LinkedHashMap<>();
 
-        RenameWave(Snapshot snapshot, CloudDrive2PublicationSteps.Step step, Map<String, Long> after) {
+        FileWave(Snapshot snapshot, CloudDrive2PublicationSteps layout, CloudDrive2PublicationSteps.Step step,
+                 FileBatch batch, Map<String, Long> after) {
+            this.layout = layout;
+            this.batch = batch;
+            title = switch (step.operation()) {
+                case "rename" -> "暂存文件重命名";
+                case "gather" -> "暂存文件归拢";
+                case "supplement" -> "补集文件移动";
+                case "publishFiles" -> "选中文件移动";
+                default -> throw new IllegalArgumentException("未登记的文件操作");
+            };
+            verb = "rename".equals(step.operation()) ? "补改" : "补移";
             this.snapshot = snapshot;
             this.step = step;
             this.after = after;
             step.sources().forEach(path -> directories.add(parentPath(path)));
+            step.targets().forEach(path -> directories.add(parentPath(path)));
             after.forEach((path, size) -> {
                 if (directories.contains(parentPath(path))) expected.put(path, size);
             });
             for (var entry : snapshot.plan().publication().entries()) {
-                if (entry.episode() != null) labels.put(entry.sourcePath(), "第" + entry.episode() + "集"
+                if (entry.episode() != null && entry.targetName() != null) labels.put(entry.targetName(), "第" + entry.episode() + "集"
                         + ("SUBTITLE".equals(entry.kind()) ? "字幕" : ""));
             }
         }
 
         void execute(Checkpoint checkpoint) {
-            var failure = submit("rename", step.write());
+            var failure = submit(step.operation(), batch);
             if (failure == null) checkpoint.returned(step.key());
-            var result = ordinary();
-            if (result != null && result.complete()) return;
-            if (failure != null && !Set.of(Status.Code.INTERNAL, Status.Code.NOT_FOUND).contains(failure.getStatusCode())) {
-                finish("原请求结果未知（" + failure.getStatusCode() + "），未自动补改");
+            var check = ordinary();
+            if (check != null && check.complete()) {
+                if (step.publishesFiles() || failure != null) finish("普通读取已齐，双端复核未通过", failure, check);
                 return;
             }
-            if (result == null || !result.canRepair()) {
-                result = refreshed("未自动补改");
-                if (result.complete()) return;
-                if (!result.canRepair()) throw review(result, "清单不一致，未自动补改");
+            if (failure != null && !Set.of(Status.Code.INTERNAL, Status.Code.NOT_FOUND).contains(failure.getStatusCode())) {
+                finish("原请求结果未知，未自动" + verb, failure, check);
+                return;
             }
-            repair(result, "已自动补改一次");
-        }
-
-        void recheck(CloudDrive2PublicationSteps layout, Checkpoint checkpoint) {
-            var result = refreshed("正在核对上次改名结果");
-            if (!result.complete()) {
-                if (!result.canRepair()) throw review(result, "清单不一致，未补改");
-                var current = new LinkedHashMap<>(after);
-                result.remaining().forEach(i -> current.put(step.sources().get(i), current.remove(step.targets().get(i))));
-                if (!matches(layout.roots(), current, fresh("renameRecheck")))
-                    throw review(result, "暂存区或发布目录有变化，未补改");
-                if (!(checkpoint instanceof CloudDrive2LibraryOrganizer.PublishRecheck manual)
-                        || !manual.consumeRenameRecheck(step.key(), step.sources(), step.targets()))
-                    throw review(result, "上次请求已登记，未重复提交");
-                repair(result, "本次核查已补改一次");
+            // 正式目录写入不能仅凭缓存决定补移或放行清理。复用同轮强刷结果检查整份清单。
+            if (!step.operation().equals("rename") || failure != null || check == null || !check.canRepair()) {
+                check = reconcile(check, "未自动" + verb);
+                if (check.complete()) return;
+                if (!check.canRepair()) throw review(check, "清单不一致，未自动" + verb);
             }
-            if (!matches(layout.roots(), after, fresh("renameResume")))
-                throw new CloudDrive2RenameReview("本批改名已完成，发布前目录核对未通过 · " + lastDifference);
-        }
-
-        private void repair(RenameCheck check, String attempt) {
-            requireMapping(snapshot);
-            var operations = check.remaining().stream().map(i -> new CloudDrive2RenameOperation(
-                    snapshot.cloudPaths().get(step.sources().get(i)), fileName(step.targets().get(i)))).toList();
-            var failure = submit("renameRepair", () -> files.renameStaged(operations));
+            var failureOnRepair = submitRepair(check);
             var result = ordinary();
-            if (result == null || !result.complete())
-                finish(attempt + (failure == null ? "" : "（" + failure.getStatusCode() + "）"));
+            if (step.publishesFiles() || result == null || !result.complete() || failureOnRepair != null)
+                finish("已自动" + verb + "一次", failureOnRepair, result);
+        }
+
+        void recheck(Checkpoint checkpoint) {
+            var check = refreshed("核对上次操作结果", layout.roots());
+            if (check.complete()) return;
+            if (!check.canRepair()) throw review(check, "清单不一致，未" + verb);
+            if (!(checkpoint instanceof CloudDrive2LibraryOrganizer.PublishRecheck manual)
+                    || !manual.consumeFileRecheck(step.key(), step.operation(), step.sources(), step.targets()))
+                throw review(check, "上次请求已登记，未重复提交");
+            var failure = submitRepair(check);
+            var confirmed = refreshed("本次核查已" + verb + "一次", layout.roots());
+            if (!confirmed.complete()) {
+                var pending = review(confirmed, "本次核查已" + verb + "一次");
+                if (failure != null) pending.addSuppressed(failure);
+                throw pending;
+            }
+        }
+
+        private CloudDrive2ClientException submitRepair(FileCheck check) {
+            requireMapping(snapshot);
+            return submit(step.operation() + "Repair", () -> batch.writeSelection().accept(check.remaining()));
         }
 
         private CloudDrive2ClientException submit(String operation, Runnable write) {
@@ -273,35 +287,66 @@ final class CloudDrive2Publication implements AutoCloseable {
                 write.run();
                 return null;
             } catch (CloudDrive2ClientException failure) {
+                if (failure instanceof CloudDrive2MoveFailure move) timing.uncertainMove(operation, move);
                 return failure;
             } finally {
                 timing.write(operation, start);
             }
         }
 
-        private void finish(String attempt) {
-            var result = refreshed(attempt);
-            if (!result.complete()) throw review(result, attempt);
+        // 同盘移动时强刷也可能短暂落后。只有读数矛盾才再取一次，不能用矛盾结果扩大补移范围。
+        private FileCheck reconcile(FileCheck ordinary, String attempt) {
+            // 私有目录内的核验只读涉及的目录，正式发布与中断续接才需核对全部根。
+            var roots = step.publishesFiles() ? layout.roots() : Set.<String>of();
+            var proof = refreshed(attempt, roots);
+            if (proof.complete() || ordinary == null || ordinary.equals(proof)) return proof;
+            var latest = refreshed(attempt, roots);
+            if (latest.complete()) return latest;
+            if ((!latest.equals(proof) && !latest.equals(ordinary))
+                    || !ordinary.remaining().containsAll(latest.remaining()))
+                throw review(latest, attempt + "，两次目录结果不一致，已停止写入");
+            return latest;
         }
 
-        private RenameCheck ordinary() {
+        private void finish(String attempt, CloudDrive2ClientException failure, FileCheck ordinary) {
+            String detail = failure == null ? attempt : attempt + "（" + failure.getStatusCode() + "）";
             try {
-                return inspect(path -> read(path, false, "renameCheck"));
+                var result = reconcile(ordinary, detail);
+                if (!result.complete()) throw review(result, detail);
+            } catch (CloudDrive2FileReview review) {
+                if (failure != null) review.addSuppressed(failure);
+                throw review;
+            }
+        }
+
+        private FileCheck ordinary() {
+            try {
+                return inspect(path -> read(path, false, step.operation() + "Check"));
             } catch (CloudDrive2ClientException unavailable) {
                 return null;
             }
         }
 
-        private RenameCheck refreshed(String attempt) {
+        private FileCheck refreshed(String attempt, Set<String> roots) {
+            var view = fresh(step.operation() + "Proof");
             try {
-                return inspect(path -> refreshedList(path, "renameProof"));
+                var result = inspect(view::entries);
+                if (!roots.isEmpty() && (result.complete() || result.canRepair())) {
+                    var current = new LinkedHashMap<>(after);
+                    result.remaining().forEach(i -> current.put(step.sources().get(i), current.remove(step.targets().get(i))));
+                    if (!matches(roots, current, view))
+                        throw review(result, attempt + "，其他目录清单有变化 · " + lastDifference);
+                }
+                return result;
+            } catch (CloudDrive2FileReview review) {
+                throw review;
             } catch (CloudDrive2ClientException failure) {
-                throw new CloudDrive2RenameReview(attempt + "，CD2 目录核对失败（" + failure.getStatusCode()
-                        + "），暂时无法确认改名数量");
+                throw new CloudDrive2FileReview(title + "待核查 · " + attempt + "，CD2 目录核对失败（"
+                        + failure.getStatusCode() + "），暂时无法确认完成数量");
             }
         }
 
-        private RenameCheck inspect(Function<String, List<CloudDrive2FileEntry>> listing) {
+        private FileCheck inspect(Function<String, List<CloudDrive2FileEntry>> listing) {
             return verified(() -> {
                 var actual = new LinkedHashMap<String, Long>();
                 for (String directory : directories) {
@@ -312,6 +357,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                 }
                 var remaining = new ArrayList<Integer>();
                 var pending = new ArrayList<String>();
+                var differences = new LinkedHashSet<String>();
                 var planned = new LinkedHashMap<>(expected);
                 for (int i = 0; i < step.sources().size(); i++) {
                     String source = step.sources().get(i);
@@ -319,30 +365,37 @@ final class CloudDrive2Publication implements AutoCloseable {
                     Long size = expected.get(target);
                     if (size.equals(actual.get(target)) && !actual.containsKey(source)) continue;
                     String name = leaf(target);
-                    pending.add(labels.getOrDefault(source, name.length() > 36 ? name.substring(0, 35) + "…" : name));
+                    pending.add(labels.getOrDefault(fileName(target), name.length() > 36 ? name.substring(0, 35) + "…" : name));
                     if (size.equals(actual.get(source)) && !actual.containsKey(target)) {
                         remaining.add(i);
+                        differences.add("rename".equals(step.operation()) ? "仍显示原名" : "仍在源目录，目标目录未发现");
                         planned.remove(target);
                         planned.put(source, size);
-                    }
+                    } else if (actual.containsKey(source) && actual.containsKey(target)) {
+                        differences.add("源和目标同时存在，未覆盖");
+                    } else if (!actual.containsKey(source) && !actual.containsKey(target)) {
+                        differences.add("源和目标均未找到");
+                    } else differences.add("文件大小或类型不符");
                 }
-                return new RenameCheck(remaining, pending, actual.equals(planned));
+                boolean consistent = actual.equals(planned);
+                if (!consistent && remaining.size() == pending.size()) differences.add("目录还有其他清单差异");
+                return new FileCheck(remaining, pending, consistent, String.join("、", differences));
             });
         }
 
-        private CloudDrive2RenameReview review(RenameCheck result, String attempt) {
+        private CloudDrive2FileReview review(FileCheck result, String attempt) {
             int total = step.sources().size();
             int count = result.pending().size();
             String progress = "本批已确认 " + (total - count) + "/" + total + " 个文件";
             int limit = result.pending().stream().anyMatch(name -> name.length() > 12) ? 3 : 10;
-            String detail = count == 0 ? "目录还有其他清单差异" :
-                    (result.canRepair() ? "仍显示原名" : "名称或大小未确认") + "（"
+            String detail = count == 0 ? "" : "，" + result.reason() + "（"
                     + String.join("、", result.pending().stream().limit(limit).toList()) + (count > limit ? "等" + count + "个文件" : "") + "）";
-            return new CloudDrive2RenameReview(progress + "，" + attempt + "，" + detail);
+            if (count == 0 && !result.consistent()) detail = "，" + result.reason();
+            return new CloudDrive2FileReview(title + "待核查 · " + progress + "，" + attempt + detail);
         }
     }
 
-    private record RenameCheck(List<Integer> remaining, List<String> pending, boolean consistent) {
+    private record FileCheck(List<Integer> remaining, List<String> pending, boolean consistent, String reason) {
         boolean complete() { return consistent && pending.isEmpty(); }
         boolean canRepair() { return consistent && !pending.isEmpty() && pending.size() == remaining.size(); }
     }
@@ -443,11 +496,11 @@ final class CloudDrive2Publication implements AutoCloseable {
             step = pending.operation();
             if (actions.get(pending.key()) == ActionState.SENT) {
                 pending.apply(expected);
-                if ("rename".equals(step)) {
-                    var wave = new RenameWave(snapshot, pending, expected);
-                    var check = wave.refreshed("只读核查");
-                    if (!check.complete()) return "暂存文件重命名 · " + wave.review(check, "只读核查，未执行写入").getMessage();
-                    step = "暂存文件重命名";
+                if (pending.write() instanceof FileBatch batch) {
+                    var wave = new FileWave(snapshot, layout, pending, batch, expected);
+                    var check = wave.refreshed("只读核查，未执行写入", layout.roots());
+                    if (!check.complete()) return wave.review(check, "只读核查，未执行写入").getMessage();
+                    return wave.title + " · 源与目标清单吻合，本批已确认 " + pending.sources().size() + " 个文件，未执行写入";
                 }
                 step += "（已登记，只核实结果）";
             }
@@ -504,13 +557,17 @@ final class CloudDrive2Publication implements AutoCloseable {
         View(String forceReason) { this.forceReason = forceReason; }
         boolean ordinary() { return forceReason == null; }
 
+        List<CloudDrive2FileEntry> entries(String path) {
+            return parents.computeIfAbsent(path, key -> refreshedList(key, forceReason));
+        }
+
         boolean directoryPresent(String parent, String name) {
-            return present(parents.computeIfAbsent(parent, path -> refreshedList(path, forceReason)), parent, name);
+            return present(entries(parent), parent, name);
         }
 
         String check(String path, Function<List<CloudDrive2FileEntry>, String> compare) {
             if (!ordinary()) {
-                return compare.apply(parents.computeIfAbsent(path, key -> refreshedList(key, forceReason)));
+                return compare.apply(entries(path));
             }
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (attempt > 0) pause();
@@ -763,11 +820,9 @@ final class CloudDrive2Publication implements AutoCloseable {
         try {
             if (uncertain == null) {
                 await(() -> confirmed.test(new View()) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
-                // 逐文件发布即使回执成功也可能只在缓存中可见，确认每波完成前要有独立双端证据。
-                if (!FILE_PUBLICATIONS.contains(operation)) return;
+                return;
             }
-            String reason = uncertain == null ? operation + "Proof" : "uncertain";
-            await(() -> confirmed.test(fresh(reason)) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
+            await(() -> confirmed.test(fresh("uncertain")) ? Boolean.TRUE : null, "CD2 写入后双端清单未确认，禁止重发");
         } catch (CloudDrive2ClientException failure) {
             if (uncertain != null) failure.addSuppressed(uncertain);
             throw failure;
