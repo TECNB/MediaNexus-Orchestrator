@@ -38,8 +38,6 @@ public class SubtitleFollowup {
     });
     private final AtomicBoolean busy = new AtomicBoolean();
     private boolean ready;
-    private final Set<Job> reviewed = new HashSet<>();
-    private long nextReview;
 
     public SubtitleFollowup(SubtitleFollowupMapper jobs, MovieMagnetIngestTaskMapper movies,
             SeriesMagnetIngestTaskMapper series, AnimeMagnetIngestTaskMapper anime, StrmDeliveryService delivery,
@@ -105,82 +103,35 @@ public class SubtitleFollowup {
                 jobs.interrupted();
                 var job = jobs.next();
                 if (job != null) process(job);
-                else if (System.currentTimeMillis() >= nextReview) {
-                    nextReview = System.currentTimeMillis() + 60000;
-                    var recent = jobs.recentUnfilled();
-                    reviewed.retainAll(recent);
-                    recent.stream().filter(reviewed::add).findFirst().ifPresent(this::review);
-                }
             } catch (RuntimeException failure) {
                 LoggerFactory.getLogger(getClass()).warn("字幕队列暂不可用 error={}", failure.getClass().getSimpleName());
             } finally { busy.set(false); }
         });
     }
 
-    private record Batch(com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.Work work, List<Target> targets) {}
-
-    private Batch inspect(Job job) throws IOException {
-        var owner = users.selectById(job.owner());
-        var paths = delivery.completedPaths("manual_" + job.kind(), job.taskId());
-        if (paths.isEmpty()) paths = delivery.completedPaths(job.kind(), job.taskId());
-        var delivered = Set.copyOf(paths);
-        if (owner == null || paths.isEmpty()) throw new IllegalStateException();
-        String type = libraryType(job.kind());
-        var work = library.deliveredWork(owner, type, paths);
-        String workId = work.id();
-        var targets = files.inspect(library.videos(owner, type, workId)).stream()
-                .filter(t -> delivered.contains(t.video().embyPath().toString()))
-                .filter(t -> job.season() == null || job.season() == t.video().season()).toList();
-        if (targets.size() != paths.size() || targets.stream().map(t -> t.video().season()).distinct().count() != 1
-                || ("movies".equals(type) && targets.size() != 1)) throw new IllegalStateException();
-        return new Batch(work, targets);
-    }
-
-    // 迟到的内封轨道只用于消除误报，不重放取包和写入。
-    void review(Job job) {
-        try {
-            var batch = inspect(job);
-            if (batch.work().id().equals(job.workId()) && batch.targets().stream().noneMatch(SubtitleFollowup::missing))
-                jobs.transition(job, "DONE", "复核确认已有中文字幕，无需补充", job.workId());
-        } catch (RuntimeException | IOException failure) {
-            LoggerFactory.getLogger(getClass()).warn("字幕复核未完成 task={} error={}", job.taskId(), failure.getClass().getSimpleName());
-        }
-    }
-
-    private static boolean probed(Target target) {
-        for (var track : target.video().source().path("MediaStreams")) {
-            if ("Video".equals(track.path("Type").asText()) || "Audio".equals(track.path("Type").asText())) return true;
-        }
-        return false;
-    }
-
     void process(Job queued) {
-        if (jobs.transition(queued, "RUNNING", "正在核对已有字幕", null) != 1) return;
+        if (jobs.transition(queued, "RUNNING", "正在核对外挂字幕", null) != 1) return;
         var job = jobs.get(queued.kind(), queued.taskId());
         String workId = null;
         String issue = "未能对应本次入库的视频，请手动核对";
         try {
-            var batch = inspect(job);
-            var work = batch.work();
-            var targets = batch.targets();
+            var owner = users.selectById(job.owner());
+            var paths = delivery.completedPaths("manual_" + job.kind(), job.taskId());
+            if (paths.isEmpty()) paths = delivery.completedPaths(job.kind(), job.taskId());
+            var delivered = Set.copyOf(paths);
+            if (owner == null || paths.isEmpty()) throw new IllegalStateException();
             String type = libraryType(job.kind());
+            var work = library.deliveredWork(owner, type, paths);
             workId = work.id();
+            var targets = files.inspect(library.videos(owner, type, workId)).stream()
+                    .filter(t -> delivered.contains(t.video().embyPath().toString()))
+                    .filter(t -> job.season() == null || job.season() == t.video().season()).toList();
+            if (targets.size() != paths.size() || targets.stream().map(t -> t.video().season()).distinct().count() != 1
+                    || ("movies".equals(type) && targets.size() != 1)) throw new IllegalStateException();
             var missing = targets.stream().filter(SubtitleFollowup::missing).map(Target::id).collect(Collectors.toSet());
             if (missing.isEmpty()) {
-                jobs.transition(job, "DONE", "已有中文字幕，无需补充", workId);
+                jobs.transition(job, "DONE", "已有中文外挂，无需补充", workId);
                 return;
-            }
-            if (targets.stream().anyMatch(t -> missing.contains(t.id()) && !probed(t))) {
-                String next = switch (queued.state()) {
-                    case "WAITING" -> "PROBE1";
-                    case "PROBE1" -> "PROBE2";
-                    case "PROBE2" -> "PROBE3";
-                    default -> null;
-                };
-                if (next != null) {
-                    jobs.transition(job, next, "等待 Emby 识别内封字幕", workId);
-                    return;
-                }
             }
             if (jobs.transition(job, "RUNNING", "正在搜寻 " + missing.size() + " 个视频的中文字幕", workId) != 1) return;
             issue = "字幕来源暂不可用，请手动补充";
@@ -212,7 +163,7 @@ public class SubtitleFollowup {
     static boolean missing(Target target) {
         if (target.files().stream().anyMatch(f -> f.language().startsWith("zh"))) return false;
         for (var track : target.video().source().path("MediaStreams")) {
-            if (!"Subtitle".equals(track.path("Type").asText())) continue;
+            if (!"Subtitle".equals(track.path("Type").asText()) || !track.path("IsExternal").asBoolean()) continue;
             String label = track.path("Language").asText() + " " + track.path("DisplayTitle").asText() + " " + track.path("Title").asText();
             if (LocalSubtitleFiles.language(label).startsWith("zh") || CHINESE.matcher(label).find()) return false;
         }

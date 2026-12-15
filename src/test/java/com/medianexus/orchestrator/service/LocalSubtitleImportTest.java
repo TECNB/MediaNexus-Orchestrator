@@ -300,6 +300,8 @@ class LocalSubtitleImportTest {
 
     @Test void automaticOnlyFillsDeliveredEpisode() throws Exception {
         var work = library.work("tv", "2");
+        var streams = (com.fasterxml.jackson.databind.node.ArrayNode) library.videos("tv","2").get(1).source().path("MediaStreams");
+        streams.addObject().put("Type","Subtitle").put("IsExternal",false).put("Language","chi");
         var second = imports.list("tv", "2").get(1).id();
         var data = new java.io.ByteArrayOutputStream();
         try (var zip = new java.util.zip.ZipOutputStream(data)) {

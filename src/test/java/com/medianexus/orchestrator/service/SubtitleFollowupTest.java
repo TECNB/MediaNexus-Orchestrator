@@ -40,7 +40,7 @@ class SubtitleFollowupTest {
         verifyNoInteractions(sources);
     }
 
-    @Test void skipInternalAndReportNoCandidates() throws Exception {
+    @Test void externalOnlyAndReportNoCandidates() throws Exception {
         var job = new Job("series","id",5,"剧",1,"WAITING","",null,null);
         var running = new Job("series","id",5,"剧",1,"RUNNING","",null,null);
         when(jobs.transition(eq(job), eq("RUNNING"), anyString(), isNull())).thenReturn(1);
@@ -55,26 +55,17 @@ class SubtitleFollowupTest {
         item.putArray("MediaStreams").addObject().put("Type","Subtitle").put("Language","chi");
         var video = new SubtitleLibrary.VideoSource("v",Path.of(paths.get(0)),Path.of(paths.get(0)),1,1,item);
         when(files.inspect(any())).thenReturn(List.of(new LocalSubtitleFiles.Target(video,"v",List.of(),List.of(),List.of())));
+        var track = (com.fasterxml.jackson.databind.node.ObjectNode) item.path("MediaStreams").get(0);
+        track.put("IsExternal", true);
         service.process(job);
         verifyNoInteractions(sources);
-        verify(jobs).transition(eq(running),eq("DONE"),anyString(),eq("22"));
-        var manual = new Job("series","id",5,"剧",1,"MANUAL","已补充 0/1","22",null);
-        service.review(manual);
-        verify(jobs).transition(eq(manual),eq("DONE"),contains("复核"),eq("22"));
+        verify(jobs).transition(eq(running),eq("DONE"),contains("中文外挂"),eq("22"));
+        track.put("IsExternal", false);
+        service.process(job);
+        verify(sources).primaryCards(eq(5L),any());
         item.remove("MediaStreams");
-        service.review(manual);
-        verify(jobs,times(1)).transition(eq(manual),anyString(),anyString(),anyString());
         service.process(job);
-        verify(jobs).transition(eq(running),eq("PROBE1"),contains("Emby"),eq("22"));
-        var delayed = new Job("series","id",5,"剧",1,"PROBE1","","22",null);
-        when(jobs.transition(eq(delayed),eq("RUNNING"),anyString(),isNull())).thenReturn(1);
-        item.putArray("MediaStreams").addObject().put("Type","Subtitle").put("DisplayTitle","Chinese Simplified (SUBRIP)");
-        service.process(delayed);
-        verify(jobs,times(2)).transition(eq(running),eq("DONE"),anyString(),eq("22"));
-        verifyNoInteractions(sources,imports);
-        item.putArray("MediaStreams").addObject().put("Type","Video");
-        service.process(job);
-        verify(jobs).transition(eq(running),eq("MANUAL"),contains("没有匹配"),eq("22"));
+        verify(jobs,times(2)).transition(eq(running),eq("MANUAL"),contains("没有匹配"),eq("22"));
         verify(sources,never()).primaryPackage(any(),any());
         var hit = card("Show S01");
         when(library.deliveredWork(user,"tv",paths)).thenReturn(new Work("22","tv","Show","","","",""));
