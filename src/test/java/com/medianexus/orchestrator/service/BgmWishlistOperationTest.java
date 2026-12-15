@@ -18,6 +18,27 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class BgmWishlistOperationTest {
+    @Test void weComSendsFoundBeforeCreationEvenWithoutChineseTitle() {
+        Fixture f = new Fixture();
+        var identity = new Identity("SERIES", 1, 1, "作品", "Original", 2024, "SERIES");
+        var release = f.release("Original 1080p").withEvidence(new com.medianexus.orchestrator.dto.resources.response.ReleaseFileEvidence(
+                "RECOMMENDABLE", "完整", 2300000000L, 2000000000L, 2, false, false), List.of("1080p"));
+        when(f.wishlist.evaluateWeComTarget(any())).thenAnswer(call -> {
+            Item item = call.getArgument(0);
+            return new Item(item.subjectId(), item.title(), item.originalTitle(), item.coverUrl(), item.year(), item.updatedAt(),
+                    item.identity(), "ABSENT", "AVAILABLE", true, List.of(), null, false, "NOT_CHECKED", null, null, false);
+        });
+        when(f.tasks.weComCandidates(any(), any())).thenReturn(List.of(release));
+        when(f.tasks.createSeries(any(), any(), eq(f.owner))).thenReturn(new BgmWishlistTaskGateway.ActiveTask("SERIES", "task", "PENDING"));
+        f.service.openWeCom("found", f.owner, "作品 S01");
+        f.service.enqueueWeCom("found", identity, null);
+        f.executor.runPending();
+        var order = org.mockito.Mockito.inOrder(f.notifications, f.tasks);
+        order.verify(f.notifications).sendToWeComUser(eq(1L), contains(":found:"), contains("已找到资源"), contains("2 集"), anyString());
+        order.verify(f.tasks).createSeries(any(), eq(release), eq(f.owner));
+        assertEquals("CREATED", f.rows.get("found").entries().get(0).status());
+    }
+
     @Test void riskContractBindsSnakeCaseAndDefaultsLegacyConstructorsToFalse() throws Exception {
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
         CandidateInput confirmed = json.readValue("""

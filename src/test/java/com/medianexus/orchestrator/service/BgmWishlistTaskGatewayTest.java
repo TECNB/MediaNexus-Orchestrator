@@ -15,6 +15,19 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class BgmWishlistTaskGatewayTest {
+    @Test void weComRechecksSeasonUnderLockAndNeverOverwritesPartialStock() {
+        var f = new Fixture();
+        var target = new Target("SERIES", 1, 1, "作品", "Original", 2024, null, "SERIES");
+        when(f.releases.seasonStock(target)).thenReturn(new SeasonDelivery.Stock("now", null, null, List.of()),
+                new SeasonDelivery.Stock("now", null, null, List.of(new SeasonDelivery.Episode(1, true, false, false, false, "缺少播放入口"))),
+                new SeasonDelivery.Stock("now", "原任务等待确认", null, List.of()));
+        assertNull(f.gateway.seasonRefusal(target));
+        var refusal = assertThrows(BgmWishlistTaskGateway.EligibilityRefusal.class, () -> f.gateway.createSeries(target, f.release, f.owner));
+        assertEquals("SEASON_REVIEW", refusal.reason().code());
+        assertEquals("SEASON_BLOCKED", f.gateway.seasonRefusal(target).code());
+        verify(f.releases, never()).ingestSelectedSeriesForOwner(any(), any());
+    }
+
     @Test void onlyUniquePresenceSkipsSearchAndCreationStillRechecks() {
         Fixture f = new Fixture();
         var target = f.target("SERIES");

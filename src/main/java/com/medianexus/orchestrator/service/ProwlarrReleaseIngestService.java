@@ -103,8 +103,8 @@ public class ProwlarrReleaseIngestService {
     }
 
     ProwlarrReleaseRecommendationResponse recommendWeComSeries(
-            SeriesReleaseRecommendationRequest request, java.util.function.Consumer<ReleaseSearchProgress> progress) {
-        return comparisons.recommendPreferredSeries(request, progress);
+            SeriesReleaseRecommendationRequest request, boolean regularSeries, java.util.function.Consumer<ReleaseSearchProgress> progress) {
+        return comparisons.recommendPreferredSeries(request, regularSeries, progress);
     }
 
     public ProwlarrReleaseRecommendationResponse refreshMovieReleaseRecommendation(
@@ -231,6 +231,11 @@ public class ProwlarrReleaseIngestService {
         String group = java.util.UUID.randomUUID().toString();
         for (var part : packages) submitSeries(part, group);
         return group;
+    }
+
+    SeasonDelivery.Stock seasonStock(BgmWishlistTaskGateway.Target target) {
+        return seasonDelivery.check(new SeasonDelivery.Target(target.tmdbId(), target.seasonNumber(),
+                "ANIME".equals(target.ingestCategory()) ? "ANIME" : "TV", target.title(), target.originalTitle()));
     }
 
     private SeasonDelivery.Stock stock(SeriesReleaseOpenListIngestRequest request) {

@@ -42,6 +42,96 @@ class ReleaseCandidateComparisonTest {
     }
     @AfterEach void close() { search.close(); }
 
+    @Test void weComMovieUsesBothSourcesAndReportsPackageWithoutEpisodeCount() {
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Arrival 2016 1080p", null))));
+        when(guangya.resolve(eq(magnet(1)), any())).thenReturn(table(magnet(1), "Arrival 2016 1080p", "Arrival.2016.1080p.mkv"));
+        var progress = new ArrayList<ProwlarrReleaseIngestService.ReleaseSearchProgress>();
+        var result = search.recommendPreferredMovie(new MovieReleaseRecommendationRequest(null, null,
+                "Arrival", null, 2016, "2160p"), progress::add);
+        assertThat(progress).extracting(ProwlarrReleaseIngestService.ReleaseSearchProgress::source)
+                .containsExactlyInAnyOrder("PanSou", "PanSou", "Prowlarr", "Prowlarr");
+        assertThat(ReleasePreference.summary(result.item(), false)).contains("总容量", "正片", "1 个文件", "PanSou", "1080p")
+                .doesNotContain("集数", "magnet:");
+    }
+
+    @Test void weComIdealUsesOnlyEpisodeBytesAndBilingualWinsTies() {
+        var item = new ProwlarrReleaseItemResponse("Show CHS", 9000000000L, null, null, null, "source", null,
+                null, magnet(1), List.of("1080p"), List.of(), List.of(), null, null);
+        for (long bytes : List.of(799999999L, 800000000L, 1300000000L, 1300000001L)) {
+            var evidence = new ReleaseFileEvidence("RECOMMENDABLE", "ok", 9000000000L, 2 * bytes, 2, false, false);
+            assertThat(ReleasePreference.ideal(item.withEvidence(evidence, item.resolutionTags())))
+                    .isEqualTo(bytes >= 800000000L && bytes <= 1300000000L);
+        }
+        assertThat(ReleasePreference.subtitles("English CHS-ENG")).isGreaterThan(ReleasePreference.subtitles("English CHS"));
+        assertThat(ReleasePreference.subtitles("English")).isZero();
+    }
+
+    @Test void weComDistinguishesFailedDiscoveryFromEmpty() {
+        var target = new ReleaseTarget(List.of("Show"), null, 1, "2160p", 1);
+        assertThatThrownBy(() -> search.automaticSearch(target, false, ignored -> {}))
+                .isInstanceOfSatisfying(ProwlarrReleaseIngestService.NoMatchingReleaseException.class,
+                        failure -> assertThat(failure.reasonCode()).isEqualTo("NO_RELEASE"));
+        when(prowlarr.search(anyString())).thenThrow(new IllegalStateException("offline"));
+        assertThatThrownBy(() -> search.automaticSearch(target, false, ignored -> {}))
+                .isInstanceOfSatisfying(ProwlarrReleaseIngestService.NoMatchingReleaseException.class,
+                        failure -> assertThat(failure.reasonCode()).isEqualTo("EVIDENCE_UNAVAILABLE"));
+    }
+
+    @Test void weComStopsOnVerifiedIdealWhileWebContinuesAndKeepsListOrder() throws Exception {
+        var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        when(tmdb.getTvDetails(eq(10), anyString())).thenReturn(new com.fasterxml.jackson.databind.ObjectMapper().readTree("""
+                {"id":10,"name":"Show","genres":[{"id":18}],"seasons":[{"season_number":1,"episode_count":1}]}
+                """));
+        var aliases = new SeriesReleaseAliases(tmdb);
+        org.springframework.test.util.ReflectionTestUtils.setField(search, "seriesAliases", aliases);
+        search.shareSubmissionEvidence(new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags)));
+        var slow = new CountDownLatch(1);
+        var started = new CountDownLatch(1);
+        when(prowlarr.search("Show S01")).thenAnswer(call -> {
+            started.countDown();
+            slow.await(5, TimeUnit.SECONDS);
+            return List.of(new com.medianexus.orchestrator.integration.prowlarr.ProwlarrRelease(
+                    "Show S01 2160p CHS", 5000000000L, 3, null, null, "index", null, 3, "guid", magnet(2)));
+        });
+        when(client.searchMagnets(any())).thenAnswer(call -> {
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            return new PanSouSearchResult(List.of(entry(1, "Show S01 1080p CHS-ENG", 1000000000L)));
+        });
+        doAnswer(call -> {
+            String link = call.getArgument(0);
+            boolean first = link.equals(magnet(1));
+            String quality = first ? "1080p" : "2160p";
+            long bytes = first ? 1000000000L : 5000000000L;
+            return new TorrentFileTable(PanSouMagnetIdentity.fromUrl(link).orElseThrow(), "Show S01 " + quality,
+                    List.of(new TorrentFileTable.Entry("Show.S01E01." + quality + ".mkv", bytes)), bytes);
+        }).when(guangya).resolve(anyString(), any());
+        try {
+            var result = CompletableFuture.supplyAsync(() -> search.recommendPreferredSeries(
+                    new SeriesReleaseRecommendationRequest(null, 10, null, "Show", null, 1, "2160p"), true, ignored -> {}))
+                    .get(3, TimeUnit.SECONDS);
+            assertThat(result.item().downloadRef()).isEqualTo(magnet(1));
+            assertThat(ReleasePreference.summary(result.item(), true)).contains("1 集", "0.93 GiB", "中英双语", "1 个文件");
+            var web = search.searchSeries(new SeriesReleaseSearchRequest(null, 10, null, "Show", null, 1, "2160p"));
+            assertThat(web.comparison().status()).isEqualTo("RUNNING");
+            slow.countDown();
+            var completed = await(web.comparison().id());
+            assertThat(completed.items()).hasSize(2);
+            assertThat(completed.items().get(0).resolutionTags()).contains("2160p");
+            assertThat(completed.comparison().recommendedRef()).isEqualTo(magnet(1));
+            var anime = search.recommendPreferredSeries(new SeriesReleaseRecommendationRequest(null, 10, null,
+                    "Show", null, 1, "2160p"), false, ignored -> {});
+            assertThat(anime.item().resolutionTags()).contains("2160p");
+        } finally { slow.countDown(); }
+    }
+
+    @Test void weComAcceptsUnmarkedCompletePackButRejectsMissingEpisode() {
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show S01 1080p", 104857600L))));
+        var result = search.automaticSearch(new ReleaseTarget(List.of("Show"), null, 1, "2160p", 1), true, ignored -> {});
+        assertThat(ReleasePreference.summary(result.item(), true)).contains("未标注中文字幕");
+        assertThatThrownBy(() -> search.automaticSearch(new ReleaseTarget(List.of("Show"), null, 1, "2160p", 2), true, ignored -> {}))
+                .isInstanceOf(ProwlarrReleaseIngestService.NoMatchingReleaseException.class);
+    }
+
     @Test void interactiveRangeUsesActualFilesAndIgnoresSpecialsInSeasonCount() throws Exception {
         var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();

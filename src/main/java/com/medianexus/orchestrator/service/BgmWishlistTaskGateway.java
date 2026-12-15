@@ -139,7 +139,8 @@ public class BgmWishlistTaskGateway {
                     target.tmdbId(), null, target.title(), target.originalTitle(), target.year(), "2160p"), progress).items();
         }
         return releases.recommendWeComSeries(new SeriesReleaseRecommendationRequest(
-                null, target.tmdbId(), null, target.title(), target.originalTitle(), target.seasonNumber(), "2160p"), progress).items();
+                null, target.tmdbId(), null, target.title(), target.originalTitle(), target.seasonNumber(), "2160p"),
+                "SERIES".equals(target.ingestCategory()), progress).items();
     }
 
     public com.medianexus.orchestrator.dto.bgm.BgmWishlistOperationContract.Task currentTask(String type, String id) {
@@ -383,11 +384,26 @@ public class BgmWishlistTaskGateway {
         return current == null ? new ActiveTask(saved.taskType(), saved.taskId(), "UNKNOWN") : current;
     }
 
+    Reason seasonRefusal(Target target) {
+        if (target.ingestCategory() == null || !"SERIES".equals(target.mediaType())) return null;
+        var stock = releases.seasonStock(target);
+        if (stock.blocked() != null) return new Reason("SEASON_BLOCKED", stock.blocked());
+        if (stock.episodes().isEmpty()) return null;
+        var unresolved = stock.episodes().stream().filter(e -> !e.indexed()).findFirst();
+        if (unresolved.isPresent()) {
+            var episode = unresolved.get();
+            return new Reason("SEASON_REVIEW", "第 " + episode.number() + " 集" + episode.state() + "，请先核查库存或原任务");
+        }
+        return new Reason("ALREADY_PRESENT", "本季已收录 " + stock.episodes().size() + " 集，不重复入库");
+    }
+
     private ActiveTask createLocked(Target target, Supplier<ActiveTask> submit) {
         BgmDeletion deletion = latestDeletion(target);
         if (deletion != null && !deletion.succeeded()) {
             throw new EligibilityRefusal(deletion.refusal(), null, null);
         }
+        Reason refusal = seasonRefusal(target);
+        if (refusal != null) throw new EligibilityRefusal(refusal, null, null);
         ActiveTask previous = previousTask(target);
         if (previous != null && (deletion == null || !deletion.replaces(previous.taskId()))) {
             throw new EligibilityRefusal(previousTaskReason(previous.status()), null, previous);
@@ -463,7 +479,11 @@ public class BgmWishlistTaskGateway {
     }
 
     public record Target(String mediaType, int tmdbId, Integer seasonNumber, String title,
-                         String originalTitle, Integer year, String bangumiTitle) {
+                         String originalTitle, Integer year, String bangumiTitle, String ingestCategory) {
+        public Target(String mediaType, int tmdbId, Integer seasonNumber, String title, String originalTitle, Integer year,
+                      String bangumiTitle) {
+            this(mediaType, tmdbId, seasonNumber, title, originalTitle, year, bangumiTitle, null);
+        }
         public Target(String mediaType, int tmdbId, Integer seasonNumber, String title, String originalTitle, Integer year) {
             this(mediaType, tmdbId, seasonNumber, title, originalTitle, year, null);
         }

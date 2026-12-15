@@ -299,10 +299,18 @@ public class BgmWishlistService {
     Item evaluateWeComTarget(Item item) {
         var subject = new CollectedSubject(item.subjectId(), item.title(), item.originalTitle(), item.coverUrl(), item.year(), item.updatedAt());
         Item checked = evaluate(subject, item.identity(), null, false, true, Provider.BGM);
+        var reasons = new ArrayList<>(checked.reasons());
+        var identity = item.identity();
+        if (identity != null && "SERIES".equals(identity.mediaType()) && reasons.stream().allMatch(reason ->
+                Set.of("PREVIOUS_TASK", "ALREADY_PRESENT", "ACTIVE_TASK").contains(reason.code()))) {
+            var stock = tasks.seasonRefusal(new BgmWishlistTaskGateway.Target(identity.mediaType(), identity.tmdbId(),
+                    identity.seasonNumber(), identity.title(), identity.originalTitle(), identity.year(), null, identity.ingestCategory()));
+            if (stock != null) reasons.add(0, stock);
+        }
         // 微信记录属于发起人，不返回其他用户可能创建的任务或删除操作 ID。
         return new Item(checked.subjectId(), checked.title(), checked.originalTitle(), checked.coverUrl(),
                 checked.year(), checked.updatedAt(), checked.identity(), checked.libraryStatus(), checked.availability(),
-                checked.eligible(), checked.reasons(), null, false, checked.releaseStatus(), null, null, false);
+                checked.eligible() && reasons.isEmpty(), List.copyOf(reasons), null, false, checked.releaseStatus(), null, null, false);
     }
 
     private Item evaluate(CollectedSubject subject, Identity identity, TaskLink saved, boolean candidate,

@@ -399,7 +399,8 @@ public class BgmWishlistOperationService {
                         List<Search> searches = new ArrayList<>(previous.searches());
                         Search search = new Search(progress.query(), progress.source(), progress.status(), progress.elapsedMs(), progress.resultCount());
                         int queryIndex = -1;
-                        for (int index = 0; index < searches.size(); index++) if (searches.get(index).query().equals(progress.query())) { queryIndex = index; break; }
+                        for (int index = 0; index < searches.size(); index++) if (searches.get(index).query().equals(progress.query())
+                                && (!fromWeCom(operation) || Objects.equals(searches.get(index).source(), progress.source()))) { queryIndex = index; break; }
                         if (queryIndex < 0) searches.add(search); else searches.set(queryIndex, search);
                         return new Entry(previous.item(), previous.status(), previous.startedAt(), List.copyOf(searches),
                                 previous.candidates(), previous.selected(), null, previous.reason(), previous.notification());
@@ -417,7 +418,8 @@ public class BgmWishlistOperationService {
                                 ? "WAITING_RESOURCE" : "WAITING_CONFIRMATION",
                         previous.startedAt(), previous.searches(), noMatch.candidates().stream()
                                 .map(release -> new Candidate(candidateKey(release), release)).toList(),
-                        null, null, reason(noMatch.reasonCode(), noMatch.getMessage() + "，尚未创建任务"), null));
+                        null, null, reason(noMatch.reasonCode(), fromWeCom(operation) && "EVIDENCE_UNVERIFIED".equals(noMatch.reasonCode())
+                                ? "未找到可自动入库的资源，请在资源搜索中核对" : noMatch.getMessage() + "，尚未创建任务"), null));
                 notifyContent(id, subjectId);
                 return false;
             } catch (RuntimeException exception) {
@@ -425,13 +427,22 @@ public class BgmWishlistOperationService {
                 return false;
             }
             selected = candidates.stream().filter(value -> automaticallyRecommendable(value.release())
-                    && hasChineseTitle(value.release().title())).findFirst().orElse(null);
+                    && (fromWeCom(operation) ? value.release().evidence() != null : hasChineseTitle(value.release().title()))).findFirst().orElse(null);
             Candidate choice = selected;
             updateEntry(id, subjectId, previous -> new Entry(previous.item(), choice != null ? "CREATING" : candidates.isEmpty() ? "WAITING_RESOURCE" : "WAITING_CONFIRMATION",
                     previous.startedAt(), previous.searches(), candidates, choice, null,
                     choice != null ? null : reason(candidates.isEmpty() ? "NO_RELEASE" : "REVIEW_REQUIRED", candidates.isEmpty()
                             ? "未找到可推荐的发布资源，尚未创建任务" : "发布需核对中文标题或文件表证据，尚未创建任务"), null));
             if (selected == null) { notifyContent(id, subjectId); return false; }
+        }
+        if (fromWeCom(operation) && !"CREATING".equals(original.status())) {
+            var identity = item.identity();
+            String heading = "已找到资源｜" + identity.title()
+                    + (identity.seasonNumber() == null ? "" : " 第 " + identity.seasonNumber() + " 季");
+            String key = "wecom:" + id + ":found:" + original.startedAt().toEpochMilli();
+            String receipt = notifications.sendToWeComUser(operation.actorUserId(), key, heading,
+                    ReleasePreference.summary(selected.release(), identity.seasonNumber() != null), "/automation/wecom?operation=" + id);
+            updateEntry(id, subjectId, previous -> notice(previous, receipt));
         }
         // 搜索期间配置、目标或在库可能变化；最终提交必须再次核验，人工确认不绕过此边界。
         Item checked = verifyTarget(operation, original);
@@ -490,7 +501,7 @@ public class BgmWishlistOperationService {
     private void notifyWeCom(Operation operation, Entry entry) {
         long subjectId = entry.item().subjectId();
         updateEntry(operation.id(), subjectId, previous -> notice(previous, "PENDING"));
-        String key = "wecom:" + operation.id() + ":" + entry.reason().code();
+        String key = "wecom:" + operation.id() + ":" + entry.reason().code() + ":" + entry.startedAt().toEpochMilli();
         String result = notifications.sendToWeComUser(operation.actorUserId(), key, entry.item().title(),
                 entry.reason().message(), "/automation/wecom?operation=" + operation.id());
         updateEntry(operation.id(), subjectId, previous -> notice(previous, result));
@@ -626,7 +637,7 @@ public class BgmWishlistOperationService {
         if (!before.equals(after)) throw bad("来源配置已变化，请重新发起");
     }
     private static BgmWishlistTaskGateway.Target target(Identity identity) {
-        return new BgmWishlistTaskGateway.Target(identity.mediaType(), identity.tmdbId(), identity.seasonNumber(), identity.title(), identity.originalTitle(), identity.year());
+        return new BgmWishlistTaskGateway.Target(identity.mediaType(), identity.tmdbId(), identity.seasonNumber(), identity.title(), identity.originalTitle(), identity.year(), null, identity.ingestCategory());
     }
     private static Reason reason(String code, String message) { return new Reason(code, message); }
     private static BusinessException bad(String message) { return new BusinessException(ErrorCode.BAD_REQUEST, message, HttpStatus.BAD_REQUEST); }

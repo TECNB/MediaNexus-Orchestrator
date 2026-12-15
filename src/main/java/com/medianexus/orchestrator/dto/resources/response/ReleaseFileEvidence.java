@@ -12,11 +12,17 @@ public record ReleaseFileEvidence(
         @JsonProperty("target_files") @Schema(description = "已识别目标正片文件数；未核验时为 null，不代表 TMDB 精确齐集", nullable = true) Integer targetFiles,
         @Schema(description = "是否含允许的尝鲜或抢先版") boolean preview,
         @Schema(description = "是否存在明确枪版证据") boolean camera,
-        @Schema(description = "手动入库预检，未取得清单或自动任务时为空", nullable = true) Inventory inventory
+        @Schema(description = "手动入库预检，未取得清单或自动任务时为空", nullable = true) Inventory inventory,
+        @JsonProperty("package_files") @Schema(description = "已解析的资源包文件总数，旧记录或未核验时为空", nullable = true) Integer packageFiles
 ) {
     public ReleaseFileEvidence(String status, String reason, Long totalBytes, Long targetBytes, Integer targetFiles,
                                boolean preview, boolean camera) {
         this(status, reason, totalBytes, targetBytes, targetFiles, preview, camera, null);
+    }
+
+    public ReleaseFileEvidence(String status, String reason, Long totalBytes, Long targetBytes, Integer targetFiles,
+                               boolean preview, boolean camera, Inventory inventory) {
+        this(status, reason, totalBytes, targetBytes, targetFiles, preview, camera, inventory, null);
     }
 
     public record Inventory(@Schema(description = "TMDB 目标季集数，电影或目录未知时为空", nullable = true) Integer expected,
