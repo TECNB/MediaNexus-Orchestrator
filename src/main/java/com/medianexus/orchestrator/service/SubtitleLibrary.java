@@ -87,8 +87,26 @@ public class SubtitleLibrary {
 
     public Page list(String type, String query, int page, String exactId) {
         String viewer = viewer(auth.requireCurrentUser());
-        String term = query.strip().toLowerCase(Locale.ROOT);
+        return page(catalog(type, viewer), viewer, query, page, exactId);
+    }
+
+    public record ManualSelection(Page page, String workId) {}
+
+    ManualSelection manualSelection(String type, String title, String workId, List<String> paths) {
+        String viewer = viewer(auth.requireCurrentUser());
         var entries = catalog(type, viewer);
+        String id = "";
+        if (workId != null && !workId.isBlank() && entries.stream().anyMatch(e -> e.work().id().equals(workId))) {
+            id = workId;
+        } else if (!paths.isEmpty()) {
+            var matches = deliveredEntries(entries, type, paths);
+            if (matches.size() == 1) id = matches.get(0).work().id();
+        }
+        return new ManualSelection(page(entries, viewer, title, 1, id), id);
+    }
+
+    private Page page(List<Entry> entries, String viewer, String query, int page, String exactId) {
+        String term = query.strip().toLowerCase(Locale.ROOT);
         var counts = entries.stream().collect(java.util.stream.Collectors.groupingBy(Entry::titleKey,
                 java.util.stream.Collectors.counting()));
         var matches = entries.stream().filter(row -> {
@@ -126,11 +144,15 @@ public class SubtitleLibrary {
     }
 
     Work deliveredWork(User owner, String type, List<String> delivered) {
-        var matches = catalog(type, viewer(owner)).stream().filter(e -> !e.path().isBlank()
-                && delivered.stream().allMatch(path -> "movies".equals(type)
-                ? e.path().equals(path) : Path.of(path).startsWith(Path.of(e.path())))).toList();
+        var matches = deliveredEntries(catalog(type, viewer(owner)), type, delivered);
         if (matches.size() != 1) throw new BusinessException(ErrorCode.CONFLICT, "无法唯一定位本次交付作品");
         return matches.get(0).work();
+    }
+
+    private List<Entry> deliveredEntries(List<Entry> entries, String type, List<String> delivered) {
+        return entries.stream().filter(e -> !e.path().isBlank()
+                && delivered.stream().allMatch(path -> "movies".equals(type)
+                ? e.path().equals(path) : Path.of(path).startsWith(Path.of(e.path())))).toList();
     }
 
     List<VideoSource> videos(User ownerUser, String type, String id) {

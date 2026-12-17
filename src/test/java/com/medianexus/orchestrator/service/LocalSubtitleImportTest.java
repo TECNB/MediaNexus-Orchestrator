@@ -503,4 +503,22 @@ class LocalSubtitleImportTest {
         var p = imports.preview("tv","11",selected.get(0).id(),"","zh-CN",List.of(sub("01.srt")));
         assertTrue(p.files().get(0).reason().isEmpty());
     }
+
+    @Test void manualSelectionUsesVisibleSeriesAndAllDeliveredPaths() {
+        assertEquals("2", library.manualSelection("tv", "旧名", "2", List.of()).workId());
+        var json = new ObjectMapper();
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("7", "Anime", List.of("/anime"))));
+        when(emby.subtitleItems(isNull(), eq("7"), eq("Series"), anyString())).thenReturn(List.of(
+                json.createObjectNode().put("Id","12").put("Name","库名").put("Type","Series").put("Path","/anime/a"),
+                json.createObjectNode().put("Id","13").put("Name","库名").put("Type","Series").put("Path","/anime/ab"),
+                json.createObjectNode().put("Id","14").put("Name","季").put("Type","Season").put("Path","/anime/ab/S01")));
+        var match = library.manualSelection("anime", "任务长标题", null, List.of("/anime/ab/S01/1.strm", "/anime/ab/S01/2.strm"));
+        assertEquals("13", match.workId());
+        assertEquals("库名", match.page().items().get(0).title());
+        verify(emby, times(1)).subtitleItems(isNull(), eq("7"), eq("Series"), anyString());
+        var conflict = library.manualSelection("anime", "库名", null, List.of("/anime/a/1.strm", "/anime/ab/2.strm"));
+        assertEquals("", conflict.workId());
+        assertEquals(2, conflict.page().total());
+        assertEquals("", library.manualSelection("anime", "库名", "14", List.of()).workId());
+    }
 }

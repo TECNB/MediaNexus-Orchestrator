@@ -182,6 +182,15 @@ public class SubtitleFollowup {
         return jobs.get(kind, id);
     }
 
+    public SubtitleLibrary.ManualSelection manualSelection(Job job, String type) {
+        List<String> paths = List.of();
+        if (job.workId() == null || job.workId().isBlank()) {
+            paths = delivery.completedPaths("manual_" + job.kind(), job.taskId());
+            if (paths.isEmpty()) paths = delivery.completedPaths(job.kind(), job.taskId());
+        }
+        return library.manualSelection(type, job.title(), job.workId(), paths);
+    }
+
     List<Job> reminders(long user) {
         initialize();
         return jobs.reminders(user);

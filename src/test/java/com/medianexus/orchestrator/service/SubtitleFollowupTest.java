@@ -116,4 +116,14 @@ class SubtitleFollowupTest {
           """)).size());
         assertTrue(AssrtWeb.parse("<a id='btn_download' href='https://example.com/download/12345/test.zip'>").isEmpty());
     }
+
+    @Test void manualSelectionReusesMovieIdAndRecoversSeriesDelivery() {
+        service.manualSelection(new Job("movie", "m", 5, "电影", null, "MANUAL", "", "9", null), "movies");
+        verifyNoInteractions(delivery);
+        verify(library).manualSelection("movies", "电影", "9", List.of());
+        when(delivery.completedPaths("manual_series", "s")).thenReturn(List.of("/anime/show/1.strm"));
+        service.manualSelection(new Job("series", "s", 5, "标题", 1, "MANUAL", "", null, null), "anime");
+        verify(library).manualSelection("anime", "标题", null, List.of("/anime/show/1.strm"));
+        verify(delivery, never()).completedPaths("series", "s");
+    }
 }
