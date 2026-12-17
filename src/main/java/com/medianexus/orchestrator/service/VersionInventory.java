@@ -13,12 +13,13 @@ record VersionInventory(String revision, List<MediaVersion.Stock> versions, Map<
         record Group(String stored, String resolution, String range) {}
         var groups = new LinkedHashMap<Group, List<MediaVersion.Part>>();
         var migrations = new TreeMap<String, String>();
+        var fileIds = new HashSet<String>();
         for (var pointer : pointers) {
             String name = Path.of(pointer.source()).getFileName().toString();
             var file = byName.get(name);
             Long bytes = sizes.get(name);
             if (file == null || bytes == null || bytes <= 0 || !name.equals(file.name()) || Boolean.TRUE.equals(file.isDir())
-                    || file.identity() == null || file.identity().isBlank())
+                    || file.identity() == null || file.identity().isBlank() || !fileIds.add(file.identity()))
                 throw new Conflict("原版文件尚未核实");
             String base = MediaVersion.base(directory, season, pointer.episode());
             int dot = name.lastIndexOf('.');
@@ -37,6 +38,10 @@ record VersionInventory(String revision, List<MediaVersion.Stock> versions, Map<
             parts.add(new MediaVersion.Part(pointer.episode(), name, file.identity(), file.hash(), bytes,
                     duration, duration == null ? "UNKNOWN" : "TMDB"));
         }
+        if (season != null && groups.values().stream()
+                .map(parts -> parts.stream().map(MediaVersion.Part::episode).collect(java.util.stream.Collectors.toSet()))
+                .distinct().count() > 1)
+            throw new Conflict("各版本集号不完整");
         var stocks = new ArrayList<MediaVersion.Stock>();
         for (var group : groups.entrySet()) {
             var parts = group.getValue();

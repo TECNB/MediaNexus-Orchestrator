@@ -441,6 +441,7 @@ class ManualOrganization {
             if (!Objects.equals(s.predecessor, scheduler.isolatedPredecessor(s.replacementTarget())))
                 throw new ManualReplacement.Conflict("历史隔离记录已变化，停止替换");
             var input = s.input;
+            if (s.predecessor == null && s.intent() != null) return replacement.inspectVersions(input, plan);
             if (s.predecessor == null) return replacement.inspect(input.category(), input.tmdbId(), input.season(), plan);
             try {
                 Row previous = predecessor();

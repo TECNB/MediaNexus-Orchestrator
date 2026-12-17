@@ -37,6 +37,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.ArrayList;
+import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -74,6 +79,7 @@ class ManualReplacementTest {
         doReturn(Optional.of(new CategoryBinding(binding.targetId(), binding.targetName(), "TV", binding.rootPath(),
                 binding.asUuid(), binding.asRequestBodyJson(), output.toString(), binding.embyLibraryId())))
                 .when(targets).bindingForPath("TV", TARGET);
+        doReturn(targets.bindingForPath("TV", TARGET)).when(targets).bindingForPath("TV", binding.rootPath());
         var properties = new CloudDrive2Properties();
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
@@ -120,6 +126,94 @@ class ManualReplacementTest {
         directories.put(TASK, List.of());
     }
 
+    @Test void splitSeasonSupportsAnotherVersionAndProtectsEverySibling() throws Exception {
+        oldSeason();
+        Files.delete(folder.resolve("one.strm"));
+        Files.delete(folder.resolve("two.strm"));
+        var storage = mock(OpenListClient.class);
+        ReflectionTestUtils.setField(replacement, "storage", storage);
+        ReflectionTestUtils.setField(replacement, "timing", mock(TmdbClient.class));
+        var rows = new ArrayList<ReplacementItem>();
+        var files = new ArrayList<OpenListFileInfo>();
+        var mounted = new ArrayList<Listed>();
+        var incoming = new ArrayList<MediaVersion.Part>();
+        var entries = new ArrayList<Entry>();
+        for (int n = 1; n <= 8; n++) {
+            String base = MediaVersion.base(TARGET, 1, n);
+            for (String label : List.of("1080p 3.0Mbps", "2160p 13.5Mbps HDR")) {
+                String stem = base + " - " + label;
+                String name = stem + ".mkv";
+                String id = "episode-" + rows.size();
+                String source = "/mount/new/TV/Show/Season 01/" + name;
+                rows.add(new ReplacementItem(id, episode(stem, n).path(), n, null, List.of(source)));
+                var item = json.createObjectNode().put("Id", id);
+                item.putArray("MediaSources").addObject().put("Path", source).put("Id", "source-" + id);
+                when(emby.subtitleMovie(null, id)).thenReturn(item);
+                files.add(new OpenListFileInfo(name, 111L, false, TARGET, "file-" + id));
+                mounted.add(new Listed(name, SOURCE + "/" + name, 111, false));
+            }
+            String path = STAGE + "/" + n + ".mkv";
+            incoming.add(new MediaVersion.Part(n, path, "new-" + n, null, 101, null, "UNKNOWN"));
+            entries.add(new Entry(n, path, base + " - 720p.mkv", 101, n, "VIDEO", ""));
+        }
+        directories.put(SOURCE, mounted);
+        when(storage.listFiles(TARGET, true)).thenReturn(files);
+        when(emby.replacementEpisodes("season", 1)).thenReturn(rows);
+        var stock = replacement.inventory("TV", 42, 1, null);
+        assertThat(stock.versions()).extracting(MediaVersion.Stock::label)
+                .containsExactly("1080p 3.0Mbps", "2160p 13.5Mbps HDR");
+        stock.versions().forEach(v -> assertThat(v.parts()).hasSize(8));
+        var chosen = stock.versions().get(0);
+        var kept = stock.versions().get(1).parts().stream().map(MediaVersion.Part::path).toList();
+        var input = new ManualIngestPlanner.Input("TV", 42, "Show", null, 2024, 1, null, null);
+        var plan = LibraryOrganizationPlan.publish(STAGE, TARGET, entries);
+        assertThatThrownBy(() -> replacement.inspect("TV", 42, 1, plan)).isInstanceOf(Conflict.class);
+        assertThatThrownBy(() -> replacement.existingAt("TV", 42, 1, TARGET)).isInstanceOf(Conflict.class);
+        var old = replacement.inspectVersions(input, plan);
+        var media = new MediaVersion("incoming", incoming, "720p", null, "");
+        var add = VersionPublication.plan(old, stock, "add:" + stock.revision(), media, plan);
+        assertThat(add.replaced()).isEmpty();
+        assertThat(add.videos(plan)).hasSize(24);
+        archive.isolate(add, actions, actions::put);
+        var replace = VersionPublication.plan(old, stock, "replace:" + stock.revision() + ":" + chosen.id(), media, plan);
+        assertThat(replace.retained().keySet()).containsExactlyInAnyOrderElementsOf(kept);
+        assertThat(replace.replaced()).containsExactlyInAnyOrderElementsOf(chosen.parts().stream().map(MediaVersion.Part::path).toList());
+        assertThat(replace.videos(plan)).hasSize(16);
+        var deletion = replacement.removal("TV", 42, 1, stock.revision(), chosen.id());
+        assertThat(deletion.identities().keySet()).isEqualTo(replace.replaced());
+        assertThat(deletion.pointers()).hasSize(8).allMatch(p -> p.source().contains("1080p"));
+        var frozen = json.readValue(json.writeValueAsBytes(deletion.evidence()), VersionRemoval.class);
+        assertThat(frozen.confirmed(emby)).isFalse();
+        rows.add(rows.get(0));
+        assertThatThrownBy(() -> replacement.inventory("TV", 42, 1, null)).hasMessageContaining("指针重复");
+        rows.remove(rows.size() - 1);
+        var removed = rows.remove(0);
+        assertThatThrownBy(() -> replacement.inventory("TV", 42, 1, null)).isInstanceOf(Conflict.class);
+        rows.add(removed);
+        var file = files.get(0);
+        files.set(0, new OpenListFileInfo(file.name(), 111L, false, TARGET, "changed"));
+        assertThatThrownBy(() -> replacement.removal("TV", 42, 1, stock.revision(), chosen.id())).hasMessageContaining("库存已变化");
+        rows.removeIf(row -> row.path().contains("1080p"));
+        assertThat(frozen.confirmed(emby)).isTrue();
+        when(emby.itemExists(removed.id())).thenReturn(true);
+        assertThat(frozen.confirmed(emby)).isFalse();
+        when(emby.itemExists(removed.id())).thenReturn(false);
+        var sibling = rows.remove(0);
+        assertThat(frozen.confirmed(emby)).isFalse();
+        rows.add(sibling);
+        var changed = json.createObjectNode().put("Id", sibling.id());
+        changed.putArray("MediaSources").addObject().put("Path", sibling.sources().get(0)).put("Id", "changed");
+        when(emby.subtitleMovie(null, sibling.id())).thenReturn(changed);
+        assertThat(frozen.confirmed(emby)).isFalse();
+
+        directories.put(TASK, List.of(directory(BACKUP)));
+        directories.put(BACKUP, List.of());
+        simulateArchiveMoves();
+        archive.isolate(replace, actions, actions::put);
+        assertThat(directories.get(SOURCE)).extracting(Listed::name).containsExactlyInAnyOrderElementsOf(kept);
+        assertThat(directories.get(BACKUP)).extracting(Listed::name).containsExactlyInAnyOrderElementsOf(replace.replaced());
+    }
+
     @Test void versionAcceptanceRequiresBothExactEpisodeSourcesAndSeasonIdentity() throws Exception {
         oldSeason();
         String a = "Show - S01E01 - 1080p", b = "Show - S01E01 - 2160p";
@@ -143,14 +237,7 @@ class ManualReplacementTest {
         assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).isInstanceOf(Conflict.class);
     }
 
-    @Test void scopedExchangeSurvivesLostReceiptAndPreservesSibling() throws Exception {
-        oldSeason();
-        var old = inspect();
-        var publication = new VersionPublication(old, new MediaVersion.Choice("指定替换", "720p", "old"),
-                Map.of("two.mkv", 222L, "two.srt", 30L), java.util.Set.of("one.mkv"), Map.of(), List.of());
-        directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/incoming-0")));
-        directories.put(BACKUP, List.of());
-        directories.put(TASK + "/incoming-0", List.of());
+    private void simulateArchiveMoves() {
         doAnswer(call -> {
             Path source = Path.of((String) call.getArgument(0));
             String dest = call.getArgument(1);
@@ -165,6 +252,17 @@ class ManualReplacementTest {
             if (actions.get("version:one.mkv") == ActionState.SENT) throw new IllegalStateException("timeout");
             return null;
         }).when(cd2).move(anyString(), anyString());
+    }
+
+    @Test void scopedExchangeSurvivesLostReceiptAndPreservesSibling() throws Exception {
+        oldSeason();
+        var old = inspect();
+        var publication = new VersionPublication(old, new MediaVersion.Choice("指定替换", "720p", "old"),
+                Map.of("two.mkv", 222L, "two.srt", 30L), java.util.Set.of("one.mkv"), Map.of(), List.of());
+        directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/incoming-0")));
+        directories.put(BACKUP, List.of());
+        directories.put(TASK + "/incoming-0", List.of());
+        simulateArchiveMoves();
         assertThatThrownBy(() -> archive.isolate(publication, actions, actions::put)).hasMessage("timeout");
         archive.isolate(publication, actions, actions::put);
         verify(cd2).move(SOURCE + "/one.mkv", BACKUP);

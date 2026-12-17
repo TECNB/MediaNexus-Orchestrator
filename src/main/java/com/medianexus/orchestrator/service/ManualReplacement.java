@@ -87,7 +87,7 @@ public class ManualReplacement {
         var pointers = old.pointers().stream().filter(p -> selected.containsKey(path(p.source()).getFileName().toString())).toList();
         if (pointers.size() != selected.size()) throw new Conflict("删除范围与播放入口不一致");
         return new Removal(old.id(), old.directory().getFileName().toString(), version.label(), pointers, selected,
-                VersionRemoval.capture(emby, old.pointers(), pointers));
+                VersionRemoval.capture(emby, old.id(), season, old.pointers(), pointers));
     }
 
     private final EmbyClient emby;
@@ -111,11 +111,29 @@ public class ManualReplacement {
     }
 
     public Existing inspect(String category, Integer tmdbId, Integer season, LibraryOrganizationPlan plan) {
-        return inspect(category, tmdbId, season, plan, null);
+        var old = inspect(category, tmdbId, season, plan, null);
+        if (old != null) requireSingleVersion(old.pointers());
+        return old;
+    }
+
+    Existing inspectVersions(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan) {
+        return inspect(input.category(), input.tmdbId(), input.season(), plan, null);
     }
 
     Existing inspectIsolated(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan, Snapshot previous) {
-        return inspect(input.category(), input.tmdbId(), input.season(), plan, previous);
+        var old = inspect(input.category(), input.tmdbId(), input.season(), plan, previous);
+        if (old != null) requireSingleVersion(old.pointers());
+        return old;
+    }
+
+    private void requireSingleVersion(List<Pointer> pointers) {
+        var seen = new HashSet<Integer>();
+        for (var pointer : pointers) {
+            if (pointer.episode() == null) continue;
+            long last = pointer.end() == null ? pointer.episode() : pointer.end();
+            for (long n = pointer.episode(); n <= last; n++)
+                if (!seen.add((int) n)) throw new Conflict("旧季存在多个版本，请指定版本");
+        }
     }
 
     private Existing inspect(String category, Integer tmdbId, Integer season, LibraryOrganizationPlan plan, Snapshot previous) {
@@ -220,7 +238,9 @@ public class ManualReplacement {
     /** 下载前只读定位。预览按当前创建盘，实际接单按最终保存路径（重试可能仍在原盘）。 */
     String previewVersion(String category, int tmdbId, Integer season) {
         Scope old = locateAt(category, tmdbId, season, targets.creationRoot(category, null));
-        return old == null ? null : version(old.id(), old.directory().toString(), old.pointers());
+        if (old == null) return null;
+        requireSingleVersion(old.pointers());
+        return version(old.id(), old.directory().toString(), old.pointers());
     }
 
     // 只绑定搜索时已核实的 Emby 条目和有序指针，备份前仍按完整清单复查。
@@ -236,7 +256,10 @@ public class ManualReplacement {
     private static final ObjectMapper VERSION_JSON = new ObjectMapper();
 
     boolean existingAt(String category, int tmdbId, Integer season, String destination) {
-        return locateAt(category, tmdbId, season, destination) != null;
+        var old = locateAt(category, tmdbId, season, destination);
+        if (old == null) return false;
+        requireSingleVersion(old.pointers());
+        return true;
     }
 
     private Scope locateAt(String category, int tmdbId, Integer season, String destination) {
@@ -271,6 +294,7 @@ public class ManualReplacement {
         for (var item : items) {
             if (!folder.equals(path(item.path()).getParent()) || item.sources().isEmpty())
                 throw new Conflict("旧版目录不唯一");
+            boolean primary = false;
             for (String version : item.sources()) {
                 String pointer = version.endsWith(".strm") ? version : item.path();
                 if (!folder.equals(path(pointer).getParent()) || !paths.add(pointer))
@@ -282,12 +306,14 @@ public class ManualReplacement {
                         || !names.add(file.getFileName().toString()) || !VideoFileExtensions.isVideo(source)
                         || !sameObject(file, directory.resolve(file.getFileName())))
                     throw new Conflict("旧版指针与媒体源不一致、重复或跨盘，已停止替换");
+                primary |= pointer.equals(item.path());
                 pointers.add(new Pointer(item.id(), pointer, source, item.index(), item.end()));
             }
+            if (!movie && !primary) throw new Conflict("版本主指针缺失");
             if (!movie) {
                 long last = item.end() == null ? item.index() : item.end();
                 for (long episode = item.index(); episode <= last; episode++) {
-                    if (!episodes.add((int) episode)) throw new Conflict("旧季集号重复，无法唯一定位旧版");
+                    episodes.add((int) episode);
                 }
             }
 
@@ -310,7 +336,7 @@ public class ManualReplacement {
         emby.requireOrganizationIdentity(current.id(), input.tmdbId(), input.season());
     }
 
-    /** 后台同集可按版本分行。仅终验允许重复集号，逐条消耗冻结的精确路径。 */
+    /** 后台同集可按版本分行。逐条消耗冻结的精确路径。 */
     private void verifySeasonVersions(ManualIngestPlanner.Input input, VersionPublication publication,
                                       LibraryOrganizationPlan plan) {
         var binding = targets.bindingForPath(input.category(), plan.targetDirectory()).orElseThrow();
