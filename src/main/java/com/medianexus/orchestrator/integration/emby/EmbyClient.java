@@ -253,9 +253,16 @@ public class EmbyClient {
         }
     }
 
+    public JsonNode playbackSources(String userId, String itemId) {
+        JsonNode response = get("/Items/" + encodePath(itemId) + "/PlaybackInfo", Map.of("UserId", userId));
+        if (response.hasNonNull("ErrorCode") || !response.path("MediaSources").isArray())
+            throw new EmbyClientException("Emby 用户播放源清单不完整");
+        return response.path("MediaSources");
+    }
+
     public JsonNode subtitleMovie(String userId, String itemId) {
         String route = userId == null ? "/Items" : "/Users/" + encodePath(userId) + "/Items";
-        JsonNode items = get(route, Map.of("Ids", itemId, "Fields", "Path,MediaSources,MediaStreams",
+        JsonNode items = get(route, Map.of("Ids", itemId, "Fields", "Path,ParentId,MediaSources,MediaStreams",
                 "Recursive", "true")).path("Items");
         if (items.size() != 1 || !itemId.equals(items.get(0).path("Id").asText()))
             throw new EmbyClientException("Emby 电影已发生变化");
@@ -412,6 +419,11 @@ public class EmbyClient {
     }
 
     public void verifyLinkedSubtitles(String item, JsonNode source, List<SubtitleLinkService.Expected> tracks) throws IOException {
+        verifyLinkedSubtitles(item, source, tracks, null);
+    }
+
+    public void verifyLinkedSubtitles(String item, JsonNode source, List<SubtitleLinkService.Expected> tracks,
+                                      String mountedSource) throws IOException {
         for (var entry : tracks) {
             var pointer = entry.pointer();
             var file = entry.track();
@@ -419,7 +431,8 @@ public class EmbyClient {
             if (!file.equals(original) && !java.nio.file.Files.readSymbolicLink(file).equals(original.getFileName()))
                 throw new IOException("版本字幕链接不一致");
             String id = source.path("Id").asText("");
-            if (id.isBlank() || !pointer.toString().equals(source.path("Path").asText()))
+            String path = source.path("Path").asText("");
+            if (id.isBlank() || !(pointer.toString().equals(path) || path.equals(mountedSource)))
                 throw new IOException("版本字幕源身份不一致");
             var expected = SubtitleContent.fromBytes(original.toString(), SubtitleContent.read(original));
             int count = 0;

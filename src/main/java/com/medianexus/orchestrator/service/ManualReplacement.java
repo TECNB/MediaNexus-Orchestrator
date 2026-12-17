@@ -298,16 +298,59 @@ public class ManualReplacement {
 
     /** 旧版清理前还要排除残留版本和集号错配，单靠新路径都已收录无法证明这一点。 */
     void verifyVersions(ManualIngestPlanner.Input input, VersionPublication publication, LibraryOrganizationPlan plan) {
+        if (input.season() != null) {
+            verifySeasonVersions(input, publication, plan);
+            return;
+        }
         var current = locateAt(input.category(), input.tmdbId(), input.season(), plan.targetDirectory());
         var expected = new HashSet<String>();
         publication.videos(plan).forEach(video -> expected.add(path(video.path()).getFileName().toString()));
         if (current == null || !current.directory().equals(path(plan.targetDirectory())) || !expected.equals(current.names()))
             throw new IllegalStateException("版本收录清单不一致，等待重扫");
-        for (var pointer : current.pointers()) {
-            if (input.season() != null && SeasonDelivery.number(path(pointer.source()).getFileName().toString(),
-                    input.season()) != pointer.episode()) throw new Conflict("版本收录集号不匹配");
-        }
         emby.requireOrganizationIdentity(current.id(), input.tmdbId(), input.season());
+    }
+
+    /** 后台同集可按版本分行。仅终验允许重复集号，逐条消耗冻结的精确路径。 */
+    private void verifySeasonVersions(ManualIngestPlanner.Input input, VersionPublication publication,
+                                      LibraryOrganizationPlan plan) {
+        var binding = targets.bindingForPath(input.category(), plan.targetDirectory()).orElseThrow();
+        var season = oldSeason(input.tmdbId(), input.season());
+        Path directory = path(plan.targetDirectory());
+        Path root = path(binding.rootPath());
+        if (season == null || !directory.startsWith(root) || directory.equals(root))
+            throw new Conflict("版本季度目录不明");
+        Path relative = root.relativize(directory);
+        Path folder = path(binding.strmRootPath()).resolve(relative);
+        if (!folder.equals(path(season.path()))) throw new Conflict("版本季度目录不符");
+        emby.requireOrganizationIdentity(season.id(), input.tmdbId(), input.season());
+        Path media = mediaRoot(binding).resolve(relative);
+        var expected = new java.util.HashMap<String, StrmDeliveryService.Video>();
+        for (var video : publication.videos(plan)) {
+            Path ingest = path(video.path());
+            String name = ingest.getFileName().toString();
+            Path source = media.resolve(name);
+            if (!directory.equals(ingest.getParent()) || !VideoFileExtensions.isVideo(name)
+                    || !sameObject(source, ingest) || SeasonDelivery.number(name, input.season()) != video.group()
+                    || expected.put(name, video) != null) throw new Conflict("版本清单或集号不符");
+        }
+        for (var episode : emby.replacementEpisodes(season.id(), input.season())) {
+            if (episode.end() != null && !episode.end().equals(episode.index())) throw new Conflict("版本集号范围不符");
+            boolean primary = false;
+            for (String version : episode.sources()) {
+                Path file = path(version);
+                String leaf = file.getFileName().toString();
+                Path pointer = version.endsWith(".strm") ? file : folder.resolve(leaf.substring(0, leaf.lastIndexOf('.')) + ".strm");
+                if (!folder.equals(pointer.getParent())) throw new Conflict("版本指针目录不符");
+                String source = strm.resolveOwnedMediaSourcePath(pointer.toString());
+                if (source == null || !media.equals(path(source).getParent())
+                        || !(version.equals(source) || version.equals(pointer.toString()))) throw new Conflict("版本指向不符");
+                var video = expected.remove(path(source).getFileName().toString());
+                if (video == null || !episode.index().equals(video.group())) throw new Conflict("版本重复或集号不符");
+                primary |= pointer.toString().equals(episode.path());
+            }
+            if (!primary) throw new Conflict("版本主指针缺失");
+        }
+        if (!expected.isEmpty()) throw new Conflict("版本收录清单不完整");
     }
 
     void verifyPublished(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan) {

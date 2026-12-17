@@ -120,6 +120,29 @@ class ManualReplacementTest {
         directories.put(TASK, List.of());
     }
 
+    @Test void versionAcceptanceRequiresBothExactEpisodeSourcesAndSeasonIdentity() throws Exception {
+        oldSeason();
+        String a = "Show - S01E01 - 1080p", b = "Show - S01E01 - 2160p";
+        var one = episode(a, 1);
+        var two = episode(b, 1);
+        String dir = "/mount/new/TV/Show/Season 01/";
+        var old = new Existing("season", TARGET, BACKUP, "proof", Map.of(a + ".mkv", 111L),
+                List.of(new ManualReplacement.Pointer("one", one.path(), dir + a + ".mkv", 1, null)), List.of());
+        var publication = new VersionPublication(old, new MediaVersion.Choice("新增", "2160p", null),
+                old.files(), java.util.Set.of(), Map.of(), List.of());
+        var frozen = LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(
+                new Entry(1, STAGE + "/a.mkv", b + ".mkv", 101, 1, "VIDEO", "")));
+        var input = new ManualIngestPlanner.Input("TV", 42, "Show", null, 2024, 1, null, null);
+        var first = new ReplacementItem("one", one.path(), 1, null, List.of(dir + a + ".mkv"));
+        var second = new ReplacementItem("two", two.path(), 1, null, List.of(dir + b + ".mkv"));
+        when(emby.replacementEpisodes("season", 1)).thenReturn(List.of(first, second), List.of(first),
+                List.of(first, new ReplacementItem("two", two.path(), 2, null, second.sources())));
+        replacement.verifyVersions(input, publication, frozen);
+        verify(emby).requireOrganizationIdentity("season", 42, 1);
+        assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).isInstanceOf(Conflict.class);
+        assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).isInstanceOf(Conflict.class);
+    }
+
     @Test void scopedExchangeSurvivesLostReceiptAndPreservesSibling() throws Exception {
         oldSeason();
         var old = inspect();

@@ -18,7 +18,7 @@ public final class SubtitleLinkService {
             .mapToObj(i -> new Object()).toArray();
     private static final Pattern SUB = Pattern.compile("(?i)(?:\\.[\\p{L}\\d_-]+)*\\.(?:srt|ass|ssa|vtt|sup)$");
     private static final Pattern MANAGED = Pattern.compile("\\.rmn([0-9a-f]{16})[0-9a-f]{16}(?=\\.)");
-    private static final Pattern LEGACY = Pattern.compile("(?i)^ (?:2160|1080|720|576|480|360)p(?=\\.)");
+    private static final Pattern LEGACY = Pattern.compile("(?i)^ (?:2160|1080|720|576|480|360)p(?: (?:x26[45]|H\\.?26[45]|HEVC|AVC|WEB[- .]?DL|WEBRip|BluRay|HDR10\\+?|HDR|DV|SDR))*(?=\\.)");
     private static final Pattern LABEL = Pattern.compile("(?i)(?:\\d+p|\\d+\\.\\d{1,3}Mbps|HDR10\\+?|HDR|DV|SDR)(?: (?:\\d+\\.\\d{1,3}Mbps|HDR10\\+?|HDR|DV|SDR))*");
 
     static boolean subtitle(String name) {
@@ -96,6 +96,7 @@ public final class SubtitleLinkService {
         }
         for (var group : groups.entrySet()) {
             String base = group.getKey();
+            var shared = new HashMap<String, List<Path>>();
             for (String original : originals) {
                 if (!original.startsWith(base)) continue;
                 String suffix = original.substring(base.length());
@@ -107,6 +108,15 @@ public final class SubtitleLinkService {
                     suffix = suffix.substring(start);
                 }
                 if (!SUB.matcher(suffix).matches()) continue;
+                if (!group.getValue().contains(original.substring(0, original.length() - suffix.length()))) {
+                    var peers = shared.computeIfAbsent(suffix, ignored -> new ArrayList<>());
+                    boolean duplicate = false;
+                    for (Path peer : peers) {
+                        if (Files.mismatch(peer, dir.resolve(original)) == -1) { duplicate = true; break; }
+                    }
+                    if (duplicate) continue;
+                    peers.add(dir.resolve(original));
+                }
                 String revision = ".rmn" + digest(original, null) + digest(original, dir.resolve(original));
                 for (String stem : group.getValue()) {
                     Path body = dir.resolve(original);
@@ -116,6 +126,22 @@ public final class SubtitleLinkService {
             }
         }
         return expected;
+    }
+
+    /** 原任务复验只能补齐冻结指针的链接，不清理同目录其他任务的链接。 */
+    public static void restoreLinks(Path root, Path pointer) throws IOException {
+        Path dir = pointer.getParent().toRealPath();
+        if (!dir.startsWith(root.toRealPath())) throw new IOException("字幕目录越界");
+        synchronized (LOCKS[Math.floorMod(dir.hashCode(), LOCKS.length)]) {
+            for (var entry : expected(pointer)) {
+                Path link = entry.track();
+                if (link.equals(entry.original())) continue;
+                Path target = entry.original().getFileName();
+                if (Files.notExists(link, NOFOLLOW_LINKS)) Files.createSymbolicLink(link, target);
+                if (!Files.readSymbolicLink(link).equals(target) || !Files.isReadable(link))
+                    throw new IOException("共享字幕链接待核查");
+            }
+        }
     }
 
     private static void reconcile(Path dir, Path alias, Map<Path, List<Expected>> changed) throws IOException {

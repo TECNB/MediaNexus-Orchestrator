@@ -30,6 +30,33 @@ class SubtitleLinkServiceTest {
         assertEquals(2, links().size());
     }
 
+    @Test void legacyReleaseTagsPreserveBothOriginalsPerEpisode() throws Exception {
+        String base = "Show - S01E01";
+        var a = Files.writeString(root.resolve(base + " - 1080p 3.0Mbps.strm"), "a");
+        var b = Files.writeString(root.resolve(base + " - 2160p 13.5Mbps HDR.strm"), "b");
+        var one = Files.writeString(root.resolve(base + " 1080p x264.zh.srt"), "one");
+        var two = Files.writeString(root.resolve(base + " 2160p WEB-DL H.265 HDR.zh.srt"), "two");
+        Files.writeString(root.resolve("Show - S01E02 1080p x264.zh.srt"), "other");
+        SubtitleLinkService.reconcile(root, List.of(a.toString()));
+        SubtitleLinkService.reconcile(root, List.of(b.toString()));
+        assertEquals(4, links().size());
+        for (var pointer : List.of(a, b)) {
+            var tracks = SubtitleLinkService.expected(pointer);
+            assertEquals(List.of(one, two), tracks.stream().map(SubtitleLinkService.Expected::original).toList());
+            for (var track : tracks) assertTrue(Files.isSameFile(track.original(), track.track()));
+        }
+    }
+
+    @Test void sameLegacyBodyAndLanguageShareOneTrackWithoutDeletingOriginals() throws Exception {
+        var pointer = Files.writeString(root.resolve("Show - S01E01 - 1080p.strm"), "a");
+        var one = Files.writeString(root.resolve("Show - S01E01 1080p x264.zh-CN.srt"), "same");
+        var two = Files.writeString(root.resolve("Show - S01E01 2160p WEB-DL H.265 HDR.zh-CN.srt"), "same");
+        SubtitleLinkService.restoreLinks(root, pointer);
+        assertEquals(1, links().size());
+        assertEquals("same", Files.readString(one));
+        assertEquals("same", Files.readString(two));
+    }
+
     @Test void revisionsRebuildAndRemoval() throws Exception {
         var first = Files.writeString(root.resolve("Legacy (2025) - 360p 1.1Mbps.strm"), "a");
         var second = Files.writeString(root.resolve("Legacy (2025) - 1080p 2.2Mbps.strm"), "b");

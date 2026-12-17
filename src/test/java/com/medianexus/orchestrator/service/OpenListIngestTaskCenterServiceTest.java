@@ -166,6 +166,31 @@ class OpenListIngestTaskCenterServiceTest {
     }
 
     @Test
+    void reverifyRequiresOriginalAdministratorAndCurrentReview() {
+        String id = "989b35f8-c532-4c00-8a42-20be7e98ece1";
+        var task = seriesTask(id, "Show", "SERIES", LocalDateTime.now());
+        task.setCreatedByUserId(1L);
+        task.setStatus("ORGANIZING");
+        task.setStage("review");
+        task.setTmdbId(226529);
+        task.setSeasonNumber(1);
+        when(seriesTaskMapper.selectById(id)).thenReturn(task);
+        when(journal.manualStatus("series", id)).thenReturn(new OrganizationRecoveryJournal.ManualStatus(
+                null, "REVIEW", "pending", List.of("REVERIFY"), 40, List.of(), java.util.Map.of(), null));
+        var request = new OpenListIngestDecisionRequest("REVERIFY", 40L);
+        authService.currentUser = user(1L, "USER");
+        assertThatThrownBy(() -> service.decide("series", id, request)).hasMessageContaining("原管理员");
+        authService.currentUser = user(2L, "ADMIN");
+        assertThatThrownBy(() -> service.decide("series", id, request)).hasMessageContaining("原管理员");
+        authService.currentUser = user(1L, "ADMIN");
+        assertThatThrownBy(() -> service.decide("series", id, new OpenListIngestDecisionRequest("REVERIFY", 39L)))
+                .hasMessageContaining("状态已变化");
+        verify(journal, never()).decide("series", id, "REVERIFY", 40L);
+        service.decide("series", id, request);
+        verify(journal).decide("series", id, "REVERIFY", 40L);
+    }
+
+    @Test
     void manualCancelRequiresOwnerCurrentReceiptAndDownloadStage() {
         var task = movieTask("m", "电影", "DOWNLOADING", "hash", LocalDateTime.now());
         task.setStage("downloading");

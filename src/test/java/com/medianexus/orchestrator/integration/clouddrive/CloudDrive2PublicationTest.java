@@ -555,7 +555,7 @@ class CloudDrive2PublicationTest {
 
     @Test void contradictoryReadRecoversWithoutResending() {
         var snapshot = incompleteWave("publishFiles", 0);
-        drive.staleMovedTargetRefreshes = 1;
+        drive.staleMovedTargetRefreshes = 4;
         organizer.resume(snapshot, states, states::put);
         assertThat(drive.moves).hasSize(1);
         organizer.verifyFiles(snapshot);

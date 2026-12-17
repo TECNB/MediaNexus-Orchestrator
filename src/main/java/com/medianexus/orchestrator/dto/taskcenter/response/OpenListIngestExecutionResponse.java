@@ -17,7 +17,7 @@ public record OpenListIngestExecutionResponse(
         @Schema(description = "IDENTITY_CONFIRM、REPLACE_CONFIRM、MISSING_CONFIRM、REVIEW、STOPPED、ORGANIZING、MOUNT、STRM、EMBY、COMPLETE 或 REJECTED，暂无阶段证据时为 null", nullable = true)
         String phase,
         @Schema(description = "当前阶段说明，无说明时为 null", nullable = true) String message,
-        @Schema(description = "当前用户可执行的 CONFIRM_IDENTITY、CONFIRM_REPLACE、CONFIRM_MISSING、REJECT、RECHECK 或 RESUME")
+        @Schema(description = "当前用户可执行的 CONFIRM_IDENTITY、CONFIRM_REPLACE、CONFIRM_MISSING、REJECT、RECHECK、REVERIFY（保留双源复验）或 RESUME")
         List<String> actions,
         @Schema(description = "执行版本，未记录版本也无可用操作时为 null", nullable = true) Long revision,
         @Schema(description = "替换后将失去的旧集号") @JsonProperty("missing_episodes") List<Integer> missingEpisodes,

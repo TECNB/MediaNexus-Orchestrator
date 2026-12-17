@@ -106,7 +106,7 @@ class ManualOrganizationTest {
                 failPhase = null;
                 return 0;
             }
-            row = new Row(row.taskType(), "task", payload, "MANUAL", call.getArgument(3), row.version() + 1,
+            row = new Row(row.taskType(), row.taskId(), payload, "MANUAL", call.getArgument(3), row.version() + 1,
                     row.ownerToken(), call.getArgument(4), 0, null);
             return 1;
         });
@@ -116,6 +116,86 @@ class ManualOrganizationTest {
             return null;
         }).when(tx).executeWithoutResult(any());
         when(cd2.readStaging(temp)).thenReturn(List.of(new OpenListFileInfo("film.mkv", 123L, false, temp)));
+    }
+
+    @Test void reverifyOnlyReviewedAdditionAndNeverExchangeAfterRestart() throws Exception {
+        String id = "989b35f8-c532-4c00-8a42-20be7e98ece1";
+        var archive = mock(ManualReplacementArchive.class);
+        var auth = mock(AuthService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(manual, "auth", auth);
+        when(paths.media(id, "TV", target)).thenReturn(temp);
+        when(mapper.manualStage(eq("series"), eq(id), anyString(), anyString(), any())).thenReturn(1);
+        when(mapper.get("series", id)).thenAnswer(call -> row);
+        when(client.usesPat(target)).thenReturn(true);
+        var state = new ManualOrganization.State();
+        state.temp = temp;
+        state.target = target;
+        state.userId = 1L;
+        state.hash = "hash";
+        state.directory = client.offlineDirectoryForPath(target);
+        state.input = new ManualIngestPlanner.Input("TV", 226529, "Show", null, 2024, 1, null,
+                "SELECTED_SERIES; replacementVersion=add:" + "a".repeat(64) + "; reason=ok");
+        state.phase = "REVIEW";
+        state.step = ManualOrganization.Step.ROLLBACK;
+        state.rollbackReason = "DELIVERY_EMBY_PENDING";
+        state.milestones.put("T4", 1L);
+        var done = com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.DONE;
+        for (String key : List.of("root", "task", "incoming")) state.actions.put("exchange:0:true:" + key, done);
+        var prior = new java.util.ArrayList<MediaVersion.Part>();
+        var incoming = new java.util.ArrayList<MediaVersion.Part>();
+        var pointers = new java.util.ArrayList<ManualReplacement.Pointer>();
+        var retained = new java.util.HashMap<String, Long>();
+        var migrations = new java.util.HashMap<String, String>();
+        var files = new java.util.ArrayList<OpenListFileInfo>();
+        var entries = new java.util.ArrayList<LibraryOrganizationPlan.Entry>();
+        for (int n = 1; n <= 8; n++) {
+            String old = "old" + n + ".mp4", a = "a" + n + ".mp4", b = "b" + n + ".mkv";
+            prior.add(new MediaVersion.Part(n, old, old, null, 100, null, "UNKNOWN"));
+            incoming.add(new MediaVersion.Part(n, temp + "/" + b, b, null, 200, null, "UNKNOWN"));
+            state.actions.put("version:" + old, done);
+            retained.put(a, 100L);
+            migrations.put(old, a);
+            pointers.add(new ManualReplacement.Pointer(old, "/" + old + ".strm", "/" + old, n, null));
+            files.add(new OpenListFileInfo(a, 100L, false, target, old));
+            files.add(new OpenListFileInfo(b, 200L, false, target, b));
+            entries.add(new LibraryOrganizationPlan.Entry(n, temp + "/" + b, b, 200, n, "VIDEO", ""));
+        }
+        var old = new ManualReplacement.Existing("season", target, "/backup", "proof", Map.of(), pointers, List.of());
+        state.publication = new VersionPublication(old, new MediaVersion.Choice("新增", "2160p", null),
+                retained, java.util.Set.of(), migrations, prior);
+        state.media = new MediaVersion("new", incoming, "2160p", null, "");
+        var frozen = LibraryOrganizationPlan.publish(temp, target, entries);
+        state.decision = new ManualIngestPlanner.Decision(frozen, List.of(), "PASS", java.util.Set.of(), true);
+        state.snapshot = new Snapshot(frozen, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account", retained);
+        row = new Row("series", id, json.writeValueAsString(state), "MANUAL", "WAITING", 40, "owner", Long.MAX_VALUE, 0, null);
+        assertThat(manual.status(row).actions()).containsExactly("REVERIFY");
+        var other = new Row("series", "other", row.payload(), "MANUAL", "WAITING", 40, "owner", Long.MAX_VALUE, 0, null);
+        var refused = IllegalStateException.class;
+        org.junit.jupiter.api.Assertions.assertThrows(refused, () -> manual.decide(other, "REVERIFY", 40));
+        org.junit.jupiter.api.Assertions.assertThrows(refused, () -> manual.decide(row, "RECHECK", 40));
+        org.junit.jupiter.api.Assertions.assertThrows(refused, () -> manual.decide(row, "REVERIFY", 39));
+        state.actions.put("exchange:0:true:new:b1.mkv", done);
+        var changed = new Row("series", id, json.writeValueAsString(state), "MANUAL", "WAITING", 40, "owner", Long.MAX_VALUE, 0, null);
+        org.junit.jupiter.api.Assertions.assertThrows(refused, () -> manual.decide(changed, "REVERIFY", 40));
+        var wrong = new java.util.ArrayList<>(files);
+        wrong.set(0, new OpenListFileInfo("a1.mp4", 100L, false, target, "changed"));
+        when(client.listFiles(target, true)).thenReturn(wrong, files);
+        org.junit.jupiter.api.Assertions.assertThrows(refused, () -> manual.decide(row, "REVERIFY", 40));
+        verifyNoInteractions(delivery, cd2, replacement, acceptance);
+        manual.decide(row, "REVERIFY", 40);
+        verify(delivery).reverifyAddition(eq(target), argThat(v -> v.size() == 16), any());
+        verify(replacement).verifyVersions(any(), any(), any());
+        verify(cd2).verifyFiles(any());
+        var restarted = new ManualOrganization(mapper, json, tx, paths, client, scheduler, planner, cd2,
+                replacement, notices, mock(IngestTaskEvents.class), delivery, acceptance);
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted, "auth", auth);
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted, "archive", archive);
+        when(delivery.status("manual_series", id)).thenReturn("FAILED");
+        restarted.run(row);
+        assertThat(restarted.read(row).phase).isEqualTo("DELIVERY_FAILED");
+        verifyNoInteractions(archive, acceptance);
+        verify(cd2, never()).resume(any(), anyMap(), any());
+        verify(delivery, never()).enqueue(any(), any(), any(), any());
     }
 
     @Test void receiptRecheckOnlyReopensUnwrittenOriginalAndReadsAgain() {

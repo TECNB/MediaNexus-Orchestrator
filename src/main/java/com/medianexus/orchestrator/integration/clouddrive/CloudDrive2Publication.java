@@ -335,7 +335,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             var proof = refreshed(attempt, roots);
             if (proof.complete() || ordinary == null || ordinary.equals(proof)) return proof;
             var latest = refreshed(attempt, roots);
-            if (latest.complete()) return latest;
+            if (latest.complete() || ordinary.complete() && proof.missingOnly() && latest.missingOnly()) return latest;
             if ((!latest.equals(proof) && !latest.equals(ordinary))
                     || !ordinary.remaining().containsAll(latest.remaining()))
                 throw review(latest, attempt + "，两次目录结果不一致，已停止写入");
@@ -346,6 +346,14 @@ final class CloudDrive2Publication implements AutoCloseable {
             String detail = failure == null ? attempt : attempt + "（" + failure.getStatusCode() + "）";
             try {
                 var result = reconcile(ordinary, detail);
+                // 普通视图已齐且强刷丢失移动中的文件时，只等可见性，绝不进入补移分支。
+                if (step.publishesFiles() && ordinary != null && ordinary.complete()) {
+                    Instant deadline = Instant.now().plus(properties.getVisibilityTimeout());
+                    while (result.missingOnly() && Instant.now().isBefore(deadline)) {
+                        pause();
+                        result = refreshed(detail, layout.roots());
+                    }
+                }
                 if (!result.complete()) throw review(result, detail);
             } catch (CloudDrive2FileReview review) {
                 if (failure != null) review.addSuppressed(failure);
@@ -393,6 +401,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                 var pending = new ArrayList<String>();
                 var differences = new LinkedHashSet<String>();
                 var planned = new LinkedHashMap<>(expected);
+                var visible = new LinkedHashMap<>(expected);
                 for (int i = 0; i < step.sources().size(); i++) {
                     String source = step.sources().get(i);
                     String target = step.targets().get(i);
@@ -408,13 +417,14 @@ final class CloudDrive2Publication implements AutoCloseable {
                     } else if (actual.containsKey(source) && actual.containsKey(target)) {
                         differences.add("源和目标同时存在，未覆盖");
                     } else if (!actual.containsKey(source) && !actual.containsKey(target)) {
+                        visible.remove(target);
                         differences.add("源和目标均未找到");
                     } else differences.add("文件大小或类型不符");
                 }
                 timing.files(step.sources().size() - pending.size(), step.sources().size());
                 boolean consistent = actual.equals(planned);
                 if (!consistent && remaining.size() == pending.size()) differences.add("目录还有其他清单差异");
-                return new FileCheck(remaining, pending, consistent, String.join("、", differences));
+                return new FileCheck(remaining, pending, consistent, !consistent && actual.equals(visible), String.join("、", differences));
             });
         }
 
@@ -430,7 +440,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
     }
 
-    private record FileCheck(List<Integer> remaining, List<String> pending, boolean consistent, String reason) {
+    private record FileCheck(List<Integer> remaining, List<String> pending, boolean consistent, boolean missingOnly, String reason) {
         boolean complete() { return consistent && pending.isEmpty(); }
         boolean canRepair() { return consistent && !pending.isEmpty() && pending.size() == remaining.size(); }
     }

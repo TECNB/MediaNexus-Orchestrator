@@ -21,6 +21,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** The scheduler owns execution. HTTP decisions only advance a versioned journal checkpoint. */
 @Component
 class ManualOrganization {
+    // 仅限已逐项核查过的历史事故。其他任务不可借此改变回滚断点。
+    private static final String REVIEWED_SERIES = "989b35f8-c532-4c00-8a42-20be7e98ece1";
     private static final long SERIES_IDENTITY_WAIT_MILLIS = 30_000L;
     private static final long SERIES_RECHECK_MILLIS = 3_000L;
     private final String processId = UUID.randomUUID().toString();
@@ -101,6 +103,7 @@ class ManualOrganization {
         public String predecessor;
         public int rollbackRound;
         public boolean restored;
+        public boolean revalidating;
         public String rollbackReason;
         public MediaVersion media;
         public VersionPublication publication;
@@ -127,6 +130,33 @@ class ManualOrganization {
             return publication == null && existing == null && snapshot != null && !actions.containsValue(ActionState.SENT)
                     && (step == Step.DELIVERY && "DELIVERY_FAILED".equals(phase)
                     || step == Step.VERIFY && "REVIEW".equals(phase));
+        }
+
+        boolean awaitingRevalidation(Row row) {
+            return REVIEWED_SERIES.equals(row.taskId()) && "series".equals(row.taskType())
+                    && "MANUAL".equals(row.phase()) && "WAITING".equals(row.status()) && row.nextCheck() == Long.MAX_VALUE
+                    && "REVIEW".equals(phase) && step == Step.ROLLBACK && !restored && rollbackRound == 0
+                    && "DELIVERY_EMBY_PENDING".equals(rollbackReason) && !revalidating
+                    && existing == null && supplement == null && predecessor == null
+                    && input != null && "TV".equals(input.category()) && Objects.equals(input.tmdbId(), 226529)
+                    && Objects.equals(input.season(), 1) && intent() != null && intent().startsWith("add:")
+                    && decision != null && decision.completeSeason() && "PASS".equals(decision.verdict())
+                    && snapshot != null && "CD2_STAGED".equals(snapshot.provider()) && snapshot.plan().equals(decision.plan())
+                    && target.equals(snapshot.plan().targetDirectory())
+                    && temp.equals(snapshot.plan().publication().stagingDirectory()) && milestones.containsKey("T4")
+                    && publication != null && "新增".equals(publication.choice().action()) && publication.choice().target() == null
+                    && publication.replaced().isEmpty() && target.equals(publication.original().directory())
+                    && snapshot.retainedFiles().equals(publication.retained()) && media != null
+                    && actions.values().stream().allMatch(a -> a == ActionState.DONE)
+                    && actions.keySet().stream().filter(k -> k.startsWith("exchange:")).collect(java.util.stream.Collectors.toSet())
+                        .equals(Set.of("exchange:0:true:root", "exchange:0:true:task", "exchange:0:true:incoming"))
+                    && actions.keySet().stream().noneMatch(k -> k.startsWith("version:remove:") || k.equals("version:cleanup"));
+        }
+
+        List<String> available(Row row) {
+            if (REVIEWED_SERIES.equals(row.taskId()) && step == Step.ROLLBACK)
+                return awaitingRevalidation(row) ? List.of("REVERIFY") : List.of();
+            return stoppedReceipt(row) ? List.of("RECHECK") : choices();
         }
 
         boolean stoppedReceipt(Row row) {
@@ -212,7 +242,7 @@ class ManualOrganization {
         if (saved != null && saved.registered() == live.registered() && saved.confirmed() == null) {
             s.batches.put(live.key(), live);
         }
-        return new ManualStatus(s.decision, phase, s.message, s.stoppedReceipt(row) ? List.of("RECHECK") : s.choices(), row.version(), s.missing(), s.milestones,
+        return new ManualStatus(s.decision, phase, s.message, s.available(row), row.version(), s.missing(), s.milestones,
                 s.existing == null ? null : s.existing.pointers().size(), List.copyOf(s.batches.values()),
                 "RUNNING".equals(row.status()) ? cd2.verification(s.temp) : null);
     }
@@ -297,8 +327,23 @@ class ManualOrganization {
             session.log("organizing", s.message);
             return;
         }
-        if (row.version() != revision || !s.choices().contains(action))
+        if (row.version() != revision || !s.available(row).contains(action))
             throw new IllegalStateException("任务状态已变化，请刷新后重试");
+        if ("REVERIFY".equals(action)) {
+            session.mapping();
+            session.requirePublishedAddition();
+            var plan = s.decision.plan();
+            int skipped = (int) plan.publication().entries().stream()
+                    .filter(e -> "DISCARD".equals(e.kind()) || "RETAIN".equals(e.kind())).count();
+            var completion = new StrmDeliveryService.Completion("manual_series", row.taskId(), "SUCCEEDED", 8, skipped);
+            tx.executeWithoutResult(ignored -> {
+                delivery.reverifyAddition(s.target, s.publication.videos(plan), completion);
+                s.revalidating = true;
+                s.step = Step.DELIVERY;
+                session.transition("MOUNT", "正在复验已发布双源，失败保留现场");
+            });
+            return;
+        }
         if ("REJECT".equals(action)) {
             session.transition("REJECTED", "已拒绝，原版与暂存文件均已保留");
         } else if ("CONFIRM_REPLACE".equals(action) && !s.missing().isEmpty()) {
@@ -430,6 +475,33 @@ class ManualOrganization {
         void confirmMissing() {
             transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请确认是否替换");
             notifyMissing();
+        }
+
+        void requirePublishedAddition() {
+            var plan = s.decision.plan();
+            var videos = s.publication.videos(plan);
+            var episodes = Set.of(1, 2, 3, 4, 5, 6, 7, 8);
+            var identities = new HashSet<String>();
+            var expected = new HashMap<String, Long>();
+            for (var video : videos) expected.put(java.nio.file.Path.of(video.path()).getFileName().toString(), video.bytes());
+            if (!openList.usesPat(s.target) || videos.size() != 16 || expected.size() != 16
+                    || s.publication.prior().size() != 8 || s.media.parts().size() != 8
+                    || s.publication.migrations().size() != 8
+                    || s.publication.migrations().keySet().stream().anyMatch(k -> s.actions.get("version:" + k) != ActionState.DONE)
+                    || !s.publication.prior().stream().map(MediaVersion.Part::episode).collect(java.util.stream.Collectors.toSet()).equals(episodes)
+                    || !s.media.parts().stream().map(MediaVersion.Part::episode).collect(java.util.stream.Collectors.toSet()).equals(episodes)
+                    || episodes.stream().anyMatch(n -> videos.stream().filter(v -> n.equals(v.group())).count() != 2))
+                throw new IllegalStateException("原任务版本清单不完整");
+            var files = openList.listFiles(s.target, true);
+            s.publication.requireIdentities(files, false, s.media, plan);
+            for (var file : files) {
+                if (!Boolean.FALSE.equals(file.isDir()) || file.size() == null || !file.size().equals(expected.remove(file.name()))
+                        || file.identity() == null || file.identity().isBlank() || !identities.add(file.identity()))
+                    throw new IllegalStateException("原任务目标文件身份变化");
+            }
+            if (!expected.isEmpty()) throw new IllegalStateException("目标文件缺失");
+            cd2.verifyFiles(s.snapshot);
+            replacement.verifyVersions(s.input, s.publication, plan);
         }
 
         void verifyExchange(boolean restore) {
@@ -584,6 +656,11 @@ class ManualOrganization {
             int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind()) || "RETAIN".equals(e.kind())).count();
             String type = "manual_" + row.taskType();
             if (s.step == Step.ENQUEUE || s.step == Step.RESUME_DELIVERY) {
+                if (s.revalidating) {
+                    if (s.restored || s.step != Step.RESUME_DELIVERY || delivery.status(type, row.taskId()) == null)
+                        throw new IllegalStateException("双源复验断点变化");
+                    requirePublishedAddition();
+                }
                 if (s.restored) {
                     verifyExchange(false);
                     archive.exchange(s.publication, plan, false, s.rollbackRound, s.actions, this::checkpoint);
@@ -593,7 +670,7 @@ class ManualOrganization {
                     save(0);
                 }
                 // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。
-                delivery.enqueue(input.category(), s.target, s.publication == null ? videos : s.publication.videos(plan),
+                if (!s.revalidating) delivery.enqueue(input.category(), s.target, s.publication == null ? videos : s.publication.videos(plan),
                         new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
                 if (s.step == Step.RESUME_DELIVERY && ("FAILED".equals(delivery.status(type, row.taskId()))
                         || s.publication != null && "COMPLETE".equals(delivery.status(type, row.taskId()))))
@@ -604,6 +681,10 @@ class ManualOrganization {
             if (s.step == Step.DELIVERY) {
                 String status = delivery.status(type, row.taskId());
                 if ("FAILED".equals(status)) {
+                    if (s.revalidating) {
+                        transition("DELIVERY_FAILED", "双源复验未通过，已保留两版文件和原指针备份");
+                        return;
+                    }
                     var evidence = delivery.evidence(type, row.taskId());
                     if (s.publication == null || evidence != null && "DELIVERY_SUBTITLE_PENDING".equals(evidence.error())) {
                         transition("DELIVERY_FAILED", s.publication == null ? "交付失败，已保留已发布文件和恢复记录"
@@ -620,6 +701,7 @@ class ManualOrganization {
                 }
             }
             if (s.step == Step.ROLLBACK) {
+                if (s.revalidating) throw new IllegalStateException("复验禁止回滚");
                 verifyExchange(true);
                 archive.exchange(s.publication, plan, true, s.rollbackRound, s.actions, this::checkpoint);
                 s.restored = true;
@@ -632,8 +714,9 @@ class ManualOrganization {
             var payload = new OrganizationRecoveryJournal.Payload(s.snapshot, s.actions, s.hash, s.directory,
                     videos.size(), skipped, videos.size(), tmdb, input.season(), true, evidence);
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
-                cd2.verifyFiles(s.snapshot);
-                if (s.publication != null) {
+                if (s.revalidating) requirePublishedAddition();
+                else cd2.verifyFiles(s.snapshot);
+                if (s.publication != null && !s.revalidating) {
                     try { replacement.verifyVersions(input, s.publication, plan); }
                     catch (RuntimeException failure) {
                         if (s.step == Step.CLEANUP) throw failure;
@@ -642,7 +725,7 @@ class ManualOrganization {
                         save(0);
                         return;
                     }
-                } else if (tmdb > 0 && !verifyIdentity(payload)) return;
+                } else if (s.publication == null && tmdb > 0 && !verifyIdentity(payload)) return;
                 if (s.existing != null) {
                     acceptance.verifyReplacementSources(row.taskType(), payload);
                     replacement.verifyPublished(input, plan);

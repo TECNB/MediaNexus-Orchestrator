@@ -341,6 +341,11 @@ public class OpenListIngestTaskCenterService {
             default -> throw taskNotFoundException();
         };
         var ops = execution.operations(task, user.getId(), downloadTimes(task));
+        if ("REVERIFY".equals(request.action()) && (!isAdmin(user) || !task.owner(user.getId()) || !"series".equals(task.type())
+                || !"ORGANIZING".equals(task.status()) || !"review".equals(task.stage())
+                || !Objects.equals(task.tmdbId(), 226529) || !Objects.equals(task.season(), 1))) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "仅原管理员可复验指定的未回滚任务", HttpStatus.FORBIDDEN);
+        }
         if (!task.owner(user.getId()) && !Set.of("RECHECK", "RESUME").contains(request.action())) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "仅原发起人可以确认或拒绝", HttpStatus.FORBIDDEN);
         }
