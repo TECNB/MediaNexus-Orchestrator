@@ -54,6 +54,21 @@ class SeasonDeliveryTest {
                 new LocalStrmDeletion(props), mock(MountedVideoMetadata.class), new ObjectMapper(), journal);
     }
 
+    @Test void groupedSourcesStayOccupiedAndAreNotRepairedAsMissing() throws Exception {
+        String name = "Show - S01E01 - 1080p";
+        var other = Files.writeString(first.resolveSibling(name + ".strm"), "/source/Show/Season 1/" + name + ".mkv");
+        when(cloud.children(dir)).thenReturn(List.of(
+                new PikPakPatClient.FileEntry("one", "Show S01E01.mkv", "id", 100L, false, null),
+                new PikPakPatClient.FileEntry("other", name + ".mkv", "id", 200L, false, null)));
+        when(emby.seasonPaths(42, 1)).thenReturn(Map.of(1, Set.of(first.toString(), other.toString())));
+        assertThat(service.check(target).reason(1)).isEqualTo("已收录");
+        assertThat(service.check(target).reason(2)).isNull();
+        assertThatThrownBy(() -> service.repair(target, 1)).isInstanceOf(BusinessException.class);
+        Files.delete(other);
+        assertThat(service.check(target).reason(1)).contains("冲突");
+        verify(emby, never()).notifyMediaCreated(any());
+    }
+
     @Test void repairsOnlyMissingEntryAndRefreshesWithoutOverwriting() throws Exception {
         var observed = service.check(target);
         assertThat(observed.reason(1)).isEqualTo("已收录");

@@ -89,6 +89,73 @@ class StrmDeliveryServiceTest {
         when(emby.findVideoItemsByPath(path.toString())).thenReturn(List.of(new EmbyItem("id-" + path.getFileName(), "", "Movie", path.toString(), null, null)));
     }
 
+    @Test void groupedSeasonRequiresIndependentItemsAndFourReadableSources() throws Exception {
+        var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "TV", "/ingest", "uuid",
+                new ObjectMapper().writeValueAsString(java.util.Map.of("media_dir", mounted.toString())),
+                root.toString(), "library");
+        when(targets.bindingForPath("TV", "/ingest/Movie")).thenReturn(Optional.of(binding));
+        Files.createDirectories(mounted.resolve("Movie"));
+        var files = new java.util.ArrayList<StrmDeliveryService.Video>();
+        for (int number : List.of(1, 2)) {
+            var detail = new ObjectMapper().createObjectNode().put("IndexNumber", number);
+            var sources = detail.putArray("MediaSources");
+            for (String label : List.of("720p", "1080p")) {
+                String name = "Show - S01E0" + number + " - " + label;
+                String id = "episode" + number;
+                var link = pointer(name + ".strm", name + ".mkv");
+                Files.writeString(mounted.resolve("Movie/" + name + ".mkv"), name);
+                files.add(new StrmDeliveryService.Video("/ingest/Movie/" + name + ".mkv", name.length(), number, null));
+                sources.addObject().put("Path", link.toString()).put("Id", label);
+                when(emby.playbackPrefix(id, label, name.length())).thenReturn(name.getBytes());
+                if ("720p".equals(label)) when(emby.findVideoItemsByPath(link.toString())).thenReturn(List.of(
+                        new EmbyItem(id, name, "Episode", link.toString(), null, null, "series", "Show", 1)));
+                when(emby.subtitleMovie(null, id)).thenReturn(detail);
+            }
+        }
+        delivery.enqueue("TV", "/ingest/Movie", files,
+                new StrmDeliveryService.Completion("manual_series", "task", "SUCCEEDED", 2, 0));
+        tick(6);
+        assertEquals("COMPLETE", stored.get().phase(), stored.get().lastError());
+        verify(emby, times(4)).playbackPrefix(anyString(), anyString(), anyLong());
+    }
+
+    @Test void groupedMovieRequiresBothSourceIdsAndMatchingBytes() throws Exception {
+        completion = new StrmDeliveryService.Completion("manual_movie", "task", "SUCCEEDED", 1, 0);
+        videos = List.of(new StrmDeliveryService.Video("/ingest/Movie/one.mkv", 3, 0, null),
+                new StrmDeliveryService.Video("/ingest/Movie/two.mp4", 3, 0, null));
+        var first = pointer("Movie - 1080p.strm", "one.mkv");
+        var second = pointer("Movie - 2160p.strm", "two.mp4");
+        var subtitle = Files.writeString(first.resolveSibling("Movie.zh.srt"), "one");
+        Files.createDirectories(mounted.resolve("Movie"));
+        Files.writeString(mounted.resolve("Movie/one.mkv"), "one");
+        Files.writeString(mounted.resolve("Movie/two.mp4"), "two");
+        var details = new ObjectMapper().createObjectNode();
+        var sources = details.putArray("MediaSources");
+        sources.addObject().put("Path", first.toString()).put("Id", "a");
+        sources.addObject().put("Path", second.toString()).put("Id", "b");
+        when(emby.findVideoItemsByPath(first.toString())).thenReturn(List.of(
+                new EmbyItem("same", "Movie", "Movie", first.toString(), null, null)));
+        when(emby.subtitleMovie(null, "same")).thenReturn(details);
+        when(emby.playbackPrefix("same", "a", 3)).thenReturn("one".getBytes());
+        when(emby.playbackPrefix("same", "b", 3)).thenReturn("one".getBytes());
+        enqueue();
+        tick(5);
+        assertEquals("VERIFY", stored.get().phase(), stored.get().lastError());
+        when(emby.playbackPrefix("same", "b", 3)).thenReturn("two".getBytes());
+        doThrow(new java.io.IOException("pending")).doNothing().when(emby)
+                .verifyLinkedSubtitles(eq("same"), any(), eq(com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService.expected(second)));
+        tick(1);
+        assertEquals("DELIVERY_SUBTITLE_PENDING", stored.get().lastError());
+        clearInvocations(emby);
+        Files.delete(subtitle);
+        tick(1);
+        assertEquals("DELIVERY_SUBTITLE_PENDING", stored.get().lastError());
+        Files.writeString(subtitle, "one");
+        tick(2);
+        verify(emby, never()).playbackPrefix(anyString(), anyString(), anyLong());
+        assertEquals("COMPLETE", stored.get().phase());
+    }
+
     @Test void failedParentDoesNotBlockOneVerifiedFileOrAuthorizeSiblingPointer() throws Exception {
         var done = new StrmDeliveryService.Completion("adult","task","PARTIAL_SUCCESS",2,1);
         var manifest = new StrmDeliveryService.Manifest("ADULT", "/ingest/Movie", videos, done,

@@ -690,6 +690,9 @@ public class MagnetIngestService {
                                  String magnet, ReleaseTarget target, ReleaseIngestMetadata release, Admission admission) {
         boolean movie = "MOVIE".equals(category);
         String id = UUID.randomUUID().toString();
+        String intent = release == null ? null : release.replacementVersion();
+        if (intent != null && (!manualEnabled() || admission == Admission.BACKGROUND))
+            throw badRequest("版本操作仅支持手动独立暂存");
         if (!manualEnabled()) {
             String evidence = movie ? submissionSafety.checkMovie(tmdbId, magnet, target, release)
                     : submissionSafety.checkSeries(tmdbId, magnet, target, release);
@@ -697,7 +700,8 @@ public class MagnetIngestService {
             return new Intake(id, destination, evidence);
         }
         if (tmdbId == null || tmdbId <= 0) throw badRequest("独立暂存需要有效的 TMDB ID");
-        mediaLibraryPresenceService.requireManualDestination(category, tmdbId, season, destination);
+        if (intent != null) mediaLibraryPresenceService.requireVersion(category, tmdbId, season, destination, intent);
+        else mediaLibraryPresenceService.requireManualDestination(category, tmdbId, season, destination);
         boolean background = admission == Admission.BACKGROUND;
         if (background) {
             release = release.withUnverifiedRisk(release.acceptUnverifiedRisk());
@@ -747,6 +751,7 @@ public class MagnetIngestService {
         task.setSkippedCount(0);
         task.setCreatedAt(now);
         task.setUpdatedAt(now);
+        if (staged(taskId, tempPath)) task.setTmdbSeconds(submissionSafety.cachedTiming(task.getTmdbId(), null));
         movieTaskMapper.insert(task);
         try (var timing = IngestStageTiming.start("task_insert", "MOVIE", null)) {
             timing.finish("INSERTED", "taskType=MOVIE;taskId=" + taskId + ";task record exists before worker scheduling");
@@ -930,6 +935,7 @@ public class MagnetIngestService {
         task.setSkippedCount(0);
         task.setCreatedAt(now);
         task.setUpdatedAt(now);
+        if (staged(taskId, tempPath)) task.setTmdbSeconds(submissionSafety.cachedTiming(task.getTmdbId(), task.getSeasonNumber()));
         seriesTaskMapper.insert(task);
         try (var timing = IngestStageTiming.start("task_insert", "SERIES", null)) {
             timing.finish("INSERTED", "taskType=SERIES;taskId=" + taskId + ";task record exists before worker scheduling");
@@ -1275,7 +1281,8 @@ public class MagnetIngestService {
                                 organizationJournal.startManual("movie", taskId, task.getMagnetHash(), task.getCreatedByUserId(),
                                         task.getTempPath(), task.getSavePath(), new ManualIngestPlanner.Input(category,
                                                 evidence.tmdbId(), evidence.title(), evidence.originalTitle(), evidence.year(),
-                                                evidence.season(), evidence.releaseTitle(), evidence.releaseFileEvidence()));
+                                                evidence.season(), evidence.releaseTitle(), evidence.releaseFileEvidence(),
+                                                TmdbTiming.decode(task.getTmdbSeconds())));
                                 return;
                             }
                             safeDeleteOpenListTask((level, stage, message, detail) ->
@@ -1349,6 +1356,12 @@ public class MagnetIngestService {
         try (var binding = IngestStageTiming.task("SERIES", taskId)) {
             SeriesMagnetIngestTask task = getExistingSeriesTask(taskId);
             boolean staged = staged(taskId, task.getTempPath());
+            if (staged && task.getTmdbSeconds() == null)
+                submissionSafety.supplementTiming(task.getTmdbId(), task.getSeasonNumber(), seconds ->
+                        seriesTaskMapper.update(new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<SeriesMagnetIngestTask>()
+                                .eq(SeriesMagnetIngestTask::getId, taskId)
+                                .isNull(SeriesMagnetIngestTask::getTmdbSeconds)
+                                .set(SeriesMagnetIngestTask::getTmdbSeconds, seconds)));
             String category = ANIME_PRODUCT_TYPE.equals(task.getTaskProductType()) ? "ANIME" : "TV";
             offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(), task.getSavePath(), task.getMagnetHash(),
                     openListProperties.getOfflineTimeout(), openListProperties.getPollInterval(),
@@ -1379,7 +1392,8 @@ public class MagnetIngestService {
                                 organizationJournal.startManual("series", taskId, task.getMagnetHash(), task.getCreatedByUserId(),
                                         task.getTempPath(), task.getSavePath(), new ManualIngestPlanner.Input(category,
                                                 evidence.tmdbId(), evidence.title(), evidence.originalTitle(), evidence.year(),
-                                                evidence.season(), evidence.releaseTitle(), evidence.releaseFileEvidence()));
+                                                evidence.season(), evidence.releaseTitle(), evidence.releaseFileEvidence(),
+                                                TmdbTiming.decode(getExistingSeriesTask(taskId).getTmdbSeconds())));
                                 return;
                             }
                             safeDeleteOpenListTask((level, stage, message, detail) ->

@@ -142,10 +142,12 @@ public class SeasonDelivery {
             var indexed = paths.getOrDefault(n, Set.of());
             File video = videos.size() == 1 ? videos.get(0) : null;
             if (video != null) unique.add(video);
-            boolean valid = video != null && links.size() == 1 && video.pointer().equals(links.get(0))
-                    && video.source().toString().equals(pointers.resolveOwnedMediaSourcePath(video.pointer().toString()));
-            boolean exact = valid && indexed.contains(video.pointer().toString());
-            String state = videos.size() > 1 || !links.isEmpty() && !valid ? "文件或入口冲突"
+            boolean valid = !videos.isEmpty() && videos.size() == links.size()
+                    && videos.stream().map(File::pointer).distinct().count() == videos.size()
+                    && videos.stream().allMatch(v -> links.contains(v.pointer())
+                    && v.source().toString().equals(pointers.resolveOwnedMediaSourcePath(v.pointer().toString())));
+            boolean exact = valid && videos.stream().allMatch(v -> indexed.contains(v.pointer().toString()));
+            String state = videos.size() > 1 && !exact || !links.isEmpty() && !valid ? "文件或入口冲突"
                     : exact ? "已收录" : !indexed.isEmpty() ? "合并库存已有，当前目录未闭环"
                     : valid ? "等待收录" : "缺少播放入口";
             rows.add(new Episode(n, !videos.isEmpty(), valid, exact, !indexed.isEmpty(), state));

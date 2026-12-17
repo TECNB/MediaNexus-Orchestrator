@@ -180,6 +180,7 @@ public class ProwlarrReleaseIngestService {
 
     public MovieMagnetIngestTaskResponse ingestSelectedMovie(MovieReleaseOpenListIngestRequest request) {
         authService.requireCurrentUser();
+        if (request != null && request.replacementVersion() != null) authService.requireAdminUser();
         String title = requiredText(request == null ? null : request.title(), "电影标题不能为空");
         String releaseTitle = requiredText(request == null ? null : request.releaseTitle(), "发布标题不能为空");
         int year = validateYear(request == null ? null : request.year());
@@ -213,6 +214,7 @@ public class ProwlarrReleaseIngestService {
         var first = packages.get(0);
         var episodes = new java.util.HashSet<Integer>();
         for (var part : packages) {
+            if (part.replacementVersion() != null) throw badRequest("组合入库不能新增或替换版本");
             if (first.tmdbId() == null || !first.tmdbId().equals(part.tmdbId())
                     || !java.util.Objects.equals(first.seasonNumber(), part.seasonNumber())
                     || !java.util.Objects.equals(first.title(), part.title())
@@ -244,6 +246,11 @@ public class ProwlarrReleaseIngestService {
     }
 
     public SeriesMagnetIngestTaskResponse ingestSelectedSeries(SeriesReleaseOpenListIngestRequest request) {
+        if (request != null && request.replacementVersion() != null) {
+            authService.requireAdminUser();
+            if (request.tmdbId() == null || request.selection() != null && request.selection().overrideIdentity())
+                throw badRequest("整季版本操作必须核实作品身份");
+        }
         if (request != null && request.tmdbId() != null) {
             authService.requireCurrentUser();
             if (request.selection() != null && request.selection().overrideIdentity()) authService.requireAdminUser();
@@ -254,6 +261,8 @@ public class ProwlarrReleaseIngestService {
                     : request.selection().files().values();
             for (int episode : selected) {
                 String reason = current.reason(episode);
+                if ("已收录".equals(reason) && request.replacementVersion() == null)
+                    throw badRequest("第 " + episode + " 集已收录，请仅选择缺集或由管理员选择整季版本操作");
                 if (reason != null && !"已收录".equals(reason)) throw badRequest("第 " + episode + " 集 · " + reason + "，请先核查原任务");
             }
         }

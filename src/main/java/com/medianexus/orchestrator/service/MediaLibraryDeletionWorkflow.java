@@ -60,6 +60,7 @@ public class MediaLibraryDeletionWorkflow {
     private final CloudDrive2MediaStorage storage;
     private final MediaCapacityIndex capacities;
     private final MediaCloudDeletion cloudDeletion;
+    @org.springframework.beans.factory.annotation.Autowired private ManualReplacement versions;
     private final AtomicBoolean executing = new AtomicBoolean();
 
     public MediaLibraryDeletionWorkflow(
@@ -188,8 +189,39 @@ public class MediaLibraryDeletionWorkflow {
                 json(target), new DeletionPlan(null, null, label, List.of(), List.of(), List.of()), null);
     }
 
+    public synchronized AdminMediaDeletionTaskResponse deleteVersion(String library, int tmdb, Integer season,
+                                                                     String revision, String versionId) {
+        authService.requireAdminUser();
+        var scope = AdminMediaLibraryScope.fromRequest(library);
+        String category = switch (scope) {
+            case MOVIES -> "MOVIE";
+            case TV -> "TV";
+            case ANIME -> "ANIME";
+            default -> throw conflict("此媒体库不支持按版删除");
+        };
+        if (scope.episodic() != (season != null)) throw conflict("请核实季度");
+        try {
+            var selection = versions.removal(category, tmdb, season, revision, versionId);
+            if (taskMapper.countActiveTarget(selection.itemId()) > 0) throw conflict("已有删除任务");
+            var sources = selection.pointers().stream().map(ManualReplacement.Pointer::source).toList();
+            var paths = selection.pointers().stream().map(ManualReplacement.Pointer::path).toList();
+            if (!requiresCloudManifest(scope, sources)) throw conflict("仅支持已核实的同盘版本");
+            requireNoStorageOverlap(sources);
+            var plan = new DeletionPlan(season == null ? null : selection.itemId(), season, "单版 · " + selection.label(),
+                    sources, paths, selection.evidence().items().stream().map(VersionRemoval.Item::id).toList());
+            return queue(library, selection.itemId(), selection.title(), json(sources), plan, null, selection);
+        } catch (IllegalStateException invalid) { throw conflict("版本库存未核实，请刷新重试"); }
+    }
+
     private AdminMediaDeletionTaskResponse queue(
             String library, String itemId, String title, String sourcePayload, DeletionPlan plan, BgmDeletionLink link
+    ) {
+        return queue(library, itemId, title, sourcePayload, plan, link, null);
+    }
+
+    private AdminMediaDeletionTaskResponse queue(
+            String library, String itemId, String title, String sourcePayload, DeletionPlan plan, BgmDeletionLink link,
+            ManualReplacement.Removal removal
     ) {
         MediaDeletionTask task = new MediaDeletionTask();
         task.setId(UUID.randomUUID().toString());
@@ -208,8 +240,9 @@ public class MediaLibraryDeletionWorkflow {
                 try {
                     localStrmDeletion.requireNoReplacementBackups(plan.strmPaths());
                     var files = cloudDeletion.resolve(scope, plan.sourcePaths(), plan.strmPaths());
-                    var targets = cloudDeletion.inspect(files);
-                    task.setCloudManifest(json(new MediaCloudDeletion.Manifest(targets, false)));
+                    task.setCloudManifest(json(removal == null
+                            ? new MediaCloudDeletion.Manifest(cloudDeletion.inspect(files), false)
+                            : cloudDeletion.versionManifest(files, removal.identities())));
                 } catch (IllegalStateException refusal) {
                     throw conflict(refusal.getMessage());
                 } catch (RuntimeException unavailable) {
@@ -218,7 +251,7 @@ public class MediaLibraryDeletionWorkflow {
             }
         }
         task.setStrmPaths(json(plan.strmPaths()));
-        task.setEmbyItemIds(json(plan.embyItemIds()));
+        task.setEmbyItemIds(json(removal == null ? plan.embyItemIds() : removal.evidence()));
         if (link != null) {
             task.setBgmTargetKey(link.targetKey());
             task.setBgmPreviousTaskId(link.previousTaskId());
@@ -359,7 +392,7 @@ public class MediaLibraryDeletionWorkflow {
             var files = cloudDeletion.resolve(scope, sources, links);
             requireUnchangedPointers(sources, links);
             cloudDeletion.remove(files, manifest, () -> {
-                task.setCloudManifest(json(new MediaCloudDeletion.Manifest(manifest.targets(), true)));
+                task.setCloudManifest(json(new MediaCloudDeletion.Manifest(manifest.targets(), true, manifest.retained())));
                 if (taskMapper.updateById(task) != 1) throw new IllegalStateException("未保存回收记录，已停止删除");
             });
         } catch (JsonProcessingException invalid) {
@@ -385,6 +418,29 @@ public class MediaLibraryDeletionWorkflow {
     }
 
     private void executeEmbyTask(MediaDeletionTask task) {
+        VersionRemoval removal = null;
+        if (task.getEmbyItemIds().stripLeading().startsWith("{")) {
+            try {
+                removal = objectMapper.readValue(task.getEmbyItemIds(), VersionRemoval.class);
+            } catch (JsonProcessingException invalid) {
+                throw new IllegalStateException("单版删除证据损坏", invalid);
+            }
+            if (removal.items() == null || removal.items().isEmpty())
+                throw new IllegalStateException("单版删除缺少来源证据");
+            if ("NOTIFYING_EMBY".equals(task.getStage())) {
+                var paths = read(task.getStrmPaths());
+                if (paths.stream().anyMatch(path -> !Files.notExists(Path.of(path), LinkOption.NOFOLLOW_LINKS)))
+                    throw new IllegalStateException("播放入口已复用或不可核实，停止通知");
+                embyClient.notifyMediaDeleted(paths);
+                saveStage(task, "VERIFYING");
+            }
+            if ("VERIFYING".equals(task.getStage())) {
+                waitForRemoval(removal);
+                return;
+            }
+        } else if (task.getCloudManifest() != null && read(task.getEmbyItemIds()).isEmpty()) {
+            throw new IllegalStateException("旧任务缺少播放源证据，需人工核查");
+        }
         saveStage(task, "DELETING_CLOUD");
         List<String> sourcePaths = read(task.getSourcePaths());
         List<String> strmPaths = read(task.getStrmPaths());
@@ -411,6 +467,8 @@ public class MediaLibraryDeletionWorkflow {
         if (task.getCloudManifest() != null) requireUnchangedPointers(sourcePaths, strmPaths);
         saveStage(task, "CLEANING_STRM");
         localStrmDeletion.delete(strmDeletionTargets);
+        if (removal != null)
+            localStrmDeletion.reconcileRemaining(strmPaths);
         if (task.getCloudManifest() != null && strmDeletionTargets.stream()
                 .anyMatch(path -> !Files.notExists(Path.of(path), LinkOption.NOFOLLOW_LINKS)))
             throw new IllegalStateException("播放入口清理结果未核实");
@@ -419,6 +477,10 @@ public class MediaLibraryDeletionWorkflow {
         embyClient.notifyMediaDeleted(strmPaths);
 
         saveStage(task, "VERIFYING");
+        if (removal != null) {
+            waitForRemoval(removal);
+            return;
+        }
         waitUntilEmbyItemsDisappear(read(task.getEmbyItemIds()));
         if (isCollectionTask(task) && embyClient.itemExists(task.getItemId())) {
             embyClient.deleteCollection(task.getItemId());
@@ -722,10 +784,18 @@ public class MediaLibraryDeletionWorkflow {
         }
     }
 
+    private void waitForRemoval(VersionRemoval removal) {
+        waitForEmby(() -> removal.confirmed(embyClient));
+    }
+
     private void waitUntilEmbyItemsDisappear(List<String> itemIds) {
+        waitForEmby(() -> itemIds.stream().noneMatch(embyClient::itemExists));
+    }
+
+    private void waitForEmby(java.util.function.BooleanSupplier confirmed) {
         Instant deadline = Instant.now().plus(EMBY_CONFIRMATION_TIMEOUT);
         do {
-            if (itemIds.stream().noneMatch(embyClient::itemExists)) {
+            if (confirmed.getAsBoolean()) {
                 return;
             }
             sleep(Duration.ofSeconds(2));

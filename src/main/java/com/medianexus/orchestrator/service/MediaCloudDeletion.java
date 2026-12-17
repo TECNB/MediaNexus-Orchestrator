@@ -17,7 +17,9 @@ import org.springframework.stereotype.Service;
 @Service
 class MediaCloudDeletion {
     record Target(MediaFile file, String account, String rootId, String movieFolderId, FileEntry entry) {}
-    record Manifest(List<Target> targets, boolean sent) {}
+    record Manifest(List<Target> targets, boolean sent, List<FileEntry> retained) {
+        Manifest(List<Target> targets, boolean sent) { this(targets, sent, null); }
+    }
 
     private final IngestTargetRegistry registry;
     private final PikPakPatClient cloud;
@@ -58,6 +60,21 @@ class MediaCloudDeletion {
     }
 
     List<Target> inspect(List<MediaFile> files) {
+        return inspect(files, null);
+    }
+
+    Manifest versionManifest(List<MediaFile> files, java.util.Map<String, String> expected) {
+        String dir = Path.of(files.get(0).path()).getParent().toString();
+        var selected = files.stream().map(f -> Path.of(f.path()).getFileName().toString()).toList();
+        var retained = cloud.children(dir).stream().filter(f -> !selected.contains(f.name())).toList();
+        var targets = inspect(files, retained);
+        if (targets.stream().anyMatch(t -> t.entry() == null || !t.entry().id().equals(expected.get(t.entry().name())))
+                || retained.stream().noneMatch(f -> !f.directory() && names.isVideo(f.name()) && f.completed()))
+            throw new IllegalStateException("没有核实可保留的旁版或删除目标已变化");
+        return new Manifest(targets, false, retained);
+    }
+
+    private List<Target> inspect(List<MediaFile> files, List<FileEntry> retained) {
         try (var round = cloud.readRound()) {
             var first = files.get(0);
             String rootId = cloud.directoryId(first.root());
@@ -73,18 +90,21 @@ class MediaCloudDeletion {
                 var entry = cloud.fileAtPath(file.path());
                 if (entry != null && (entry.directory() || !entry.completed() || entry.bytes() <= 0 || !ids.add(entry.id())))
                     throw new IllegalStateException("云端文件身份冲突或未完成，已停止删除");
-                String movieFolder = "MOVIE".equals(file.category()) ? cloud.directoryId(parent) : null;
+                String movieFolder = retained == null && "MOVIE".equals(file.category()) ? cloud.directoryId(parent) : null;
                 if (movieFolder != null && (entry == null || !movieFolder.equals(entry.parentId())))
                     throw new IllegalStateException("电影目录与正片身份不一致，未清理入口");
                 found.add(new Target(file, identity.account(), rootId, movieFolder, entry));
             }
+            if (retained != null && directories.size() != 1) throw new IllegalStateException("版本跨目录");
+            var remaining = retained == null ? new HashSet<FileEntry>() : new HashSet<>(retained);
             for (String directory : directories) {
                 if (cloud.directoryId(directory) == null) continue;
                 for (var child : cloud.children(directory)) {
-                    if (!ids.contains(child.id()))
+                    if (!ids.contains(child.id()) && !remaining.remove(child))
                         throw new IllegalStateException("正式目录另有清单外文件，请核查正片或附件，未扩大删除范围");
                 }
             }
+            if (!remaining.isEmpty()) throw new IllegalStateException("保留版本或附件清单已变化");
             return List.copyOf(found);
         }
     }
@@ -97,7 +117,7 @@ class MediaCloudDeletion {
 
     void remove(List<MediaFile> files, Manifest manifest, Runnable markSent) {
         var expected = manifest.targets();
-        var current = inspect(files);
+        var current = inspect(files, manifest.retained());
         var ids = expected.stream().map(MediaCloudDeletion::recycleId).filter(Objects::nonNull).distinct().toList();
         if (!manifest.sent()) {
             if (!expected.equals(current)) throw new IllegalStateException("云端文件已变化，请重新确认删除范围");
@@ -105,7 +125,7 @@ class MediaCloudDeletion {
                 markSent.run();
                 try { cloud.trashMediaFiles(files.get(0).path(), ids); }
                 catch (RuntimeException unknown) { /* 请求结果未知，只读回查，不重放。 */ }
-                current = inspect(files);
+                current = inspect(files, manifest.retained());
             }
         }
         var absent = expected.stream().map(t -> new Target(t.file(), t.account(), t.rootId(), null, null)).toList();

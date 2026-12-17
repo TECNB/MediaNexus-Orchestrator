@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.EmbyProperties;
+import com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -373,11 +374,15 @@ public class EmbyClient {
 
     /** 只接收请求范围内的静态流。拒绝重定向、整片响应、错误版本或截断。 */
     public byte[] playbackPrefix(String itemId, long bytes) {
+        return playbackPrefix(itemId, null, bytes);
+    }
+
+    public byte[] playbackPrefix(String itemId, String sourceId, long bytes) {
         validateConfiguration();
         int length = (int) Math.min(bytes, 1024);
         if (length < 1) throw new EmbyClientException("视频大小无效");
         String range = "0-" + (length - 1);
-        var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(itemId) + "/stream", Map.of("Static", "true")))
+        var request = HttpRequest.newBuilder(uri("/Videos/" + encodePath(itemId) + "/stream", sourceId == null ? Map.of("Static", "true") : Map.of("Static", "true", "MediaSourceId", sourceId)))
                 .timeout(timeout()).header("X-Emby-Token", cleanConfigValue(properties.getApiKey()))
                 .header("Range", "bytes=" + range).GET().build();
         var pending = httpClient.sendAsync(request, response -> {
@@ -399,6 +404,35 @@ public class EmbyClient {
             throw new EmbyClientException("播放入口暂不可读");
         } finally {
             pending.cancel(true);
+        }
+    }
+
+    public void verifyLinkedSubtitles(String item, JsonNode source, java.nio.file.Path pointer) throws IOException {
+        verifyLinkedSubtitles(item, source, SubtitleLinkService.expected(pointer));
+    }
+
+    public void verifyLinkedSubtitles(String item, JsonNode source, List<SubtitleLinkService.Expected> tracks) throws IOException {
+        for (var entry : tracks) {
+            var pointer = entry.pointer();
+            var file = entry.track();
+            var original = entry.original();
+            if (!file.equals(original) && !java.nio.file.Files.readSymbolicLink(file).equals(original.getFileName()))
+                throw new IOException("版本字幕链接不一致");
+            String id = source.path("Id").asText("");
+            if (id.isBlank() || !pointer.toString().equals(source.path("Path").asText()))
+                throw new IOException("版本字幕源身份不一致");
+            var expected = SubtitleContent.fromBytes(original.toString(), SubtitleContent.read(original));
+            int count = 0;
+            for (JsonNode stream : source.path("MediaStreams")) {
+                if (!"Subtitle".equals(stream.path("Type").asText()) || !stream.path("IsExternal").asBoolean()
+                        || !file.toString().equals(stream.path("Path").asText())) continue;
+                String ext = file.toString().substring(file.toString().lastIndexOf('.') + 1);
+                if (!stream.path("Index").isInt() || stream.path("Index").asInt() < 0
+                        || !matchesTrack(item, id, stream.path("Index").asInt(), ext, expected))
+                    throw new IOException("版本字幕内容不一致");
+                count++;
+            }
+            if (count != 1) throw new IOException("版本字幕尚未唯一收录");
         }
     }
 
@@ -1007,8 +1041,14 @@ public class EmbyClient {
                 int first = inventoryNumber(episode.path("IndexNumber"));
                 int last = episode.hasNonNull("IndexNumberEnd") ? inventoryNumber(episode.path("IndexNumberEnd")) : first;
                 if (last < first || last > 10000) throw new AmbiguousInventory();
-                for (int number = first; number <= last; number++)
-                    numbers.computeIfAbsent(number, ignored -> new HashSet<>()).add(episode.path("Path").asText());
+                for (int number = first; number <= last; number++) {
+                    var indexed = numbers.computeIfAbsent(number, ignored -> new HashSet<>());
+                    indexed.add(episode.path("Path").asText());
+                    for (var source : episode.path("MediaSources")) {
+                        String path = source.path("Path").asText("");
+                        if (path.endsWith(".strm")) indexed.add(path);
+                    }
+                }
             }
         }
         return numbers;
@@ -1029,7 +1069,7 @@ public class EmbyClient {
         params.put("IncludeItemTypes", type);
         params.put("Recursive", "true");
         params.put("GroupItemsIntoCollections", "false");
-        params.put("Fields", "ProviderIds,Path");
+        params.put("Fields", "ProviderIds,Path,MediaSources");
         params.put("Limit", "500");
         Map<String, JsonNode> collected = new LinkedHashMap<>();
         int total = -1;

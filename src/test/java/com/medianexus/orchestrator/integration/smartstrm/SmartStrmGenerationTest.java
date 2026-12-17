@@ -323,6 +323,40 @@ class SmartStrmGenerationTest {
             assertThat(polls.get()).isEqualTo(4);
         }
     }
+    @Test void subtitleOnlyRunRepairsBothLinksBeforeNotification() throws Exception {
+        try (var f = new Fixture()) {
+            Path dir = Files.createDirectories(f.output.resolve("Film"));
+            Path a = Files.writeString(dir.resolve("Film - 1080p.strm"), "/mount/a.mkv");
+            Path b = Files.writeString(dir.resolve("Film - 720p.strm"), "/mount/b.mkv");
+            doAnswer(call -> {
+                Files.writeString(dir.resolve("Film.zh.srt"), "new");
+                f.runs.incrementAndGet();
+                return null;
+            }).when(f.client).run(any(ObjectNode.class));
+            var details = json.createObjectNode();
+            var sources = details.putArray("MediaSources");
+            sources.addObject().put("Id", "a").put("Path", a.toString());
+            sources.addObject().put("Id", "b").put("Path", b.toString());
+            when(f.emby.findVideoItemsByPath(a.toString())).thenReturn(List.of(
+                    new com.medianexus.orchestrator.integration.emby.EmbyItem("movie", "Film", "Movie", a.toString(), null, null)));
+            when(f.emby.subtitleMovie(null, "movie")).thenReturn(details);
+            var ready = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call -> {
+                try (var files = Files.list(dir)) {
+                    var links = files.filter(Files::isSymbolicLink).toList();
+                    ready.set(links.size() == 2 && Files.readString(links.get(0)).equals("new")
+                            && Files.readString(links.get(1)).equals("new"));
+                }
+                return null;
+            }).when(f.emby).notifyMediaCreated(any());
+            f.generation.submit(uuid, f.request());
+            verify(f.emby, timeout(1500)).notifyMediaCreated(List.of(a.toString(), b.toString()));
+            verify(f.emby, timeout(1500)).verifyLinkedSubtitles(eq("movie"), any(), eq(SubtitleLinkService.expected(b)));
+            verify(f.emby, timeout(1500)).verifyLinkedSubtitles(eq("movie"), any(), eq(SubtitleLinkService.expected(a)));
+            assertThat(ready.get()).isTrue();
+        }
+    }
+
     @Test void emptyRunsFinishAndOverlappingSubmissionsShareOneObserver() throws Exception {
         try (var f = new Fixture()) {
             f.generation.submit(uuid, f.request());

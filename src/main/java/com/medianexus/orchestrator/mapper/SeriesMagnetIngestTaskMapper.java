@@ -10,6 +10,13 @@ import org.apache.ibatis.annotations.Update;
 public interface SeriesMagnetIngestTaskMapper extends BaseMapper<SeriesMagnetIngestTask> {
 
     @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            + "AND TABLE_NAME = 'series_magnet_ingest_tasks' AND COLUMN_NAME = 'tmdb_seconds'")
+    int countTmdbSecondsColumn();
+
+    @Update("ALTER TABLE series_magnet_ingest_tasks ADD COLUMN tmdb_seconds TEXT NULL")
+    void addTmdbSecondsColumn();
+
+    @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
             + "AND TABLE_NAME = 'series_magnet_ingest_tasks' AND COLUMN_NAME = 'combination_id'")
     int countCombinationColumn();
 

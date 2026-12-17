@@ -645,6 +645,7 @@ public class AnimeMagnetIngestTaskService {
         task.setSkippedCount(0);
         task.setCreatedAt(LocalDateTime.now());
         task.setUpdatedAt(task.getCreatedAt());
+        if (staged) task.setTmdbSeconds(submissionSafety.cachedTiming(task.getTmdbId(), task.getSeasonNumber()));
         taskMapper.insert(task);
         AnimeMagnetIngestTaskResponse response = toResponse(task);
         try {
@@ -750,6 +751,12 @@ public class AnimeMagnetIngestTaskService {
             AnimeMagnetIngestTask task = getExistingTask(taskId);
             boolean staged = manualPaths != null && manualPaths.staged(taskId, task.getTempPath());
             boolean bridge = "AUTOBANGUMI".equals(task.getSourceType());
+            if (staged && task.getTmdbSeconds() == null)
+                submissionSafety.supplementTiming(task.getTmdbId(), task.getSeasonNumber(), seconds ->
+                        taskMapper.update(new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<AnimeMagnetIngestTask>()
+                                .eq(AnimeMagnetIngestTask::getId, taskId)
+                                .isNull(AnimeMagnetIngestTask::getTmdbSeconds)
+                                .set(AnimeMagnetIngestTask::getTmdbSeconds, seconds)));
             boolean follow = bridge && (task.getReleaseGuid() == null || !task.getReleaseGuid().startsWith("anime-backfill:"));
             offlineScheduler.scheduleTask(task.getStatus(), task.getOpenlistTaskId(),
                     bridge ? task.getTempPath() : task.getSavePath(), task.getMagnetHash(),
@@ -784,7 +791,8 @@ public class AnimeMagnetIngestTaskService {
                                         .findFirst().orElse("");
                                 organizationJournal.startManual("anime", taskId, task.getMagnetHash(), task.getCreatedByUserId(),
                                         task.getTempPath(), task.getSavePath(), new ManualIngestPlanner.Input("ANIME", task.getTmdbId(),
-                                                task.getTitle(), task.getName(), null, task.getSeasonNumber(), task.getReleaseTitle(), evidence));
+                                                task.getTitle(), task.getName(), null, task.getSeasonNumber(), task.getReleaseTitle(), evidence,
+                                                TmdbTiming.decode(getExistingTask(taskId).getTmdbSeconds())));
                                 return;
                             }
                             OrganizeResult result = "AUTOBANGUMI".equals(task.getSourceType())

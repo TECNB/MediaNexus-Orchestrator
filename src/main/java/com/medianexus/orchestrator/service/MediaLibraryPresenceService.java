@@ -39,9 +39,10 @@ public class MediaLibraryPresenceService {
     @org.springframework.beans.factory.annotation.Autowired
     private ManualReplacement replacement;
 
+
     public MediaLibraryPresenceResponse checkManual(String mediaType, Integer tmdbId, String bgmId,
                                                      Integer seasonNumber, String category) {
-        authService.requireCurrentUser();
+        var user = authService.requireCurrentUser();
         boolean movie = "movie".equals(normalizeMediaType(mediaType));
         if (movie ? !"MOVIE".equals(category) : !java.util.Set.of("TV", "ANIME").contains(category))
             throw new BusinessException(ErrorCode.BAD_REQUEST, "下载类别与媒体类型不一致");
@@ -49,12 +50,31 @@ public class MediaLibraryPresenceService {
         Integer id = resolveTmdbId(tmdbId, bgmId);
         if (id == null) return new MediaLibraryPresenceResponse(false, false, null, null, season);
         try {
+            if ("ADMIN".equalsIgnoreCase(user.getRole())) {
+                var stock = replacement.inventory(category, id, season, null);
+                if (stock == null) return new MediaLibraryPresenceResponse(true, false, id, null, season);
+                return new MediaLibraryPresenceResponse(true, true, id, null, season, true,
+                        null, stock.revision(), stock.versions().stream().map(v -> new MediaLibraryPresenceResponse.Version(
+                        v.id(), v.label(), v.parts().stream().map(p -> p.path()).filter(stock.migrations()::containsKey)
+                        .map(name -> name + " → " + stock.migrations().get(name)).toList())).toList());
+            }
             String version = replacement.previewVersion(category, id, season);
-            return new MediaLibraryPresenceResponse(true, version != null, id, null, season, true, null, version);
+            return new MediaLibraryPresenceResponse(true, version != null, id, null, season, !movie || version == null, null, null);
         } catch (ManualReplacement.Conflict conflict) {
             return new MediaLibraryPresenceResponse(false, false, id, null, season, false, conflict.getMessage());
         } catch (EmbyClientException | IllegalStateException unavailable) {
             return new MediaLibraryPresenceResponse(false, false, id, null, season, false, "暂时无法核实旧版与目标盘，请稍后重试");
+        }
+    }
+
+    void requireVersion(String category, int tmdb, Integer season, String destination, String intent) {
+        authService.requireAdminUser();
+        try {
+            var inventory = replacement.inventory(category, tmdb, season, destination);
+            if (inventory == null) throw new ManualReplacement.Conflict("原版已变化，请刷新库存");
+            inventory.require(intent);
+        } catch (IllegalStateException conflict) {
+            throw new BusinessException(ErrorCode.CONFLICT, "版本库存无法核实，请刷新后重新选择", HttpStatus.CONFLICT);
         }
     }
 

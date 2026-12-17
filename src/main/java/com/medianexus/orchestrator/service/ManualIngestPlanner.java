@@ -13,8 +13,19 @@ import org.springframework.stereotype.Component;
 @Component
 public class ManualIngestPlanner {
     public record Input(String category, Integer tmdbId, String title, String originalTitle, Integer year,
-                        Integer season, String releaseTitle, String submissionEvidence) {}
-    public record Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict, Set<Integer> seasonExtras) {
+                        Integer season, String releaseTitle, String submissionEvidence, java.util.Map<Integer, Long> seconds) {
+        public Input(String category, Integer tmdbId, String title, String originalTitle, Integer year,
+                     Integer season, String releaseTitle, String submissionEvidence) {
+            this(category, tmdbId, title, originalTitle, year, season, releaseTitle, submissionEvidence, java.util.Map.of());
+        }
+        public Input {
+            seconds = seconds == null ? java.util.Map.of() : java.util.Map.copyOf(seconds);
+        }
+    }
+    public record Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict, Set<Integer> seasonExtras, boolean completeSeason) {
+        public Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict, Set<Integer> seasonExtras) {
+            this(plan, checks, verdict, seasonExtras, false);
+        }
         public Decision(LibraryOrganizationPlan plan, List<Check> checks, String verdict) {
             this(plan, checks, verdict, Set.of());
         }
@@ -56,6 +67,10 @@ public class ManualIngestPlanner {
         this.seriesAliases = seriesAliases;
     }
 
+    MediaVersion measure(Input input, List<Entry> entries, List<OpenListFileInfo> files) {
+        return MediaVersion.measure(entries, files, input.seconds());
+    }
+
     public Decision plan(String stagingDirectory, String targetDirectory, List<OpenListFileInfo> files, Input input) {
         ReleaseTarget target = ReleaseTarget.of(input.title(), input.originalTitle(), null, input.year(), input.season(), null);
         if (input.tmdbId() != null) {
@@ -91,12 +106,15 @@ public class ManualIngestPlanner {
             }
             inventory.add(path, path.substring(root.length() + 1), file.size());
         }
+        if (input.season() != null && ReleaseSubmissionSafety.replacementVersion(input.submissionEvidence()) != null
+                && !inventory.completeSeason())
+            inventory.invalidTable("多版本操作需要完整且唯一的整季集号，已保留暂存文件");
         if (input.season() != null && ReleaseSubmissionSafety.requiresIsolation(input.submissionEvidence())
                 && !inventory.completeSeason())
             inventory.invalidTable("自动整季实收未覆盖完整集号，已保留暂存文件");
         var result = inventory.finish();
         return new Decision(LibraryOrganizationPlan.publish(root, targetDirectory, result.entries()),
-                result.checks(), result.verdict(), inventory.seasonExtras());
+                result.checks(), result.verdict(), inventory.seasonExtras(), inventory.completeSeason());
     }
 
     static boolean assignedOriginal(String evidence, String file, long bytes, int episode) {

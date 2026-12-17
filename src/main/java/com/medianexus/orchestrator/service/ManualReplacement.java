@@ -38,6 +38,58 @@ public class ManualReplacement {
         }
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.integration.openlist.OpenListClient storage;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.medianexus.orchestrator.integration.tmdb.TmdbClient timing;
+
+    private Map<Integer, Long> cachedSeconds(int tmdb, Integer season) {
+        if (season != null) return timing.episodeSeconds(tmdb, season);
+        Long seconds = timing.movieSeconds(tmdb);
+        return seconds == null ? Map.of() : Map.of(0, seconds);
+    }
+
+    VersionInventory inventory(String category, int tmdb, Integer season, String destination) {
+        return inventory(category, tmdb, season, destination, cachedSeconds(tmdb, season));
+    }
+
+    VersionInventory inventory(String category, int tmdb, Integer season, String destination, Map<Integer, Long> seconds) {
+        var old = locateAt(category, tmdb, season, destination == null ? targets.creationRoot(category, null) : destination);
+        return old == null ? null : inventory(category, old, season, seconds);
+    }
+
+    private VersionInventory inventory(String category, Scope old, Integer season, Map<Integer, Long> seconds) {
+        var binding = targets.bindingForPath(category, old.directory().toString()).orElseThrow();
+        var sizes = archive.inventory(path(binding.rootPath()), old.directory(), old.names());
+        return VersionInventory.read(old.id(), old.directory().toString(), season, old.pointers(),
+                storage.listFiles(old.directory().toString(), true), sizes, seconds);
+    }
+
+    record Removal(String itemId, String title, String label, List<Pointer> pointers, Map<String, String> identities, VersionRemoval evidence) {}
+
+    Removal removal(String category, int tmdb, Integer season, String revision, String versionId) {
+        var old = locateAt(category, tmdb, season, targets.creationRoot(category, null));
+        if (old == null) throw new Conflict("原版不存在");
+        var stock = inventory(category, old, season, cachedSeconds(tmdb, season));
+        if (!stock.revision().equals(revision) || stock.versions().size() < 2)
+            throw new Conflict("库存已变化或仅剩一版，请重新核查");
+        var version = stock.versions().stream().filter(v -> v.id().equals(versionId)).findFirst()
+                .orElseThrow(() -> new Conflict("待删除版本不存在"));
+        var selected = new java.util.HashMap<String, String>();
+        for (var part : version.parts()) {
+            if (part.identity() == null || part.identity().isBlank()
+                    || stock.versions().stream().filter(v -> !v.id().equals(versionId)).flatMap(v -> v.parts().stream())
+                    .noneMatch(p -> java.util.Objects.equals(part.episode(), p.episode())))
+                throw new Conflict("正片身份不明或删除会造成缺集");
+            selected.put(part.path(), part.identity());
+        }
+        var pointers = old.pointers().stream().filter(p -> selected.containsKey(path(p.source()).getFileName().toString())).toList();
+        if (pointers.size() != selected.size()) throw new Conflict("删除范围与播放入口不一致");
+        return new Removal(old.id(), old.directory().getFileName().toString(), version.label(), pointers, selected,
+                VersionRemoval.capture(emby, old.pointers(), pointers));
+    }
+
     private final EmbyClient emby;
     private final IngestTargetRegistry targets;
     private final CloudDrive2Properties properties;
@@ -217,29 +269,47 @@ public class ManualReplacement {
         var paths = new HashSet<String>();
         Path sourceFolder = media.resolve(output.relativize(folder));
         for (var item : items) {
-            if (!folder.equals(path(item.path()).getParent()) || !paths.add(item.path()) || item.sources().size() != 1)
-                throw new Conflict("旧版存在多个版本、重复指针或目录不唯一");
-            String source = strm.resolveOwnedMediaSourcePath(item.path());
-            if (source == null) throw new IllegalStateException("旧版 STRM 指针暂不可读");
-            Path file = path(source);
-            String version = item.sources().get(0);
-            if (!sourceFolder.equals(file.getParent()) || !(version.equals(source) || version.equals(item.path()))
-                    || !names.add(file.getFileName().toString()) || !VideoFileExtensions.isVideo(source)
-                    || !sameObject(file, directory.resolve(file.getFileName())))
-                throw new Conflict("旧版指针与媒体源不一致、重复或跨盘，已停止替换");
+            if (!folder.equals(path(item.path()).getParent()) || item.sources().isEmpty())
+                throw new Conflict("旧版目录不唯一");
+            for (String version : item.sources()) {
+                String pointer = version.endsWith(".strm") ? version : item.path();
+                if (!folder.equals(path(pointer).getParent()) || !paths.add(pointer))
+                    throw new Conflict("旧版指针重复或跨目录");
+                String source = strm.resolveOwnedMediaSourcePath(pointer);
+                if (source == null) throw new IllegalStateException("旧版 STRM 指针暂不可读");
+                Path file = path(source);
+                if (!sourceFolder.equals(file.getParent()) || !(version.equals(source) || version.equals(pointer))
+                        || !names.add(file.getFileName().toString()) || !VideoFileExtensions.isVideo(source)
+                        || !sameObject(file, directory.resolve(file.getFileName())))
+                    throw new Conflict("旧版指针与媒体源不一致、重复或跨盘，已停止替换");
+                pointers.add(new Pointer(item.id(), pointer, source, item.index(), item.end()));
+            }
             if (!movie) {
                 long last = item.end() == null ? item.index() : item.end();
                 for (long episode = item.index(); episode <= last; episode++) {
                     if (!episodes.add((int) episode)) throw new Conflict("旧季集号重复，无法唯一定位旧版");
                 }
             }
-            pointers.add(new Pointer(item.id(), item.path(), source, item.index(), item.end()));
+
         }
         pointers.sort(Comparator.comparing(Pointer::path));
         return new Scope(old.id(), directory, pointers, names, episodes);
     }
 
     /** 旧版清理前还要排除残留版本和集号错配，单靠新路径都已收录无法证明这一点。 */
+    void verifyVersions(ManualIngestPlanner.Input input, VersionPublication publication, LibraryOrganizationPlan plan) {
+        var current = locateAt(input.category(), input.tmdbId(), input.season(), plan.targetDirectory());
+        var expected = new HashSet<String>();
+        publication.videos(plan).forEach(video -> expected.add(path(video.path()).getFileName().toString()));
+        if (current == null || !current.directory().equals(path(plan.targetDirectory())) || !expected.equals(current.names()))
+            throw new IllegalStateException("版本收录清单不一致，等待重扫");
+        for (var pointer : current.pointers()) {
+            if (input.season() != null && SeasonDelivery.number(path(pointer.source()).getFileName().toString(),
+                    input.season()) != pointer.episode()) throw new Conflict("版本收录集号不匹配");
+        }
+        emby.requireOrganizationIdentity(current.id(), input.tmdbId(), input.season());
+    }
+
     void verifyPublished(ManualIngestPlanner.Input input, LibraryOrganizationPlan plan) {
         var binding = targets.bindingForPath(input.category(), plan.targetDirectory()).orElseThrow();
         var current = locate(binding, input.tmdbId(), input.season());

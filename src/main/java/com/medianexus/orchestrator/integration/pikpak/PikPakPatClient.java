@@ -139,7 +139,11 @@ public class PikPakPatClient {
         return accountId;
     }
 
-    public record FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid, boolean completed) {
+    public record FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid, boolean completed,
+                            Long duration, Integer width, Integer height) {
+        public FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid, boolean completed) {
+            this(id, name, parentId, bytes, directory, gcid, completed, null, null, null);
+        }
         public FileEntry(String id, String name, String parentId, long bytes, boolean directory, String gcid) {
             this(id, name, parentId, bytes, directory, gcid, true);
         }
@@ -509,8 +513,18 @@ public class PikPakPatClient {
         if (bytes < 0) throw new OpenListClientException("PAT 文件大小无效");
         boolean completed = "PHASE_TYPE_COMPLETE".equals(node.path("phase").asText(""))
                 || "drive#folder".equals(kind) && !node.hasNonNull("phase");
+        var params = node.path("params");
+        Integer seconds = positive(params, "duration");
         return new FileEntry(id, name, actualParent, bytes, "drive#folder".equals(kind),
-                node.path("hash").asText(node.path("gcid").asText("")), completed);
+                node.path("hash").asText(node.path("gcid").asText("")), completed,
+                seconds == null ? null : seconds.longValue(), positive(params, "width"), positive(params, "height"));
+    }
+
+    private static Integer positive(JsonNode params, String field) {
+        try {
+            int value = Integer.parseInt(params.path(field).asText());
+            return value > 0 ? value : null;
+        } catch (NumberFormatException ignored) { return null; }
     }
 
     private JsonNode fileBody(JsonNode node) { return node.path("file").isObject() ? node.path("file") : node; }

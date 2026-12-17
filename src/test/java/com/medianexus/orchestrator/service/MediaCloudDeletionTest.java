@@ -39,6 +39,27 @@ class MediaCloudDeletionTest {
                 List.of("/strm" + directory + "/S01E01.strm"));
     }
 
+    @Test void scopedRemovalKeepsSiblingAndSubtitleAndDoesNotReplayOrRemoveReplacement() throws Exception {
+        var files = files();
+        var sibling = new FileEntry("other", "Show - S01E01 - 720p.mkv", "season", 50, false, "other");
+        var subtitle = new FileEntry("sub", "Show - S01E01.zh.srt", "season", 10, false, "sub");
+        when(cloud.children(directory)).thenReturn(List.of(video, sibling, subtitle));
+        var manifest = deletion.versionManifest(files, java.util.Map.of(video.name(), video.id()));
+        doAnswer(call -> {
+            when(cloud.fileAtPath(path)).thenReturn(null);
+            when(cloud.children(directory)).thenReturn(List.of(sibling, subtitle));
+            return null;
+        }).when(cloud).trashMediaFiles(path, List.of("id"));
+        when(cloud.confirmTrashed(path, "id")).thenReturn(true);
+        deletion.remove(files, manifest, checkpoint);
+        var sent = new MediaCloudDeletion.Manifest(manifest.targets(), true, manifest.retained());
+        deletion.remove(files, sent, checkpoint);
+        when(cloud.fileAtPath(path)).thenReturn(new FileEntry("new", video.name(), "season", 100, false, "new"));
+        assertThatThrownBy(() -> deletion.remove(files, sent, checkpoint)).isInstanceOf(IllegalStateException.class);
+        verify(cloud, times(1)).trashMediaFiles(anyString(), anyList());
+        verify(cloud).trashMediaFiles(path, List.of("id"));
+    }
+
     @Test void mapsPlaybackAliasToIngestAndRequiresFreshAbsenceAndIdReceipt() throws Exception {
         var files = files();
         assertThat(files.get(0).path()).isEqualTo(path);

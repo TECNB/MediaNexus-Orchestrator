@@ -26,6 +26,10 @@ public class SeriesMagnetIngestTask {
     private Integer seasonNumber;
 
     private Integer tmdbId;
+    private String tmdbSeconds;
+
+    public String getTmdbSeconds() { return tmdbSeconds; }
+    public void setTmdbSeconds(String value) { tmdbSeconds = value; }
 
     private String taskProductType;
 

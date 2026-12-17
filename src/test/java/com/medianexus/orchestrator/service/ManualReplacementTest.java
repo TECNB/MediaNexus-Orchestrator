@@ -62,6 +62,7 @@ class ManualReplacementTest {
     @TempDir Path output;
     private Path folder;
     private ManualReplacement replacement;
+    private ManualReplacementArchive archive;
 
     @BeforeEach
     void setup() throws IOException {
@@ -76,7 +77,7 @@ class ManualReplacementTest {
         var properties = new CloudDrive2Properties();
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
-        var archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
+        archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
         replacement = new ManualReplacement(emby, targets, properties, json, mountedVideos, strm, archive);
         folder = output.resolve("Show/Season 01");
         when(cd2.list(anyString(), eq(true))).thenAnswer(call -> {
@@ -117,6 +118,46 @@ class ManualReplacementTest {
         directories.put("/NewCloud", List.of(directory(ROOT)));
         directories.put(ROOT, List.of(directory(TASK)));
         directories.put(TASK, List.of());
+    }
+
+    @Test void scopedExchangeSurvivesLostReceiptAndPreservesSibling() throws Exception {
+        oldSeason();
+        var old = inspect();
+        var publication = new VersionPublication(old, new MediaVersion.Choice("指定替换", "720p", "old"),
+                Map.of("two.mkv", 222L, "two.srt", 30L), java.util.Set.of("one.mkv"), Map.of(), List.of());
+        directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/incoming-0")));
+        directories.put(BACKUP, List.of());
+        directories.put(TASK + "/incoming-0", List.of());
+        doAnswer(call -> {
+            Path source = Path.of((String) call.getArgument(0));
+            String dest = call.getArgument(1);
+            String from = source.getParent().toString();
+            var prior = new java.util.ArrayList<>(directories.get(from));
+            var next = new java.util.ArrayList<>(directories.get(dest));
+            var entry = prior.stream().filter(f -> f.fullPath().equals(source.toString())).findFirst().orElseThrow();
+            prior.remove(entry);
+            next.add(new Listed(entry.name(), dest + "/" + entry.name(), entry.size(), false));
+            directories.put(from, prior);
+            directories.put(dest, next);
+            if (actions.get("version:one.mkv") == ActionState.SENT) throw new IllegalStateException("timeout");
+            return null;
+        }).when(cd2).move(anyString(), anyString());
+        assertThatThrownBy(() -> archive.isolate(publication, actions, actions::put)).hasMessage("timeout");
+        archive.isolate(publication, actions, actions::put);
+        verify(cd2).move(SOURCE + "/one.mkv", BACKUP);
+        var incoming = LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(
+                new Entry(1, STAGE + "/a.mkv", "new.mkv", 101, 1, "VIDEO", "")));
+        directories.get(SOURCE).add(new Listed("new.mkv", SOURCE + "/new.mkv", 101, false));
+        episode("new", 1);
+        archive.retirePointer(old.pointers().get(0), "task");
+        archive.exchange(publication, incoming, true, 0, actions, actions::put);
+        assertThat(directories.get(SOURCE)).containsExactlyInAnyOrderElementsOf(files(SOURCE));
+        assertThat(folder.resolve("one.strm")).exists();
+        archive.exchange(publication, incoming, false, 0, actions, actions::put);
+        assertThat(folder.resolve("new.strm")).exists();
+        assertThat(folder.resolve("two.strm")).exists();
+        verify(cd2, never()).move(eq(SOURCE + "/two.mkv"), anyString());
+        verify(cd2, never()).move(eq(SOURCE + "/two.srt"), anyString());
     }
 
     private Existing inspect() { return replacement.inspect("TV", 42, 1, plan); }

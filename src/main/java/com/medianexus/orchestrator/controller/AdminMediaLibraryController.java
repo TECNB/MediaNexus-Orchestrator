@@ -225,6 +225,17 @@ public class AdminMediaLibraryController {
         return ApiResponse.success(deletionWorkflow.start(itemId, request.library(), request.seasonId()));
     }
 
+    @PostMapping("/version-deletions")
+    @Operation(summary = "删除指定版本", description = "按已核实的库存修订回收一版正片，保留至少一版及共享附件")
+    public ApiResponse<AdminMediaDeletionTaskResponse> deleteVersion(
+            @RequestParam @NotBlank String library,
+            @RequestParam("tmdb_id") @Min(1) int tmdbId,
+            @RequestParam(name = "season_number", required = false) @Min(0) Integer season,
+            @RequestParam @jakarta.validation.constraints.Pattern(regexp = "[a-f0-9]{64}") String revision,
+            @RequestParam("version_id") java.util.UUID versionId) {
+        return ApiResponse.success(deletionWorkflow.deleteVersion(library, tmdbId, season, revision, versionId.toString()));
+    }
+
     @GetMapping("/deletions")
     @Operation(summary = "查看媒体删除任务")
     public ApiResponse<List<AdminMediaDeletionTaskResponse>> listDeletions() {

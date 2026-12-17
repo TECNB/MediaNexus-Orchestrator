@@ -38,7 +38,7 @@ public record SeriesReleaseOpenListIngestRequest(
         java.util.Map<String, Integer> episodeMatches,
         @jakarta.validation.Valid @JsonProperty("selection") Selection selection,
         @JsonProperty("replacement_version")
-        @jakarta.validation.constraints.Pattern(regexp = "[a-f0-9]{64}") String replacementVersion
+        @jakarta.validation.constraints.Pattern(regexp = "(?:add:[a-f0-9]{64}|replace:[a-f0-9]{64}:[a-f0-9-]{36})") String replacementVersion
 ) {
     public SeriesReleaseOpenListIngestRequest(String title, String originalTitle, Integer seasonNumber, String taskProductType,
             String releaseTitle, String indexer, Long size, Integer indexerId, String downloadRef,

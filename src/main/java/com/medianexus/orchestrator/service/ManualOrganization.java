@@ -6,6 +6,7 @@ import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrga
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2FileReview;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper.Row;
 import com.medianexus.orchestrator.service.OrganizationRecoveryJournal.ManualStatus;
@@ -36,6 +37,8 @@ class ManualOrganization {
     private final IngestTaskEvents events;
     private final StrmDeliveryService delivery;
     private final OrganizationRecoveryAcceptance acceptance;
+    @org.springframework.beans.factory.annotation.Autowired private ManualReplacementArchive archive;
+    @org.springframework.beans.factory.annotation.Autowired private AuthService auth;
 
     ManualOrganization(OrganizationJournalMapper mapper, ObjectMapper json, TransactionTemplate tx,
             ManualIngestPaths paths, OpenListClient openList, OfflineIngestScheduler scheduler,
@@ -57,8 +60,34 @@ class ManualOrganization {
         this.acceptance = acceptance;
     }
 
+    /** CD2 已确定正片范围。只读取这些父目录，复用本轮路径解析，不遍历附件子树。 */
+    List<OpenListFileInfo> stagedVideos(List<LibraryOrganizationPlan.Entry> entries) {
+        var directories = new LinkedHashSet<String>();
+        var expected = new HashMap<String, Long>();
+        for (var entry : entries) {
+            if (!"VIDEO".equals(entry.kind())) continue;
+            var path = entry.sourcePath();
+            directories.add(path.substring(0, path.lastIndexOf('/')));
+            expected.put(path, entry.bytes());
+        }
+        var videos = new LinkedHashMap<String, OpenListFileInfo>();
+        try (var round = openList.identityRound()) {
+            for (var directory : directories) {
+                for (var file : openList.listFiles(directory, true)) {
+                    var path = file.path() + "/" + file.name();
+                    if (!expected.containsKey(path)) continue;
+                    if (Boolean.TRUE.equals(file.isDir()) || !expected.get(path).equals(file.size())
+                            || videos.putIfAbsent(path, file) != null)
+                        throw new IllegalStateException("PAT 与 CD2 正片清单不一致");
+                }
+            }
+        }
+        if (videos.size() != expected.size()) throw new IllegalStateException("PAT 暂存正片尚未全部可见");
+        return List.copyOf(videos.values());
+    }
+
     // Each step describes the next work, so REVIEW can resume without repeating completed steps.
-    enum Step { PLAN, INSPECT, BACKUP, PUBLISH, ENQUEUE, RESUME_DELIVERY, DELIVERY, VERIFY, CLEANUP, FINISH }
+    enum Step { PLAN, INSPECT, BACKUP, PUBLISH, ENQUEUE, RESUME_DELIVERY, DELIVERY, ROLLBACK, VERIFY, CLEANUP, FINISH }
     static final class State {
         public String hash;
         public Long userId;
@@ -70,6 +99,12 @@ class ManualOrganization {
         public ManualReplacement.Existing existing;
         public ManualReplacement.Existing supplement;
         public String predecessor;
+        public int rollbackRound;
+        public boolean restored;
+        public String rollbackReason;
+        public MediaVersion media;
+        public VersionPublication publication;
+        public String intent() { return ReleaseSubmissionSafety.replacementVersion(input.submissionEvidence()); }
         public long identityWaitStarted;
         public String seriesRepairItem;
 
@@ -89,7 +124,7 @@ class ManualOrganization {
         public Map<String,Long> milestones = new LinkedHashMap<>();
 
         boolean pausedAfterPublication() {
-            return existing == null && snapshot != null && !actions.containsValue(ActionState.SENT)
+            return publication == null && existing == null && snapshot != null && !actions.containsValue(ActionState.SENT)
                     && (step == Step.DELIVERY && "DELIVERY_FAILED".equals(phase)
                     || step == Step.VERIFY && "REVIEW".equals(phase));
         }
@@ -308,6 +343,7 @@ class ManualOrganization {
                 case BACKUP -> "旧版备份待核查";
                 case PUBLISH -> "文件发布待核查";
                 case ENQUEUE, RESUME_DELIVERY, DELIVERY -> "交付任务待核查";
+                case ROLLBACK -> "原版恢复待核查";
                 case VERIFY -> "目标文件、指针或 Emby 身份待核查";
                 case CLEANUP -> "备份清理待核查";
                 case FINISH -> "原任务完成状态待核查";
@@ -382,6 +418,9 @@ class ManualOrganization {
 
         void mapping() {
             validate(row.taskType(), row.taskId(), s.temp, s.target, s.input.category());
+            if (s.intent() != null) auth.requireVersionAdmin(s.userId);
+            if (s.existing != null && s.publication == null && s.step.ordinal() >= Step.BACKUP.ordinal()
+                    && !s.actions.isEmpty()) throw new IllegalStateException("历史整目录替换已暂停，请核实版本归属");
             if (!s.directory.equals(openList.offlineDirectoryForPath(s.target)))
                 throw new IllegalStateException("原账号映射已变化");
         }
@@ -393,10 +432,31 @@ class ManualOrganization {
             notifyMissing();
         }
 
-        boolean replacementSelected() {
-            String version = ReleaseSubmissionSafety.replacementVersion(s.input.submissionEvidence());
-            return version != null && s.predecessor == null && "PASS".equals(s.decision.verdict())
-                    && version.equals(ManualReplacement.version(s.existing.id(), s.existing.directory(), s.existing.pointers()));
+        void verifyExchange(boolean restore) {
+            String prefix = "exchange:" + s.rollbackRound + ":" + restore + ":";
+            if (s.actions.keySet().stream().noneMatch(k -> k.startsWith(prefix)) && openList.usesPat(s.target))
+                s.publication.requireIdentities(openList.listFiles(s.target, true), !restore, s.media, s.decision.plan());
+        }
+
+        void rename(String label) {
+            var prior = s.decision;
+            var entries = MediaVersion.name(prior.plan().publication().entries(), s.target, s.input.season(), label);
+            if (s.publication != null) {
+                var kept = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+                kept.addAll(s.publication.retained().keySet());
+                entries = entries.stream().map(e -> "SUBTITLE".equals(e.kind()) && kept.contains(e.targetName())
+                        ? new LibraryOrganizationPlan.Entry(e.ordinal(), e.sourcePath(), null, e.bytes(), e.episode(),
+                            "RETAIN", "保留已有共享字幕，新字幕留在暂存区") : e).toList();
+            }
+            s.decision = new ManualIngestPlanner.Decision(LibraryOrganizationPlan.publish(s.temp, s.target, entries),
+                    prior.checks(), prior.verdict(), prior.seasonExtras(), prior.completeSeason());
+        }
+
+        VersionInventory inventory() {
+            var stock = replacement.inventory(s.input.category(), s.input.tmdbId(), s.input.season(), s.target, s.input.seconds());
+            if (stock == null) throw new ManualReplacement.Conflict("原版已变化，请刷新库存");
+            stock.require(s.intent());
+            return stock;
         }
 
         // 确认关口先落库。进程在通知前退出时，调度器只补通知，沿用企微事件键去重。
@@ -412,7 +472,17 @@ class ManualOrganization {
             if (s.step == Step.PLAN && s.decision == null) {
                 var tree = cd2.readStaging(s.temp);
                 if (tree.isEmpty()) throw new IllegalStateException("暂存区尚未可读");
-                s.decision = planner.plan(s.temp, s.target, tree, input);
+                var decision = planner.plan(s.temp, s.target, tree, input);
+                s.media = null;
+                if (decision.plan() != null && "PASS".equals(decision.verdict())
+                        && (input.season() == null || decision.completeSeason())) {
+                    var entries = decision.plan().publication().entries();
+                    // 仅版本写入冻结暂存身份，普通命名只使用已取得的 CD2 计划。
+                    var files = s.intent() != null && openList.usesPat(s.temp) ? stagedVideos(entries) : tree;
+                    s.media = planner.measure(input, entries, files);
+                }
+                s.decision = decision;
+                if (s.media != null) rename(s.media.label(1));
                 s.milestones.put("T3", System.currentTimeMillis());
                 save(0);
             }
@@ -435,46 +505,65 @@ class ManualOrganization {
                 var plan = s.decision.plan();
                 s.predecessor = scheduler.isolatedPredecessor(s.replacementTarget());
                 s.existing = inspect(plan);
-                if (s.predecessor == null && s.existing != null && s.target.equals(s.existing.directory())
-                        && input.season() != null && input.submissionEvidence() != null
-                        && input.submissionEvidence().startsWith("SELECTED_")
-                        && s.existing.pointers().stream().allMatch(pointer -> pointer.episode() != null
-                            && plan.publication().entries().stream().filter(e -> "VIDEO".equals(e.kind()))
-                                .noneMatch(e -> e.episode() >= pointer.episode()
-                                        && e.episode() <= (pointer.end() == null ? pointer.episode() : pointer.end())))) {
-                    s.supplement = s.existing;
-                    s.existing = null;
+                if (s.intent() != null) {
+                    if (s.predecessor != null || s.media == null || !"PASS".equals(s.decision.verdict())
+                            || input.season() != null && !s.decision.completeSeason())
+                        throw new ManualReplacement.Conflict("历史任务或身份疑点未解决，停止版本操作");
+                    s.publication = VersionPublication.plan(s.existing, inventory(), s.intent(), s.media, plan);
+                    var choice = s.publication.choice();
+                    log("version", choice.action() + " · " + choice.label());
+                    if ("复用".equals(choice.action())) {
+                        s.step = Step.FINISH;
+                        s.existing = null;
+                        save(0);
+                    } else {
+                        rename(choice.label());
+                        s.publication.requireVacant(s.decision.plan());
+                        s.existing = null;
+                        s.step = Step.BACKUP;
+                        save(0);
+                    }
+                } else {
+                    if (s.predecessor == null && s.existing != null && s.target.equals(s.existing.directory())
+                            && input.season() != null && input.submissionEvidence() != null
+                            && input.submissionEvidence().startsWith("SELECTED_")
+                            && s.existing.pointers().stream().allMatch(pointer -> pointer.episode() != null
+                                && plan.publication().entries().stream().filter(e -> "VIDEO".equals(e.kind()))
+                                    .noneMatch(e -> e.episode() >= pointer.episode()
+                                            && e.episode() <= (pointer.end() == null ? pointer.episode() : pointer.end())))) {
+                        s.supplement = s.existing;
+                        s.existing = null;
+                    }
+                    if (s.existing == null && s.supplement == null && s.predecessor == null && input.season() != null)
+                        s.decision = s.decision.forNewSeason();
+                    s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
+                    if (s.existing != null)
+                        throw new ManualReplacement.Conflict("已有版本，请由管理员刷新库存并选择新增或指定替换");
+                    save(0);
                 }
-                if (s.existing == null && s.supplement == null && s.predecessor == null && input.season() != null)
-                    s.decision = s.decision.forNewSeason();
-                s.step = s.existing == null ? Step.PUBLISH : Step.BACKUP;
-                if (s.existing != null && !replacementSelected()) {
-                    transition("REPLACE_CONFIRM", (s.predecessor == null ? "已找到同盘旧版，" :
-                            "旧版媒体验收异常，已按历史记录和实际目录核对文件。") + "请确认是否替换" +
-                            ("MOVIE".equals(input.category()) ? "整部电影" : "第 " + input.season() + " 季"));
-                    return;
-                }
-                if (!s.missing().isEmpty()) {
-                    confirmMissing();
-                    return;
-                }
-                save(0);
             }
             var plan = s.decision.plan();
             if (s.step == Step.BACKUP) {
-                if (!ManualReplacementArchive.moveStarted(s.actions) && !s.existing.equals(inspect(plan)))
-                    throw new ManualReplacement.Conflict("原版清单已变化，已停止替换");
-                replacement.backup(s.existing, s.actions, this::checkpoint);
+                if (s.publication == null) throw new ManualReplacement.Conflict("历史任务缺少明确版本授权，禁止整目录替换");
+                if (s.actions.keySet().stream().noneMatch(key -> key.startsWith("version:") &&
+                        !Set.of("version:root", "version:task", "version:folder").contains(key))) {
+                    inventory();
+                    if (!s.publication.original().equals(inspect(plan)))
+                        throw new ManualReplacement.Conflict("原版清单已变化，已停止发布");
+                }
+                archive.isolate(s.publication, s.actions, this::checkpoint);
                 s.step = Step.PUBLISH;
                 save(0);
-                log("backup", "同盘旧版已备份");
             }
             if (s.step == Step.PUBLISH) {
                 if (s.snapshot == null) {
                     cd2.prepareParent(s.target, s.temp);
+                    if (s.publication != null && s.publication.migrations().isEmpty() && s.publication.replaced().isEmpty())
+                        inventory();
                     if (s.supplement != null && !s.supplement.equals(inspect(plan)))
                         throw new ManualReplacement.Conflict("原版清单已变化，已停止补集");
-                    s.snapshot = s.supplement == null ? cd2.capture(plan)
+                    s.snapshot = s.publication != null ? cd2.captureSupplement(plan, s.publication.retained())
+                            : s.supplement == null ? cd2.capture(plan)
                             : cd2.captureSupplement(plan, s.supplement.files());
                     save(0);
                 }
@@ -495,10 +584,19 @@ class ManualOrganization {
             int skipped = (int) entries.stream().filter(e -> "DISCARD".equals(e.kind()) || "RETAIN".equals(e.kind())).count();
             String type = "manual_" + row.taskType();
             if (s.step == Step.ENQUEUE || s.step == Step.RESUME_DELIVERY) {
+                if (s.restored) {
+                    verifyExchange(false);
+                    archive.exchange(s.publication, plan, false, s.rollbackRound, s.actions, this::checkpoint);
+                    cd2.verifyFiles(s.snapshot);
+                    s.restored = false;
+                    s.rollbackRound++;
+                    save(0);
+                }
                 // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。
-                delivery.enqueue(input.category(), s.target, videos,
+                delivery.enqueue(input.category(), s.target, s.publication == null ? videos : s.publication.videos(plan),
                         new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
-                if (s.step == Step.RESUME_DELIVERY && "FAILED".equals(delivery.status(type, row.taskId())))
+                if (s.step == Step.RESUME_DELIVERY && ("FAILED".equals(delivery.status(type, row.taskId()))
+                        || s.publication != null && "COMPLETE".equals(delivery.status(type, row.taskId()))))
                     delivery.resumeSaved(type, row.taskId());
                 s.step = Step.DELIVERY;
                 transition("MOUNT", "已排入交付队列，等待挂载、指针和 Emby 验收");
@@ -506,12 +604,27 @@ class ManualOrganization {
             if (s.step == Step.DELIVERY) {
                 String status = delivery.status(type, row.taskId());
                 if ("FAILED".equals(status)) {
-                    transition("DELIVERY_FAILED", "交付失败，已保留已发布文件和恢复记录");
-                    return;
+                    var evidence = delivery.evidence(type, row.taskId());
+                    if (s.publication == null || evidence != null && "DELIVERY_SUBTITLE_PENDING".equals(evidence.error())) {
+                        transition("DELIVERY_FAILED", s.publication == null ? "交付失败，已保留已发布文件和恢复记录"
+                                : "字幕交付未完成，仅重试字幕核验");
+                        return;
+                    }
+                    s.rollbackReason = evidence == null ? "播放源交付失败" : evidence.error();
+                    s.step = Step.ROLLBACK;
+                    save(0);
+                } else {
+                    if (!"COMPLETE".equals(status)) return;
+                    s.step = Step.VERIFY;
+                    save(0);
                 }
-                if (!"COMPLETE".equals(status)) return;
-                s.step = Step.VERIFY;
-                save(0);
+            }
+            if (s.step == Step.ROLLBACK) {
+                verifyExchange(true);
+                archive.exchange(s.publication, plan, true, s.rollbackRound, s.actions, this::checkpoint);
+                s.restored = true;
+                transition("DELIVERY_FAILED", Objects.toString(s.rollbackReason, "交付失败") + "，已恢复原版。重试复用已下载文件");
+                return;
             }
             int tmdb = input.tmdbId() == null ? 0 : input.tmdbId();
             var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(input.title(), input.originalTitle(),
@@ -520,12 +633,23 @@ class ManualOrganization {
                     videos.size(), skipped, videos.size(), tmdb, input.season(), true, evidence);
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
                 cd2.verifyFiles(s.snapshot);
-                if (tmdb > 0 && !verifyIdentity(payload)) return;
+                if (s.publication != null) {
+                    try { replacement.verifyVersions(input, s.publication, plan); }
+                    catch (RuntimeException failure) {
+                        if (s.step == Step.CLEANUP) throw failure;
+                        s.rollbackReason = "Emby 版本清单或作品身份未核实";
+                        s.step = Step.ROLLBACK;
+                        save(0);
+                        return;
+                    }
+                } else if (tmdb > 0 && !verifyIdentity(payload)) return;
                 if (s.existing != null) {
                     acceptance.verifyReplacementSources(row.taskType(), payload);
                     replacement.verifyPublished(input, plan);
                 }
                 s.step = Step.CLEANUP;
+                if (s.publication != null)
+                    archive.cleanupVersions(s.publication, plan, s.rollbackRound, s.actions, this::checkpoint);
                 if (s.existing != null) replacement.cleanup(s.existing, s.actions, this::checkpoint);
                 s.step = Step.FINISH;
                 transition("EMBY", "收录验收通过，正在完成原任务");
@@ -534,7 +658,7 @@ class ManualOrganization {
                 if (s.predecessor != null) retirePredecessor();
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 s.phase = "COMPLETE";
-                s.message = "整理与交付验收完成";
+                s.message = s.publication == null ? "整理与交付验收完成" : s.publication.choice().action() + " · " + s.publication.choice().label();
                 save(Long.MAX_VALUE);
             });
             if (s.predecessor != null) scheduler.releaseSuperseded(s.predecessor);

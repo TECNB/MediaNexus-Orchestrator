@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.SmartStrmProperties;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.emby.EmbyItem;
+import com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService;
 import com.medianexus.orchestrator.mapper.StrmDeliveryMapper;
 import com.medianexus.orchestrator.mapper.StrmDeliveryMapper.Row;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
@@ -28,7 +29,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** 持久交付只写一次生成/通知请求；结果未知时只读观察，不重下、不移动、不补全库扫描。 */
 @Service
 public class StrmDeliveryService {
-    public record Video(String path, long bytes) {}
+    public record Video(String path, long bytes, Integer group, ManualReplacement.Pointer previous) {
+        public Video(String path, long bytes) { this(path, bytes, null, null); }
+    }
     public record Completion(String type, String taskId, String terminalStatus, int organized, int skipped) {}
     public record VerifiedWork(String id, String title, Integer season) {}
     public record Delivered(Completion completion, VerifiedWork work) {
@@ -71,6 +74,8 @@ public class StrmDeliveryService {
         public List<String> pointers;
         public Map<String, Long> milestones = new LinkedHashMap<>();
 
+        public Map<String, List<String>> subtitleOriginals = new HashMap<>();
+        public Set<String> verifiedStreams = new HashSet<>();
         public Map<String, Long> observations = new LinkedHashMap<>();
 
         public Progress() {}
@@ -111,6 +116,8 @@ public class StrmDeliveryService {
     private AdultRclonePilot adultPilot;
     @org.springframework.beans.factory.annotation.Autowired
     private com.medianexus.orchestrator.integration.smartstrm.SmartStrmGeneration smart;
+    @org.springframework.beans.factory.annotation.Autowired
+    private ManualReplacementArchive versionArchive;
     private final AtomicBoolean queued = new AtomicBoolean();
     private volatile boolean initialized;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
@@ -374,7 +381,7 @@ public class StrmDeliveryService {
                 try {
                     List<String> existing = verifyOutputs(m, progress);
                     progress.observations.put("existing", System.currentTimeMillis());
-                    return checkpoint(row, payload.withPaths(existing), "NOTIFY", null);
+                    return prepareNotification(row, payload, existing);
                 } catch (IllegalStateException notReady) {
                     if (!Set.of("DELIVERY_OUTPUT_PENDING", "DELIVERY_OUTPUT_INCOMPLETE").contains(notReady.getMessage())) throw notReady;
                     // Sources were checked in this pass. Persist the unknown write before submitting.
@@ -392,7 +399,7 @@ public class StrmDeliveryService {
             }
             case "GENERATING" -> {
                 List<String> outputs = verifyOutputs(m, progress);
-                return checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
+                return prepareNotification(row, payload, outputs);
             }
             case "PILOT_NEXT" -> { return submitPilotFile(row, payload); }
             case "PILOT_GENERATING" -> { return verifyPilotFile(row, payload); }
@@ -406,6 +413,8 @@ public class StrmDeliveryService {
             }
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
+                if ("DELIVERY_ADMIN_RESUMED".equals(row.lastError()) && !"DELIVERY_SUBTITLE_PENDING".equals(progress.failure))
+                    progress.verifiedStreams.clear();
                 var items = exactItems(payload, payload.paths());
                 if (items.isEmpty()) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
                 if (!m.ordinaryIngest()) verifyMount(m, progress);
@@ -431,7 +440,7 @@ public class StrmDeliveryService {
         if (index == m.videos().size()) {
             List<String> outputs = verifyOutputs(m, payload.progress());
             verifyMount(m, payload.progress());
-            return checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
+            return prepareNotification(row, payload, outputs);
         }
         Expected candidate = expected(m).get(index);
         if (!verifyMountedFile(candidate, index, payload.progress())) throw new IllegalStateException("DELIVERY_MOUNT_PENDING");
@@ -472,7 +481,7 @@ public class StrmDeliveryService {
 
     private Row notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
-        if (!exactItems(payload, payload.paths()).isEmpty()) {
+        if (payload.manifest().videos().get(0).group() == null && !exactItems(payload, payload.paths()).isEmpty()) {
             if (payload.notified() == 0) payload.progress().observations.put("indexed", System.currentTimeMillis());
             return checkpoint(row, payload, "VERIFY", null);
         }
@@ -505,10 +514,105 @@ public class StrmDeliveryService {
         return work;
     }
 
+    private Row prepareNotification(Row row, Payload payload, List<String> outputs) {
+        Manifest m = payload.manifest();
+        if (m.videos().get(0).group() != null) {
+            for (var video : m.videos()) {
+                var prior = video.previous();
+                if (prior == null || outputs.contains(prior.path())) continue;
+                if (outputs.stream().noneMatch(path -> safePath(path).getParent().equals(safePath(prior.path()).getParent())))
+                    throw new IllegalStateException("DELIVERY_POINTER_SCOPE_CHANGED");
+                versionArchive.retirePointer(prior, m.completion().taskId());
+            }
+        }
+        if (Set.of("MOVIE", "TV", "ANIME").contains(m.category())) {
+            var expected = SubtitleLinkService.reconcileExpected(Path.of(m.outputRoot()), outputs);
+            for (var path : outputs) {
+                var tracks = expected.get(Path.of(path));
+                if (tracks != null) payload.progress().subtitleOriginals.put(path,
+                        tracks.stream().map(t -> t.original().toString()).toList());
+            }
+        }
+        var deleted = m.videos().stream().map(Video::previous).filter(Objects::nonNull)
+                .map(ManualReplacement.Pointer::path).filter(p -> !outputs.contains(p)).toList();
+        Row saved = checkpoint(row, payload.withPaths(outputs), "NOTIFY", null);
+        if (saved != null && !deleted.isEmpty()) emby.notifyMediaDeleted(deleted);
+        return saved;
+    }
+
+    private List<EmbyItem> versionItems(Payload payload, List<String> paths) {
+        var m = payload.manifest();
+        var progress = payload.progress();
+        var files = expected(m);
+        var groups = new TreeMap<Integer, List<Integer>>();
+        for (int i = 0; i < m.videos().size(); i++)
+            groups.computeIfAbsent(m.videos().get(i).group(), key -> new ArrayList<>()).add(i);
+        var result = new ArrayList<EmbyItem>();
+        var seen = new HashSet<String>();
+        for (var group : groups.entrySet()) {
+            var indices = group.getValue();
+            if (indices.stream().noneMatch(i -> paths.contains(progress.pointers.get(i)))) continue;
+            EmbyItem item = null;
+            for (int index : indices) {
+                var candidates = emby.findVideoItemsByPath(progress.pointers.get(index));
+                if (candidates.size() > 1) return List.of();
+                if (candidates.isEmpty()) continue;
+                var candidate = candidates.get(0);
+                if (item != null && !item.id().equals(candidate.id())) return List.of();
+                item = candidate;
+            }
+            if (item == null || item.id() == null || item.id().isBlank() || !seen.add(item.id())
+                    || !indices.contains(progress.pointers.indexOf(item.path()))
+                    || !(group.getKey() == 0 ? "Movie" : "Episode").equals(item.type())) return List.of();
+            var details = emby.subtitleMovie(null, item.id());
+            if (details.path("MediaSources").size() != indices.size()) return List.of();
+            if (group.getKey() != 0 && details.path("IndexNumber").asInt(-1) != group.getKey()) return List.of();
+            var sources = new HashSet<String>();
+            for (int index : indices) {
+                String path = progress.pointers.get(index);
+                var file = files.get(index);
+                var hits = new ArrayList<com.fasterxml.jackson.databind.JsonNode>();
+                for (var source : details.path("MediaSources"))
+                    if (path.equals(source.path("Path").asText())) hits.add(source);
+                if (hits.size() != 1) return List.of();
+                String sourceId = hits.get(0).path("Id").asText("");
+                if (sourceId.isBlank() || !sources.add(sourceId)) return List.of();
+                String stream = item.id() + "/" + sourceId + "/" + path;
+                if (!progress.verifiedStreams.contains(stream)) {
+                    try (var input = Files.newInputStream(Path.of(file.source()), LinkOption.NOFOLLOW_LINKS)) {
+                        byte[] sample = input.readNBytes((int) Math.min(1024, file.bytes()));
+                        if (sample.length == 0 || !Arrays.equals(sample, emby.playbackPrefix(item.id(), sourceId, file.bytes())))
+                            return List.of();
+                        progress.verifiedStreams.add(stream);
+                    } catch (IOException unreadable) { throw new IllegalStateException("DELIVERY_SOURCE_UNREADABLE", unreadable); }
+                }
+                try {
+                    var tracks = SubtitleLinkService.expected(Path.of(path));
+                    var originals = tracks.stream().map(t -> t.original().toString()).toList();
+                    if (!originals.containsAll(progress.subtitleOriginals.getOrDefault(path, List.of())))
+                        throw new IOException("同步时记录的共享字幕缺失");
+                    if (!tracks.isEmpty()) emby.verifyLinkedSubtitles(item.id(), hits.get(0), tracks);
+                } catch (IOException | RuntimeException unavailable) {
+                    throw new IllegalStateException("DELIVERY_SUBTITLE_PENDING", unavailable);
+                }
+                progress.indexed(index, "VERIFIED");
+            }
+            result.add(item);
+        }
+        progress.observations.put("emby", System.currentTimeMillis());
+        if (paths.size() == payload.paths().size()) progress.mark("T8");
+        return result;
+    }
+
     private List<EmbyItem> exactItems(Payload payload, List<String> paths) {
         Manifest manifest = payload.manifest();
         Progress progress = payload.progress();
         progress.phase = "EMBY";
+        if (manifest.videos().get(0).group() != null) {
+            if ("DELIVERY_SUBTITLE_PENDING".equals(progress.failure))
+                com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService.reconcile(Path.of(manifest.outputRoot()), paths);
+            return versionItems(payload, paths);
+        }
         Map<String, Integer> indices = new HashMap<>();
         for (int i = 0; i < progress.pointers.size(); i++) indices.put(progress.pointers.get(i), i);
         Map<String, Integer> ids = new HashMap<>();

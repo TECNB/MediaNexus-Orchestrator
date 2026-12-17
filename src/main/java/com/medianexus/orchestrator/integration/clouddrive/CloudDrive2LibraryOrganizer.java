@@ -96,7 +96,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     public Snapshot captureSupplement(LibraryOrganizationPlan plan, Map<String, Long> retained) {
         try (var publication = publication(plan, "captureSupplement")) {
-            return publication.capture(plan, retained);
+            return publication.capture(plan, retained, true);
         }
     }
 

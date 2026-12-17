@@ -21,6 +21,14 @@ public class SeriesReleaseAliases {
 
     public SeriesReleaseAliases(TmdbClient tmdb) { this.tmdb = tmdb; }
 
+    java.util.concurrent.CompletionStage<java.util.Map<Integer, Long>> prepareRuntimes(int id, int season) {
+        return tmdb.prepareEpisodeSeconds(id, season);
+    }
+
+    java.util.Map<Integer, Long> runtimes(Integer id, int season) {
+        return id == null ? java.util.Map.of() : tmdb.episodeSeconds(id, season);
+    }
+
     public ReleaseTarget enrich(Integer tmdbId, ReleaseTarget target) {
         if (tmdbId == null || target.season() == null) return target;
         try {

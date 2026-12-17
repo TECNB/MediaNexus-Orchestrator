@@ -17,6 +17,10 @@ public class LocalStrmDeletion {
         this.root = Path.of(properties.getStrmPathPrefix()).toAbsolutePath().normalize();
     }
 
+    void reconcileRemaining(List<String> paths) {
+        com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService.reconcile(root, paths);
+    }
+
     public void delete(List<String> paths) {
         requireNoReplacementBackups(paths);
         paths.stream()

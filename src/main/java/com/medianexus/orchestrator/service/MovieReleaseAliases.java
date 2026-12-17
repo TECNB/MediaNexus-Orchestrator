@@ -70,5 +70,9 @@ public class MovieReleaseAliases {
     private static void add(LinkedHashSet<String> titles, String title) {
         if (!title.isBlank() && title.length() <= 255 && titles.size() < 16) titles.add(title.strip());
     }
+    Long runtimeSeconds(Integer id) {
+        return id == null ? null : tmdb.movieSeconds(id);
+    }
+
     private record CatalogNames(Integer year, List<String> titles) { }
 }

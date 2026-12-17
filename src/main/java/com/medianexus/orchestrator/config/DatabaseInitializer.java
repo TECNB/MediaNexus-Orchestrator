@@ -177,6 +177,7 @@ public class DatabaseInitializer implements ApplicationRunner {
         systemSettingMapper.createTableIfNotExists();
         userAdminAuditLogMapper.createTableIfNotExists();
         animeMagnetIngestTaskMapper.createTableIfNotExists();
+        if (animeMagnetIngestTaskMapper.countTmdbSecondsColumn() == 0) animeMagnetIngestTaskMapper.addTmdbSecondsColumn();
         ensureAnimeMagnetTaskCatalogIdentityColumns();
         ensureAnimeMagnetTaskBgmIdOptional();
         ensureAnimeMagnetTaskOwnerColumn();
@@ -187,6 +188,7 @@ public class DatabaseInitializer implements ApplicationRunner {
         ensureAnimeMagnetTaskAttemptChainColumns();
         animeMagnetIngestTaskLogMapper.createTableIfNotExists();
         movieMagnetIngestTaskMapper.createTableIfNotExists();
+        if (movieMagnetIngestTaskMapper.countTmdbSecondsColumn() == 0) movieMagnetIngestTaskMapper.addTmdbSecondsColumn();
         ensureMovieMagnetTaskCatalogIdentityColumns();
         ensureMovieMagnetTaskTagColumns();
         if (movieMagnetIngestTaskMapper.countNarrowReleaseGuidColumn() > 0) {
@@ -208,6 +210,7 @@ public class DatabaseInitializer implements ApplicationRunner {
         quarkIngestTaskChildMapper.createTableIfNotExists();
         quarkIngestTaskFileMapper.createTableIfNotExists();
         seriesMagnetIngestTaskMapper.createTableIfNotExists();
+        if (seriesMagnetIngestTaskMapper.countTmdbSecondsColumn() == 0) seriesMagnetIngestTaskMapper.addTmdbSecondsColumn();
         ensureSeriesMagnetTaskCatalogIdentityColumns();
         ensureSeriesMagnetTaskTagColumns();
         if (seriesMagnetIngestTaskMapper.countNarrowReleaseGuidColumn() > 0) {

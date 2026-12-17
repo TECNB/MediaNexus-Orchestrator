@@ -184,6 +184,11 @@ public class AuthService {
         return user;
     }
 
+    void requireVersionAdmin(Long id) {
+        if (id == null || !ADMIN_ROLE.equalsIgnoreCase(getExistingUser(id).getRole()))
+            throw new ManualReplacement.Conflict("版本操作需要管理员权限");
+    }
+
     public User requireAdminUser() {
         User user = requireCurrentUser();
         if (!ADMIN_ROLE.equalsIgnoreCase(user.getRole())) {

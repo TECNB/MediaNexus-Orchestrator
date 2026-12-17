@@ -9,6 +9,13 @@ import org.apache.ibatis.annotations.Update;
 @Mapper
 public interface AnimeMagnetIngestTaskMapper extends BaseMapper<AnimeMagnetIngestTask> {
 
+    @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            + "AND TABLE_NAME = 'anime_magnet_ingest_tasks' AND COLUMN_NAME = 'tmdb_seconds'")
+    int countTmdbSecondsColumn();
+
+    @Update("ALTER TABLE anime_magnet_ingest_tasks ADD COLUMN tmdb_seconds TEXT NULL")
+    void addTmdbSecondsColumn();
+
     @Update("""
             UPDATE anime_magnet_ingest_tasks SET stage='strm_delivery'
              WHERE id=#{id} AND status='ORGANIZING' AND stage='organization_recovery'

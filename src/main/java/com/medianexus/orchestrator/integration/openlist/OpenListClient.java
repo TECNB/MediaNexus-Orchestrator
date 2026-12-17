@@ -385,7 +385,7 @@ public class OpenListClient {
 
     public List<OpenListFileInfo> listFiles(String path, boolean refresh) {
         if (usesPat(path)) return pikpakPat.children(path).stream()
-                .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path), f.id()))
+                .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path), f.id(), f.duration(), f.width(), f.height(), f.gcid()))
                 .sorted(Comparator.comparing(f -> -(f.size() == null ? 0L : f.size()))).toList();
         JsonNode data = post("fs/list", Map.of(
                 "path", normalizePath(path),

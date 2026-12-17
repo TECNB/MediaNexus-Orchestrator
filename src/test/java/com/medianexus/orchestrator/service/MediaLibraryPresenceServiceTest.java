@@ -34,6 +34,31 @@ class MediaLibraryPresenceServiceTest {
         when(authService.requireCurrentUser()).thenReturn(new User());
     }
 
+    @Test void administratorUsesVersionInventoryWithoutLegacyFallback() {
+        var admin = new User();
+        admin.setRole("ADMIN");
+        when(authService.requireCurrentUser()).thenReturn(admin);
+        var replacement = mock(ManualReplacement.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "replacement", replacement);
+        var stock = new VersionInventory("rev", List.of(new MediaVersion.Stock("id", "1080p", null, List.of())), java.util.Map.of());
+        when(replacement.inventory("MOVIE", 42, null, null)).thenReturn(stock);
+        when(replacement.inventory("MOVIE", 42, null, "/target")).thenReturn(stock);
+        assertThat(service.checkManual("movie", 42, null, null, "MOVIE").versions()).hasSize(1);
+        service.requireVersion("MOVIE", 42, null, "/target", "add:rev");
+        assertThat(service.checkManual("movie", 43, null, null, "MOVIE").exists()).isFalse();
+        org.mockito.Mockito.verify(authService).requireAdminUser();
+        org.mockito.Mockito.verify(replacement, org.mockito.Mockito.never()).previewVersion("MOVIE", 43, null);
+    }
+
+    @Test void forgedVersionNeverReadsOrWritesStock() {
+        var replacement = mock(ManualReplacement.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "replacement", replacement);
+        when(authService.requireAdminUser()).thenThrow(new SecurityException("forbidden"));
+        assertThatThrownBy(() -> service.requireVersion("MOVIE", 42, null, "/target", "add:" + "a".repeat(64)))
+                .isInstanceOf(SecurityException.class);
+        org.mockito.Mockito.verifyNoInteractions(replacement);
+    }
+
     @Test
     void manualPreviewAndAdmissionRefuseConflictOrUnavailableEvidence() {
         var replacement = mock(ManualReplacement.class);
@@ -41,7 +66,7 @@ class MediaLibraryPresenceServiceTest {
         when(replacement.previewVersion("TV", 42, 2)).thenReturn("a".repeat(64)).thenThrow(new ManualReplacement.Conflict("禁止跨盘替换"));
         var allowed = service.checkManual("series", 42, null, 2, "TV");
         assertThat(allowed.exists()).isTrue();
-        assertThat(allowed.replacementVersion()).isEqualTo("a".repeat(64));
+        assertThat(allowed.replacementVersion()).isNull();
         assertThat(allowed.manualReplacementEnabled()).isTrue();
         var refused = service.checkManual("series", 42, null, 2, "TV");
         assertThat(refused.replacementConflict()).contains("跨盘");

@@ -507,6 +507,40 @@ class CloudDrive2PublicationTest {
         organizer.verifyFiles(snapshot);
     }
 
+    @Test void secondEpisodeReviewSurvivesRestartAndKeepsBothSiblingEpisodes() throws Exception {
+        String one = "Show - S01E01 - 1080p.mkv", two = "Show - S01E02 - 1080p.mkv";
+        var kept = Map.of("Show - S01E01 - 720p.mkv", 17L, "Show - S01E02 - 720p.mkv", 19L);
+        kept.forEach((name, size) -> drive.put(FINAL + "/" + name, size));
+        drive.omitDestination = FINAL;
+        drive.omitMoves = 2;
+        var snapshot = organizer.captureSupplement(plan(source(1, "pack/" + one, one, "VIDEO", 3),
+                source(2, "pack/" + two, two, "VIDEO", 4)), kept);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .isInstanceOf(CloudDrive2FileReview.class).hasMessageContaining("1/2");
+        var json = new ObjectMapper();
+        var restored = json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class);
+        Map<String, ActionState> journal = json.readValue(json.writeValueAsBytes(states),
+                new com.fasterxml.jackson.core.type.TypeReference<>() {});
+        var resumed = organizer();
+        int before = drive.writes();
+        assertThat(resumed.inspectPublication(restored, journal)).contains("1/2");
+        assertThatThrownBy(() -> resumed.resume(restored, journal, journal::put)).hasMessageContaining("未重复提交");
+        assertThat(drive.writes()).isEqualTo(before);
+        resumed.resume(restored, journal, new CloudDrive2LibraryOrganizer.PublishRecheck() {
+            public void save(String key, ActionState state) { journal.put(key, state); }
+            public CloudDrive2LibraryOrganizer.RetryPermit permit(String key, List<String> from, List<String> to) { return null; }
+            public boolean consumeFileRecheck(String key, String op, List<String> from, List<String> to) {
+                return op.equals("supplement") && journal.get(key) == SENT;
+            }
+        });
+        resumed.verifyFiles(restored);
+        assertThat(drive.moves).hasSize(3);
+        assertThat(drive.moves.get(1)).containsExactly(CLOUD + "/pack/" + two);
+        assertThat(drive.moves.get(2)).containsExactly(CLOUD + "/pack/" + two);
+        kept.forEach((name, size) -> assertThat(drive.tree).containsEntry(FINAL + "/" + name, size));
+        assertThat(drive.tree).containsEntry(FINAL + "/" + one, 3L).containsEntry(FINAL + "/" + two, 4L);
+    }
+
     @Test void supplementUsesGatheredSourceForRepair() {
         drive.put(FINAL + "/old.mkv", 7);
         var snapshot = organizer.captureSupplement(plan(source(1, "a.mkv", "a.mkv", "VIDEO", 3),

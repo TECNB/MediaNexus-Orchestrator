@@ -21,6 +21,33 @@ public class TmdbClient {
     private final TmdbProperties properties;
     private final ObjectMapper objectMapper;
     private volatile Transport transport;
+    private final com.google.common.cache.Cache<Integer, Long> movieSeconds =
+            com.google.common.cache.CacheBuilder.newBuilder().maximumSize(512)
+                    .expireAfterWrite(2, java.util.concurrent.TimeUnit.HOURS).build();
+
+    public Long movieSeconds(int movie) { return movieSeconds.getIfPresent(movie); }
+
+    private record SeasonKey(int series, int season) {}
+    private final com.google.common.cache.Cache<SeasonKey, java.util.Map<Integer, Long>> runtimes =
+            com.google.common.cache.CacheBuilder.newBuilder().maximumSize(512)
+                    .expireAfterWrite(2, java.util.concurrent.TimeUnit.HOURS).build();
+    private final java.util.concurrent.ConcurrentMap<SeasonKey, java.util.concurrent.CompletableFuture<java.util.Map<Integer, Long>>>
+            pending = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public java.util.Map<Integer, Long> episodeSeconds(int series, int season) {
+        return runtimes.asMap().getOrDefault(new SeasonKey(series, season), java.util.Map.of());
+    }
+
+    public java.util.concurrent.CompletionStage<java.util.Map<Integer, Long>> prepareEpisodeSeconds(int series, int season) {
+        var key = new SeasonKey(series, season);
+        var cached = runtimes.getIfPresent(key);
+        if (cached != null) return java.util.concurrent.CompletableFuture.completedFuture(cached);
+        var lookup = pending.computeIfAbsent(key, ignored -> java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            if (runtimes.getIfPresent(key) == null) getTvSeasonDetails(series, season, "zh-CN");
+            return episodeSeconds(series, season);
+        }));
+        return lookup.whenComplete((result, failure) -> pending.remove(key, lookup));
+    }
 
     public TmdbClient(TmdbProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
@@ -132,7 +159,11 @@ public class TmdbClient {
     }
 
     public JsonNode getMovieDetails(int movieId, String language) {
-        return get("/movie/" + movieId, "language=" + encode(language), "movie details");
+        var details = get("/movie/" + movieId, "language=" + encode(language), "movie details");
+        if (details.path("id").asInt(-1) == movieId && details.path("runtime").isInt()
+                && details.path("runtime").asInt() > 0)
+            movieSeconds.put(movieId, details.path("runtime").asInt() * 60L);
+        return details;
     }
 
     public JsonNode getMovieAlternativeTitles(int movieId) {
@@ -162,11 +193,27 @@ public class TmdbClient {
     }
 
     public JsonNode getTvSeasonDetails(int seriesId, int seasonNumber, String language, TmdbProperties snapshot) {
-        return get(snapshot,
+        var details = get(snapshot,
                 "/tv/" + seriesId + "/season/" + seasonNumber,
                 "language=" + encode(language),
                 "tv season details"
         );
+        if (details.path("season_number").asInt(-1) == seasonNumber && details.path("episodes").isArray()) {
+            var seconds = new java.util.HashMap<Integer, Long>();
+            var seen = new java.util.HashSet<Integer>();
+            for (var episode : details.path("episodes")) {
+                int n = episode.path("episode_number").asInt(-1);
+                int minutes = episode.path("runtime").asInt(0);
+                if (!episode.path("episode_number").isInt() || n < 1 || !seen.add(n)
+                        || episode.path("season_number").asInt(seasonNumber) != seasonNumber) {
+                    runtimes.invalidate(new SeasonKey(seriesId, seasonNumber));
+                    return details;
+                }
+                if (episode.path("runtime").isInt() && minutes > 0) seconds.put(n, minutes * 60L);
+            }
+            runtimes.put(new SeasonKey(seriesId, seasonNumber), java.util.Map.copyOf(seconds));
+        }
+        return details;
     }
 
     /** 不设置语言筛选，保留其他语种及无语言图片作为封面候选。 */

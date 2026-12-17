@@ -307,4 +307,63 @@ class MediaLibraryDeletionWorkflowTest {
                 List.of("/srv/media/CloudNAS/PikPak/Media/Adult/Other/Creator collection/" + name + ".mp4")
         );
     }
+
+    @Test void versionReviewWaitsForEachSiblingAndNeverReplaysDeletion() throws Exception {
+        var json = new ObjectMapper();
+        var pointers = new java.util.ArrayList<ManualReplacement.Pointer>();
+        var selected = new java.util.ArrayList<ManualReplacement.Pointer>();
+        for (String id : List.of("1", "2")) {
+            var item = json.createObjectNode().put("Id", id);
+            var sources = item.putArray("MediaSources");
+            for (String key : List.of("a", "b")) {
+                String path = "/" + id + key + ".strm";
+                sources.addObject().put("Path", path).put("Id", id + key);
+                var pointer = new ManualReplacement.Pointer(id, path, "/media" + path, Integer.valueOf(id), null);
+                pointers.add(pointer);
+                if (key.equals("a")) selected.add(pointer);
+            }
+            when(embyClient.subtitleMovie(null, id)).thenReturn(item);
+        }
+        var frozen = VersionRemoval.capture(embyClient, pointers, selected);
+        assertThat(frozen.confirmed(embyClient)).isFalse();
+        var first = (com.fasterxml.jackson.databind.node.ArrayNode) embyClient.subtitleMovie(null, "1").path("MediaSources");
+        first.remove(0);
+        assertThat(frozen.confirmed(embyClient)).isFalse();
+        var second = (com.fasterxml.jackson.databind.node.ArrayNode) embyClient.subtitleMovie(null, "2").path("MediaSources");
+        second.removeAll();
+        assertThat(frozen.confirmed(embyClient)).isFalse();
+        var kept = second.addObject().put("Id", "other").put("Path", "/2b.strm");
+        assertThat(frozen.confirmed(embyClient)).isFalse();
+        kept.put("Id", "2b");
+        assertThat(frozen.confirmed(embyClient)).isTrue();
+        var task = new MediaDeletionTask();
+        task.setId("version");
+        task.setLibrary("tv");
+        task.setStage("VERIFYING");
+        task.setEmbyItemIds(json.writeValueAsString(frozen));
+        when(taskMapper.findNextActive()).thenReturn(task);
+        workflow.executeNext();
+        assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
+        verifyNoInteractions(cloud, localStrmDeletion, mediaSourceDeletion);
+        verify(embyClient, never()).notifyMediaDeleted(any());
+    }
+
+    @Test void movieRemovalRejectsMissingItemAndEmptyEvidence() {
+        var movie = new ObjectMapper().createObjectNode().put("Id", "film");
+        var sources = movie.putArray("MediaSources");
+        sources.addObject().put("Id", "a").put("Path", "/a.strm");
+        sources.addObject().put("Id", "b").put("Path", "/b.strm");
+        var a = new ManualReplacement.Pointer("film", "/a.strm", "/a.mkv", null, null);
+        var b = new ManualReplacement.Pointer("film", "/b.strm", "/b.mkv", null, null);
+        when(embyClient.subtitleMovie(null, "film")).thenReturn(movie)
+                .thenThrow(new com.medianexus.orchestrator.integration.emby.EmbyClientException("missing"))
+                .thenReturn(movie);
+        var frozen = VersionRemoval.capture(embyClient, List.of(a, b), List.of(a));
+        assertThat(frozen.confirmed(embyClient)).isFalse();
+        sources.remove(0);
+        assertThat(frozen.confirmed(embyClient)).isTrue();
+        assertThat(new VersionRemoval(List.of()).confirmed(embyClient)).isFalse();
+        assertThatThrownBy(() -> VersionRemoval.capture(embyClient, List.of(a, b), List.of()))
+                .isInstanceOf(IllegalStateException.class);
+    }
 }

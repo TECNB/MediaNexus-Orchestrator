@@ -9,6 +9,13 @@ import org.apache.ibatis.annotations.Update;
 @Mapper
 public interface MovieMagnetIngestTaskMapper extends BaseMapper<MovieMagnetIngestTask> {
 
+    @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            + "AND TABLE_NAME = 'movie_magnet_ingest_tasks' AND COLUMN_NAME = 'tmdb_seconds'")
+    int countTmdbSecondsColumn();
+
+    @Update("ALTER TABLE movie_magnet_ingest_tasks ADD COLUMN tmdb_seconds TEXT NULL")
+    void addTmdbSecondsColumn();
+
     @Update("""
             CREATE TABLE IF NOT EXISTS movie_magnet_ingest_tasks (
                 id VARCHAR(36) NOT NULL,

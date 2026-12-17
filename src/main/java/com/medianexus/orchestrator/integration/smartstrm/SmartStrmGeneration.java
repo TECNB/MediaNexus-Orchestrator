@@ -56,9 +56,11 @@ public class SmartStrmGeneration {
                 Path output = Path.of(properties.getOutputAliasRoot()).resolve("Quark-Anime");
                 Map<String, String> current = snapshot(output);
                 if (!current.equals(nativeAnimeStable)) { nativeAnimeStable = current; return; }
+                var expected = reconcile(current.keySet());
                 lastNativeAnimeCompletion = completed;
                 nativeAnimeStable = null;
-                notifyChunks(current.keySet().stream().sorted().toList(), emby::notifyMediaCreated);
+                notifyChunks(current.keySet().stream().filter(p -> p.endsWith(".strm")).sorted().toList(), emby::notifyMediaCreated);
+                verifySubtitles(expected, System.nanoTime() + properties.getCompletionTimeout().toNanos());
             } catch (RuntimeException unavailable) {
                 nativeAnimeStable = null;
                 log.warn("SmartStrm native anime completion unavailable; no write replayed");
@@ -309,13 +311,17 @@ public class SmartStrmGeneration {
                 if (!ended && observation.submissions == 1 && !lastCompletion(taskLog).equals(observation.baselineLastCompletion)
                         && !lastCompletion(taskLog).isEmpty()) ended = true;
                 if (ended && observation.idlePolls >= 2) {
+                    var scope = new java.util.HashSet<>(current.keySet());
+                    observation.before.values().forEach(before -> scope.addAll(before.keySet()));
+                    var changed = reconcile(scope);
                     pending.remove(uuid, observation);
-                    List<String> created = current.keySet().stream().sorted().toList();
+                    List<String> created = current.keySet().stream().filter(p -> p.endsWith(".strm")).sorted().toList();
                     List<String> deleted = observation.before.values().stream().flatMap(before -> before.keySet().stream())
-                            .distinct().filter(path -> !current.containsKey(path)).sorted().toList();
+                            .distinct().filter(path -> path.endsWith(".strm") && !current.containsKey(path)).sorted().toList();
                     if (uuid.equals("Quark-Anime")) lastNativeAnimeCompletion = lastCompletion(taskLog);
                     notifyChunks(created, emby::notifyMediaCreated);
                     notifyChunks(deleted, emby::notifyMediaDeleted);
+                    verifySubtitles(changed, observation.deadline);
                     return;
                 }
             }
@@ -346,6 +352,49 @@ public class SmartStrmGeneration {
         }
     }
 
+    private void verifySubtitles(Map<Path, List<SubtitleLinkService.Expected>> paths, long deadline) {
+        if (paths.isEmpty()) return;
+        if (System.nanoTime() >= deadline) {
+            log.warn("SmartStrm 字幕尚未核验，受影响入口数={}", paths.size());
+            return;
+        }
+        observer.schedule(() -> {
+            var remaining = new java.util.LinkedHashMap<>(paths);
+            for (Path path : paths.keySet()) {
+                try {
+                    if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                    var matches = emby.findVideoItemsByPath(path.toString());
+                    if (matches.isEmpty()) {
+                        String name = path.getFileName().toString();
+                        String base = name.substring(0, name.lastIndexOf(" - ") + 3);
+                        try (var siblings = Files.newDirectoryStream(path.getParent())) {
+                            for (var file : siblings) {
+                                if (!file.getFileName().toString().startsWith(base) || !file.toString().endsWith(".strm")
+                                        || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                                matches = emby.findVideoItemsByPath(file.toString());
+                                if (!matches.isEmpty()) break;
+                            }
+                        }
+                    }
+                    if (matches.size() != 1) continue;
+                    String id = matches.get(0).id();
+                    var item = emby.subtitleMovie(null, id);
+                    var matchesByPath = new java.util.ArrayList<JsonNode>();
+                    for (var source : item.path("MediaSources"))
+                        if (path.toString().equals(source.path("Path").asText())) matchesByPath.add(source);
+                    if (matchesByPath.size() != 1 || matchesByPath.get(0).path("Id").asText("").isBlank()) continue;
+                    emby.verifyLinkedSubtitles(id, matchesByPath.get(0), paths.get(path));
+                    remaining.remove(path);
+                } catch (RuntimeException | IOException pending) { /* only retry this source */ }
+            }
+            verifySubtitles(remaining, deadline);
+        }, properties.getPollInterval().toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private Map<Path, List<SubtitleLinkService.Expected>> reconcile(java.util.Collection<String> paths) {
+        return SubtitleLinkService.reconcileExpected(Path.of(properties.getPermittedOutputRoot()), paths);
+    }
+
     private Map<String, String> snapshot(Path output) {
         Map<String, String> files = new HashMap<>();
         try {
@@ -363,7 +412,7 @@ public class SmartStrmGeneration {
                             .anyMatch(part -> part.toString().startsWith("adult-task-") || part.toString().equals("__ltx_replace__"))) continue;
                     if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) && output.relativize(path).getNameCount() >= 32)
                         throw SmartStrmClient.failure("SmartStrm 输出子树超出有界观察深度");
-                    if (!path.getFileName().toString().endsWith(".strm") || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                    if (!path.toString().endsWith(".strm") && !SubtitleLinkService.subtitle(path.toString()) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
                     BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                     if (attributes.size() > 0) files.put(path.toString(), attributes.lastModifiedTime() + ":" + attributes.size());
                 }

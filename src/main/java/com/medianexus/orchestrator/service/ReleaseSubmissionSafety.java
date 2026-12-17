@@ -59,6 +59,20 @@ public class ReleaseSubmissionSafety {
         return checkManual(magnet, tmdbId == null ? target : seriesAliases.enrich(tmdbId, target), metadata);
     }
 
+    String cachedTiming(Integer id, Integer season) {
+        if (id == null) return null;
+        if (season != null) return TmdbTiming.encode(seriesAliases.runtimes(id, season));
+        var seconds = movieAliases.runtimeSeconds(id);
+        return seconds == null ? null : TmdbTiming.encode(java.util.Map.of(0, seconds));
+    }
+
+    void supplementTiming(Integer id, Integer season, java.util.function.Consumer<String> save) {
+        if (id == null || season == null) return;
+        seriesAliases.prepareRuntimes(id, season).thenAccept(seconds -> {
+            if (!seconds.isEmpty()) save.accept(TmdbTiming.encode(seconds));
+        });
+    }
+
     ReleaseFileEvidence preview(String magnet, ReleaseTarget target, TorrentFileTable table) {
         try {
             // 手动选片的偏好只影响排序，允许范围与创建任务时的 ReleaseTarget 一致。
@@ -143,11 +157,11 @@ public class ReleaseSubmissionSafety {
 
     // 仅从受理系统生成的固定表头读取，标题、文件名和核验原因均不能授予替换意图。
     private static final java.util.regex.Pattern REPLACEMENT = java.util.regex.Pattern.compile(
-            "^(?:MANUAL|SELECTED_SERIES); replacementVersion=([a-f0-9]{64}); reason=");
+            "^(?:MANUAL|SELECTED_SERIES); replacementVersion=((?:add:[a-f0-9]{64}|replace:[a-f0-9]{64}:[a-f0-9-]{36})); reason=");
 
     private static String recordSelection(ReleaseIngestMetadata release, String record) {
         String version = release.replacementVersion();
-        if (version == null || !version.matches("[a-f0-9]{64}") || release.combinationId() != null
+        if (version == null || !version.matches("(?:add:[a-f0-9]{64}|replace:[a-f0-9]{64}:[a-f0-9-]{36})") || release.combinationId() != null
                 || record.startsWith("SELECTED_ADMIN;")) return record;
         return record.replaceFirst(";", "; replacementVersion=" + version + ";");
     }
@@ -160,7 +174,7 @@ public class ReleaseSubmissionSafety {
 
     static String submissionMessage(String record, boolean movie) {
         if (replacementVersion(record) == null) return "提交前安全检查通过";
-        return "新版下载完成并核验通过后，将自动替换旧版。" + (movie ? "" : "若存在缺集，将另行提醒。");
+        return replacementVersion(record).startsWith("add:") ? "下载后按实际标签新增，同名自动换源" : "下载后仅替换指定版本";
     }
 
     /** 比较端已发现的来源声明与受理共享；去掉 dn/发布标题不能抹掉同 hash 的冲突。 */

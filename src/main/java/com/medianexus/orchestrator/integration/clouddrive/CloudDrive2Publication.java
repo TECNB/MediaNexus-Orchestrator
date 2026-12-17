@@ -112,10 +112,10 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     Snapshot capture(LibraryOrganizationPlan plan) {
-        return capture(plan, Map.of());
+        return capture(plan, Map.of(), false);
     }
 
-    Snapshot capture(LibraryOrganizationPlan plan, Map<String, Long> retained) {
+    Snapshot capture(LibraryOrganizationPlan plan, Map<String, Long> retained, boolean supplement) {
         String proof = registry.organizationNamespaceProof();
         String stage = plan.publication().stagingDirectory();
         String account = accountProof(stage, plan.targetDirectory());
@@ -135,7 +135,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         timing.begin("publish", "核验目标目录及已有文件", null);
         String destination = paths.fromIngest(plan.targetDirectory());
         var baseline = fresh("targetCapture");
-        boolean emptySeason = retained.isEmpty() && plan.publication().entries().stream()
+        boolean emptySeason = supplement && retained.isEmpty() || retained.isEmpty() && plan.publication().entries().stream()
                 .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
                 && baseline.directoryPresent(parentPath(destination), fileName(destination));
         Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
