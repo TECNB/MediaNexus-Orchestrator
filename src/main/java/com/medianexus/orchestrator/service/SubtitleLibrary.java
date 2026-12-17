@@ -143,10 +143,17 @@ public class SubtitleLibrary {
         return videos(auth.requireCurrentUser(), type, id);
     }
 
-    Work deliveredWork(User owner, String type, List<String> delivered) {
-        var matches = deliveredEntries(catalog(type, viewer(owner)), type, delivered);
+    record DeliverySelection(Work work, List<VideoSource> videos) {}
+
+    DeliverySelection deliveredWork(User owner, String type, List<String> delivered, String workId) {
+        String viewer = viewer(owner);
+        var matches = deliveredEntries(catalog(type, viewer), type, delivered);
+        if (workId != null && !workId.isBlank()) {
+            matches = matches.stream().filter(e -> workId.equals(e.work().id())).toList();
+        }
         if (matches.size() != 1) throw new BusinessException(ErrorCode.CONFLICT, "无法唯一定位本次交付作品");
-        return matches.get(0).work();
+        var selected = matches.get(0);
+        return new DeliverySelection(selected.work(), videos(viewer, selected));
     }
 
     private List<Entry> deliveredEntries(List<Entry> entries, String type, List<String> delivered) {
@@ -157,7 +164,12 @@ public class SubtitleLibrary {
 
     List<VideoSource> videos(User ownerUser, String type, String id) {
         String viewer = viewer(ownerUser);
-        var selected = entry(type, id, viewer);
+        return videos(viewer, entry(type, id, viewer));
+    }
+
+    private List<VideoSource> videos(String viewer, Entry selected) {
+        String type = selected.work().library();
+        String id = selected.work().id();
         var library = selected.library();
         boolean movie = "movies".equals(type);
         var videos = movie ? List.of(emby.subtitleMovie(viewer, id))

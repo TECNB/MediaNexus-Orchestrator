@@ -531,4 +531,18 @@ class StrmDeliveryServiceTest {
         assertNotEquals("VERIFIED",delivery.legacyJavEvidence("task",one,"jav","id",nested));
         verifyNoInteractions(refresh,events);
     }
+
+    @Test void verifiedSeriesUsesOneParentAndSeason() {
+        var first = new EmbyItem("ep1", "第一集", "Episode", "/1", null, null, "series", "库名", 1);
+        var second = new EmbyItem("ep2", "第二集", "Episode", "/2", null, null, "series", "库名", 1);
+        assertEquals(new StrmDeliveryService.VerifiedWork("series","库名",1),
+                StrmDeliveryService.verifiedWork("ANIME", List.of(first, second)));
+        assertNull(StrmDeliveryService.verifiedWork("TV", List.of(first,
+                new EmbyItem("ep3", "", "Episode", "/3", null, null, "other", "库名", 1))));
+        assertNull(StrmDeliveryService.verifiedWork("TV", List.of(first,
+                new EmbyItem("ep3", "", "Episode", "/3", null, null, "series", "库名", 2))));
+        assertNull(StrmDeliveryService.verifiedWork("TV", List.of(new EmbyItem("s", "", "Season", "/s", null, null))));
+        assertEquals(new StrmDeliveryService.VerifiedWork("m","电影",null),
+                StrmDeliveryService.verifiedWork("MOVIE", List.of(new EmbyItem("m","电影","Movie","/m",null,null))));
+    }
 }

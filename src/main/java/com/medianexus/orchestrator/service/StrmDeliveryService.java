@@ -30,7 +30,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class StrmDeliveryService {
     public record Video(String path, long bytes) {}
     public record Completion(String type, String taskId, String terminalStatus, int organized, int skipped) {}
-    public record Delivered(Completion completion) {}
+    public record VerifiedWork(String id, String title, Integer season) {}
+    public record Delivered(Completion completion, VerifiedWork work) {
+        public Delivered(Completion completion) { this(completion, null); }
+    }
     public record Failed(Completion completion, String reason) {}
 
     record Manifest(String category, String directory, List<Video> videos, Completion completion,
@@ -396,20 +399,21 @@ public class StrmDeliveryService {
             case "NOTIFY" -> { return notifyNext(row, payload); }
             case "NOTIFY_UNKNOWN" -> {
                 requireFrozenOutputs(payload);
-                if (exact(payload, payload.paths().subList(payload.notified(), payload.unknownEnd()))) {
+                if (!exactItems(payload, payload.paths().subList(payload.notified(), payload.unknownEnd())).isEmpty()) {
                     Payload observed = payload.range(payload.unknownEnd(), payload.unknownEnd());
                     return checkpoint(row, observed, observed.notified() == observed.paths().size() ? "VERIFY" : "NOTIFY", null);
                 } else checkpoint(row, payload, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
             }
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
-                if (!exact(payload, payload.paths())) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
+                var items = exactItems(payload, payload.paths());
+                if (items.isEmpty()) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
                 if (!m.ordinaryIngest()) verifyMount(m, progress);
                 progress.phase = "EMBY";
                 Row verified = checkpoint(row, payload, "VERIFY", null);
                 if (verified == null) return null;
                 // Synchronous listeners own idempotent task completion. Never COMPLETE before they return.
-                try { events.publishEvent(new Delivered(m.completion())); }
+                try { events.publishEvent(new Delivered(m.completion(), verifiedWork(m.category(), items))); }
                 catch (RuntimeException unavailable) {
                     checkpoint(verified, payload, "VERIFY", "DELIVERY_COMPLETION_PENDING"); return null;
                 }
@@ -468,7 +472,7 @@ public class StrmDeliveryService {
 
     private Row notifyNext(Row row, Payload payload) {
         requireFrozenOutputs(payload);
-        if (exact(payload, payload.paths())) {
+        if (!exactItems(payload, payload.paths()).isEmpty()) {
             if (payload.notified() == 0) payload.progress().observations.put("indexed", System.currentTimeMillis());
             return checkpoint(row, payload, "VERIFY", null);
         }
@@ -483,13 +487,32 @@ public class StrmDeliveryService {
         return checkpoint(saved, notified, end == payload.paths().size() ? "VERIFY" : "NOTIFY", null);
     }
 
-    private boolean exact(Payload payload, List<String> paths) {
+    // 只复用整批一致的作品。单集 Id 和 ParentId（季）均不能用于剧集定位。
+    static VerifiedWork verifiedWork(String category, List<EmbyItem> items) {
+        if ("MOVIE".equals(category) && items.size() == 1 && "Movie".equals(items.get(0).type())) {
+            var movie = items.get(0);
+            return new VerifiedWork(movie.id(), movie.name(), null);
+        }
+        if (!"TV".equals(category) && !"ANIME".equals(category)) return null;
+        VerifiedWork work = null;
+        for (var item : items) {
+            if (!"Episode".equals(item.type()) || item.seriesId() == null || item.seriesId().isBlank()
+                    || item.seriesId().equals(item.id()) || item.season() == null || item.season() < 0) return null;
+            var current = new VerifiedWork(item.seriesId(), item.seriesName(), item.season());
+            if (work != null && !work.equals(current)) return null;
+            work = current;
+        }
+        return work;
+    }
+
+    private List<EmbyItem> exactItems(Payload payload, List<String> paths) {
         Manifest manifest = payload.manifest();
         Progress progress = payload.progress();
         progress.phase = "EMBY";
         Map<String, Integer> indices = new HashMap<>();
         for (int i = 0; i < progress.pointers.size(); i++) indices.put(progress.pointers.get(i), i);
         Map<String, Integer> ids = new HashMap<>();
+        List<EmbyItem> verified = new ArrayList<>(paths.size());
         boolean unavailable = false;
         for (String path : paths) {
             int index = indices.get(path);
@@ -507,15 +530,16 @@ public class StrmDeliveryService {
                 progress.indexed(index, items.isEmpty() ? "PENDING" : "FAILED");
                 continue;
             }
+            verified.add(items.get(0));
             Integer duplicate = ids.putIfAbsent(items.get(0).id(), index);
             if (duplicate != null) progress.indexed(duplicate, "FAILED");
             progress.indexed(index, duplicate == null ? "VERIFIED" : "FAILED");
         }
         progress.observations.put("emby", System.currentTimeMillis());
         if (unavailable) throw new IllegalStateException("DELIVERY_EMBY_UNAVAILABLE");
-        if (paths.isEmpty() || ids.size() != paths.size()) return false;
+        if (paths.isEmpty() || ids.size() != paths.size()) return List.of();
         if (paths.size() == payload.paths().size()) progress.mark("T8");
-        return true;
+        return verified;
     }
 
     private void requireFrozenOutputs(Payload payload) {

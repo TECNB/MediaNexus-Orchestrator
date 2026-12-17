@@ -48,8 +48,8 @@ class SubtitleFollowupTest {
     }
 
     @Test void externalOnlyAndReportNoCandidates() throws Exception {
-        var job = new Job("series","id",5,"剧",1,"WAITING","",null,null);
-        var running = new Job("series","id",5,"剧",1,"RUNNING","",null,null);
+        var job = new Job("series","id",5,"剧",1,"WAITING","",null,null,null);
+        var running = new Job("series","id",5,"剧",1,"RUNNING","",null,null,null);
         when(jobs.transition(eq(job), eq("RUNNING"), anyString(), isNull())).thenReturn(1);
         when(jobs.get("series","id")).thenReturn(running);
         when(jobs.transition(eq(running),eq("RUNNING"),anyString(),eq("22"))).thenReturn(1);
@@ -57,7 +57,8 @@ class SubtitleFollowupTest {
         when(users.selectById(5L)).thenReturn(user);
         var paths = List.of("/show/E01.strm");
         when(delivery.completedPaths("manual_series","id")).thenReturn(paths);
-        when(library.deliveredWork(user,"tv",paths)).thenReturn(new Work("22","tv","剧","","","",""));
+        when(library.deliveredWork(user,"tv",paths,null)).thenReturn(new SubtitleLibrary.DeliverySelection(
+                new Work("22","tv","剧","","","",""), List.of()));
         var item = new ObjectMapper().createObjectNode();
         item.putArray("MediaStreams").addObject().put("Type","Subtitle").put("Language","chi");
         var video = new SubtitleLibrary.VideoSource("v",Path.of(paths.get(0)),Path.of(paths.get(0)),1,1,item);
@@ -75,7 +76,8 @@ class SubtitleFollowupTest {
         verify(jobs,times(2)).transition(eq(running),eq("MANUAL"),contains("没有匹配"),eq("22"));
         verify(sources,never()).primaryPackage(any(),any());
         var hit = card("Show S01");
-        when(library.deliveredWork(user,"tv",paths)).thenReturn(new Work("22","tv","Show","","","",""));
+        when(library.deliveredWork(user,"tv",paths,null)).thenReturn(new SubtitleLibrary.DeliverySelection(
+                new Work("22","tv","Show","","","",""), List.of()));
         when(sources.primaryCards(eq(5L),any())).thenReturn(List.of(hit));
         var pack = new SubhdSubtitles.Download("subs.zip", new byte[1]);
         when(sources.primaryPackage(5L,hit)).thenReturn(pack);
@@ -118,12 +120,44 @@ class SubtitleFollowupTest {
     }
 
     @Test void manualSelectionReusesMovieIdAndRecoversSeriesDelivery() {
-        service.manualSelection(new Job("movie", "m", 5, "电影", null, "MANUAL", "", "9", null), "movies");
+        service.manualSelection(new Job("movie", "m", 5, "电影", null, "MANUAL", "", "9", null, null), "movies");
         verifyNoInteractions(delivery);
         verify(library).manualSelection("movies", "电影", "9", List.of());
         when(delivery.completedPaths("manual_series", "s")).thenReturn(List.of("/anime/show/1.strm"));
-        service.manualSelection(new Job("series", "s", 5, "标题", 1, "MANUAL", "", null, null), "anime");
+        service.manualSelection(new Job("series", "s", 5, "标题", 1, "MANUAL", "", null, null, "ANIME"), "anime");
         verify(library).manualSelection("anime", "标题", null, List.of("/anime/show/1.strm"));
         verify(delivery, never()).completedPaths("series", "s");
+    }
+
+    @Test void animeDeliveryCarriesWorkIntoAutomaticSearch() throws Exception {
+        var task = new SeriesMagnetIngestTask();
+        task.setTaskProductType("ANIME");
+        task.setTitle("任务长标题");
+        task.setSeasonNumber(1);
+        task.setCreatedByUserId(5L);
+        when(series.selectById("id")).thenReturn(task);
+        service.delivered(new StrmDeliveryService.Delivered(
+                new StrmDeliveryService.Completion("manual_series", "id", "SUCCEEDED", 1, 0),
+                new StrmDeliveryService.VerifiedWork("22", "库名", 1)));
+        var queued = new Job("series","id",5,"库名",1,"WAITING","等待搜寻字幕","22",null,"ANIME");
+        verify(jobs).enqueue(queued);
+        assertTrue(TaskReminders.subtitlePath(queued).startsWith("/subtitles?type=anime&"));
+        var running = new Job("series","id",5,"库名",1,"RUNNING","","22",null,"ANIME");
+        when(jobs.transition(any(),eq("RUNNING"),anyString(),eq("22"))).thenReturn(1);
+        when(jobs.get("series","id")).thenReturn(running);
+        var user = new User();
+        when(users.selectById(5L)).thenReturn(user);
+        var path = Path.of("/anime/show/E01.strm");
+        var paths = List.of(path.toString());
+        when(delivery.completedPaths("manual_series","id")).thenReturn(paths);
+        var work = new Work("22","anime","库名","原名","2019","","");
+        var video = new SubtitleLibrary.VideoSource("episode",path,path,1,1,new ObjectMapper().createObjectNode());
+        when(library.deliveredWork(user,"anime",paths,"22")).thenReturn(
+                new SubtitleLibrary.DeliverySelection(work, List.of(video)));
+        when(files.inspect(List.of(video))).thenReturn(List.of(new LocalSubtitleFiles.Target(video,"v",List.of(),List.of(),List.of())));
+        service.process(queued);
+        verify(sources).primaryCards(5L, new SubhdSubtitles.Query("库名","原名","2019",1,"E01.strm",true));
+        verify(jobs).transition(eq(running), eq("MANUAL"), contains("没有匹配"), eq("22"));
+        verifyNoInteractions(imports);
     }
 }

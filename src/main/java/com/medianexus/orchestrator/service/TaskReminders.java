@@ -83,7 +83,7 @@ public class TaskReminders {
             String message, @JsonProperty("detail_path") String detailPath, @JsonProperty("updated_at") LocalDateTime updatedAt) {}
 
     public static String subtitlePath(Job job) {
-        return "/subtitles?type=" + SubtitleFollowup.libraryType(job.kind())
+        return "/subtitles?type=" + job.libraryType()
                 + "&q=" + URLEncoder.encode(job.title(), StandardCharsets.UTF_8)
                 + (job.workId() == null ? "" : "&work=" + URLEncoder.encode(job.workId(), StandardCharsets.UTF_8))
                 + (job.season() == null ? "" : "&season=" + job.season());

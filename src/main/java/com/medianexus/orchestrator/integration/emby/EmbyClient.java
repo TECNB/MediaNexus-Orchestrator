@@ -1675,7 +1675,10 @@ public class EmbyClient {
                     text(item, "Type", "type"),
                     text(item, "Path", "path"),
                     text(item, "DateCreated", "dateCreated"),
-                    doubleOrNull(item, "CommunityRating", "communityRating")
+                    doubleOrNull(item, "CommunityRating", "communityRating"),
+                    text(item, "SeriesId", "seriesId"),
+                    text(item, "SeriesName", "seriesName"),
+                    integerOrNull(item, "ParentIndexNumber", "parentIndexNumber")
             ));
         }
         return result;

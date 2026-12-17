@@ -32,7 +32,7 @@ class TaskRemindersTest {
         when(magnet.listOpenListIngestTasks("NEEDS_ATTENTION","ALL","ALL",null,1,Integer.MAX_VALUE)).thenReturn(page);
         var followup = mock(SubtitleFollowup.class);
         var job = new com.medianexus.orchestrator.mapper.SubtitleFollowupMapper.Job(
-                "series","x",42,"Show & More",2,"MANUAL","待处理","123",java.time.LocalDateTime.now());
+                "series","x",42,"Show & More",2,"MANUAL","待处理","123",java.time.LocalDateTime.now(), "SERIES");
         when(followup.reminders(42L)).thenReturn(List.of(job));
         var reads = mock(TaskReminderReadMapper.class);
         var service = new TaskReminders(auth, magnet, mock(QuarkTaskCenterService.class), reads, followup);

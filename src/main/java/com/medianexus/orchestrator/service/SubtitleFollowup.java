@@ -72,15 +72,15 @@ public class SubtitleFollowup {
             switch (c.type()) {
                 case "series" -> {
                     var t = series.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber());
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber(), event.work(), t.getTaskProductType());
                 }
                 case "movie" -> {
                     var t = movies.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), null);
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), null, event.work(), null);
                 }
                 case "anime" -> {
                     var t = anime.selectById(c.taskId());
-                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber());
+                    if (t != null && !"AUTOBANGUMI".equals(t.getSourceType())) enqueue(c, t.getCreatedByUserId(), t.getTitle(), t.getSeasonNumber(), event.work(), null);
                 }
             }
         } catch (RuntimeException failure) {
@@ -88,11 +88,18 @@ public class SubtitleFollowup {
         }
     }
 
-    private void enqueue(StrmDeliveryService.Completion c, Long owner, String title, Integer season) {
+    private void enqueue(StrmDeliveryService.Completion c, Long owner, String title, Integer season,
+            StrmDeliveryService.VerifiedWork work, String productType) {
         // 发布标题和内封轨道都不能证明本次交付已有中文外挂，按实收视频逐个核对。
         if (owner == null) return;
         initialize();
-        jobs.enqueue(new Job(c.type(), c.taskId(), owner, title, season, "WAITING", "等待搜寻字幕", null, null));
+        if (work != null) {
+            if (work.title() != null && !work.title().isBlank()) title = work.title();
+            // 保留原目标季作为后续写入边界，即使 Emby 把整批视频刮削到了其他季。
+            if (season == null) season = work.season();
+        }
+        jobs.enqueue(new Job(c.type(), c.taskId(), owner, title, season, "WAITING", "等待搜寻字幕",
+                work == null ? null : work.id(), null, productType));
     }
 
     @Scheduled(fixedDelay = 4000)
@@ -111,9 +118,9 @@ public class SubtitleFollowup {
     }
 
     void process(Job queued) {
-        if (jobs.transition(queued, "RUNNING", "正在核对外挂字幕", null) != 1) return;
+        if (jobs.transition(queued, "RUNNING", "正在核对外挂字幕", queued.workId()) != 1) return;
         var job = jobs.get(queued.kind(), queued.taskId());
-        String workId = null;
+        String workId = job.workId();
         String issue = "未能对应本次入库的视频，请手动核对";
         try {
             var owner = users.selectById(job.owner());
@@ -121,10 +128,11 @@ public class SubtitleFollowup {
             if (paths.isEmpty()) paths = delivery.completedPaths(job.kind(), job.taskId());
             var delivered = Set.copyOf(paths);
             if (owner == null || paths.isEmpty()) throw new IllegalStateException();
-            String type = libraryType(job.kind());
-            var work = library.deliveredWork(owner, type, paths);
+            String type = job.libraryType();
+            var selection = library.deliveredWork(owner, type, paths, workId);
+            var work = selection.work();
             workId = work.id();
-            var targets = files.inspect(library.videos(owner, type, workId)).stream()
+            var targets = files.inspect(selection.videos()).stream()
                     .filter(t -> delivered.contains(t.video().embyPath().toString()))
                     .filter(t -> job.season() == null || job.season() == t.video().season()).toList();
             if (targets.size() != paths.size() || targets.stream().map(t -> t.video().season()).distinct().count() != 1
@@ -171,10 +179,6 @@ public class SubtitleFollowup {
             if (LocalSubtitleFiles.language(label).startsWith("zh") || CHINESE.matcher(label).find()) return false;
         }
         return true;
-    }
-
-    static String libraryType(String kind) {
-        return switch (kind) { case "movie" -> "movies"; case "series" -> "tv"; default -> "anime"; };
     }
 
     public Job get(String kind, String id) {

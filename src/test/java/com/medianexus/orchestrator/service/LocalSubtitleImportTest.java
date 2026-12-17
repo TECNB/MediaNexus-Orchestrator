@@ -521,4 +521,14 @@ class LocalSubtitleImportTest {
         assertEquals(2, conflict.page().total());
         assertEquals("", library.manualSelection("anime", "库名", "14", List.of()).workId());
     }
+
+    @Test void deliveryChecksIdAndPathTogether() {
+        var paths = List.of(first.toString());
+        var selected = library.deliveredWork(admin, "tv", paths, "2");
+        assertEquals("2", selected.work().id());
+        assertEquals(2, selected.videos().size());
+        assertThrows(BusinessException.class, () -> library.deliveredWork(admin, "tv", paths, "ep1"));
+        assertThrows(BusinessException.class, () -> library.deliveredWork(admin, "tv", List.of("/other/v.strm"), "2"));
+        assertEquals("2", library.deliveredWork(admin, "tv", paths, null).work().id());
+    }
 }

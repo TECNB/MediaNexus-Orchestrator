@@ -858,4 +858,25 @@ class EmbyClientTest {
         new EmbyClient(properties, new ObjectMapper()).refreshMissingImage("1");
         assertThat(query.get()).contains("MetadataRefreshMode=Default", "ReplaceAllImages=false", "ReplaceAllMetadata=false");
     }
+
+    @Test void exactPathIncludesSeriesIdentity() {
+        server.createContext("/Items", exchange -> {
+            byte[] bytes = """
+                    {"Items":[{"Id":"episode","Type":"Episode","Path":"/1.strm","ParentId":"season",
+                    "SeriesId":"show","SeriesName":"库名","ParentIndexNumber":1}]}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var props = new EmbyProperties();
+        props.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        props.setApiKey("test");
+        props.setTimeout(Duration.ofSeconds(2));
+        var item = new EmbyClient(props, new ObjectMapper()).findVideoItemsByPath("/1.strm").get(0);
+        assertThat(item.seriesId()).isEqualTo("show");
+        assertThat(item.seriesName()).isEqualTo("库名");
+        assertThat(item.season()).isEqualTo(1);
+    }
 }
