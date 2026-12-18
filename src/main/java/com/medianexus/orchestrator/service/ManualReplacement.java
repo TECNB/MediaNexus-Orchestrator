@@ -270,6 +270,12 @@ public class ManualReplacement {
         boolean movie = "MOVIE".equals(binding.category());
         ReplacementItem old = movie ? unique(emby.replacementMovies(tmdbId)) : oldSeason(tmdbId, season);
         if (old == null) return null;
+        var items = movie ? List.of(old) : emby.replacementEpisodes(old.id(), season);
+        return resolveScope(binding, old, items);
+    }
+
+    private Scope resolveScope(CategoryBinding binding, ReplacementItem old, List<ReplacementItem> items) {
+        boolean movie = "MOVIE".equals(binding.category());
         Path output = path(binding.strmRootPath());
         Path root = path(binding.rootPath());
         Path media = mediaRoot(binding);
@@ -277,7 +283,6 @@ public class ManualReplacement {
         if (folder == null || !folder.startsWith(output) || folder.equals(output))
             throw new Conflict("旧版不在同盘目标媒体库内，禁止跨盘替换");
         Path directory = root.resolve(output.relativize(folder));
-        List<ReplacementItem> items = movie ? List.of(old) : emby.replacementEpisodes(old.id(), season);
         if (items.isEmpty()) {
             archive.requireVacantSeason(root, directory, output);
             return null;
@@ -324,12 +329,35 @@ public class ManualReplacement {
             verifySeasonVersions(input, publication, plan);
             return;
         }
-        var current = locateAt(input.category(), input.tmdbId(), input.season(), plan.targetDirectory());
-        var expected = new HashSet<String>();
-        publication.videos(plan).forEach(video -> expected.add(path(video.path()).getFileName().toString()));
-        if (current == null || !current.directory().equals(path(plan.targetDirectory())) || !expected.equals(current.names()))
+        var binding = targets.bindingForPath(input.category(), plan.targetDirectory()).orElseThrow();
+        var movies = emby.replacementMovies(input.tmdbId());
+        if (movies.isEmpty()) throw new Conflict("电影版本尚未收录");
+        // 发布后后台可以逐版本分行，旧版准入仍要求唯一目标。
+        var current = resolveScope(binding, movies.get(0), movies);
+        var expected = new HashSet<Path>();
+        for (var video : publication.videos(plan)) {
+            if (!expected.add(path(video.path()))) throw new Conflict("电影版本清单重复");
+        }
+        if (!current.directory().equals(path(plan.targetDirectory())) || !expected.equals(current.names().stream()
+                .map(current.directory()::resolve).collect(java.util.stream.Collectors.toSet())))
             throw new IllegalStateException("版本收录清单不一致，等待重扫");
-        emby.requireOrganizationIdentity(current.id(), input.tmdbId(), input.season());
+        for (var movie : movies) emby.requireOrganizationIdentity(movie.id(), input.tmdbId(), null);
+        if (movies.size() > 1) verifyMovieGrouping(current);
+    }
+
+    private void verifyMovieGrouping(Scope current) {
+        var viewer = emby.listUsers().stream().filter(u -> u.administrator() && !u.disabled()
+                && u.id() != null && !u.id().isBlank()).findFirst().orElseThrow();
+        var remaining = new ArrayList<>(current.pointers());
+        var ids = new HashSet<String>();
+        for (var source : emby.playbackSources(viewer.id(), current.id())) {
+            String id = source.path("Id").asText("");
+            String actual = source.path("Path").asText("");
+            if (id.isBlank() || !ids.add(id)
+                    || !remaining.removeIf(p -> actual.equals(p.path()) || actual.equals(p.source())))
+                throw new Conflict("电影版本归组包含重复或未知媒体源");
+        }
+        if (!remaining.isEmpty()) throw new Conflict("电影版本尚未完整归组");
     }
 
     /** 后台同集可按版本分行。逐条消耗冻结的精确路径。 */

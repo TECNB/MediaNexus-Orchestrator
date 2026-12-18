@@ -80,6 +80,10 @@ class ManualReplacementTest {
                 binding.asUuid(), binding.asRequestBodyJson(), output.toString(), binding.embyLibraryId())))
                 .when(targets).bindingForPath("TV", TARGET);
         doReturn(targets.bindingForPath("TV", TARGET)).when(targets).bindingForPath("TV", binding.rootPath());
+        var movie = targets.bindingForPath("MOVIE", "/new/Movies/Film").orElseThrow();
+        doReturn(Optional.of(new CategoryBinding(movie.targetId(), movie.targetName(), "MOVIE", movie.rootPath(),
+                movie.asUuid(), movie.asRequestBodyJson(), output.toString(), movie.embyLibraryId())))
+                .when(targets).bindingForPath("MOVIE", "/new/Movies/Film");
         var properties = new CloudDrive2Properties();
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
@@ -209,6 +213,36 @@ class ManualReplacementTest {
         assertThat(replace.oldVideos().keySet()).isEqualTo(replace.replaced());
         assertThatThrownBy(() -> archive.migrate(replace, actions, actions::put)).isInstanceOf(Conflict.class);
         verify(cd2, never()).move(anyString(), anyString());
+    }
+
+    @Test void acceptsOnlyGroupedMovieRowsMatchingPublication() throws Exception {
+        String target = "/new/Movies/Film", dir = "/mount/new/Movies/Film/";
+        var film = Files.createDirectories(output.resolve("Film"));
+        String a = Files.writeString(film.resolve("a.strm"), dir + "a.mkv").toString();
+        String b = Files.writeString(film.resolve("b.strm"), dir + "b.mkv").toString();
+        var one = new ReplacementItem("one", a, null, null, List.of(dir + "a.mkv"));
+        var two = new ReplacementItem("two", b, null, null, List.of(dir + "b.mkv"));
+        var old = new Existing("one", target, BACKUP, "proof", Map.of("a.mkv", 111L),
+                List.of(new ManualReplacement.Pointer("one", a, dir + "a.mkv", null, null)), List.of());
+        var publication = new VersionPublication(old, new MediaVersion.Choice("新增", "2160p", null),
+                old.files(), java.util.Set.of(), Map.of(), List.of());
+        var frozen = LibraryOrganizationPlan.publish(STAGE, target, List.of(
+                new Entry(1, STAGE + "/b.mkv", "b.mkv", 101, null, "VIDEO", "")));
+        var input = new ManualIngestPlanner.Input("MOVIE", 42, "Film", null, 2026, null, null, null);
+        when(emby.replacementMovies(42)).thenReturn(List.of(one, two), List.of(one, two), List.of(one),
+                List.of(one, one));
+        when(emby.listUsers()).thenReturn(List.of(new com.medianexus.orchestrator.integration.emby.EmbyUserAccount(
+                "admin", "admin", true, false)));
+        var sources = json.createArrayNode();
+        sources.addObject().put("Id", "b").put("Path", dir + "b.mkv");
+        sources.addObject().put("Id", "a").put("Path", dir + "a.mkv");
+        when(emby.playbackSources("admin", "one")).thenReturn(sources);
+        replacement.verifyVersions(input, publication, frozen);
+        verify(emby).requireOrganizationIdentity("two", 42, null);
+        sources.remove(0);
+        assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).hasMessageContaining("归组");
+        assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).hasMessageContaining("清单不一致");
+        assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).hasMessageContaining("重复");
     }
 
     @Test void versionAcceptanceRequiresBothExactEpisodeSourcesAndSeasonIdentity() throws Exception {
