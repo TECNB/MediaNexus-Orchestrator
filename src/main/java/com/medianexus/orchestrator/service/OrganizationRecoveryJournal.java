@@ -121,8 +121,7 @@ public class OrganizationRecoveryJournal {
 
     private DurableLibraryOrganizer filesFor(Snapshot snapshot) {
         if ("PIKPAK_PAT".equals(snapshot.provider())) {
-            if (patOrganizer == null) throw new IllegalStateException("PAT 整理器不可用");
-            return patOrganizer;
+            throw new IllegalStateException("历史 PAT 整理任务保留现场，请人工核查");
         }
         if (CloudDrive2LibraryOrganizer.isAutomaticProvider(snapshot.provider())) return organizer;
         if (!"CD2".equals(snapshot.provider())) throw new IllegalStateException("未知 journal provider，禁止写入");
@@ -131,8 +130,7 @@ public class OrganizationRecoveryJournal {
         return organizer;
     }
     private void requireOriginalProvider(Snapshot snapshot) {
-        if ("PIKPAK_PAT".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet(snapshot.plan().targetDirectory());
-        else if ("CD2".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet();
+        if ("CD2".equals(snapshot.provider())) openList.requireOrganizationQueuesQuiet();
         filesFor(snapshot); // 保留历史记录的提供方与路径归属校验。
     }
     private void milestone(Row row, String stage, String message, String detail) {

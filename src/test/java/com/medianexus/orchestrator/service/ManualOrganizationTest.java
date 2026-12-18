@@ -245,7 +245,6 @@ class ManualOrganizationTest {
         start("PASS");
         assertThat(manual.status(row).phase()).isEqualTo("STOPPED");
         verify(mapper, never()).supersedeIsolated(any());
-        verify(replacement, never()).backup(any(), anyMap(), any());
         verify(scheduler, never()).releaseSuperseded(anyString());
     }
 
@@ -262,6 +261,7 @@ class ManualOrganizationTest {
             if (attempts.incrementAndGet() == 1) {
                 cp.scope(key, operation, sources, targets);
                 cp.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
+                cp.returned(key);
             } else {
                 assertThat(cp.consumeFileRecheck(key, "publish", sources, targets)).isFalse();
                 assertThat(cp.consumeFileRecheck(key, operation, List.of("other"), targets)).isFalse();
@@ -301,7 +301,7 @@ class ManualOrganizationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"legacy", "INTERNAL", "DEADLINE_EXCEEDED"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"legacy", "INTERNAL", "DEADLINE_EXCEEDED", "returned"})
     void onlyFreshRecheckMayConsumePublishRetryEvenAfterFailure(String outcome) throws Exception {
         var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
         when(cd2.capture(plan)).thenReturn(snapshot);
@@ -316,16 +316,17 @@ class ManualOrganizationTest {
                 cp.scope(key, "publish", sources, targets);
                 cp.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
             }
+            if (attempt == 1 && "returned".equals(outcome)) cp.returned(key);
             assertThat(cp.permit(key, List.of("other"), targets)).isNull();
             var permit = cp.permit(key, sources, targets);
-            if (attempt == 2 && !"DEADLINE_EXCEEDED".equals(outcome)) {
+            if (attempt == 2 && "returned".equals(outcome)) {
                 assertThat(permit).isNotNull();
                 permit.verifyBackup().run();
                 permit.consume().run();
                 assertThat(json.readTree(row.payload()).path("publishRetryConsumed").asLong()).isPositive();
             } else assertThat(permit).isNull();
             var failure = new IllegalStateException("lost receipt");
-            if (attempt == 1 && !"legacy".equals(outcome)) {
+            if (attempt == 1 && !"legacy".equals(outcome) && !"returned".equals(outcome)) {
                 var move = mock(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2MoveFailure.class);
                 when(move.getStatusCode()).thenReturn(io.grpc.Status.Code.valueOf(outcome));
                 failure.addSuppressed(move);
@@ -361,7 +362,6 @@ class ManualOrganizationTest {
     @Test void legacyDigestNeverAuthorizesReplacement() {
         selectedMovie("old");
         assertThat(manual.status(row).phase()).isEqualTo("STOPPED");
-        verify(replacement, never()).backup(any(), anyMap(), any());
         verifyNoInteractions(delivery);
     }
 
@@ -386,7 +386,7 @@ class ManualOrganizationTest {
         var prior = new MediaVersion.Part(null, name, "old", null, 456, null, "UNKNOWN");
         var stock = new VersionInventory(revision, List.of(new MediaVersion.Stock("old", "2160p", null, List.of(prior))), Map.of());
         when(replacement.inventory("MOVIE", 42, null, target, Map.of())).thenReturn(stock);
-        when(replacement.inspect(eq("MOVIE"), eq(42), isNull(), any())).thenReturn(old);
+        when(replacement.inspectVersions(eq(selected), any())).thenReturn(old);
         when(cd2.captureSupplement(any(), eq(old.files()))).thenAnswer(call ->
                 new Snapshot(call.getArgument(0), "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
         when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
@@ -394,20 +394,16 @@ class ManualOrganizationTest {
                 .when(replacement).verifyVersions(any(), any(), any());
         manual.start("movie", "task", "hash", 1L, temp, target, selected, "owner");
         if (failIdentity) {
-            assertThat(manual.read(row).step).isEqualTo(ManualOrganization.Step.ROLLBACK);
-            manual.run(row);
-            verify(archive).exchange(any(), any(), eq(true), eq(0), anyMap(), any());
-            assertThat(manual.read(row).restored).isTrue();
-            continueWith("RESUME");
-            verify(archive).exchange(any(), any(), eq(false), eq(0), anyMap(), any());
+            assertThat(manual.read(row).step).isEqualTo(ManualOrganization.Step.VERIFY);
+            assertThat(manual.read(row).phase).isEqualTo("REVIEW");
+            continueWith("RECHECK");
             verify(cd2).resume(any(), anyMap(), any());
         }
         assertThat(manual.status(row).phase()).as(manual.status(row).message()).isEqualTo("COMPLETE");
         assertThat(manual.read(row).publication.retained()).isEqualTo(old.files());
         verify(auth, atLeastOnce()).requireVersionAdmin(1L);
-        verify(delivery, times(failIdentity ? 2 : 1)).enqueue(eq("MOVIE"), eq(target), argThat(v -> v.size() == 2
+        verify(delivery).enqueue(eq("MOVIE"), eq(target), argThat(v -> v.size() == 2
                 && v.get(1).path().endsWith("Arrival - 1080p 8.3Mbps.mkv")), any());
-        verify(replacement, never()).backup(any(), anyMap(), any());
     }
 
     @Test void legacySeasonCannotConfirmAwayMissingEpisodes() {
@@ -425,7 +421,6 @@ class ManualOrganizationTest {
         manual.start("series", "task", "hash", 17L, temp, target, selected, "owner");
         assertThat(manual.status(row).phase()).isEqualTo("STOPPED");
         assertThat(manual.read(row).missing()).containsExactly(2, 4);
-        verify(replacement, never()).backup(any(), anyMap(), any());
         verifyNoInteractions(delivery);
     }
 
@@ -436,7 +431,6 @@ class ManualOrganizationTest {
         assertThat(manual.status(row).actions()).isEmpty();
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> continueWith("CONFIRM_REPLACE"))
                 .hasMessageContaining("状态已变化");
-        verify(replacement, never()).backup(any(), anyMap(), any());
         verifyNoInteractions(delivery);
     }
 
@@ -485,7 +479,6 @@ class ManualOrganizationTest {
         startSeason();
         assertThat(row.status()).isEqualTo("RUNNING");
         assertThat(row.nextCheck()).isPositive();
-        verify(replacement, never()).cleanup(any(), anyMap(), any());
         manual.run(row);
         verify(cd2).resume(any(), anyMap(), any());
         verify(acceptance, never()).prepareSeriesRepair(any());
@@ -504,7 +497,6 @@ class ManualOrganizationTest {
         manual.run(row);
         assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
         verify(acceptance, never()).prepareSeriesRepair(any());
-        verify(replacement, never()).cleanup(any(), anyMap(), any());
     }
 
     @Test void unverifiedSeasonConflictNeverReidentifiesParent() {
@@ -515,7 +507,6 @@ class ManualOrganizationTest {
         startSeason();
         assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
         verify(acceptance, never()).prepareSeriesRepair(any());
-        verify(replacement, never()).cleanup(any(), anyMap(), any());
     }
 
     @Test void seriesRepairPersistsIntentAndOnlyObservesAfterLostResponse() throws Exception {
@@ -557,8 +548,6 @@ class ManualOrganizationTest {
         row = new Row("movie", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
         manual.run(row);
         assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
-        verify(replacement, never()).backup(any(), anyMap(), any());
-        verify(replacement, never()).cleanup(any(), anyMap(), any());
     }
 
     @Test void failedGateCheckpointsCannotAuthorizeIdentityOrReplacement() {
@@ -572,7 +561,6 @@ class ManualOrganizationTest {
                 "old", target, "/backup", "proof", Map.of(), List.of(), List.of()));
         continueWith("CONFIRM_IDENTITY");
         assertThat(manual.status(row).phase()).isEqualTo("STOPPED");
-        verify(replacement, never()).backup(any(), any(), any());
         verify(cd2, never()).capture(any());
         verify(cd2).readStaging(temp);
         verify(planner).plan(eq(temp), eq(target), anyList(), eq(input));

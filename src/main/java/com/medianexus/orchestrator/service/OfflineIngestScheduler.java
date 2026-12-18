@@ -520,7 +520,11 @@ public class OfflineIngestScheduler implements AutoCloseable {
 
     private boolean directoriesConflict(OpenListClient.OfflineDirectory a, OpenListClient.OfflineDirectory b) {
         if (a.account().equals("unknown") || b.account().equals("unknown")) return true;
-        if (!a.account().equals(b.account())) return false;
+        if (!a.account().equals(b.account())) {
+            // 旧日志只存账号 UUID。不同代的认领仍保护重叠路径。
+            if (!a.account().startsWith("media:") && !b.account().startsWith("media:")) return false;
+            return pathsOverlap(a.relativePath(), b.relativePath());
+        }
         if (a.rootId().isBlank() || b.rootId().isBlank() || !a.rootId().equals(b.rootId())) return true;
         return pathsOverlap(a.relativePath(), b.relativePath());
     }

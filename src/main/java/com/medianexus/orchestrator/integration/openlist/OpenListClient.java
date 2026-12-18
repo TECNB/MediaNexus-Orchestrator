@@ -61,6 +61,9 @@ public class OpenListClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
     private final PikPakPatClient pikpakPat;
+    @Autowired private com.medianexus.orchestrator.integration.clouddrive.MediaInventory inventory;
+
+    private boolean media(String path) { return usesPat(path) && !pikpakPat.usesAdultAccount(path); }
 
     public OpenListClient(OpenListProperties properties, ObjectMapper objectMapper) {
         this(properties, objectMapper, null);
@@ -173,6 +176,7 @@ public class OpenListClient {
     }
 
     public void requireOrganizationQueuesQuiet(String path) {
+        if (media(path)) return; // 整理沿用调度器的目录认领和下载完成记录。
         if (usesPat(path)) {
             pikpakPat.requireWritersQuiet(path);
         } else {
@@ -384,6 +388,12 @@ public class OpenListClient {
     }
 
     public List<OpenListFileInfo> listFiles(String path, boolean refresh) {
+        if (media(path)) return inventory.list(normalizePath(path), refresh);
+        return providerFiles(path, refresh);
+    }
+
+    // 独立的字幕上传流程使用原提供方 ID，不能把 CD2 路径身份用于覆盖上传。
+    public List<OpenListFileInfo> providerFiles(String path, boolean refresh) {
         if (usesPat(path)) return pikpakPat.children(path).stream()
                 .map(f -> new OpenListFileInfo(f.name(), f.bytes(), f.directory(), normalizePath(path), f.id(), f.duration(), f.width(), f.height(), f.gcid()))
                 .sorted(Comparator.comparing(f -> -(f.size() == null ? 0L : f.size()))).toList();
@@ -419,7 +429,7 @@ public class OpenListClient {
     }
 
     public List<OpenListFileInfo> findFiles(String path, boolean refresh) {
-        if (usesPat(path)) {
+        if (usesPat(path) && !media(path)) {
             try (var round = pikpakPat.readRound()) { return collectFiles(path, refresh); }
         }
         return collectFiles(path, refresh);
@@ -701,6 +711,10 @@ public class OpenListClient {
 
     /** Alternative releases require a fresh, complete empty target; malformed listings are unknown. */
     public void requireEmptyAlternativeTarget(String path) {
+        if (media(path)) {
+            if (inventory.directoryId(path) == null || inventory.list(path, true).isEmpty()) return;
+            throw new OpenListClientException("CD2 替代发布目录非空");
+        }
         if (usesPat(path)) {
             if (pikpakPat.directoryId(path) == null || pikpakPat.children(path).isEmpty()) return;
             throw new OpenListClientException("PAT 替代发布目录非空");

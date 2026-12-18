@@ -15,7 +15,7 @@ public class CloudDrive2Files {
 
     public List<Listed> list(String path, boolean forceRefresh) {
         return client.list(path, forceRefresh).stream()
-                .map(file -> new Listed(file.name(), file.fullPath(), file.size(), file.directory()))
+                .map(file -> new Listed(file.name(), file.fullPath(), file.size(), file.directory(), file.stamp(), file.hash()))
                 .toList();
     }
 
@@ -31,6 +31,9 @@ public class CloudDrive2Files {
         client.delete(paths);
     }
 
-    public record Listed(String name, String fullPath, long size, boolean directory) {
+    public record Listed(String name, String fullPath, long size, boolean directory, String identity, String hash) {
+        public Listed(String name, String fullPath, long size, boolean directory) {
+            this(name, fullPath, size, directory, "", null);
+        }
     }
 }

@@ -1122,11 +1122,7 @@ public class MagnetIngestService {
     }
 
     private void requireCompletedDownload(boolean logged, String upstreamId) {
-        if (logged) return;
-        if (upstreamId == null || upstreamId.isBlank()) throw new IllegalStateException("缺少原下载完成证明");
-        var info = openListClient.offlineTaskInfo(upstreamId);
-        if (info == null || !upstreamId.equals(info.id()) || !Integer.valueOf(2).equals(info.state())
-                || !Integer.valueOf(100).equals(info.progress())) throw new IllegalStateException("原下载尚未证明完成");
+        if (!logged) throw new IllegalStateException("缺少原下载完成记录，保留现场");
     }
 
     private void validateLegacyMovie(MovieMagnetIngestTask task) {

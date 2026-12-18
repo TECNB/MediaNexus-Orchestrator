@@ -203,7 +203,7 @@ class SubtitleUploadServiceTest {
                 List.of()
         ));
         when(openListClient.pathExists("/movies/Movie (2024)")).thenReturn(true);
-        when(openListClient.listFiles("/movies/Movie (2024)")).thenReturn(List.of(
+        when(openListClient.providerFiles("/movies/Movie (2024)", false)).thenReturn(List.of(
                 new OpenListFileInfo("Movie.mkv", 1024L, false, "/movies/Movie (2024)")
         ));
         when(renameService.isVideo("Movie.mkv")).thenReturn(true);
@@ -264,7 +264,7 @@ class SubtitleUploadServiceTest {
                 List.of()
         ));
         when(openListClient.pathExists("/tv/Show/Season 1")).thenReturn(true);
-        when(openListClient.listFiles("/tv/Show/Season 1")).thenReturn(List.of(
+        when(openListClient.providerFiles("/tv/Show/Season 1", false)).thenReturn(List.of(
                 new OpenListFileInfo("Show S01E01.mkv", 1024L, false, "/tv/Show/Season 1")
         ));
         when(renameService.isVideo("Show S01E01.mkv")).thenReturn(true);

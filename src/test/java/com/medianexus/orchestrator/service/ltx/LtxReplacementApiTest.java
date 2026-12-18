@@ -65,10 +65,15 @@ class LtxReplacementApiTest {
         when(tasks.selectById(anyString())).thenAnswer(call -> taskRows.get(call.getArgument(0)));
         ledger = new LtxRunLedger(mapper, tasks, logs, json);
         var cloud = new CloudDrive2Properties(); cloud.setStrmPathPrefix(root.toString());
+        cloud.setVisibilityTimeout(java.time.Duration.ofMillis(80));
+        cloud.setVisibilityPollInterval(java.time.Duration.ofMillis(1));
+        var registry = mock(IngestTargetRegistry.class);
+        when(registry.toCloudDriveMediaPath(any(), any(), any())).thenReturn("/cloud/target/old.mp4");
+        when(registry.toCloudDrivePath(any(), any(), any())).thenReturn("/cloud/download");
         var props = new PikPakPatProperties(); props.setAdultPrefix("/adult");
         when(pat.matches("/adult/__ltx_replace__")).thenReturn(true);
         service = new LtxReplacementService(settings, json, cloud, props, pat, files,
-                mock(CloudDriveAccountClient.class), mock(IngestTargetRegistry.class),
+                mock(CloudDriveAccountClient.class), registry,
                 mock(JavdbMetadataSource.class), mock(JavdbClient.class), mock(AutoSymlinkRefreshService.class));
         ReflectionTestUtils.setField(service, "ledger", ledger);
         ReflectionTestUtils.setField(service, "delivery", delivery);
@@ -190,11 +195,22 @@ class LtxReplacementApiTest {
         when(pat.task("original-remote")).thenReturn(new com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo(
                 "original-remote", 2, "complete", 100, 32L, null));
         Files.write(Path.of(p.mountFile), new byte[32]);
-        when(files.list("/cloud/download", true)).thenReturn(List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/download/new.mp4", 32, false)));
-        var original = List.of(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 32, false));
-        when(files.list("/cloud/target", true)).thenReturn(original, original,
-                List.of(new CloudDrive2Files.Listed("old.mp4.bak-ltx", p.cloudFile + ".bak-ltx", 32, false)), List.of(),
-                List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/target/new.mp4", 32, false)));
+        var stage = new ArrayList<CloudDrive2Files.Listed>();
+        stage.add(new CloudDrive2Files.Listed("new.mp4", "/cloud/download/new.mp4", 32, false, "new", null));
+        var target = new ArrayList<CloudDrive2Files.Listed>();
+        target.add(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 48, false, "old", null));
+        when(files.list(p.tempCloud, true)).thenAnswer(c -> List.copyOf(stage));
+        when(files.list("/cloud/target", true)).thenAnswer(c -> List.copyOf(target));
+        doAnswer(c -> {
+            stage.set(0, new CloudDrive2Files.Listed("old.mp4", p.tempCloud + "/old.mp4", 32, false, "renamed", null));
+            return null;
+        }).when(files).rename("/cloud/download/new.mp4", "old.mp4");
+        doAnswer(c -> { target.clear(); return null; }).when(files).delete(List.of(p.cloudFile));
+        doAnswer(c -> {
+            stage.clear();
+            target.add(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 32, false, "published", null));
+            return null;
+        }).when(files).move("/cloud/download/old.mp4", "/cloud/target");
         when(delivery.status("ltx", "original-delivery")).thenReturn("COMPLETE");
         var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
         cloud.setCloudDrivePathPrefix("/cloud"); cloud.setMediaSourcePathPrefix(root.toString());
@@ -205,6 +221,10 @@ class LtxReplacementApiTest {
         assertThat(item.taskId).isEqualTo(taskId);
         assertThat(item.outcome).isEqualTo("REPLACED");
         assertThat(taskRows.get(taskId).getStatus()).isEqualTo("SUCCEEDED");
+        var order = inOrder(files);
+        order.verify(files).rename("/cloud/download/new.mp4", "old.mp4");
+        order.verify(files).delete(List.of(p.cloudFile));
+        order.verify(files).move("/cloud/download/old.mp4", "/cloud/target");
         verify(pat).task("original-remote"); verify(pat, never()).submit(anyString(), anyString());
         verify(delivery).enqueue(eq("ADULT"), anyString(), anyList(), argThat(c -> c.taskId().equals("original-delivery")));
     }
@@ -244,52 +264,41 @@ class LtxReplacementApiTest {
         assertThat(ledger.previousCandidate(second, "new-item")).isNull();
     }
 
-    @Test void waitsForMovedFileVisibilityBeforeSendingRename() throws Exception {
-        Files.createDirectories(root.resolve("Adult/JAV"));
-        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
-        var item = ledger.inspect(run, "12.6", "ABC-001", false);
-        var p = progress(); p.downloadedName = "new.mp4 LTX"; p.downloadedPath = "/cloud/download/new.mp4 LTX";
-        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
-        var moved = new CloudDrive2Files.Listed(p.downloadedName, "/cloud/target/" + p.downloadedName, 32, false);
-        var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
-        cloud.setVisibilityTimeout(java.time.Duration.ofSeconds(1));
-        cloud.setVisibilityPollInterval(java.time.Duration.ofMillis(1));
-        var reads = new java.util.concurrent.atomic.AtomicInteger();
-        when(files.list("/cloud/target", true)).thenAnswer(call -> reads.incrementAndGet() <= 8 ? List.of() : List.of(moved));
-        doAnswer(call -> {
-            Files.write(Path.of(p.mountFile), new byte[32]); return null;
-        }).when(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
-        when(delivery.status("ltx", p.deliveryId)).thenReturn("COMPLETE");
-        service.start("DAILY");
-        assertThat(item.outcome).isEqualTo("REPLACED");
-        var order = inOrder(files);
-        order.verify(files, times(10)).list("/cloud/target", true);
-        order.verify(files).rename("/cloud/target/" + p.downloadedName, "old.mp4");
-        verify(pat, never()).submit(anyString(), anyString());
+    @Test void historicalMovePreservesBackupWithoutCompensating() throws Exception {
+        var run = ledger.begin("WEEKLY", new LtxReplacement.Settings(false, 7, 30));
+        var item = ledger.inspect(run, "11.11", "legacy", false);
+        var p = progress();
+        p.oldIdentity = null;
+        ledger.attachTask(item, p);
+        ledger.checkpoint(item, p, "MOVE_INTENT", "ORGANIZING", "fixture");
+        service.resumeTask(item.taskId);
+        assertThat(item.stage).isEqualTo("MOVE_INTENT");
+        assertThat(item.outcome).isEqualTo("FAILED");
+        verifyNoInteractions(files, delivery);
     }
 
     @Test void pausesUnseenMovedFileAtConfiguredDeadlineWithoutRenaming() throws Exception {
         var run = ledger.begin("WEEKLY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
         var item = ledger.inspect(run, "11.11", "not-visible", false);
         var p = progress(); p.downloadedName = "new.mp4 LTX";
-        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "PUBLISH_INTENT", "ORGANIZING", "fixture");
         var cloud = (CloudDrive2Properties) ReflectionTestUtils.getField(service, "cloudDrive");
         cloud.setVisibilityTimeout(java.time.Duration.ofMillis(20));
         cloud.setVisibilityPollInterval(java.time.Duration.ofMillis(1));
         when(files.list("/cloud/target", true)).thenReturn(List.of());
         service.resumeTask(item.taskId);
-        assertThat(item.stage).isEqualTo("MOVED");
+        assertThat(item.stage).isEqualTo("PUBLISH_INTENT");
         assertThat(item.outcome).isEqualTo("FAILED");
         verify(files, never()).rename(anyString(), anyString());
         verify(files, never()).move(anyString(), anyString());
         verify(pat, never()).submit(anyString(), anyString());
     }
 
-    @Test void singleTaskRecoveryReusesCompletedRenameAndDoesNotTouchOtherItems() throws Exception {
+    @Test void singleTaskRecoveryReusesCompletedMoveAndDoesNotTouchOtherItems() throws Exception {
         var run = ledger.begin("WEEKLY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
         var item = ledger.inspect(run, "11.11", "TYSF-026-C", false);
         var p = progress(); p.downloadedName = "new.mp4 LTX"; p.downloadedPath = "/cloud/download/new.mp4 LTX";
-        ledger.attachTask(item, p); ledger.checkpoint(item, p, "RENAME_INTENT", "ORGANIZING", "fixture");
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "PUBLISH_INTENT", "ORGANIZING", "fixture");
         ledger.pause(item, "old failure");
         var other = ledger.inspect(run, "11.12", "other", false);
         ledger.attachTask(other, progress()); ledger.pause(other, "unrelated failure");
@@ -312,41 +321,12 @@ class LtxReplacementApiTest {
         var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
         var item = ledger.inspect(run, "12.6", "ABC-001", false);
         var p = progress(); p.downloadedName = "new.mp4"; p.downloadedPath = "/cloud/download/new.mp4";
-        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "fixture");
-        when(files.list("/cloud/target", true)).thenReturn(List.of(new CloudDrive2Files.Listed("new.mp4", "/cloud/target/new.mp4", 32, false)));
-        doThrow(new IllegalStateException("CD2 rename rejected: source unavailable {\"password\":\"json-sensitive\"} https://example.invalid/a?token=secret authorization=hidden"))
-                .when(files).rename("/cloud/target/new.mp4", "old.mp4");
+        ledger.attachTask(item, p); ledger.checkpoint(item, p, "PUBLISH_INTENT", "ORGANIZING", "fixture");
+        when(files.list("/cloud/target", true)).thenThrow(new IllegalStateException(
+                "CD2 list rejected https://example.invalid/a?token=secret authorization=hidden"));
         service.start("DAILY");
-        assertThat(item.detail).contains("CD2 rename rejected", "RENAME_INTENT")
-                .doesNotContain("secret", "hidden", "json-sensitive", "https://");
-        assertThat(item.stage).isEqualTo("RENAME_INTENT");
-    }
-
-    @Test void confirmedUnmovedDownloadRestoresOriginalWithoutReplayingMove() throws Exception {
-        Files.createDirectories(root.resolve("Adult/JAV"));
-        var run = ledger.begin("DAILY", new LtxReplacement.Settings(false, 7, 30)); run.scanComplete = true;
-        var item = ledger.inspect(run, "12.6", "ABC-001", false);
-        var p = progress(); p.originalBytes = 48L;
-        p.downloadedPath = "/cloud/download/new.mp4"; p.downloadedName = "new.mp4";
-        ledger.attachTask(item, p); ledger.checkpoint(item, p, "MOVE_INTENT", "ORGANIZING", "fixture");
-        var cloudFiles = new ArrayList<CloudDrive2Files.Listed>();
-        cloudFiles.add(new CloudDrive2Files.Listed("old.mp4.bak-ltx", p.cloudFile + ".bak-ltx", 48, false));
-        when(files.list("/cloud/target", true)).thenAnswer(call -> List.copyOf(cloudFiles));
-        when(files.list("/cloud/download", true)).thenReturn(List.of(
-                new CloudDrive2Files.Listed("new.mp4", p.downloadedPath, 32, false)));
-        doAnswer(call -> {
-            cloudFiles.clear(); cloudFiles.add(new CloudDrive2Files.Listed("old.mp4", p.cloudFile, 48, false));
-            Files.write(Path.of(p.mountFile), new byte[48]); return null;
-        }).when(files).rename(p.cloudFile + ".bak-ltx", "old.mp4");
-        service.start("DAILY");
-        assertThat(item.outcome).isEqualTo("FAILED");
-        assertThat(item.reasonCode).isEqualTo("ORIGINAL_RESTORED");
-        assertThat(item.stage).isEqualTo("DONE");
-        assertThat(Files.size(Path.of(p.mountFile))).isEqualTo(48);
-        assertThat(taskRows.get(item.taskId).getStatus()).isEqualTo("FAILED");
-        verify(files).rename(p.cloudFile + ".bak-ltx", "old.mp4");
-        verify(files, never()).move(anyString(), anyString());
-        verify(files, never()).delete(anyList());
+        assertThat(item.detail).contains("CD2 list rejected", "PUBLISH_INTENT").doesNotContain("secret", "hidden", "https://");
+        assertThat(item.stage).isEqualTo("PUBLISH_INTENT");
     }
 
     @Test void deliveryIntentWithoutLocalRecordEnqueuesSameIdentityAndCompletes() throws Exception {
@@ -433,7 +413,7 @@ class LtxReplacementApiTest {
         p.mountFile = root.resolve("old.mp4").toString(); p.ingestFile = "/adult/JAV/12.6/title/old.mp4";
         p.cloudFile = "/cloud/target/old.mp4"; p.tempCloud = "/cloud/download"; p.tempIngest = "/adult/download";
         p.sourceUrl = "ed2k://|file|new-LTX.mp4|32|01234567890123456789012345678901|/";
-        p.expectedBytes = 32; p.deliveryId = "original-delivery"; return p;
+        p.oldIdentity = "old"; p.originalBytes = 48L; p.expectedBytes = 32; p.deliveryId = "original-delivery"; return p;
     }
 
 

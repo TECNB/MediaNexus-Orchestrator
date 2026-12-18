@@ -146,7 +146,7 @@ public class SubtitleUploadService {
                 }).sum();
             }
             if (bytes > PREPARATION_BYTE_LIMIT - preparationBytes) throw conflict("临时字幕包总大小超过 1 GiB 限制");
-            List<OpenListFileInfo> targetFiles = openListClient.listFiles(selected.mediaPlan().targetPath(), true);
+            List<OpenListFileInfo> targetFiles = openListClient.providerFiles(selected.mediaPlan().targetPath(), true);
             List<SubtitlePreparationResponse.File> files = previewFiles(selected.mediaPlan(), extracted, targetFiles, fallback);
             String id = UUID.randomUUID().toString();
             Instant expiresAt = Instant.now().plusSeconds(1800);
@@ -229,7 +229,7 @@ public class SubtitleUploadService {
         if (preparation == null || !Objects.equals(preparation.owner(), user.getId())) throw notFound("字幕预览不存在或已过期");
         if (request == null || request.files() == null || request.files().isEmpty()) throw badRequest("请至少选择一个字幕文件");
         if (request.overwrite()) throw conflict("批次覆盖不受支持，请逐文件明确选择替换");
-        List<OpenListFileInfo> current = openListClient.listFiles(preparation.location().mediaPlan().targetPath(), true);
+        List<OpenListFileInfo> current = openListClient.providerFiles(preparation.location().mediaPlan().targetPath(), true);
         if (!videoSnapshot(preparation.targetFiles()).equals(videoSnapshot(current))) throw conflict("目标视频已变化，请重新预览");
         Set<String> selectedIds = new HashSet<>();
         List<PlannedSubtitleFile> planned = new ArrayList<>();
@@ -324,7 +324,7 @@ public class SubtitleUploadService {
         String path = preparation.location().mediaPlan().targetPath();
         List<String> uploadedNames = new ArrayList<>();
         try {
-            List<OpenListFileInfo> current = openListClient.listFiles(path, true);
+            List<OpenListFileInfo> current = openListClient.providerFiles(path, true);
             if (!videoSnapshot(confirmedTarget).equals(videoSnapshot(current))) throw conflict("目标视频已变化，请重新预览");
             for (PlannedSubtitleFile file : files) {
                 if (!nameSnapshot(confirmedTarget, file.finalName()).equals(nameSnapshot(current, file.finalName())))
@@ -385,7 +385,7 @@ public class SubtitleUploadService {
                     new SubtitleUploadCheckResponse.Location(status, List.of(), "上传批次暂无可校验文件清单"), output);
         }
         try {
-            List<OpenListFileInfo> remote = openListClient.listFiles(upload.getTargetPath(), true);
+            List<OpenListFileInfo> remote = openListClient.providerFiles(upload.getTargetPath(), true);
             List<SubtitleUploadCheckResponse.File> files = manifest.stream().map(file -> {
                 OpenListFileInfo actual = remote.stream().filter(entry -> !Boolean.TRUE.equals(entry.isDir())
                         && entry.name().equals(file.finalName())).findFirst().orElse(null);
@@ -761,7 +761,7 @@ public class SubtitleUploadService {
             throw notFound("未找到" + mediaTypeLabel(mediaPlan.mediaType()) + "目录: " + mediaPlan.targetPath());
         }
         writeLog(uploadId, "INFO", "target_checking", "已确认目标目录存在", mediaPlan.targetPath());
-        return openListClient.listFiles(mediaPlan.targetPath());
+        return openListClient.providerFiles(mediaPlan.targetPath(), false);
     }
 
     private PreparedUploadPlan prepareMovieUploadPlan(

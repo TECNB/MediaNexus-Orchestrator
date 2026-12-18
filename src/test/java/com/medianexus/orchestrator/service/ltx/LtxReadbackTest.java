@@ -21,14 +21,13 @@ class LtxReadbackTest {
         p.expectedBytes = 1024;
         p.originalBytes = 1030L;
         Files.write(target, new byte[1024]);
-        p.downloadDigest = check.sample(target, p.expectedBytes);
+        check.metadata(target, p.expectedBytes);
         when(delivery.verifiedStrmPaths(any(), any(), any())).thenReturn(List.of("/show.strm"));
         when(emby.findVideoItemsByPath("/show.strm")).thenReturn(List.of(new EmbyItem("1", "", "", "/show.strm", "", null)));
-        byte[] stale = new byte[1024];
-        stale[0] = 1;
-        when(emby.playbackPrefix("1", 1024)).thenReturn(stale, new byte[1024]);
-        assertThatThrownBy(() -> check.verifyPublished(p)).hasMessageContaining("版本不符");
+        p.originalBytes = 1024L;
+        assertThatThrownBy(() -> check.verifyPublished(p)).hasMessageContaining("区分");
+        p.originalBytes = 1030L;
         check.verifyPublished(p);
-        assertThatThrownBy(() -> check.verifyBackup(p)).hasMessageContaining("暂不可读");
+        assertThatThrownBy(() -> check.verifyBackup(p)).isInstanceOf(java.io.IOException.class);
     }
 }

@@ -67,6 +67,7 @@ public class StrmDeliveryService {
     }
 
     /** 本轮读到的部分结果也随原行 CAS 落库。files 和 pointers 按清单顺序，paths 保留历史通知顺序。 */
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties("verifiedStreams")
     static final class Progress {
         public String phase;
         public String failedStep;
@@ -76,7 +77,6 @@ public class StrmDeliveryService {
         public Map<String, Long> milestones = new LinkedHashMap<>();
 
         public Map<String, List<String>> subtitleOriginals = new HashMap<>();
-        public Set<String> verifiedStreams = new HashSet<>();
         public Map<String, Long> observations = new LinkedHashMap<>();
 
         public Progress() {}
@@ -425,7 +425,6 @@ public class StrmDeliveryService {
             case "REVERIFY" -> {
                 requireFrozenOutputs(payload);
                 verifyMount(m, progress);
-                progress.verifiedStreams.clear();
                 try {
                     for (String path : payload.paths()) {
                         Path pointer = Path.of(path);
@@ -449,8 +448,6 @@ public class StrmDeliveryService {
             }
             case "VERIFY" -> {
                 requireFrozenOutputs(payload);
-                if ("DELIVERY_ADMIN_RESUMED".equals(row.lastError()) && !"DELIVERY_SUBTITLE_PENDING".equals(progress.failure))
-                    progress.verifiedStreams.clear();
                 var items = exactItems(payload, payload.paths());
                 if (items.isEmpty()) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
                 if (!m.ordinaryIngest()) verifyMount(m, progress);
@@ -652,15 +649,6 @@ public class StrmDeliveryService {
                 if (hits.size() != 1) return List.of();
                 String sourceId = hits.get(0).path("Id").asText("");
                 if (sourceId.isBlank() || !sources.add(sourceId)) return List.of();
-                String stream = item.id() + "/" + sourceId + "/" + path;
-                if (!progress.verifiedStreams.contains(stream)) {
-                    try (var input = Files.newInputStream(Path.of(file.source()), LinkOption.NOFOLLOW_LINKS)) {
-                        byte[] sample = input.readNBytes((int) Math.min(1024, file.bytes()));
-                        if (sample.length == 0 || !Arrays.equals(sample, emby.playbackPrefix(item.id(), sourceId, file.bytes())))
-                            return List.of();
-                        progress.verifiedStreams.add(stream);
-                    } catch (IOException unreadable) { throw new IllegalStateException("DELIVERY_SOURCE_UNREADABLE", unreadable); }
-                }
                 try {
                     var tracks = SubtitleLinkService.expected(Path.of(path));
                     var originals = tracks.stream().map(t -> t.original().toString()).toList();

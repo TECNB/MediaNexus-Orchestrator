@@ -108,7 +108,12 @@ final class CloudDrive2PublicationSteps {
         if (current.entrySet().stream().anyMatch(item -> item.getValue() != DIRECTORY && !assembled.contains(item.getKey())))
             throw blocked("归拢后仍有残余文件");
         removeUnretained(assembled);
-        if (snapshot.vacateEmptySeason()) {
+        if (!snapshot.replaced().isEmpty() && snapshot.retainedFiles().isEmpty()) {
+            String named = prepareDirectory(common);
+            existingTarget(snapshot);
+            removeOld(snapshot, true);
+            publish(named);
+        } else if (snapshot.vacateEmptySeason()) {
             if (!snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()
                     || publication.entries().stream().noneMatch(e -> "VIDEO".equals(e.kind()) && e.episode() != null))
                 throw blocked("空季度发布快照与季清单不符");
@@ -122,13 +127,14 @@ final class CloudDrive2PublicationSteps {
 
     // 保留区参与每次双端核验。只移动冻结的视频和字幕，不删除文件、空目录或暂存根。
     private void publishSelected(Snapshot snapshot) {
-        if (snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty()) {
+        if (snapshot.existingEmptySeason() || !snapshot.retainedFiles().isEmpty() || !snapshot.replaced().isEmpty()) {
             existingTarget(snapshot);
         } else {
             add("createTarget", List.of(), List.of(target), manifest -> manifest.put(target, DIRECTORY),
                     () -> files.createFolder(parentPath(targetCloud), fileName(targetCloud)));
         }
         renameFiles(snapshot.files());
+        removeOld(snapshot, false);
         var groups = new LinkedHashMap<String, List<String>>();
         for (var file : snapshot.files())
             groups.computeIfAbsent(parentPath(file.renamedPath()), ignored -> new ArrayList<>()).add(file.renamedPath());
@@ -150,8 +156,35 @@ final class CloudDrive2PublicationSteps {
         });
     }
 
+    // 删除也是有序波次。SENT 只能核实消失，不能再次按路径删除。
+    private void removeOld(Snapshot snapshot, boolean whole) {
+        if (snapshot.replaced().isEmpty()) return;
+        var names = snapshot.replaced().keySet().stream().sorted().toList();
+        for (String name : names) {
+            String path = join(target, name);
+            CloudDrive2Publication.requirePath(path);
+            var old = snapshot.replaced().get(name);
+            if (!target.equals(parentPath(path)) || old.bytes() <= 0 || old.identity() == null || old.identity().isBlank()
+                    || current.putIfAbsent(path, old.bytes()) != null) throw blocked("替换清单越界或重名");
+            initial.put(path, old.bytes());
+        }
+        if (whole) {
+            add("removeOld", List.of(target), List.of(),
+                    manifest -> manifest.keySet().removeIf(p -> p.equals(target) || p.startsWith(target + "/")),
+                    () -> files.delete(List.of(targetCloud)));
+            return;
+        }
+        for (int i = 0; i < names.size(); i += MAX_MUTATION_ITEMS) {
+            var part = names.subList(i, Math.min(i + MAX_MUTATION_ITEMS, names.size()));
+            var sources = part.stream().map(n -> join(target, n)).toList();
+            var cloud = part.stream().map(n -> join(targetCloud, n)).toList();
+            add("removeOld", sources, List.of(), manifest -> sources.forEach(manifest::remove), () -> files.delete(cloud));
+        }
+    }
+
     private void supplement(Snapshot snapshot, String common) {
         existingTarget(snapshot);
+        removeOld(snapshot, false);
         var paths = snapshot.files().stream().map(file -> join(common, fileName(file.finalPath()))).toList();
         moveFiles("supplement", paths, target, targetCloud);
         add("cleanup", List.of(stage), List.of(),

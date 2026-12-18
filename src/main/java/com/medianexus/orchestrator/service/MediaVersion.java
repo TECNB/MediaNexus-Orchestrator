@@ -83,7 +83,7 @@ record MediaVersion(String id, List<Part> parts, String resolution, BigDecimal r
     private boolean same(Stock stock) {
         return !parts.isEmpty() && stock.parts().size() == parts.size() && parts.stream().allMatch(part ->
                 stock.parts().stream().anyMatch(old -> Objects.equals(old.episode(), part.episode()) && old.bytes() == part.bytes()
-                        && (part.identity() != null && !part.identity().isBlank() && part.identity().equals(old.identity())
+                        && (part.identity() != null && !part.identity().isBlank() && !part.identity().startsWith("cd2:") && part.identity().equals(old.identity())
                         || part.hash() != null && part.hash().matches("(?i)[a-f0-9]{40}") && part.hash().equalsIgnoreCase(old.hash()))));
     }
 

@@ -447,7 +447,26 @@ class OpenListClientPatTest {
         return properties;
     }
 
+    @Test void mediaOrganizationAndRestartNeverQueryPat() {
+        var config = properties("test-media", "test-adult");
+        var media = config.getMediaBPrefix() + "/Media/TV";
+        var inventory = org.mockito.Mockito.mock(com.medianexus.orchestrator.integration.clouddrive.MediaInventory.class);
+        var file = new OpenListFileInfo("one.mkv", 10L, false, media, "cd2:x");
+        org.mockito.Mockito.when(inventory.list(media, true)).thenReturn(List.of(file));
+        for (int restart = 0; restart < 2; restart++) {
+            var client = openListClient(config);
+            org.springframework.test.util.ReflectionTestUtils.setField(client, "inventory", inventory);
+            assertThat(client.offlineDirectoryForPath(media).relativePath()).isEqualTo("/Media/TV");
+            client.requireOrganizationQueuesQuiet(media);
+            assertThat(client.findFiles(media, true)).containsExactly(file);
+            client.requireEmptyAlternativeTarget(media + "/next");
+        }
+        assertThat(requests).hasValue(0);
+    }
+
+    private final AtomicInteger requests = new AtomicInteger();
     private void handle(HttpExchange exchange) throws IOException {
+        requests.incrementAndGet();
         String path = exchange.getRequestURI().getPath();
         String method = exchange.getRequestMethod();
         String query = exchange.getRequestURI().getRawQuery();

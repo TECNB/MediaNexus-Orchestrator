@@ -442,6 +442,13 @@ public class LtxReplacementService {
         if (listed(dir, name + ".bak-ltx").isPresent()) {
             ledger.finish(item, "SKIPPED", "OTHER_SKIP", "其他条件跳过", "检测到原文件备份，需先核实既有替换；未修改备份"); return;
         }
+        var current = listed(dir, name).filter(f -> !f.directory() && p.cloudFile.equals(f.fullPath())
+                && !f.identity().isBlank() && f.size() > 0).orElseThrow(() -> new IOException("原版身份不明"));
+        p.oldIdentity = current.identity();
+        p.originalBytes = current.size();
+        if (p.originalBytes == p.expectedBytes) {
+            ledger.finish(item, "SKIPPED", "OTHER_SKIP", "其他条件跳过", "新旧大小相同，挂载元数据无法区分"); return;
+        }
         p.tempIngest = adultPrefix + "/__ltx_replace__/" + item.id;
         p.tempCloud = registry.toCloudDrivePath(p.tempIngest, cloudDrive.getIngestPathPrefix(), cloudDrive.getCloudDrivePathPrefix());
         if (p.tempCloud == null) throw new IOException("下载路径无法映射");
@@ -458,10 +465,12 @@ public class LtxReplacementService {
             ledger.checkpoint(item, p, item.stage, "DOWNLOADING".equals(item.stage) ? "DOWNLOADING" : "ORGANIZING", "沿原任务核实并续接持久进度");
             String dir = LtxReplacement.parent(p.cloudFile), name = LtxReplacement.fileName(p.cloudFile);
             Path mount = Path.of(p.mountFile);
-            if ("RESTORE_ORIGINAL_INTENT".equals(item.stage)) {
-                confirmOriginalRestored(item, p);
-                return;
-            }
+            if (p.oldIdentity == null || p.oldIdentity.isBlank() || p.originalBytes == null
+                    || p.originalBytes == p.expectedBytes || !p.cloudFile.equals(registry.toCloudDriveMediaPath(
+                    p.mountFile, cloudDrive.getMediaSourcePathPrefix(), cloudDrive.getCloudDrivePathPrefix()))
+                    || !p.tempCloud.equals(registry.toCloudDrivePath(p.tempIngest, cloudDrive.getIngestPathPrefix(),
+                    cloudDrive.getCloudDrivePathPrefix())))
+                throw new IOException("历史换源或映射已变化，保留现场");
             if ("READY".equals(item.stage)) {
                 ledger.checkpoint(item, p, "SUBMIT_INTENT", "SUBMITTED", "正在提交离线下载");
                 p.remoteTaskId = pat.submit(p.tempIngest, p.sourceUrl);
@@ -485,50 +494,43 @@ public class LtxReplacementService {
                 String downloadedMount = LtxReplacement.mapPrefix(p.downloadedPath, cloudDrive.getCloudDrivePathPrefix(), cloudDrive.getMediaSourcePathPrefix());
                 if (downloadedMount == null) throw new IOException("文件路径无法映射");
                 refreshMount(Path.of(downloadedMount).getParent());
-                p.downloadDigest = readback.sample(Path.of(downloadedMount), p.expectedBytes);
-                ledger.checkpoint(item, p, "VERIFIED", "ORGANIZING", "新文件已验证，保留原文件备份直到交付完成");
-            }
-            if ("BACKUP_INTENT".equals(item.stage)) {
-                if (listed(dir, name + ".bak-ltx").isEmpty() || listed(dir, name).isPresent()) throw new IOException("原备份操作待核实");
-                ledger.checkpoint(item, p, "BACKED_UP", "ORGANIZING", "已核实原备份操作完成");
-            }
-            if ("VERIFIED".equals(item.stage)) {
-                var original = listed(dir, name).filter(f -> !f.directory() && p.cloudFile.equals(f.fullPath()));
-                if (listed(dir, name + ".bak-ltx").isPresent() || original.isEmpty()) throw new IOException("原文件状态冲突");
-                p.originalBytes = original.get().size();
-                p.originalDigest = readback.sample(mount, p.originalBytes);
-                ledger.checkpoint(item, p, "BACKUP_INTENT", "ORGANIZING", "原版短读通过，正在备份原文件");
-                files.rename(p.cloudFile, name + ".bak-ltx");
-                ledger.checkpoint(item, p, "BACKED_UP", "ORGANIZING", "原文件备份完成");
-            }
-            if ("MOVE_INTENT".equals(item.stage)) {
-                if (compensateConfirmedNoncompletion(item, p)) return;
-                if (listed(LtxReplacement.parent(p.downloadedPath), p.downloadedName).isPresent()
-                        || !matchesFile(dir, p.downloadedName, p.expectedBytes)) throw new IOException("原移动结果待核实");
-                ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "已核实原移动完成");
-            }
-            if ("BACKED_UP".equals(item.stage)) {
-                // 原名空缺期间不做长轮询，先按既有写入意图换入，再同时核实两版。
-                if (p.originalBytes == null || !matchesFile(dir, name + ".bak-ltx", p.originalBytes))
-                    throw new IOException("原版备份清单未确认");
-                if (listed(dir, p.downloadedName).isPresent()) throw new IOException("目标存在同名文件");
-                ledger.checkpoint(item, p, "MOVE_INTENT", "ORGANIZING", "正在移动已验证的新文件");
-                files.move(p.downloadedPath, dir);
-                ledger.checkpoint(item, p, "MOVED", "ORGANIZING", "新文件已移入原目录");
-            }
-            if ("RENAME_INTENT".equals(item.stage)) {
-                if (compensateConfirmedNoncompletion(item, p)) return;
-                if (listed(dir, p.downloadedName).isPresent() || !matchesFile(dir, name, p.expectedBytes)) throw new IOException("原重命名结果待核实");
-                ledger.checkpoint(item, p, "PUBLISHED", "ORGANIZING", "已核实原重命名完成");
-            }
-            if ("MOVED".equals(item.stage)) {
+                readback.metadata(Path.of(downloadedMount), p.expectedBytes);
+                if (!p.downloadedPath.equals(p.tempCloud + "/" + p.downloadedName) || downloaded.identity().isBlank())
+                    throw new IOException("暂存文件身份不明");
+                p.stagedHash = downloaded.hash();
                 if (!p.downloadedName.equals(name)) {
-                    awaitMovedFile(dir, p.downloadedName, p.expectedBytes);
-                    if (listed(dir, name).isPresent()) throw new IOException("正式文件名发生冲突");
-                    ledger.checkpoint(item, p, "RENAME_INTENT", "ORGANIZING", "正在恢复原媒体文件名");
-                    files.rename(dir + "/" + p.downloadedName, name);
-                }
-                ledger.checkpoint(item, p, "PUBLISHED", "ORGANIZING", "新文件已换入，等待交付确认；原备份保留");
+                    if (listed(p.tempCloud, name).isPresent()) throw new IOException("暂存改名冲突");
+                    ledger.checkpoint(item, p, "STAGE_RENAME", "ORGANIZING", "正在暂存区改名");
+                    files.rename(p.downloadedPath, name);
+                } else ledger.checkpoint(item, p, "STAGE_RENAME", "ORGANIZING", "暂存名称已符合");
+            }
+            if ("STAGE_RENAME".equals(item.stage)) {
+                var ready = staged(p, name);
+                p.stagedIdentity = ready.identity();
+                ledger.checkpoint(item, p, "STAGED", "ORGANIZING", "暂存文件已核对");
+            }
+            if ("STAGED".equals(item.stage)) {
+                readback.metadata(mount, p.originalBytes);
+                requireOriginal(p, dir, name);
+                ledger.checkpoint(item, p, "REMOVE_INTENT", "ORGANIZING", "移除指定旧版");
+                requireOriginal(p, dir, name);
+                files.delete(List.of(p.cloudFile));
+            }
+            if ("REMOVE_INTENT".equals(item.stage)) {
+                if (listed(dir, name).isPresent()) throw new IOException("原删除结果待核查，禁止重发");
+                staged(p, name);
+                ledger.checkpoint(item, p, "PUBLISH_INTENT", "ORGANIZING", "移入已核实的新版");
+                if (listed(dir, name).isPresent()) throw new IOException("目标已占用");
+                staged(p, name);
+                files.move(p.tempCloud + "/" + name, dir);
+            }
+            if ("PUBLISH_INTENT".equals(item.stage)) {
+                awaitMovedFile(dir, name, p.expectedBytes);
+                var target = listed(dir, name).orElseThrow();
+                if (!p.cloudFile.equals(target.fullPath()) || target.directory() || target.size() != p.expectedBytes
+                        || p.stagedHash != null && !p.stagedHash.equals(target.hash()) || !files.list(p.tempCloud, true).isEmpty())
+                    throw new IOException("移动两端结果待核实");
+                ledger.checkpoint(item, p, "PUBLISHED", "ORGANIZING", "新文件已换入，等待交付确认");
             }
             if ("DELIVERY_INTENT".equals(item.stage)) {
                 // enqueue only persists a local manifest under this identity; the delivery worker owns remote effects.
@@ -541,11 +543,11 @@ public class LtxReplacementService {
             }
             if ("PUBLISHED".equals(item.stage)) {
                 awaitReadback(item, p);
-                ledger.checkpoint(item, p, "DELIVERY_INTENT", "ORGANIZING", "提交交付确认，备份保留");
+                ledger.checkpoint(item, p, "DELIVERY_INTENT", "ORGANIZING", "提交交付确认，保留断点");
                 delivery.enqueue("ADULT", LtxReplacement.parent(p.ingestFile),
                         List.of(new com.medianexus.orchestrator.service.StrmDeliveryService.Video(p.ingestFile, p.expectedBytes)),
                         new com.medianexus.orchestrator.service.StrmDeliveryService.Completion("ltx", p.deliveryId, "SUCCEEDED", 1, 0));
-                ledger.checkpoint(item, p, "DELIVERING", "ORGANIZING", "等待原交付任务确认，备份保留");
+                ledger.checkpoint(item, p, "DELIVERING", "ORGANIZING", "等待原交付任务确认，保留断点");
             }
             if ("DELIVERING".equals(item.stage)) {
                 if ("FAILED".equals(delivery.status("ltx", p.deliveryId))) {
@@ -553,47 +555,25 @@ public class LtxReplacementService {
                             List.of(new com.medianexus.orchestrator.service.StrmDeliveryService.Video(p.ingestFile, p.expectedBytes)),
                             new com.medianexus.orchestrator.service.StrmDeliveryService.Completion("ltx", p.deliveryId, "SUCCEEDED", 1, 0));
                 }
-                if (!awaitDelivery(p.deliveryId)) throw new IOException("交付未确认，备份保留");
-                ledger.checkpoint(item, p, "DELIVERED", "ORGANIZING", "索引已确认，复读原版备份、目标和播放入口");
-            }
-            if ("DELETE_BACKUP_INTENT".equals(item.stage)) {
-                if (listed(dir, name + ".bak-ltx").isPresent()) throw new IOException("备份清理未确认，未再次删除");
-                ledger.checkpoint(item, p, "BACKUP_DELETED", "ORGANIZING", "已核实备份清理完成");
+                if (!awaitDelivery(p.deliveryId)) throw new IOException("交付未确认，保留断点");
+                ledger.checkpoint(item, p, "DELIVERED", "ORGANIZING", "索引已确认，核对目标与播放入口元数据");
             }
             if ("DELIVERED".equals(item.stage)) {
                 awaitReadback(item, p);
                 consecutiveUnreadable = 0;
                 ledger.finish(item, "REPLACED", "REPLACED", "已替换",
-                        "备份、目标及 Emby 静态流短读通过，大小及首段一致，原版备份和下载目录保留");
+                        "已核对目标大小、STRM 指向及 Emby 收录");
                 return;
             }
-            if ("DELETE_TEMP_INTENT".equals(item.stage)) {
-                if (listed(LtxReplacement.parent(p.tempCloud), LtxReplacement.fileName(p.tempCloud)).isPresent()) throw new IOException("下载目录清理未确认");
-                ledger.checkpoint(item, p, "TEMP_DELETED", "ORGANIZING", "已核实下载目录清理完成");
-            }
-            if ("BACKUP_DELETED".equals(item.stage)) {
-                ledger.checkpoint(item, p, "DELETE_TEMP_INTENT", "ORGANIZING", "正在清理本项下载目录");
-                files.delete(List.of(p.tempCloud));
-                ledger.checkpoint(item, p, "TEMP_DELETED", "ORGANIZING", "下载目录清理完成");
-            }
-            // Keep the completed remote task identity as evidence. Removing task history is not required for delivery.
-            if ("TEMP_DELETED".equals(item.stage))
-                ledger.finish(item, "REPLACED", "REPLACED", "已替换", "LTX 原位替换及交付完成，备份与下载目录已清理");
+            throw new IOException("历史换源阶段保留现场");
         } catch (Exception failure) {
-            if ("MOVE_INTENT".equals(item.stage) || "RENAME_INTENT".equals(item.stage)) {
-                try {
-                    if (compensateConfirmedNoncompletion(item, ledger.progress(item))) return;
-                } catch (Exception unresolvedCompensation) {
-                    // Preserve RESTORE_ORIGINAL_INTENT if compensation itself has an unknown result.
-                }
-            }
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             if (Set.of("PUBLISHED", "DELIVERED", "DELIVERING", "BACKED_UP").contains(item.stage))
                 consecutiveUnreadable++;
             String cause = safeFailure(failure);
             log.warn("LTX task paused taskId={} stage={} cause={}", item.taskId, item.stage, cause);
             ledger.pause(item, "原任务暂停（" + item.stage + "）：" + cause
-                    + "；备份按原阶段保留，可核实续接，不重放未知写入");
+                    + "；保留现场，可核实续接，不重放未知写入");
         }
     }
 
@@ -602,7 +582,6 @@ public class LtxReplacementService {
             if (delay > 0) Thread.sleep(delay * 1000L);
             try {
                 refreshMount(Path.of(p.mountFile).getParent());
-                readback.verifyBackup(p);
                 readback.verifyPublished(p);
                 return;
             } catch (RuntimeException | IOException unavailable) {
@@ -610,52 +589,29 @@ public class LtxReplacementService {
                 if (delay == 45) throw new IOException("延迟复核仍未通过 · " + reason);
                 int next = delay == 0 ? 5 : delay == 5 ? 15 : 45;
                 ledger.checkpoint(item, p, item.stage, "ORGANIZING",
-                        reason + "，保留备份，" + next + " 秒后仅复读");
+                        reason + "，保留断点，" + next + " 秒后仅复读");
             }
         }
     }
 
-    /** Compensation is allowed only after a fresh listing proves the original request did not complete. */
-    private boolean compensateConfirmedNoncompletion(ItemRow item, Progress p) throws IOException {
-        if (p == null || p.originalBytes == null) return false;
-        String dir = LtxReplacement.parent(p.cloudFile), name = LtxReplacement.fileName(p.cloudFile);
-        List<CloudDrive2Files.Listed> target = files.list(dir, true);
-        boolean backupMatches = target.stream().anyMatch(f -> !f.directory()
-                && (p.cloudFile + ".bak-ltx").equals(f.fullPath()) && f.size() == p.originalBytes);
-        if (!backupMatches || target.stream().anyMatch(f -> name.equals(f.name()))) return false;
-        boolean notCompleted;
-        if ("MOVE_INTENT".equals(item.stage)) {
-            List<CloudDrive2Files.Listed> source = files.list(LtxReplacement.parent(p.downloadedPath), true);
-            notCompleted = source.stream().anyMatch(f -> !f.directory() && p.downloadedPath.equals(f.fullPath())
-                    && f.size() == p.expectedBytes)
-                    && target.stream().noneMatch(f -> p.downloadedName.equals(f.name()));
-        } else if ("RENAME_INTENT".equals(item.stage) && !p.downloadedName.equals(name)) {
-            notCompleted = target.stream().anyMatch(f -> !f.directory()
-                    && (dir + "/" + p.downloadedName).equals(f.fullPath()) && f.size() == p.expectedBytes);
-        } else return false;
-        if (!notCompleted) return false;
-        ledger.checkpoint(item, p, "RESTORE_ORIGINAL_INTENT", "ORGANIZING", "已确认新文件操作未完成，恢复原文件名；保留下载证据");
-        files.rename(p.cloudFile + ".bak-ltx", name);
-        confirmOriginalRestored(item, p);
-        return true;
+    private CloudDrive2Files.Listed staged(Progress p, String name) throws IOException {
+        var list = files.list(p.tempCloud, true);
+        if (list.size() != 1) throw new IOException("暂存区清单变化");
+        var f = list.get(0);
+        if (f.directory() || !name.equals(f.name()) || !(p.tempCloud + "/" + name).equals(f.fullPath())
+                || f.size() != p.expectedBytes || f.identity().isBlank()
+                || p.stagedHash != null && !p.stagedHash.equals(f.hash())
+                || p.stagedIdentity != null && !p.stagedIdentity.equals(f.identity()))
+            throw new IOException("暂存文件变化");
+        return f;
     }
 
-    /** Resume compensation only after fresh evidence proves the backup still exists and the old name is absent. */
-    private void confirmOriginalRestored(ItemRow item, Progress p) throws IOException {
-        String dir = LtxReplacement.parent(p.cloudFile), name = LtxReplacement.fileName(p.cloudFile);
-        List<CloudDrive2Files.Listed> target = files.list(dir, true);
-        if (p.originalBytes != null && target.stream().noneMatch(f -> name.equals(f.name()))
-                && target.stream().anyMatch(f -> !f.directory() && (p.cloudFile + ".bak-ltx").equals(f.fullPath())
-                        && f.size() == p.originalBytes)) {
-            files.rename(p.cloudFile + ".bak-ltx", name);
-            target = files.list(dir, true);
-        }
-        if (p.originalBytes == null || target.stream().anyMatch(f -> (name + ".bak-ltx").equals(f.name()))
-                || target.stream().noneMatch(f -> !f.directory() && p.cloudFile.equals(f.fullPath()) && f.size() == p.originalBytes))
-            throw new IOException("原名恢复结果待核实");
-        Path mount = Path.of(p.mountFile); refreshMount(mount.getParent());
-        if (!readable(mount, p.originalBytes)) throw new IOException("原文件恢复后暂不可读");
-        ledger.finish(item, "FAILED", "ORIGINAL_RESTORED", "替换失败，原文件已恢复", "已确认新文件操作未完成并恢复原文件名；原路径可读，下载结果保留供排查");
+    private void requireOriginal(Progress p, String dir, String name) throws IOException {
+        staged(p, name);
+        var current = listed(dir, name).orElseThrow();
+        if (current.directory() || !p.cloudFile.equals(current.fullPath()) || current.size() != p.originalBytes
+                || !p.oldIdentity.equals(current.identity()) || listed(dir, name + ".bak-ltx").isPresent())
+            throw new IOException("原文件状态冲突");
     }
 
     private void awaitMovedFile(String directory, String name, long expectedBytes) throws IOException {
@@ -787,13 +743,9 @@ public class LtxReplacementService {
     private boolean readable(Path path, Long expected) {
         for (int attempt = 0; attempt < READ_TRIES; attempt++) {
             try {
-                if (Files.isRegularFile(path) && (expected == null || Files.size(path) == expected)) {
-                    try (InputStream input = Files.newInputStream(path)) {
-                        if (input.readNBytes(16).length == 16) {
-                            return true;
-                        }
-                    }
-                }
+                var attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isRegularFile() && attrs.size() > 0 && (expected == null || attrs.size() == expected)) return true;
             } catch (IOException ignored) {
                 // Mount listings lag a CD2 refresh. Retry, then treat it as unreadable.
             }

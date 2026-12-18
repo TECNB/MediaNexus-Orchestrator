@@ -109,7 +109,6 @@ class StrmDeliveryServiceTest {
                 Files.writeString(mounted.resolve("Movie/" + name + ".mkv"), name);
                 files.add(new StrmDeliveryService.Video("/ingest/Movie/" + name + ".mkv", name.length(), number, null));
                 sources.addObject().put("Path", mounted.resolve("Movie/" + name + ".mkv").toString()).put("Id", label);
-                when(emby.playbackPrefix(id, label, name.length())).thenReturn(name.getBytes());
                 String pathId = "720p".equals(label) ? id : id + "-alt";
                 when(emby.findVideoItemsByPath(link.toString())).thenReturn(List.of(
                         new EmbyItem(pathId, name, "Episode", link.toString(), null, null, "series", "Show", 1)));
@@ -127,7 +126,6 @@ class StrmDeliveryServiceTest {
         visible.add(duplicate);
         tick(1);
         assertEquals("DELIVERY_EMBY_PENDING", stored.get().lastError());
-        verify(emby, never()).playbackPrefix(anyString(), anyString(), anyLong());
         visible.remove(2);
         var row = stored.get();
         var json = new ObjectMapper();
@@ -148,10 +146,9 @@ class StrmDeliveryServiceTest {
         verify(emby, never()).notifyMediaDeleted(anyList());
         verify(refresh, never()).submitDeliveryRefresh(anyString(), anyString());
         assertEquals("COMPLETE", stored.get().phase(), stored.get().lastError());
-        verify(emby, times(4)).playbackPrefix(anyString(), anyString(), anyLong());
     }
 
-    @Test void groupedMovieRequiresBothSourceIdsAndMatchingBytes() throws Exception {
+    @Test void groupedMovieRequiresDistinctSourceIdsAndSubtitles() throws Exception {
         completion = new StrmDeliveryService.Completion("manual_movie", "task", "SUCCEEDED", 1, 0);
         videos = List.of(new StrmDeliveryService.Video("/ingest/Movie/one.mkv", 3, 0, null),
                 new StrmDeliveryService.Video("/ingest/Movie/two.mp4", 3, 0, null));
@@ -169,12 +166,11 @@ class StrmDeliveryServiceTest {
                 new EmbyItem("same", "Movie", "Movie", first.toString(), null, null)));
         when(emby.subtitleMovie("admin", "same")).thenReturn(details.put("Type", "Movie").put("Path", first.toString()));
         when(emby.playbackSources("admin", "same")).thenReturn(sources);
-        when(emby.playbackPrefix("same", "a", 3)).thenReturn("one".getBytes());
-        when(emby.playbackPrefix("same", "b", 3)).thenReturn("one".getBytes());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) sources.get(1)).put("Id", "a");
         enqueue();
         tick(5);
         assertEquals("VERIFY", stored.get().phase(), stored.get().lastError());
-        when(emby.playbackPrefix("same", "b", 3)).thenReturn("two".getBytes());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) sources.get(1)).put("Id", "b");
         doThrow(new java.io.IOException("pending")).doNothing().when(emby)
                 .verifyLinkedSubtitles(eq("same"), any(), eq(com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService.expected(second)), anyString());
         tick(1);
@@ -185,7 +181,6 @@ class StrmDeliveryServiceTest {
         assertEquals("DELIVERY_SUBTITLE_PENDING", stored.get().lastError());
         Files.writeString(subtitle, "one");
         tick(2);
-        verify(emby, never()).playbackPrefix(anyString(), anyString(), anyLong());
         assertEquals("COMPLETE", stored.get().phase());
     }
 

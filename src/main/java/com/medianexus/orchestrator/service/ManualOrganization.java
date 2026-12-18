@@ -73,18 +73,16 @@ class ManualOrganization {
             expected.put(path, entry.bytes());
         }
         var videos = new LinkedHashMap<String, OpenListFileInfo>();
-        try (var round = openList.identityRound()) {
-            for (var directory : directories) {
-                for (var file : openList.listFiles(directory, true)) {
-                    var path = file.path() + "/" + file.name();
-                    if (!expected.containsKey(path)) continue;
-                    if (Boolean.TRUE.equals(file.isDir()) || !expected.get(path).equals(file.size())
-                            || videos.putIfAbsent(path, file) != null)
-                        throw new IllegalStateException("PAT 与 CD2 正片清单不一致");
-                }
+        for (var directory : directories) {
+            for (var file : openList.listFiles(directory, true)) {
+                var path = file.path() + "/" + file.name();
+                if (!expected.containsKey(path)) continue;
+                if (Boolean.TRUE.equals(file.isDir()) || !expected.get(path).equals(file.size())
+                        || videos.putIfAbsent(path, file) != null)
+                    throw new IllegalStateException("CD2 正片清单已变化");
             }
         }
-        if (videos.size() != expected.size()) throw new IllegalStateException("PAT 暂存正片尚未全部可见");
+        if (videos.size() != expected.size()) throw new IllegalStateException("CD2 暂存正片尚未全部可见");
         return List.copyOf(videos.values());
     }
 
@@ -102,6 +100,7 @@ class ManualOrganization {
         public ManualReplacement.Existing supplement;
         public String predecessor;
         public int rollbackRound;
+        public boolean directPublication;
         public boolean restored;
         public boolean revalidating;
         public String rollbackReason;
@@ -117,7 +116,7 @@ class ManualOrganization {
         public Snapshot snapshot;
         public String publishRecheckProcess;
         public Long publishRetryConsumed;
-        // 旧断点缺少 RPC 分类。新断点从登记起禁止补移，只有收到服务内部错误才开放核查。
+        // 仅兼容历史日志，错误码不能代替已返回的写入回执。
         public Boolean publishRpcInternal;
         public Step step = Step.PLAN;
         public String phase = "ORGANIZING";
@@ -357,8 +356,8 @@ class ManualOrganization {
             if ("RESUME".equals(action)) s.step = Step.RESUME_DELIVERY;
             session.transition("ORGANIZING", switch (action) {
                 case "CONFIRM_IDENTITY" -> "已确认作品身份，等待继续整理";
-                case "CONFIRM_REPLACE" -> "已确认替换，等待复核并备份原版";
-                case "CONFIRM_MISSING" -> "已确认缺集替换，等待复核并备份原版";
+                case "CONFIRM_REPLACE" -> "已确认替换，等待核查原任务";
+                case "CONFIRM_MISSING" -> "已确认缺集替换，等待核查原任务";
                 case "RESUME" -> "已受理，等待继续交付";
                 case "RECHECK" -> "已受理，等待核查原任务";
                 default -> throw new IllegalStateException("不支持的整理操作");
@@ -404,10 +403,6 @@ class ManualOrganization {
                 var observed = s.batches.get(key);
                 return observed == null ? prior : prior.observed(observed.returned(), prior.confirmed(), observed.blocked());
             });
-            if (s.step == Step.PUBLISH && Boolean.FALSE.equals(paused.s.publishRpcInternal)
-                    && Arrays.stream(failure.getSuppressed()).anyMatch(error ->
-                    error instanceof CloudDrive2MoveFailure move && move.getStatusCode() == io.grpc.Status.Code.INTERNAL))
-                paused.s.publishRpcInternal = true;
             paused.s.publishRecheckProcess = null;
             paused.s.milestones.put("CHECKED", System.currentTimeMillis());
             String detail = diagnostic(failure);
@@ -505,12 +500,6 @@ class ManualOrganization {
             replacement.verifyVersions(s.input, s.publication, plan);
         }
 
-        void verifyExchange(boolean restore) {
-            String prefix = "exchange:" + s.rollbackRound + ":" + restore + ":";
-            if (s.actions.keySet().stream().noneMatch(k -> k.startsWith(prefix)) && openList.usesPat(s.target))
-                s.publication.requireIdentities(openList.listFiles(s.target, true), !restore, s.media, s.decision.plan());
-        }
-
         void rename(String label) {
             var prior = s.decision;
             var entries = MediaVersion.name(prior.plan().publication().entries(), s.target, s.input.season(), label);
@@ -593,7 +582,8 @@ class ManualOrganization {
                         rename(choice.label());
                         s.publication.requireVacant(s.decision.plan());
                         s.existing = null;
-                        s.step = Step.BACKUP;
+                        s.directPublication = true;
+                        s.step = Step.PUBLISH;
                         save(0);
                     }
                 } else {
@@ -616,30 +606,34 @@ class ManualOrganization {
                 }
             }
             var plan = s.decision.plan();
-            if (s.step == Step.BACKUP) {
-                if (s.publication == null) throw new ManualReplacement.Conflict("历史任务缺少明确版本授权，禁止整目录替换");
-                if (s.actions.keySet().stream().noneMatch(key -> key.startsWith("version:") &&
-                        !Set.of("version:root", "version:task", "version:folder").contains(key))) {
-                    inventory();
-                    if (!s.publication.original().equals(inspect(plan)))
-                        throw new ManualReplacement.Conflict("原版清单已变化，已停止发布");
-                }
-                archive.isolate(s.publication, s.actions, this::checkpoint);
-                s.step = Step.PUBLISH;
-                save(0);
-            }
+            if (s.existing != null || s.step == Step.BACKUP || s.step == Step.ROLLBACK || s.restored
+                    || s.publication != null && !s.directPublication && !s.revalidating && s.step != Step.FINISH)
+                throw new IllegalStateException("历史备份或恢复任务仅保留现场，请人工核查");
             if (s.step == Step.PUBLISH) {
                 if (s.snapshot == null) {
                     cd2.prepareParent(s.target, s.temp);
-                    if (s.publication != null && s.publication.migrations().isEmpty() && s.publication.replaced().isEmpty())
-                        inventory();
+                    if (s.publication != null) {
+                        if (s.actions.isEmpty()) {
+                            inventory();
+                            if (!s.publication.original().equals(inspect(plan)))
+                                throw new ManualReplacement.Conflict("原版清单已变化，已停止发布");
+                        }
+                        if (!s.publication.migrations().isEmpty())
+                            archive.migrate(s.publication, s.actions, this::checkpoint);
+                    }
                     if (s.supplement != null && !s.supplement.equals(inspect(plan)))
                         throw new ManualReplacement.Conflict("原版清单已变化，已停止补集");
-                    s.snapshot = s.publication != null ? cd2.captureSupplement(plan, s.publication.retained())
+                    s.snapshot = s.publication != null && !s.publication.replaced().isEmpty()
+                            ? cd2.captureReplacement(plan, s.publication.retained(), s.publication.oldVideos(), s.media.parts().stream()
+                                    .collect(java.util.stream.Collectors.toMap(MediaVersion.Part::path, MediaVersion.Part::identity)))
+                            : s.publication != null ? cd2.captureSupplement(plan, s.publication.retained())
                             : s.supplement == null ? cd2.capture(plan)
                             : cd2.captureSupplement(plan, s.supplement.files());
                     save(0);
                 }
+                if (!plan.equals(s.snapshot.plan()) || !s.snapshot.replaced().equals(
+                        s.publication == null ? Map.of() : s.publication.oldVideos()))
+                    throw new IllegalStateException("替换断点与授权清单不符");
                 try {
                     cd2.resume(s.snapshot, s.actions, this);
                 } finally {
@@ -662,14 +656,6 @@ class ManualOrganization {
                         throw new IllegalStateException("双源复验断点变化");
                     requirePublishedAddition();
                 }
-                if (s.restored) {
-                    verifyExchange(false);
-                    archive.exchange(s.publication, plan, false, s.rollbackRound, s.actions, this::checkpoint);
-                    cd2.verifyFiles(s.snapshot);
-                    s.restored = false;
-                    s.rollbackRound++;
-                    save(0);
-                }
                 // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。
                 if (!s.revalidating) delivery.enqueue(input.category(), s.target, s.publication == null ? videos : s.publication.videos(plan),
                         new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
@@ -686,28 +672,13 @@ class ManualOrganization {
                         transition("DELIVERY_FAILED", "双源复验未通过，已保留两版文件和原指针备份");
                         return;
                     }
-                    var evidence = delivery.evidence(type, row.taskId());
-                    if (s.publication == null || evidence != null && "DELIVERY_SUBTITLE_PENDING".equals(evidence.error())) {
-                        transition("DELIVERY_FAILED", s.publication == null ? "交付失败，已保留已发布文件和恢复记录"
-                                : "字幕交付未完成，仅重试字幕核验");
-                        return;
-                    }
-                    s.rollbackReason = evidence == null ? "播放源交付失败" : evidence.error();
-                    s.step = Step.ROLLBACK;
-                    save(0);
+                    transition("DELIVERY_FAILED", "交付失败，保留已发布文件和断点，仅续接交付");
+                    return;
                 } else {
                     if (!"COMPLETE".equals(status)) return;
                     s.step = Step.VERIFY;
                     save(0);
                 }
-            }
-            if (s.step == Step.ROLLBACK) {
-                if (s.revalidating) throw new IllegalStateException("复验禁止回滚");
-                verifyExchange(true);
-                archive.exchange(s.publication, plan, true, s.rollbackRound, s.actions, this::checkpoint);
-                s.restored = true;
-                transition("DELIVERY_FAILED", Objects.toString(s.rollbackReason, "交付失败") + "，已恢复原版。重试复用已下载文件");
-                return;
             }
             int tmdb = input.tmdbId() == null ? 0 : input.tmdbId();
             var evidence = new OrganizationRecoveryJournal.FrozenTaskEvidence(input.title(), input.originalTitle(),
@@ -718,23 +689,11 @@ class ManualOrganization {
                 if (s.revalidating) requirePublishedAddition();
                 else cd2.verifyFiles(s.snapshot);
                 if (s.publication != null && !s.revalidating) {
-                    try { replacement.verifyVersions(input, s.publication, plan); }
-                    catch (RuntimeException failure) {
-                        if (s.step == Step.CLEANUP) throw failure;
-                        s.rollbackReason = "Emby 版本清单或作品身份未核实";
-                        s.step = Step.ROLLBACK;
-                        save(0);
-                        return;
-                    }
+                    replacement.verifyVersions(input, s.publication, plan);
                 } else if (s.publication == null && tmdb > 0 && !verifyIdentity(payload)) return;
-                if (s.existing != null) {
-                    acceptance.verifyReplacementSources(row.taskType(), payload);
-                    replacement.verifyPublished(input, plan);
-                }
                 s.step = Step.CLEANUP;
                 if (s.publication != null)
-                    archive.cleanupVersions(s.publication, plan, s.rollbackRound, s.actions, this::checkpoint);
-                if (s.existing != null) replacement.cleanup(s.existing, s.actions, this::checkpoint);
+                    archive.cleanupVersions(s.publication, plan, s.actions, this::checkpoint);
                 s.step = Step.FINISH;
                 transition("EMBY", "收录验收通过，正在完成原任务");
             }
@@ -806,10 +765,11 @@ class ManualOrganization {
             var batch = s.batches.get(key);
             if (!processId.equals(s.publishRecheckProcess) || s.step != Step.PUBLISH
                     || s.actions.get(key) != ActionState.SENT || batch == null || !key.equals(batch.key()) || !operation.equals(batch.operation())
-                    || batch.blocked() || batch.confirmed() != null || !sources.equals(batch.sources())
+                    || batch.blocked() || batch.returned() == null || batch.confirmed() != null || !sources.equals(batch.sources())
                     || !targets.equals(batch.targets())) return false;
             mapping();
             s.publishRecheckProcess = null;
+            s.batches.put(key, new PublicationBatch(key, operation, sources, targets, batch.registered(), null, null, false));
             save(0);
             return true;
         }
@@ -818,21 +778,19 @@ class ManualOrganization {
             var batch = s.batches.get(key);
             Long checked = s.milestones.get("CHECKED");
             if (!processId.equals(s.publishRecheckProcess) || s.publishRetryConsumed != null
-                    || Boolean.FALSE.equals(s.publishRpcInternal)
+                    || batch == null || batch.returned() == null
                     || s.step != Step.PUBLISH || s.supplement != null || s.snapshot == null
                     || !s.snapshot.plan().equals(s.decision.plan())
                     || !s.temp.equals(s.snapshot.plan().publication().stagingDirectory())
                     || !s.target.equals(s.snapshot.plan().targetDirectory())
                     || s.actions.get(key) != ActionState.SENT || Collections.frequency(s.actions.values(), ActionState.SENT) != 1
-                    || batch == null || !key.equals(batch.key()) || !"publish".equals(batch.operation())
-                    || batch.returned() != null || batch.confirmed() != null || batch.blocked()
+                    || !key.equals(batch.key()) || !"publish".equals(batch.operation())
+                    || batch.confirmed() != null || batch.blocked()
                     || !sources.equals(batch.sources()) || !targets.equals(batch.targets())
                     || batch.registered() <= 0 || checked == null || checked < batch.registered()) return null;
             return new CloudDrive2LibraryOrganizer.RetryPermit(batch.registered(), checked, () -> {
                 mapping();
-                if (s.existing != null) replacement.requireBackup(s.existing, s.actions, s.temp,
-                        s.input.category(), s.publishRetryConsumed != null);
-                else if (s.actions.keySet().stream().anyMatch(k -> k.startsWith("replacement:")))
+                if (s.existing != null || s.actions.keySet().stream().anyMatch(k -> k.startsWith("replacement:")))
                     throw new ManualReplacement.Conflict("原版备份记录不完整");
             }, () -> {
                 mapping();
@@ -844,9 +802,23 @@ class ManualOrganization {
         }
 
         @Override public void scope(String key, String operation, List<String> sources, List<String> targets) {
-            if ("publish".equals(operation)) s.publishRpcInternal = false;
+            if ("removeOld".equals(operation)) {
+                if (!s.directPublication || s.publication == null || s.publication.replaced().isEmpty())
+                    throw new IllegalStateException("缺少替换授权");
+                if (s.actions.keySet().stream().noneMatch(k -> k.endsWith(":removeOld"))) {
+                    inventory();
+                    archive.requireOriginal(s.publication.original());
+                }
+            }
             s.batches.put(key, new PublicationBatch(key, operation, sources, targets, System.currentTimeMillis(),
                     null, null, false));
+        }
+
+        @Override public void repairing(String key) {
+            mapping();
+            s.batches.computeIfPresent(key, (ignored, prior) -> prior.observed(null, null, false));
+            receipts.remove(new Attempt(row.taskType(), row.taskId()));
+            save(0);
         }
 
         @Override public void returned(String key) {

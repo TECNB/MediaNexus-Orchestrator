@@ -2,10 +2,11 @@ package com.medianexus.orchestrator.service;
 
 import com.medianexus.orchestrator.service.organization.LibraryOrganizationPlan;
 import java.nio.file.Path;
+import com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.OldVideo;
 import java.util.*;
 import static com.medianexus.orchestrator.service.ManualReplacement.*;
 
-/** Frozen before the first write. Only replaced videos enter the archive. */
+/** Frozen before the first write. Only explicitly selected videos may be removed. */
 record VersionPublication(Existing original, MediaVersion.Choice choice, Map<String, Long> retained,
                           Set<String> replaced, Map<String, String> migrations, List<MediaVersion.Part> prior) {
     static VersionPublication plan(Existing old, VersionInventory inventory, String intent, MediaVersion incoming,
@@ -41,6 +42,18 @@ record VersionPublication(Existing original, MediaVersion.Choice choice, Map<Str
         }
         return new VersionPublication(old, choice, retained, replaced, migrations,
                 inventory.versions().stream().flatMap(v -> v.parts().stream()).toList());
+    }
+
+    Map<String, OldVideo> oldVideos() {
+        var result = new TreeMap<String, OldVideo>();
+        for (var part : prior) if (replaced.contains(part.path())) {
+            if (retained.containsKey(part.path()) || !Objects.equals(original.files().get(part.path()), part.bytes())
+                    || part.identity() == null || part.identity().isBlank() || result.put(part.path(),
+                    new OldVideo(part.identity(), part.bytes())) != null)
+                throw new Conflict("指定旧版身份或范围冲突");
+        }
+        if (!result.keySet().equals(replaced)) throw new Conflict("指定旧版清单缺失");
+        return result;
     }
 
     void requireIdentities(List<com.medianexus.orchestrator.integration.openlist.OpenListFileInfo> actual,

@@ -83,7 +83,7 @@ class ManualReplacementTest {
         var properties = new CloudDrive2Properties();
         properties.setStrmPathPrefix(output.toString());
         var strm = new LocalStrmDeletion(properties);
-        archive = new ManualReplacementArchive(cd2, organizer, targets, properties, new MovieSeriesFileRenameService(), strm);
+        archive = new ManualReplacementArchive(cd2, targets, properties, new MovieSeriesFileRenameService(), strm);
         replacement = new ManualReplacement(emby, targets, properties, json, mountedVideos, strm, archive);
         folder = output.resolve("Show/Season 01");
         when(cd2.list(anyString(), eq(true))).thenAnswer(call -> {
@@ -174,7 +174,7 @@ class ManualReplacementTest {
         var add = VersionPublication.plan(old, stock, "add:" + stock.revision(), media, plan);
         assertThat(add.replaced()).isEmpty();
         assertThat(add.videos(plan)).hasSize(24);
-        archive.isolate(add, actions, actions::put);
+        archive.migrate(add, actions, actions::put);
         var replace = VersionPublication.plan(old, stock, "replace:" + stock.revision() + ":" + chosen.id(), media, plan);
         assertThat(replace.retained().keySet()).containsExactlyInAnyOrderElementsOf(kept);
         assertThat(replace.replaced()).containsExactlyInAnyOrderElementsOf(chosen.parts().stream().map(MediaVersion.Part::path).toList());
@@ -206,12 +206,9 @@ class ManualReplacementTest {
         when(emby.subtitleMovie(null, sibling.id())).thenReturn(changed);
         assertThat(frozen.confirmed(emby)).isFalse();
 
-        directories.put(TASK, List.of(directory(BACKUP)));
-        directories.put(BACKUP, List.of());
-        simulateArchiveMoves();
-        archive.isolate(replace, actions, actions::put);
-        assertThat(directories.get(SOURCE)).extracting(Listed::name).containsExactlyInAnyOrderElementsOf(kept);
-        assertThat(directories.get(BACKUP)).extracting(Listed::name).containsExactlyInAnyOrderElementsOf(replace.replaced());
+        assertThat(replace.oldVideos().keySet()).isEqualTo(replace.replaced());
+        assertThatThrownBy(() -> archive.migrate(replace, actions, actions::put)).isInstanceOf(Conflict.class);
+        verify(cd2, never()).move(anyString(), anyString());
     }
 
     @Test void versionAcceptanceRequiresBothExactEpisodeSourcesAndSeasonIdentity() throws Exception {
@@ -235,50 +232,6 @@ class ManualReplacementTest {
         verify(emby).requireOrganizationIdentity("season", 42, 1);
         assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).isInstanceOf(Conflict.class);
         assertThatThrownBy(() -> replacement.verifyVersions(input, publication, frozen)).isInstanceOf(Conflict.class);
-    }
-
-    private void simulateArchiveMoves() {
-        doAnswer(call -> {
-            Path source = Path.of((String) call.getArgument(0));
-            String dest = call.getArgument(1);
-            String from = source.getParent().toString();
-            var prior = new java.util.ArrayList<>(directories.get(from));
-            var next = new java.util.ArrayList<>(directories.get(dest));
-            var entry = prior.stream().filter(f -> f.fullPath().equals(source.toString())).findFirst().orElseThrow();
-            prior.remove(entry);
-            next.add(new Listed(entry.name(), dest + "/" + entry.name(), entry.size(), false));
-            directories.put(from, prior);
-            directories.put(dest, next);
-            if (actions.get("version:one.mkv") == ActionState.SENT) throw new IllegalStateException("timeout");
-            return null;
-        }).when(cd2).move(anyString(), anyString());
-    }
-
-    @Test void scopedExchangeSurvivesLostReceiptAndPreservesSibling() throws Exception {
-        oldSeason();
-        var old = inspect();
-        var publication = new VersionPublication(old, new MediaVersion.Choice("指定替换", "720p", "old"),
-                Map.of("two.mkv", 222L, "two.srt", 30L), java.util.Set.of("one.mkv"), Map.of(), List.of());
-        directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/incoming-0")));
-        directories.put(BACKUP, List.of());
-        directories.put(TASK + "/incoming-0", List.of());
-        simulateArchiveMoves();
-        assertThatThrownBy(() -> archive.isolate(publication, actions, actions::put)).hasMessage("timeout");
-        archive.isolate(publication, actions, actions::put);
-        verify(cd2).move(SOURCE + "/one.mkv", BACKUP);
-        var incoming = LibraryOrganizationPlan.publish(STAGE, TARGET, List.of(
-                new Entry(1, STAGE + "/a.mkv", "new.mkv", 101, 1, "VIDEO", "")));
-        directories.get(SOURCE).add(new Listed("new.mkv", SOURCE + "/new.mkv", 101, false));
-        episode("new", 1);
-        archive.retirePointer(old.pointers().get(0), "task");
-        archive.exchange(publication, incoming, true, 0, actions, actions::put);
-        assertThat(directories.get(SOURCE)).containsExactlyInAnyOrderElementsOf(files(SOURCE));
-        assertThat(folder.resolve("one.strm")).exists();
-        archive.exchange(publication, incoming, false, 0, actions, actions::put);
-        assertThat(folder.resolve("new.strm")).exists();
-        assertThat(folder.resolve("two.strm")).exists();
-        verify(cd2, never()).move(eq(SOURCE + "/two.mkv"), anyString());
-        verify(cd2, never()).move(eq(SOURCE + "/two.srt"), anyString());
     }
 
     private Existing inspect() { return replacement.inspect("TV", 42, 1, plan); }
@@ -354,7 +307,7 @@ class ManualReplacementTest {
         oldSeason();
         Existing old = inspect();
         Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/one.mkv\n/other.mkv");
-        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).isInstanceOf(Conflict.class);
+        assertThatThrownBy(() -> archive.requireOriginal(old)).isInstanceOf(Conflict.class);
         when(emby.replacementSeries(42)).thenReturn(List.of());
         directories.put("/NewCloud/TV/Show", List.of());
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
@@ -391,133 +344,6 @@ class ManualReplacementTest {
         Files.writeString(folder.resolve("other.strm"), "/mount/new/TV/unrelated.mkv");
         assertThatThrownBy(this::inspect).isInstanceOf(Conflict.class);
         verify(cd2, never()).move(anyString(), anyString());
-    }
-
-    @Test
-    void neverReissuesUnconfirmedBackupDirectoryCreation() throws Exception {
-        oldSeason();
-        Existing old = inspect();
-        directories.put(ROOT, List.of());
-        doThrow(new IllegalStateException("lost mkdir")).when(organizer).prepareParent(old.backupDirectory());
-        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessage("lost mkdir");
-        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessageContaining("创建结果待核实");
-        verify(organizer).prepareParent(old.backupDirectory());
-        verify(cd2, never()).move(anyString(), anyString());
-        assertThat(folder.resolve("one.strm")).exists();
-    }
-
-    private Existing removedPrivatePointers() throws IOException {
-        oldSeason();
-        Existing old = inspect();
-        directories.put("/NewCloud/TV/Show", List.of());
-        directories.put(TASK, List.of(directory(BACKUP)));
-        directories.put(BACKUP, files(BACKUP));
-        actions.put("replacement:move", ActionState.DONE);
-        for (int i = 0; i < old.pointers().size(); i++) {
-            Files.delete(Path.of(old.pointers().get(i).path()));
-            actions.put("replacement:save:" + i, ActionState.DONE);
-        }
-        Files.delete(folder);
-        Files.delete(folder.getParent());
-        return old;
-    }
-
-    @Test void lateBackupEntryDuringPointerCleanupBlocksCloudDelete() throws IOException {
-        Existing old = removedPrivatePointers();
-        Files.createDirectories(folder);
-        for (var pointer : old.pointers())
-            Files.writeString(Path.of(pointer.path() + ".bak-task"), pointer.source());
-        assertThatThrownBy(() -> replacement.cleanup(old, actions, (key, state) -> {
-            actions.put(key, state);
-            if (key.equals("replacement:remove:1") && state == ActionState.DONE)
-                directories.put(TASK, List.of(directory(BACKUP), directory(TASK + "/foreign")));
-        })).hasMessageContaining("备份目录内容已变化");
-        assertThat(actions).doesNotContainKey("replacement:delete");
-        verify(cd2, never()).delete(List.of(TASK));
-    }
-
-    @Test void rebuildsOnlyMissingPrivatePointersAfterPermitAndCleansNormally() throws IOException {
-        Existing old = removedPrivatePointers();
-        replacement.requireBackup(old, actions, STAGE, "TV", false);
-        assertThat(folder.getParent()).doesNotExist();
-        replacement.requireBackup(old, actions, STAGE, "TV", true);
-        for (var pointer : old.pointers()) {
-            assertThat(Path.of(pointer.path())).doesNotExist();
-            assertThat(Path.of(pointer.path() + ".bak-task")).hasContent(pointer.source());
-        }
-        Path fresh = Files.writeString(folder.resolve("one.strm"), "new");
-        doAnswer(call -> { directories.put(ROOT, List.of()); return null; }).when(cd2).delete(List.of(TASK));
-        replacement.cleanup(old, actions, actions::put);
-        assertThat(fresh).hasContent("new");
-        assertThat(folder.resolve("one.strm.bak-task")).doesNotExist();
-        assertThat(folder.resolve("two.strm.bak-task")).doesNotExist();
-    }
-
-    @Test void rebuildRefusesForeignMappingMissingVideoSymlinkAndOccupiedPointers() throws IOException {
-        Existing old = removedPrivatePointers();
-        var first = old.pointers().get(0);
-        var foreign = new ManualReplacement.Pointer(first.id(), first.path(), first.source().replace("/Show/", "/Other/"), 1, null);
-        var changed = new Existing(old.id(), old.directory(), old.backupDirectory(), old.namespaceProof(), old.files(),
-                List.of(foreign, old.pointers().get(1)), List.of());
-        assertThatThrownBy(() -> replacement.requireBackup(changed, actions, STAGE, "TV", true)).isInstanceOf(Conflict.class);
-        directories.put(BACKUP, files(BACKUP).subList(1, 3));
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("清单");
-        assertThat(folder.getParent()).doesNotExist();
-        directories.put(BACKUP, files(BACKUP));
-        Path other = Files.createDirectory(output.resolve("other"));
-        Files.createSymbolicLink(folder.getParent(), other);
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("路径");
-        assertThat(other).isEmptyDirectory();
-        Files.delete(folder.getParent());
-        Files.createDirectories(folder);
-        Path original = Files.writeString(folder.resolve("one.strm"), "new");
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).isInstanceOf(Conflict.class);
-        assertThat(original).hasContent("new");
-        Files.delete(original);
-        Path occupied = Files.writeString(folder.resolve("two.strm.bak-task"), "foreign");
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", true)).hasMessageContaining("内容");
-        assertThat(occupied).hasContent("foreign");
-        assertThat(folder.resolve("one.strm.bak-task")).doesNotExist();
-    }
-
-    @Test
-    void reconcilesLostReceiptsWithoutRewritingAndProtectsNewPointersDuringCleanup() throws Exception {
-        oldSeason();
-        Existing old = inspect();
-        doAnswer(call -> {
-            assertThat(actions).containsValue(ActionState.SENT);
-            directories.put("/NewCloud/TV/Show", List.of());
-            directories.put(TASK, List.of(directory(BACKUP)));
-            directories.put(BACKUP, files(BACKUP));
-            throw new IllegalStateException("lost move");
-        }).when(cd2).move(SOURCE, TASK);
-        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessage("lost move");
-        assertThat(folder.resolve("one.strm")).exists();
-        directories.put(BACKUP, List.of());
-        assertThatThrownBy(() -> replacement.backup(old, actions, actions::put)).hasMessageContaining("清单");
-        directories.put(BACKUP, files(BACKUP));
-        replacement.backup(old, actions, actions::put);
-        verify(cd2).move(SOURCE, TASK);
-        assertThat(folder.resolve("one.strm")).doesNotExist();
-        assertThat(folder.resolve("two.strm.bak-task")).exists();
-        replacement.requireBackup(old, actions, STAGE, "TV", false);
-        directories.put(BACKUP, List.of());
-        assertThatThrownBy(() -> replacement.requireBackup(old, actions, STAGE, "TV", false)).hasMessageContaining("清单");
-        directories.put(BACKUP, files(BACKUP));
-        Path fresh = Files.writeString(folder.resolve("one.strm"), "/mount/new/TV/Show/Season 01/new.mkv");
-        directories.put(BACKUP, List.of());
-        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessageContaining("清单");
-        assertThat(folder.resolve("two.strm.bak-task")).exists();
-        directories.put(BACKUP, files(BACKUP));
-        doAnswer(call -> { throw new IllegalStateException("lost delete"); }).when(cd2).delete(List.of(TASK));
-        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessage("lost delete");
-        assertThatThrownBy(() -> replacement.cleanup(old, actions, actions::put)).hasMessageContaining("未重发");
-        directories.put(ROOT, List.of());
-        replacement.cleanup(old, actions, actions::put);
-        replacement.cleanup(old, actions, actions::put);
-        verify(cd2).delete(List.of(TASK));
-        assertThat(folder.resolve("two.strm.bak-task")).doesNotExist();
-        assertThat(Files.readString(fresh)).endsWith("new.mkv");
     }
 
     @Test void vacantSeasonShellPermitsAdditionOnlyWithoutCloudFilesOrPointers() throws Exception {

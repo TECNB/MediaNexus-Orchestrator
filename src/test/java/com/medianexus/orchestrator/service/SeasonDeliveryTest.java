@@ -7,6 +7,7 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.clouddrive.MediaInventory;
 import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
@@ -19,7 +20,7 @@ class SeasonDeliveryTest {
     @TempDir Path root;
     final OfflineIngestScheduler scheduler = mock(OfflineIngestScheduler.class);
     final EmbyClient emby = mock(EmbyClient.class);
-    final PikPakPatClient cloud = mock(PikPakPatClient.class);
+    final MediaInventory cloud = mock(MediaInventory.class);
     final SeasonDelivery.Target target = new SeasonDelivery.Target(42, 1, "TV", "Show", null);
     final String dir = "/TV/Show/Season 1";
     final OpenListClient.OfflineDirectory account = new OpenListClient.OfflineDirectory("account", "root", dir);

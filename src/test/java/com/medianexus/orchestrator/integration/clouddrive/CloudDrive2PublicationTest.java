@@ -124,6 +124,62 @@ class CloudDrive2PublicationTest {
         assertThatThrownBy(() -> organizer.prepareStaging("/pikpak/TV/Show")).hasMessageContaining("暂存");
     }
 
+    private Snapshot replacement(boolean shared) {
+        drive.put(FINAL + "/old.mkv", 40);
+        if (shared) {
+            drive.put(FINAL + "/other.mkv", 41);
+            drive.put(FINAL + "/shared.srt", 5);
+        }
+        var plan = plan(source(1, "raw.mkv", "old.mkv", "VIDEO", 42),
+                source(2, "ad.txt", null, "DISCARD", 4));
+        var old = new com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.OldVideo(
+                "path-id:" + FINAL + "/old.mkv", 40);
+        return organizer.captureReplacement(plan, shared ? Map.of("other.mkv", 41L, "shared.srt", 5L) : Map.of(),
+                Map.of("old.mkv", old), Map.of(STAGE + "/raw.mkv", "path-id:" + CLOUD + "/raw.mkv"));
+    }
+
+    @Test void exclusiveReplacementRestartsAfterDeletionWithoutDeletingNewFile() throws Exception {
+        var snapshot = replacement(false);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            if (key.endsWith(":removeOld") && state == DONE) throw new IllegalStateException("restart");
+            states.put(key, state);
+        })).hasMessage("restart");
+        assertThat(drive.deleted).containsExactly(CLOUD + "/ad.txt", FINAL);
+        assertThat(drive.renames).hasSize(2);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var restored = mapper.readValue(mapper.writeValueAsString(snapshot), Snapshot.class);
+        organizer().resume(restored, states, states::put);
+        organizer().resume(restored, states, states::put);
+        assertThat(drive.tree).containsEntry(FINAL + "/old.mkv", 42L);
+        assertThat(drive.deleted).containsExactly(CLOUD + "/ad.txt", FINAL);
+        assertThat(drive.moves).hasSize(1);
+    }
+
+    @Test void sharedReplacementPreservesOtherVersionAndSubtitles() {
+        var snapshot = replacement(true);
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.deleted).containsExactly(CLOUD + "/ad.txt", FINAL + "/old.mkv", CLOUD);
+        assertThat(drive.tree).containsEntry(FINAL + "/old.mkv", 42L).containsEntry(FINAL + "/other.mkv", 41L)
+                .containsEntry(FINAL + "/shared.srt", 5L);
+    }
+
+    @Test void staleReplacementCannotStartWithSwappedStagingFile() {
+        var snapshot = replacement(false);
+        drive.changed = CLOUD + "/raw.mkv";
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("暂存文件已变化");
+        assertThat(drive.writes()).isZero();
+    }
+
+    @Test void staleReplacementCannotDeleteSameSizeNewOccupant() {
+        var snapshot = replacement(false);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, (key, state) -> {
+            states.put(key, state);
+            if (key.endsWith(":removeOld")) drive.changed = FINAL + "/old.mkv";
+        })).hasMessageContaining("身份变化");
+        assertThat(drive.deleted).containsExactly(CLOUD + "/ad.txt");
+        assertThat(drive.tree).containsEntry(FINAL + "/old.mkv", 40L);
+    }
+
     @Test void supplementsResumeWithFrozenOldFilesWithoutReplacingThem() throws Exception {
         drive.put(FINAL, -1);
         drive.put(FINAL + "/S01E01.mkv", 99);
@@ -573,6 +629,15 @@ class CloudDrive2PublicationTest {
         assertThat(drive.tree).containsEntry(CLOUD + "/main.mkv", 12L).containsEntry(FINAL + "/main.mkv", 12L);
     }
 
+    @Test void internalAfterPartialMoveNeverReplaysUnconfirmedWrite() {
+        var snapshot = incompleteWave("supplement", 1);
+        drive.internal = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("INTERNAL");
+        assertThatThrownBy(() -> organizer().resume(snapshot, states, states::put)).hasMessageContaining("未重复提交");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+    }
+
     @Test void moveTimeoutNeverTriggersAutomaticRepair() {
         var snapshot = incompleteWave("supplement", 1);
         drive.loseReceipt = true;
@@ -598,7 +663,7 @@ class CloudDrive2PublicationTest {
         organizer.resume(snapshot, states, (key, state) -> {
             if (key.endsWith(":rename")) {
                 if (state == SENT) drive.reads.clear();
-                else assertThat(drive.reads).containsExactly("N " + CLOUD, "F " + CLOUD);
+                else assertThat(drive.reads).startsWith("N " + CLOUD).contains("F " + CLOUD);
             }
             states.put(key, state);
         });
@@ -660,19 +725,12 @@ class CloudDrive2PublicationTest {
         assertThat(states.values()).containsExactly(SENT);
     }
 
-    @Test void onlyMismatchedDirectoryEscalatesAfterTwoOrdinaryReads() {
+    @Test void finalVerificationForcesBothEndsEvenWithWarmCache() {
         var snapshot = organizer.capture(plan(source(1, "raw.mkv", "movie.mkv", "VIDEO", 42)));
         organizer.resume(snapshot, states, states::put);
         drive.reads.clear();
-        drive.staleTargetReads = 1;
         organizer.verifyFiles(snapshot);
-        assertThat(drive.reads).containsExactly("N " + parentPath(CLOUD), "N " + parentPath(FINAL),
-                "N " + FINAL, "N " + FINAL);
-        drive.reads.clear();
-        drive.staleTargetReads = 2;
-        organizer.verifyFiles(snapshot);
-        assertThat(drive.reads).containsExactly("N " + parentPath(CLOUD), "N " + parentPath(FINAL),
-                "N " + FINAL, "N " + FINAL, "F " + FINAL);
+        assertThat(drive.reads).contains("F " + parentPath(CLOUD), "F " + parentPath(FINAL), "F " + FINAL);
     }
 
     @Test void privateDirectoryRenameUsesOrdinaryReadsUntilPublishGate() {
@@ -705,7 +763,7 @@ class CloudDrive2PublicationTest {
         assertThat(drive.writes()).isZero();
     }
 
-    @Test void waitsForRenamedDirectoryBeforePublishIntentAndOnlyRefreshesCleanupSource() {
+    @Test void waitsForRenamedDirectoryAndRefreshesBothEndsBeforeCleanup() {
         var snapshot = organizer.capture(plan(source(1, "pack/main.mkv", "main.mkv", "VIDEO", 42)));
         organizer.resume(snapshot, states, (key, state) -> {
             if (key.endsWith(":directory") && state == DONE) drive.staleRenameRefreshes = 1;
@@ -714,7 +772,7 @@ class CloudDrive2PublicationTest {
             states.put(key, state);
         });
         assertThat(drive.reads).filteredOn(read -> read.startsWith("F "))
-                .containsExactly("F " + parentPath(CLOUD), "F " + CLOUD);
+                .contains("F " + parentPath(CLOUD), "F " + CLOUD, "F " + FINAL);
         assertThat(drive.moves).hasSize(1);
         assertThat(drive.deleted).containsExactly(CLOUD);
     }
@@ -816,6 +874,8 @@ class CloudDrive2PublicationTest {
         boolean parkedUnreadable;
         Runnable onList = () -> {};
         boolean skip;
+        String changed;
+        boolean internal;
         boolean loseReceipt;
 
         void put(String path, long size) {
@@ -859,7 +919,7 @@ class CloudDrive2PublicationTest {
             }
             return tree.entrySet().stream().filter(entry -> parentPath(entry.getKey()).equals(path))
                     .map(entry -> new CloudDrive2FileEntry(fileName(entry.getKey()), entry.getKey(), entry.getValue(),
-                            entry.getValue() == -1, "path-id:" + entry.getKey())).toList();
+                            entry.getValue() == -1, (entry.getKey().equals(changed) ? "changed:" : "path-id:") + entry.getKey())).toList();
         }
 
         @Override public void createFolder(String parent, String name) {
@@ -894,6 +954,7 @@ class CloudDrive2PublicationTest {
                 if (skip) put(FINAL + "/main.mkv", 12);
                 else relocate(source, join(targetDirectory, fileName(source)));
             }
+            if (internal) throw new CloudDrive2ClientException("internal", Status.Code.INTERNAL, null);
             if (loseReceipt) throw new CloudDrive2ClientException("timeout", Status.Code.DEADLINE_EXCEEDED, null);
         }
 

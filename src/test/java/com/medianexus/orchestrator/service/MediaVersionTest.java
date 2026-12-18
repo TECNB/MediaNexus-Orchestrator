@@ -66,6 +66,13 @@ class MediaVersionTest {
         assertEquals("Legacy (2025).zh.forced.srt", renamed.get(1).targetName());
     }
 
+    @Test void sameCd2PathStampAndBytesDoNotProveSameContent() {
+        var old = new MediaVersion.Part(1, "a.mkv", "cd2:path", null, 123, 10L, "FILE");
+        var incoming = new MediaVersion.Part(1, "/stage/a.mkv", "cd2:path", null, 123, 10L, "FILE");
+        var stock = List.of(new MediaVersion.Stock("prior", "720p", null, List.of(old)));
+        assertEquals("新增", new MediaVersion("id", List.of(incoming), "1080p", null, "").choose(stock, null).action());
+    }
+
     @Test void matchingHashRequiresAllEpisodesAndEqualBytes() {
         var part = new MediaVersion.Part(1, "a", "new", "a".repeat(40), 123, 10L, "FILE");
         var old = new MediaVersion.Part(1, "b", "old", "a".repeat(40), 123, 10L, "FILE");

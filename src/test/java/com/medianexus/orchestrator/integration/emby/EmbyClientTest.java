@@ -33,17 +33,13 @@ class EmbyClientTest {
         server.stop(0);
     }
 
-    @Test void staticPlaybackChecksHttpRangeAndExactVersion() {
-        var status = new java.util.concurrent.atomic.AtomicInteger(500);
-        server.createContext("/Videos/item/stream", exchange -> {
-            if (!"bytes=0-1023".equals(exchange.getRequestHeaders().getFirst("Range"))
-                    || !"Static=true".equals(exchange.getRequestURI().getQuery())) {
-                exchange.sendResponseHeaders(400, -1);
-            } else {
-                exchange.getResponseHeaders().add("Content-Range", "bytes 0-1023/2048");
-                exchange.sendResponseHeaders(status.get(), 1024);
-                exchange.getResponseBody().write(new byte[1024]);
-            }
+    @Test void sourceInventoryOnlyRequestsUserMetadata() {
+        var paths = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/", exchange -> {
+            paths.add(exchange.getRequestURI().getPath());
+            var response = "{\"Id\":\"item\",\"MediaSources\":[]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
             exchange.close();
         });
         server.start();
@@ -51,13 +47,8 @@ class EmbyClientTest {
         props.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
         props.setApiKey("test");
         props.setTimeout(Duration.ofSeconds(2));
-        var client = new EmbyClient(props, new ObjectMapper());
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.playbackPrefix("item", 2048))
-                .isInstanceOf(EmbyClientException.class);
-        status.set(206);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.playbackPrefix("item", 4096))
-                .isInstanceOf(EmbyClientException.class);
-        assertThat(client.playbackPrefix("item", 2048)).hasSize(1024);
+        new EmbyClient(props, new ObjectMapper()).playbackSources("u", "item");
+        assertThat(paths).containsExactly("/Users/u/Items/item");
     }
 
     @Test void verifiesActualScoreAfterAcceptedWriteAndPreservesExistingValues() {

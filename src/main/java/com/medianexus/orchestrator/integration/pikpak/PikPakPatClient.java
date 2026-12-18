@@ -109,21 +109,25 @@ public class PikPakPatClient {
         return selected != null && "adult".equals(selected.key);
     }
 
-    /** Email uses the same opaque UUID as historical OpenList username claims; aliases never prove identity. */
+    /** 影视盘使用配置绑定的调度范围，实际文件操作另核对 CD2 实时映射。 */
     public com.medianexus.orchestrator.integration.openlist.OpenListClient.OfflineDirectory offlineDirectory(String path) {
         Account account = requiredAccount(path);
-        String accountId = verifiedAccount(account);
+        String accountId = "adult".equals(account.key) ? verifiedAccount(account) : "media:" + configuration(account);
         String relative = normalize(path).substring(account.prefix.length());
         return new com.medianexus.orchestrator.integration.openlist.OpenListClient.OfflineDirectory(
                 accountId, "/", relative.isEmpty() ? "/" : relative);
     }
 
-    private synchronized String verifiedAccount(Account account) {
-        String configuration;
+    // 下载后的调度认领使用本地配置指纹。轮换后不接管旧配置的写入。
+    private String configuration(Account account) {
         try {
-            configuration = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                     .digest((apiBase() + "\n" + account.prefix + "\n" + account.token).getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    private synchronized String verifiedAccount(Account account) {
+        String configuration = configuration(account);
         AccountProof known = accountProofs.get(account.key);
         if (known != null && known.configuration().equals(configuration)) return known.accountId();
         accountProofs.remove(account.key);

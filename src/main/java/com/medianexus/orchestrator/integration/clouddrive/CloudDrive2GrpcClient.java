@@ -73,6 +73,21 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(metadata));
     }
 
+    // 只用列表已有的 PikPakSha1。不同算法不能互认，也不请求 CD2 计算摘要。
+    private static String hash(com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFile file) {
+        String value = file.getFileHashesOrDefault(3, "");
+        return value.matches("(?i)[0-9a-f]{40}") ? value.toLowerCase(Locale.ROOT) : null;
+    }
+
+    private static String stamp(com.medianexus.orchestrator.integration.clouddrive.proto.CloudDriveFile file) {
+        if (file.getId().isBlank()) return "";
+        // 目录的修改时间随子项变动。只有文件使用最后修改时间识别路径复用。
+        String modified = file.getIsDirectory() ? "" : file.getWriteTime().getSeconds() + ":" + file.getWriteTime().getNanos();
+        String value = file.getFullPathName() + "\n" + file.getId() + "\n" + file.getCreateTime().getSeconds()
+                + ":" + file.getCreateTime().getNanos() + "\n" + modified + "\n" + hash(file);
+        return "cd2:" + java.util.UUID.nameUUIDFromBytes(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     @Override
     public List<CloudDrive2FileEntry> list(String path, boolean forceRefresh) {
         ListSubFileRequest request = ListSubFileRequest.newBuilder()
@@ -86,13 +101,13 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
                 List<CloudDrive2FileEntry> files = new ArrayList<>();
                 while (replies.hasNext()) {
                     replies.next().getSubFilesList().forEach(file -> files.add(new CloudDrive2FileEntry(
-                            file.getName(), file.getFullPathName(), file.getSize(), file.getIsDirectory(), file.getId())));
+                            file.getName(), file.getFullPathName(), file.getSize(), file.getIsDirectory(), file.getId(), hash(file), stamp(file))));
                 }
                 return files;
             } catch (StatusRuntimeException exception) {
                 String description = exception.getStatus().getDescription();
-                boolean transientDavList = Set.of(io.grpc.Status.Code.INTERNAL, io.grpc.Status.Code.UNKNOWN)
-                        .contains(exception.getStatus().getCode())
+                boolean transientDavList = exception.getStatus().getCode() == io.grpc.Status.Code.INTERNAL
+                        || exception.getStatus().getCode() == io.grpc.Status.Code.UNKNOWN
                         && description != null && description.contains("list response code not 207");
                 if (!transientDavList || attempt >= 3 || reader.getCallOptions().getDeadline().isExpired())
                     throw grpcFailure("CloudDrive2 list failed [" + exception.getStatus().getCode() + "]: " + path, exception);

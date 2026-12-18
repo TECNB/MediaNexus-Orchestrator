@@ -1,6 +1,7 @@
 syntax = "proto3";
 
 import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
 
 package clouddrive;
 
@@ -93,6 +94,9 @@ message CloudDriveFile {
   }
 
   FileType fileType = 5;
+  google.protobuf.Timestamp createTime = 6;
+  google.protobuf.Timestamp writeTime = 7;
+  map<uint32, string> fileHashes = 70;
   bool isDirectory = 30;
 }
 

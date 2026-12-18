@@ -11,9 +11,18 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
 
     void verifyFiles(Snapshot snapshot);
 
+    record OldVideo(String identity, long bytes) {}
+
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                     List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
-                    Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason) {
+                    Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason,
+                    Map<String, OldVideo> replaced) {
+        public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
+                        List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
+                        Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason) {
+            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, retainedFiles,
+                    existingEmptySeason, vacateEmptySeason, Map.of());
+        }
         // 旧快照仅有 existingEmptySeason，恢复时必须沿用原 supplement 波次。
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                         List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
@@ -28,6 +37,7 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
             this(plan, namespaceProof, cloudPaths, files, "CD2", Map.of(), null);
         }
         public Snapshot {
+            replaced = replaced == null ? Map.of() : Map.copyOf(replaced);
             retainedFiles = retainedFiles == null ? Map.of() : Map.copyOf(retainedFiles);
             cloudPaths = Map.copyOf(cloudPaths);
             files = List.copyOf(files);
@@ -48,6 +58,7 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
         // 观察信息不参与断点判定。返回只证明调用返回，清单核验仍以 DONE 为准。
         default void scope(String key, String operation, List<String> sources, List<String> targets) {}
         default void returned(String key) {}
+        default void repairing(String key) {}
         default void blockedBeforeWrite(String key) {}
     }
 }

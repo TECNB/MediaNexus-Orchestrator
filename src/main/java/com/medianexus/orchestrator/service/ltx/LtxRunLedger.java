@@ -256,7 +256,8 @@ public class LtxRunLedger implements ApplicationRunner {
     public static class Progress {
         public String candidateKey, mountFile, ingestFile, cloudFile, tempIngest, tempCloud;
         public String downloadedPath, downloadedName, remoteTaskId, deliveryId;
-        public String originalDigest, downloadDigest;
+        public String originalDigest, downloadDigest; // 仅兼容历史日志
+        public String oldIdentity, stagedIdentity, stagedHash;
         public String sourceUrl;
         public Long originalBytes;
         public long expectedBytes;

@@ -1,13 +1,12 @@
 package com.medianexus.orchestrator.service;
 
-import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
+import com.medianexus.orchestrator.integration.clouddrive.MediaInventory;
 import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.FileEntry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.MediaFile;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -22,11 +21,11 @@ class MediaCloudDeletion {
     }
 
     private final IngestTargetRegistry registry;
-    private final PikPakPatClient cloud;
+    private final MediaInventory cloud;
     private final OfflineIngestScheduler scheduler;
     private final AnimeEpisodeRenameService names;
 
-    MediaCloudDeletion(IngestTargetRegistry registry, PikPakPatClient cloud,
+    MediaCloudDeletion(IngestTargetRegistry registry, MediaInventory cloud,
                        OfflineIngestScheduler scheduler, AnimeEpisodeRenameService names) {
         this.registry = registry;
         this.cloud = cloud;
@@ -49,7 +48,7 @@ class MediaCloudDeletion {
             Path relative = Path.of(file.root()).relativize(Path.of(file.path()));
             String name = relative.getFileName().toString();
             if (relative.getNameCount() < 2 || !names.isVideo(name)
-                    || !file.root().equals(files.get(0).root()) || cloud.usesAdultAccount(file.path())
+                    || !file.root().equals(files.get(0).root())
                     || !expectedLinks.add(root.resolve(relative.getParent()).resolve(name.substring(0, name.lastIndexOf('.'))
                             + ".strm").toString()))
                 throw new IllegalStateException("正片与媒体库入口不匹配，未执行删除");
@@ -75,38 +74,37 @@ class MediaCloudDeletion {
     }
 
     private List<Target> inspect(List<MediaFile> files, List<FileEntry> retained) {
-        try (var round = cloud.readRound()) {
-            var first = files.get(0);
-            String rootId = cloud.directoryId(first.root());
-            if (rootId == null) throw new IllegalStateException("未找到已登记的云端媒体库根目录");
-            Set<String> directories = new LinkedHashSet<>();
-            List<Target> found = new ArrayList<>();
-            Set<String> ids = new HashSet<>();
-            for (var file : files) {
-                String parent = Path.of(file.path()).getParent().toString();
-                var identity = cloud.offlineDirectory(parent);
-                if (directories.add(parent) && scheduler.occupant(identity) != null)
-                    throw new IllegalStateException("目标目录有在途或隔离任务，已停止删除");
-                var entry = cloud.fileAtPath(file.path());
-                if (entry != null && (entry.directory() || !entry.completed() || entry.bytes() <= 0 || !ids.add(entry.id())))
-                    throw new IllegalStateException("云端文件身份冲突或未完成，已停止删除");
-                String movieFolder = retained == null && "MOVIE".equals(file.category()) ? cloud.directoryId(parent) : null;
-                if (movieFolder != null && (entry == null || !movieFolder.equals(entry.parentId())))
-                    throw new IllegalStateException("电影目录与正片身份不一致，未清理入口");
-                found.add(new Target(file, identity.account(), rootId, movieFolder, entry));
-            }
-            if (retained != null && directories.size() != 1) throw new IllegalStateException("版本跨目录");
-            var remaining = retained == null ? new HashSet<FileEntry>() : new HashSet<>(retained);
-            for (String directory : directories) {
-                if (cloud.directoryId(directory) == null) continue;
-                for (var child : cloud.children(directory)) {
-                    if (!ids.contains(child.id()) && !remaining.remove(child))
-                        throw new IllegalStateException("正式目录另有清单外文件，请核查正片或附件，未扩大删除范围");
+        var first = files.get(0);
+        String rootId = cloud.directoryId(first.root());
+        if (rootId == null) throw new IllegalStateException("未找到已登记的云端媒体库根目录");
+        var folders = new java.util.HashMap<String, String>();
+        var contents = new java.util.HashMap<String, FileEntry>();
+        var ids = new HashSet<String>();
+        var found = new ArrayList<Target>();
+        for (var file : files) {
+            String parent = Path.of(file.path()).getParent().toString();
+            var identity = cloud.offlineDirectory(parent);
+            if (!folders.containsKey(parent)) {
+                if (scheduler.occupant(identity) != null) throw new IllegalStateException("目标目录有在途或隔离任务，已停止删除");
+                String folder = cloud.directoryId(parent);
+                folders.put(parent, folder);
+                if (folder != null) for (var child : cloud.children(parent)) {
+                    if (!folder.equals(child.parentId()) || contents.put(parent + "/" + child.name(), child) != null)
+                        throw new IllegalStateException("目录身份变化或重名");
                 }
             }
-            if (!remaining.isEmpty()) throw new IllegalStateException("保留版本或附件清单已变化");
-            return List.copyOf(found);
+            var entry = contents.remove(file.path());
+            if (entry != null && (entry.directory() || !entry.completed() || entry.id() == null || entry.id().isBlank()
+                    || entry.bytes() <= 0 || !ids.add(entry.id())))
+                throw new IllegalStateException("云端文件身份冲突或未完成，已停止删除");
+            String movieFolder = retained == null && "MOVIE".equals(file.category()) ? folders.get(parent) : null;
+            if (movieFolder != null && entry == null) throw new IllegalStateException("电影目录与正片身份不一致，未清理入口");
+            found.add(new Target(file, identity.account(), rootId, movieFolder, entry));
         }
+        if (retained != null && folders.size() != 1) throw new IllegalStateException("版本跨目录");
+        if (retained == null ? !contents.isEmpty() : !new HashSet<>(retained).equals(new HashSet<>(contents.values())))
+            throw new IllegalStateException("正式目录另有清单外文件或保留版本已变化");
+        return List.copyOf(found);
     }
 
     // 电影发布要求作品目录不存在。仅在独占清单已逐项核实后回收该目录，季目录允许留空。
@@ -123,16 +121,18 @@ class MediaCloudDeletion {
             if (!expected.equals(current)) throw new IllegalStateException("云端文件已变化，请重新确认删除范围");
             if (!ids.isEmpty()) {
                 markSent.run();
-                try { cloud.trashMediaFiles(files.get(0).path(), ids); }
+                if (!expected.equals(inspect(files, manifest.retained())))
+                    throw new IllegalStateException("删除登记后清单已变化，未发送删除");
+                var paths = expected.stream().filter(t -> recycleId(t) != null).map(t -> t.movieFolderId() == null
+                        ? t.file().path() : Path.of(t.file().path()).getParent().toString()).distinct().toList();
+                try { cloud.delete(paths); }
                 catch (RuntimeException unknown) { /* 请求结果未知，只读回查，不重放。 */ }
                 current = inspect(files, manifest.retained());
             }
         }
         var absent = expected.stream().map(t -> new Target(t.file(), t.account(), t.rootId(), null, null)).toList();
         if (!absent.equals(current)) throw new IllegalStateException("云端仍有正片或目录身份已变化，未清理播放入口");
-        for (var id : ids) {
-            if (!cloud.confirmTrashed(files.get(0).path(), id))
-                throw new IllegalStateException("原文件回收结果未核实，已保留播放入口");
-        }
+        if (!absent.equals(inspect(files, manifest.retained())))
+            throw new IllegalStateException("删除结果不稳定，保留播放入口");
     }
 }

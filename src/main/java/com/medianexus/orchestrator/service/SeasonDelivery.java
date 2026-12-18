@@ -5,7 +5,7 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
-import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient;
+import com.medianexus.orchestrator.integration.clouddrive.MediaInventory;
 import com.medianexus.orchestrator.mapper.OrganizationJournalMapper;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import jakarta.validation.constraints.*;
@@ -34,7 +34,7 @@ public class SeasonDelivery {
     private final MagnetIngestService ingest;
     private final IngestTargetRegistry targets;
     private final OpenListClient client;
-    private final PikPakPatClient cloud;
+    private final MediaInventory cloud;
     private final OfflineIngestScheduler scheduler;
     private final EmbyClient emby;
     private final AnimeEpisodeRenameService names;
@@ -44,7 +44,7 @@ public class SeasonDelivery {
     private final OrganizationJournalMapper journal;
 
     SeasonDelivery(@org.springframework.context.annotation.Lazy MagnetIngestService ingest, IngestTargetRegistry targets,
-                   OpenListClient client, PikPakPatClient cloud, OfflineIngestScheduler scheduler, EmbyClient emby,
+                   OpenListClient client, MediaInventory cloud, OfflineIngestScheduler scheduler, EmbyClient emby,
                    AnimeEpisodeRenameService names, LocalStrmDeletion pointers, MountedVideoMetadata mountedVideos,
                    ObjectMapper json, OrganizationJournalMapper journal) {
         this.ingest = ingest; this.targets = targets; this.client = client; this.cloud = cloud;
@@ -105,7 +105,7 @@ public class SeasonDelivery {
         var occupant = scheduler.occupant(identity);
         String blocked = occupancyReason(occupant);
         var files = new TreeMap<Integer, List<File>>();
-        try (var round = cloud.readRound()) {
+        {
             if (cloud.directoryId(root.toString()) == null) throw new IOException();
             if (cloud.directoryId(directory) != null) for (var file : cloud.children(directory)) {
                 if (file.directory() || !names.isVideo(file.name())) continue;
