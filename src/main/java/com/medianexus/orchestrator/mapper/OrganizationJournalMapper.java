@@ -85,6 +85,14 @@ public interface OrganizationJournalMapper {
         """)
     List<Row> due(@Param("now") long now, @Param("afterType") String afterType, @Param("afterId") String afterId);
 
+    @Select("""
+        SELECT task_type AS taskType,task_id AS taskId,payload,phase,status,version,owner_token AS ownerToken,
+               next_check AS nextCheck,attempt,last_error AS lastError
+        FROM library_organization_journal WHERE status='COMPLETE' AND next_check BETWEEN 1 AND #{now}
+          AND phase='MANUAL' AND task_type IN ('movie','series') ORDER BY next_check LIMIT 1
+        """)
+    Row dueCleanup(@Param("now") long now);
+
     @Update("""
         UPDATE library_organization_journal SET owner_token=#{owner},version=version+1
         WHERE task_type=#{row.taskType} AND task_id=#{row.taskId} AND version=#{row.version} AND owner_token=#{row.ownerToken}

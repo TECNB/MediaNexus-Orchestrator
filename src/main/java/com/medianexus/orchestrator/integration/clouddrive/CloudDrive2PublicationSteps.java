@@ -66,6 +66,7 @@ final class CloudDrive2PublicationSteps {
         roots.add(target);
         initial.put(stage, DIRECTORY);
         for (String directory : snapshot.directoryIds().keySet()) {
+            if (stage.equals(directory)) continue; // 暂存根身份仅用于后台清理。
             CloudDrive2Publication.requirePath(directory);
             if (!directory.startsWith(stage + "/")) throw blocked("目录不属于当前暂存区");
             initial.put(directory, DIRECTORY);

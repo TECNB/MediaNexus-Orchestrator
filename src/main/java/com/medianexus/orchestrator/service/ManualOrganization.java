@@ -114,6 +114,11 @@ class ManualOrganization {
             return new OfflineIngestScheduler.ReplacementTarget(input.tmdbId(), input.season(), target, directory);
         }
         public Snapshot snapshot;
+        public int retryCount;
+        public String cleanupKey;
+        public Map<Integer, String> sentSources = Map.of();
+        public Map<Integer, String> observedSources = Map.of();
+        public long observedAt;
         public String publishRecheckProcess;
         public Long publishRetryConsumed;
         // 仅兼容历史日志，错误码不能代替已返回的写入回执。
@@ -365,8 +370,16 @@ class ManualOrganization {
         }
     }
 
+    private static boolean media(Row row) {
+        return "movie".equals(row.taskType()) || "series".equals(row.taskType());
+    }
+
+    private static long nextCheck(int attempt) {
+        return System.currentTimeMillis() + Math.min(3_600_000L, 15_000L << Math.min(8, attempt));
+    }
+
     void run(Row row) {
-        Session session = new Session(row);
+        Session session = media(row) ? new MediaSession(row) : new Session(row);
         State s = session.s;
         if ("MISSING_CONFIRM".equals(s.phase) && "WAITING".equals(row.status()) && row.nextCheck() != Long.MAX_VALUE) {
             session.notifyMissing();
@@ -409,6 +422,17 @@ class ManualOrganization {
             org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
                     "整理核查 task={} step={} actions={} reason={} location={}", row.taskId(), s.step,
                     paused.s.actions, detail, Arrays.stream(failure.getStackTrace()).findFirst().orElse(null));
+            if (session instanceof MediaSession media && !paused.s.revalidating && paused.s.existing == null
+                    && (paused.s.publication == null || paused.s.directPublication)
+                    && paused.s.step != Step.ROLLBACK && paused.s.step != Step.BACKUP
+                    && (paused.s.snapshot == null || "CD2_STAGED".equals(paused.s.snapshot.provider()))) {
+                if (!media.observed) {
+                    paused.s.observedSources = Map.of();
+                    paused.s.observedAt = 0;
+                }
+                paused.retry(reason + " · " + detail);
+                return;
+            }
             if (failure instanceof CloudDrive2FileReview) {
                 paused.transition("REVIEW", detail
                         + "。已暂停发布，未清理现场，无需重新下载。点击「核查并继续」重新核对，仅补齐能确认尚未完成的文件");
@@ -418,7 +442,93 @@ class ManualOrganization {
         }
     }
 
-    private final class Session implements CloudDrive2LibraryOrganizer.PublishRecheck {
+    // 已成功任务只有清理断点可以推进。即使两个进程同时看见到期记录，也只有 SENT 的 CAS 胜者可写。
+    void cleanup(Row row) {
+        if (!media(row) || !"COMPLETE".equals(row.status()) || !"MANUAL".equals(row.phase())) return;
+        var session = new MediaSession(row);
+        var s = session.s;
+        if (!"COMPLETE".equals(s.phase) || s.step != Step.FINISH || s.cleanupKey == null) return;
+        try {
+            session.mapping();
+            session.requirePlan();
+            session.releaseBlocked();
+            cd2.cleanupStage(s.snapshot, s.cleanupKey, s.actions, session);
+        } catch (RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(ManualOrganization.class).warn(
+                    "暂存清理延期 task={} attempt={} reason={}", row.taskId(), s.retryCount, diagnostic(failure));
+            session.save(nextCheck(s.retryCount++));
+        }
+    }
+
+    private final class MediaSession extends Session implements CloudDrive2LibraryOrganizer.AutomaticRecovery {
+        boolean observed;
+        private PublicationBatch priorBatch;
+        private Map<Integer, String> priorSources;
+
+        MediaSession(Row row) { super(row); }
+
+        void requirePlan() {
+            if (!"CD2_STAGED".equals(s.snapshot.provider()) || !s.snapshot.plan().equals(s.decision.plan())
+                    || !s.temp.equals(s.snapshot.plan().publication().stagingDirectory())
+                    || !s.target.equals(s.snapshot.plan().targetDirectory()))
+                throw new IllegalStateException("发布计划或任务目录已变化");
+        }
+
+        void releaseBlocked() {
+            s.actions.entrySet().removeIf(entry -> {
+                var batch = s.batches.get(entry.getKey());
+                return entry.getValue() == ActionState.SENT && batch != null && batch.key().equals(entry.getKey())
+                        && batch.blocked() && batch.returned() == null && batch.confirmed() == null;
+            });
+        }
+
+        @Override public void deferCleanup(String key) { s.cleanupKey = key; }
+
+        @Override public void repairNotSent() {
+            s.batches.put(priorBatch.key(), priorBatch);
+            s.sentSources = priorSources;
+            save(nextCheck(s.retryCount));
+        }
+
+        @Override public void freezeSources(Map<Integer, String> stamps) {
+            s.sentSources = Map.copyOf(stamps);
+            s.observedSources = Map.of();
+            s.observedAt = 0;
+        }
+
+        @Override public boolean authorizeRepair(String key, String operation, List<String> sources, List<String> targets,
+                                                  Map<Integer, String> remaining, long settleMillis) {
+            requirePlan();
+            var batch = s.batches.get(key);
+            if (s.step != Step.PUBLISH || batch == null || !key.equals(batch.key()) || !operation.equals(batch.operation())
+                    || s.actions.get(key) != ActionState.SENT || Collections.frequency(s.actions.values(), ActionState.SENT) != 1
+                    || batch.blocked() || batch.confirmed() != null || !sources.equals(batch.sources()) || !targets.equals(batch.targets())
+                    || remaining.isEmpty() || !s.sentSources.entrySet().containsAll(remaining.entrySet())
+                    || sources.stream().anyMatch(path -> !path.startsWith(s.temp + "/"))) return false;
+            // 无回执只允许有实际进展的 Skip 移动。未知改名、整批未动或相同差额只观察。
+            if (batch.returned() == null && (!Set.of("publishFiles", "supplement", "gather").contains(operation)
+                    || remaining.size() >= s.sentSources.size())) return false;
+            long now = System.currentTimeMillis();
+            observed = true;
+            if (!remaining.equals(s.observedSources)) {
+                s.observedSources = Map.copyOf(remaining);
+                s.observedAt = now;
+                save(nextCheck(0));
+                return false;
+            }
+            if (now - s.observedAt < 15_000 || now - batch.registered() < settleMillis) return false;
+            mapping();
+            priorBatch = batch;
+            priorSources = s.sentSources;
+            if (remaining.size() < priorSources.size()) s.retryCount = 0;
+            freezeSources(remaining);
+            s.batches.put(key, new PublicationBatch(key, operation, sources, targets, now, null, null, false));
+            save(nextCheck(s.retryCount));
+            return true;
+        }
+    }
+
+    private class Session implements CloudDrive2LibraryOrganizer.PublishRecheck {
         Row row;
         final State s;
         Session(Row row) { this.row = row; this.s = read(row); }
@@ -465,12 +575,25 @@ class ManualOrganization {
             if (!s.directory.equals(openList.offlineDirectoryForPath(s.target)))
                 throw new IllegalStateException("原账号映射已变化");
         }
+        void retry(String reason) {
+            s.message = reason + "。已保留现场，系统将自动复查";
+            s.phase = s.step.ordinal() >= Step.ENQUEUE.ordinal() ? "MOUNT" : "ORGANIZING";
+            save(nextCheck(s.retryCount++));
+            if (s.retryCount == 1 || s.retryCount == 6)
+                log("MOUNT".equals(s.phase) ? "strm_delivery" : "organizing", s.message);
+        }
+
         void log(String stage, String message) {
             events.milestone(row.taskType(), row.taskId(), stage, message, null);
         }
         void confirmMissing() {
             transition("MISSING_CONFIRM", "新版缺少原有集号 " + s.missing() + "，请确认是否替换");
             notifyMissing();
+        }
+
+        void verifyDelivery() {
+            if (s.cleanupKey == null) cd2.verifyFiles(s.snapshot);
+            else cd2.verifyDelivery(s.snapshot, s.cleanupKey);
         }
 
         void requirePublishedAddition() {
@@ -496,7 +619,7 @@ class ManualOrganization {
                     throw new IllegalStateException("原任务目标文件身份变化");
             }
             if (!expected.isEmpty()) throw new IllegalStateException("目标文件缺失");
-            cd2.verifyFiles(s.snapshot);
+            verifyDelivery();
             replacement.verifyVersions(s.input, s.publication, plan);
         }
 
@@ -635,12 +758,17 @@ class ManualOrganization {
                         s.publication == null ? Map.of() : s.publication.oldVideos()))
                     throw new IllegalStateException("替换断点与授权清单不符");
                 try {
+                    if (this instanceof MediaSession media && "CD2_STAGED".equals(s.snapshot.provider())) {
+                        media.requirePlan();
+                        media.releaseBlocked();
+                        if (s.milestones.containsKey("CHECKED")) s.publishRecheckProcess = processId;
+                    }
                     cd2.resume(s.snapshot, s.actions, this);
                 } finally {
                     receipts.remove(new Attempt(row.taskType(), row.taskId()));
                 }
                 s.publishRecheckProcess = null;
-                cd2.verifyFiles(s.snapshot);
+                verifyDelivery();
                 s.milestones.put("T4", System.currentTimeMillis());
                 s.step = Step.ENQUEUE;
                 transition("MOUNT", "整理完成，正在核对挂载与交付清单");
@@ -656,7 +784,7 @@ class ManualOrganization {
                         throw new IllegalStateException("双源复验断点变化");
                     requirePublishedAddition();
                 }
-                // 同一任务已有交付时，enqueue 只核对冻结清单。丢回执不能代替用户恢复失败交付。
+                // 续接前重新核对原任务冻结清单，未知通知沿用交付日志的只读回查。
                 if (!s.revalidating) delivery.enqueue(input.category(), s.target, s.publication == null ? videos : s.publication.videos(plan),
                         new StrmDeliveryService.Completion(type, row.taskId(), "SUCCEEDED", videos.size(), skipped));
                 if (s.step == Step.RESUME_DELIVERY && ("FAILED".equals(delivery.status(type, row.taskId()))
@@ -672,7 +800,10 @@ class ManualOrganization {
                         transition("DELIVERY_FAILED", "双源复验未通过，已保留两版文件和原指针备份");
                         return;
                     }
-                    transition("DELIVERY_FAILED", "交付失败，保留已发布文件和断点，仅续接交付");
+                    if (this instanceof MediaSession) {
+                        s.step = Step.RESUME_DELIVERY;
+                        retry("交付暂未完成，仅续接原交付断点");
+                    } else transition("DELIVERY_FAILED", "交付失败，保留已发布文件和断点，仅续接交付");
                     return;
                 } else {
                     if (!"COMPLETE".equals(status)) return;
@@ -687,7 +818,7 @@ class ManualOrganization {
                     videos.size(), skipped, videos.size(), tmdb, input.season(), true, evidence);
             if (s.step == Step.VERIFY || s.step == Step.CLEANUP) {
                 if (s.revalidating) requirePublishedAddition();
-                else cd2.verifyFiles(s.snapshot);
+                else verifyDelivery();
                 if (s.publication != null && !s.revalidating) {
                     replacement.verifyVersions(input, s.publication, plan);
                 } else if (s.publication == null && tmdb > 0 && !verifyIdentity(payload)) return;
@@ -702,7 +833,8 @@ class ManualOrganization {
                 acceptance.recordCompletion(row.taskType(), row.taskId(), payload);
                 s.phase = "COMPLETE";
                 s.message = s.publication == null ? "整理与交付验收完成" : s.publication.choice().action() + " · " + s.publication.choice().label();
-                save(Long.MAX_VALUE);
+                s.retryCount = 0;
+                save(s.cleanupKey == null ? Long.MAX_VALUE : nextCheck(0));
             });
             if (s.predecessor != null) scheduler.releaseSuperseded(s.predecessor);
             release();
@@ -731,7 +863,7 @@ class ManualOrganization {
                     s.identityWaitStarted = System.currentTimeMillis();
                     save(s.identityWaitStarted + SERIES_RECHECK_MILLIS);
                     mapping();
-                    cd2.verifyFiles(s.snapshot);
+                    verifyDelivery();
                     try { repair.apply().run(); }
                     catch (com.medianexus.orchestrator.integration.emby.EmbyClientException unknown) {
                         log("strm_delivery", "Emby 纠正结果待回读，不重复提交");
@@ -824,7 +956,7 @@ class ManualOrganization {
         @Override public void returned(String key) {
             var batch = s.batches.computeIfPresent(key, (ignored, prior) ->
                     prior.observed(System.currentTimeMillis(), null, false));
-            if (batch != null) receipts.put(new Attempt(row.taskType(), row.taskId()), batch);
+            if (batch != null && !"COMPLETE".equals(s.phase)) receipts.put(new Attempt(row.taskType(), row.taskId()), batch);
         }
 
         @Override public void blockedBeforeWrite(String key) {
@@ -834,13 +966,22 @@ class ManualOrganization {
         @Override public void save(String key, ActionState state) {
             if (state == ActionState.DONE) s.batches.computeIfPresent(key, (ignored, prior) ->
                     prior.observed(prior.returned(), System.currentTimeMillis(), prior.blocked()));
+            if (state == ActionState.DONE) {
+                s.retryCount = 0;
+                s.sentSources = Map.of();
+                s.observedSources = Map.of();
+                if (key.equals(s.cleanupKey)) s.cleanupKey = null;
+            }
             checkpoint(key, state);
         }
 
         void checkpoint(String key, ActionState state) {
             if (state == ActionState.SENT) mapping();
             ActionState previous = s.actions.put(key, state);
-            try { save(0); }
+            try {
+                if ("COMPLETE".equals(s.phase)) save(s.cleanupKey == null ? Long.MAX_VALUE : nextCheck(s.retryCount));
+                else save(0);
+            }
             catch (RuntimeException failure) {
                 if (previous == null) s.actions.remove(key); else s.actions.put(key, previous);
                 throw failure;

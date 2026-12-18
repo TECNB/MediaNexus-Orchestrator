@@ -289,6 +289,10 @@ public class OfflineIngestScheduler implements AutoCloseable {
         enqueueRecovery(owner, List.of(directory.withIngestPath(logicalPath)), List.of(directory), hash, recovery);
     }
 
+    void enqueueStageCleanup(Runnable cleanup) {
+        organizations.execute(cleanup);
+    }
+
     void enqueueManualRecovery(String owner, ManualOrganization.State state, Runnable recovery) {
         var directory = client.offlineDirectoryForPath(state.target);
         if (!directory.equals(state.directory)) throw new RejectedExecutionException("原账号映射已变化");

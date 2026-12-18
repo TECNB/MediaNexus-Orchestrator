@@ -336,6 +336,24 @@ public class OrganizationRecoveryJournal {
                         payload.snapshot().plan().targetDirectory(), payload.directory()) : null);
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean cleaning = new java.util.concurrent.atomic.AtomicBoolean();
+
+    @Scheduled(fixedDelay = 15000, initialDelay = 15000)
+    public void cleanup() {
+        if (!ready || stopping || !cleaning.compareAndSet(false, true)) return;
+        try {
+            scheduler.enqueueStageCleanup(() -> {
+                try {
+                    Row row = mapper.dueCleanup(System.currentTimeMillis());
+                    if (row != null) manual.cleanup(row);
+                } finally { cleaning.set(false); }
+            });
+        } catch (RuntimeException rejected) {
+            cleaning.set(false);
+            throw rejected;
+        }
+    }
+
     @Scheduled(fixedDelay = 2000, initialDelay = 2000)
     public synchronized void dispatch() {
         if (stopping || !ready) return;

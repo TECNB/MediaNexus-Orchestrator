@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.integration.clouddrive.RecoveryDrive;
+import static com.medianexus.orchestrator.integration.clouddrive.RecoveryDrive.*;
 import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2LibraryOrganizer;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
@@ -302,7 +304,7 @@ class ManualOrganizationTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"legacy", "INTERNAL", "DEADLINE_EXCEEDED", "returned"})
-    void onlyFreshRecheckMayConsumePublishRetryEvenAfterFailure(String outcome) throws Exception {
+    void automaticDirectoryRetryStillRequiresReceiptAndSinglePermit(String outcome) throws Exception {
         var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
         when(cd2.capture(plan)).thenReturn(snapshot);
         String key = "CD2_STAGED:2:publish";
@@ -341,8 +343,8 @@ class ManualOrganizationTest {
             row = new Row(row.taskType(), row.taskId(), json.writeValueAsString(state), row.phase(), row.status(),
                     row.version(), row.ownerToken(), row.nextCheck(), 0, null);
         }
-        continueWith("RECHECK");
-        continueWith("RECHECK");
+        manual.run(row);
+        manual.run(row);
         assertThat(attempts.get()).isEqualTo(3);
     }
 
@@ -395,8 +397,8 @@ class ManualOrganizationTest {
         manual.start("movie", "task", "hash", 1L, temp, target, selected, "owner");
         if (failIdentity) {
             assertThat(manual.read(row).step).isEqualTo(ManualOrganization.Step.VERIFY);
-            assertThat(manual.read(row).phase).isEqualTo("REVIEW");
-            continueWith("RECHECK");
+            assertThat(manual.status(row).actions()).isEmpty();
+            manual.run(row);
             verify(cd2).resume(any(), anyMap(), any());
         }
         assertThat(manual.status(row).phase()).as(manual.status(row).message()).isEqualTo("COMPLETE");
@@ -442,33 +444,156 @@ class ManualOrganizationTest {
         manual.start("series", "task", "hash", 17L, temp, target, series, "owner");
     }
 
-    @Test void seasonReviewRequiresRecheckAfterJournalRestart() {
-        when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
+    private ManualOrganization restart(RecoveryDrive drive) {
+        return new ManualOrganization(mapper, json, tx, paths, client, scheduler, planner, drive.organizer(client),
+                replacement, notices, mock(IngestTaskEvents.class), delivery, acceptance);
+    }
+
+    private RecoveryDrive publishEpisodes(int count) {
+        var drive = new RecoveryDrive();
+        String stage = STAGE.replace("/Cloud", "/pikpak");
+        String season = TARGET.replace("/Cloud", "/pikpak");
+        var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
+        when(paths.media("task", "TV", season)).thenReturn(stage);
+        when(client.offlineDirectoryForPath(anyString())).thenReturn(new OpenListClient.OfflineDirectory("account", "/", "/"));
+        var entries = new java.util.ArrayList<LibraryOrganizationPlan.Entry>();
+        for (int i = 1; i <= count; i++) {
+            String file = "E" + i + ".mkv";
+            drive.tree.put(STAGE + "/Pack/" + file, 100L + i);
+            entries.add(new LibraryOrganizationPlan.Entry(i, stage + "/Pack/" + file, file, 100L + i, i, "VIDEO", ""));
+        }
+        when(planner.plan(eq(stage), eq(season), anyList(), eq(series))).thenReturn(
+                new ManualIngestPlanner.Decision(LibraryOrganizationPlan.publish(stage, season, entries), List.of(), "PASS"));
         when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
-        var sources = List.of(temp + "/S02E01.mkv", temp + "/S02E02.mkv");
-        var targets = List.of(target + "/S02E01.mkv", target + "/S02E02.mkv");
-        String key = "CD2_STAGED:0:supplement";
-        doAnswer(call -> {
-            var cp = call.<CloudDrive2LibraryOrganizer.PublishRecheck>getArgument(2);
-            cp.scope(key, "supplement", sources, targets);
-            cp.save(key, com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer.ActionState.SENT);
-            throw new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2FileReview("1/2 S02E02 待核查");
-        }).doAnswer(call -> {
-            var cp = call.<CloudDrive2LibraryOrganizer.PublishRecheck>getArgument(2);
-            assertThat(cp.consumeFileRecheck(key, "supplement", sources, targets)).isTrue();
-            assertThat(cp.consumeFileRecheck(key, "supplement", sources, targets)).isFalse();
-            return null;
-        }).when(cd2).resume(any(), anyMap(), any());
-        startSeason();
-        var restarted = new ManualOrganization(mapper, json, tx, paths, client, scheduler,
-                planner, cd2, replacement, notices, mock(IngestTaskEvents.class), delivery, acceptance);
-        assertThat(restarted.status(row).phase()).isEqualTo("REVIEW");
-        assertThat(restarted.status(row).actions()).containsExactly("RECHECK");
+        restart(drive).start("series", "task", "hash", 17L, stage, season, series, "owner");
+        return drive;
+    }
+
+    private void elapseRecoveryWindow() throws Exception {
+        var s = manual.read(row);
+        s.observedAt -= 300_000;
+        s.batches.replaceAll((key,b) -> new OrganizationRecoveryJournal.PublicationBatch(key, b.operation(), b.sources(),
+                b.targets(), b.registered() - 300_000, b.returned(), b.confirmed(), b.blocked()));
+        row = new Row("series", "task", json.writeValueAsString(s), "MANUAL", row.status(), row.version(), "owner", 0, 0, null);
+    }
+
+    @Test void partialInternalRecoversTenOfTwentyAcrossRestart() throws Exception {
+        var drive = publishEpisodes(20);
+        assertThat(manual.status(row).message()).contains("10/20");
+        assertThat(manual.status(row).actions()).isEmpty();
+        assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis());
+        assertThat(manual.status(row).batches().get(0).returned()).isNull();
         verifyNoInteractions(delivery);
-        restarted.decide(row, "RECHECK", row.version());
-        restarted.run(row);
-        verify(cd2).capture(plan);
+        drive.failRead = true;
+        restart(drive).run(row);
+        drive.failRead = false;
+        restart(drive).run(row);
+        assertThat(manual.read(row).observedSources).hasSize(10);
+        assertThat(drive.moves).hasSize(1);
+        elapseRecoveryWindow();
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.moves.get(1)).isEqualTo(drive.moves.get(0).subList(10, 20));
+        assertThat(row.status()).as(manual.status(row).message()).isEqualTo("COMPLETE");
+        verify(delivery).enqueue(eq("TV"), anyString(), argThat(v -> v.size() == 20), any());
         verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
+        assertThat(drive.deletes).isZero();
+        restart(drive).cleanup(row);
+        assertThat(drive.deletes).isOne();
+        assertThat(row.nextCheck()).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test void failedRepairGateRestoresEvidenceButUnknownSubsetIsNeverReplayed() throws Exception {
+        var drive = publishEpisodes(20);
+        restart(drive).run(row);
+        elapseRecoveryWindow();
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        drive.onStageRead = () -> {
+            if (reads.incrementAndGet() == 2) throw new IllegalStateException("late read failure");
+        };
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(manual.read(row).sentSources).hasSize(20);
+        restart(drive).run(row);
+        elapseRecoveryWindow();
+        drive.loseMove = true;
+        restart(drive).run(row);
+        assertThat(manual.read(row).sentSources).hasSize(10);
+        for (int i = 0; i < 5; i++) {
+            elapseRecoveryWindow();
+            restart(drive).run(row);
+        }
+        assertThat(drive.moves).hasSize(2);
+        assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis() + 60_000);
+        assertThat(manual.status(row).actions()).isEmpty();
+        verifyNoInteractions(delivery);
+    }
+
+    @Test void completedCleanupIsDispatchedAfterRestartWithoutReservingTarget() {
+        var drive = publishEpisodes(2);
+        var real = drive.organizer(client);
+        var journal = new OrganizationRecoveryJournal(mapper, json, scheduler, client, real, acceptance);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "manual", restart(drive));
+        when(mapper.dueCleanup(anyLong())).thenReturn(row);
+        journal.startupGuardInstalled();
+        journal.cleanup();
+        var work = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).enqueueStageCleanup(work.capture());
+        work.getValue().run();
+        assertThat(drive.deletes).isOne();
+        assertThat(row.nextCheck()).isEqualTo(Long.MAX_VALUE);
+        verify(scheduler).retainOrganizationRecovery(anyString(), any(OpenListClient.OfflineDirectory.class), anyString());
+    }
+
+    @Test void contradictoryOrReplacedSourceNeverAuthorizesRepair() throws Exception {
+        var drive = publishEpisodes(20);
+        restart(drive).run(row);
+        elapseRecoveryWindow();
+        drive.tree.put(TARGET + "/E11.mkv", 111L);
+        restart(drive).run(row);
+        drive.tree.remove(TARGET + "/E11.mkv");
+        drive.swapped = STAGE + "/Pack/E11.mkv";
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(manual.read(row).observedSources).isEmpty();
+        assertThat(drive.deletes).isZero();
+        verifyNoInteractions(delivery);
+    }
+
+    @Test void cleanupBlockedBeforeWriteRetriesAfterSuccessWithoutTouchingLateFile() {
+        var drive = publishEpisodes(2);
+        assertThat(row.status()).as(manual.status(row).message()).isEqualTo("COMPLETE");
+        verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        drive.onStageRead = () -> {
+            if (reads.incrementAndGet() == 2) drive.tree.put(STAGE + "/late.mkv", 1L);
+        };
+        restart(drive).cleanup(row);
+        assertThat(drive.deletes).isZero();
+        assertThat(manual.read(row).batches.get(manual.read(row).cleanupKey).blocked()).isTrue();
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        drive.tree.remove(STAGE + "/late.mkv");
+        drive.swapped = STAGE;
+        restart(drive).cleanup(row);
+        assertThat(drive.deletes).isZero();
+        drive.swapped = null;
+        restart(drive).cleanup(row);
+        assertThat(drive.deletes).isOne();
+        assertThat(drive.tree).containsEntry(TARGET + "/E1.mkv", 101L);
+        verify(delivery).enqueue(any(), any(), any(), any());
+    }
+
+    @Test void cleanupUnknownReceiptNeverRepeatsDelete() {
+        var drive = publishEpisodes(2);
+        drive.loseDelete = true;
+        restart(drive).cleanup(row);
+        restart(drive).cleanup(row);
+        assertThat(drive.deletes).isOne();
+        assertThat(manual.read(row).cleanupKey).isNotNull();
+        drive.tree.remove(STAGE);
+        restart(drive).cleanup(row);
+        assertThat(manual.read(row).cleanupKey).isNull();
+        assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
     @Test void pendingSeriesResumesAtVerificationWithoutConfirmation() {
@@ -485,7 +610,7 @@ class ManualOrganizationTest {
         verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
     }
 
-    @Test void pendingSeriesStopsAfterThirtySecondsWithoutWriting() throws Exception {
+    @Test void pendingSeriesBacksOffAfterThirtySecondsWithoutWriting() throws Exception {
         when(cd2.capture(plan)).thenReturn(new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account"));
         when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
         doThrow(new OrganizationVerificationException("EMBY_SERIES_INDEX_OR_IDENTITY_PENDING", false))
@@ -495,7 +620,8 @@ class ManualOrganizationTest {
         state.identityWaitStarted = System.currentTimeMillis() - 30_000;
         row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
         manual.run(row);
-        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        assertThat(manual.status(row).actions()).isEmpty();
+        assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis());
         verify(acceptance, never()).prepareSeriesRepair(any());
     }
 
@@ -505,8 +631,9 @@ class ManualOrganizationTest {
         doThrow(new OrganizationVerificationException("EMBY_SERIES_IDENTITY_CONFLICT", true))
                 .when(acceptance).verify(eq("series"), any());
         startSeason();
-        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
+        assertThat(manual.status(row).actions()).isEmpty();
         verify(acceptance, never()).prepareSeriesRepair(any());
+        verify(acceptance, never()).recordCompletion(any(), any(), any());
     }
 
     @Test void seriesRepairPersistsIntentAndOnlyObservesAfterLostResponse() throws Exception {
@@ -553,8 +680,8 @@ class ManualOrganizationTest {
     @Test void failedGateCheckpointsCannotAuthorizeIdentityOrReplacement() {
         failPhase = "IDENTITY_CONFIRM";
         start("CONFIRM");
-        assertThat(manual.status(row).actions()).containsExactly("RECHECK");
-        continueWith("RECHECK");
+        assertThat(manual.status(row).actions()).isEmpty();
+        manual.run(row);
         assertThat(manual.status(row).phase()).isEqualTo("IDENTITY_CONFIRM");
         verifyNoInteractions(replacement);
         when(replacement.inspect("MOVIE", 42, null, plan)).thenReturn(new ManualReplacement.Existing(
@@ -620,34 +747,34 @@ class ManualOrganizationTest {
         verify(mapper, never()).manualStage(eq("movie"), eq("old"), eq("stopped"), eq("FAILED"), anyString());
     }
 
-    @Test void pausedVerificationCanBeReplacedOrRecheckedButNotRepublished() {
+    @Test void identityMismatchOnlyRechecksVerificationWithoutRepublishing() {
         var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
         when(cd2.capture(plan)).thenReturn(snapshot);
         when(delivery.status("manual_movie", "task")).thenReturn("COMPLETE");
         doThrow(new OrganizationVerificationException("EMBY_IDENTITY_MISMATCH", true)).doNothing()
                 .when(acceptance).verify(eq("movie"), any());
         start("PASS");
-        assertThat(manual.status(row).phase()).isEqualTo("REVIEW");
-        assertThat(manual.read(row).pausedAfterPublication()).isTrue();
-        verify(scheduler).markRecoveryIsolated("movie:task", manual.read(row).replacementTarget());
-        continueWith("RECHECK");
-        verify(scheduler).reserveOriginalResume("movie:task");
+        assertThat(manual.status(row).actions()).isEmpty();
+        verify(acceptance, never()).recordCompletion(any(), any(), any());
+        manual.run(row);
+        verify(scheduler, never()).markRecoveryIsolated(any(), any());
         verify(cd2).resume(any(), anyMap(), any());
         assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
-    @Test void lostDeliveryReceiptChecksManifestAndWaitsForExplicitResume() {
+    @Test void lostDeliveryReceiptChecksManifestAndAutoResumesOriginalDelivery() {
         var snapshot = new Snapshot(plan, "proof", Map.of(), List.of(), "CD2_STAGED", Map.of(), "account");
         when(cd2.capture(plan)).thenReturn(snapshot);
         doThrow(new IllegalStateException("receipt lost")).doNothing().when(delivery).enqueue(any(), any(), any(), any());
         start("PASS");
         when(delivery.status("manual_movie", "task")).thenReturn("FAILED");
-        continueWith("RECHECK");
-        assertThat(manual.status(row).actions()).containsExactly("RESUME");
+        manual.run(row);
+        assertThat(manual.status(row).actions()).isEmpty();
+        assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis());
         verify(delivery, never()).resumeSaved(any(), any());
-        verify(scheduler).markRecoveryIsolated("movie:task", manual.read(row).replacementTarget());
+        verify(scheduler, never()).markRecoveryIsolated(anyString(), any());
         when(delivery.status("manual_movie", "task")).thenReturn("FAILED", "COMPLETE");
-        continueWith("RESUME");
+        manual.run(row);
         verify(delivery).resumeSaved("manual_movie", "task");
         verify(cd2).resume(eq(snapshot), anyMap(), any());
         verify(acceptance).recordCompletion(eq("movie"), eq("task"), any());

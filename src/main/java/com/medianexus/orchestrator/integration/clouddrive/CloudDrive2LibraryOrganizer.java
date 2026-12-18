@@ -34,6 +34,27 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         RetryPermit permit(String key, List<String> sources, List<String> targets);
     }
 
+    /** 由手动整理日志持久化每次观察及本轮实际授权的子集。 */
+    public interface AutomaticRecovery extends PublishRecheck {
+        void deferCleanup(String key);
+        void freezeSources(Map<Integer, String> stamps);
+        void repairNotSent();
+        boolean authorizeRepair(String key, String operation, List<String> sources, List<String> targets,
+                                Map<Integer, String> remaining, long settleMillis);
+    }
+
+    public void verifyDelivery(Snapshot snapshot, String cleanupKey) {
+        try (var publication = publication(snapshot.plan(), "verify")) {
+            publication.verifyDelivery(snapshot, cleanupKey);
+        }
+    }
+
+    public void cleanupStage(Snapshot snapshot, String key, Map<String, ActionState> actions, Checkpoint checkpoint) {
+        try (var publication = publication(snapshot.plan(), "cleanup")) {
+            publication.cleanupStage(snapshot, key, actions, checkpoint);
+        }
+    }
+
     public record RetryPermit(long registered, long checked, Runnable verifyBackup, Runnable consume) {}
 
 
