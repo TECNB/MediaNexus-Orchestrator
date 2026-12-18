@@ -38,6 +38,30 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class CloudDrive2PublicationTest {
+    @Test void rmdirNeverFollowsLinksOrRemovesLateFiles(@org.junit.jupiter.api.io.TempDir java.nio.file.Path mount) throws Exception {
+        var relative = java.nio.file.Path.of("stage/task");
+        var task = java.nio.file.Files.createDirectories(mount.resolve(relative));
+        var late = java.nio.file.Files.createFile(task.resolve("late.txt"));
+        try (var root = java.nio.file.Files.newDirectoryStream(mount)) {
+            if (!(root instanceof java.nio.file.SecureDirectoryStream<?>)) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> drive.removeEmptyDirectory(mount, relative))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("不支持安全删除");
+                assertThat(late).exists();
+                return;
+            }
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> drive.removeEmptyDirectory(mount, relative))
+                .isInstanceOf(java.io.UncheckedIOException.class);
+        assertThat(late).exists();
+        java.nio.file.Files.delete(late);
+        java.nio.file.Files.createSymbolicLink(mount.resolve("alias"), task.getParent());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> drive.removeEmptyDirectory(mount, java.nio.file.Path.of("alias/task")))
+                .isInstanceOf(java.io.UncheckedIOException.class);
+        assertThat(task).exists();
+        drive.removeEmptyDirectory(mount, relative);
+        assertThat(task).doesNotExist();
+    }
+
     private static final String STAGE = "/pikpak/MediaNexus-Ingest/49db26d5-5df1-4ea3-b7bb-77d58fca2eed";
     private static final String TARGET = "/pikpak/TV/Show/Season 01";
     private static final String CLOUD = STAGE.replace("/pikpak", "/Cloud");

@@ -459,6 +459,8 @@ public class OrganizationRecoveryJournal {
     }
 
     private static String processIdentity() {
+        String locked = OrganizationOwnerLock.current();
+        if (locked != null) return locked;
         try {
             String kernel = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/sys/kernel/random/boot_id"))
                     + java.nio.file.Files.readSymbolicLink(java.nio.file.Path.of("/proc/self/ns/pid"));
@@ -470,6 +472,7 @@ public class OrganizationRecoveryJournal {
 
     private boolean priorProcessGone(String owner) {
         if (owner.startsWith("RETIRED:")) return true;
+        if (owner.startsWith("lock-")) return OrganizationOwnerLock.exited(owner);
         String[] prior = owner.split(":", -1);
         String[] current = process.split(":", -1);
         if (prior.length != 3 || current.length != 3 || !prior[0].equals(current[0])) return false;

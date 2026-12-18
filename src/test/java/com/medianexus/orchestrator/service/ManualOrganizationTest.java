@@ -450,11 +450,15 @@ class ManualOrganizationTest {
     }
 
     private RecoveryDrive publishEpisodes(int count) {
+        return publishEpisodes(count, "series", "TV");
+    }
+
+    private RecoveryDrive publishEpisodes(int count, String type, String category) {
         var drive = new RecoveryDrive();
         String stage = STAGE.replace("/Cloud", "/pikpak");
         String season = TARGET.replace("/Cloud", "/pikpak");
-        var series = new ManualIngestPlanner.Input("TV", 42, "Show", null, null, 1, null, null);
-        when(paths.media("task", "TV", season)).thenReturn(stage);
+        var series = new ManualIngestPlanner.Input(category, 42, "Show", null, null, 1, null, null);
+        when(paths.media("task", category, season)).thenReturn(stage);
         when(client.offlineDirectoryForPath(anyString())).thenReturn(new OpenListClient.OfflineDirectory("account", "/", "/"));
         var entries = new java.util.ArrayList<LibraryOrganizationPlan.Entry>();
         for (int i = 1; i <= count; i++) {
@@ -464,8 +468,8 @@ class ManualOrganizationTest {
         }
         when(planner.plan(eq(stage), eq(season), anyList(), eq(series))).thenReturn(
                 new ManualIngestPlanner.Decision(LibraryOrganizationPlan.publish(stage, season, entries), List.of(), "PASS"));
-        when(delivery.status("manual_series", "task")).thenReturn("COMPLETE");
-        restart(drive).start("series", "task", "hash", 17L, stage, season, series, "owner");
+        when(delivery.status("manual_" + type, "task")).thenReturn("COMPLETE");
+        restart(drive).start(type, "task", "hash", 17L, stage, season, series, "owner");
         return drive;
     }
 
@@ -474,11 +478,13 @@ class ManualOrganizationTest {
         s.observedAt -= 300_000;
         s.batches.replaceAll((key,b) -> new OrganizationRecoveryJournal.PublicationBatch(key, b.operation(), b.sources(),
                 b.targets(), b.registered() - 300_000, b.returned(), b.confirmed(), b.blocked()));
-        row = new Row("series", "task", json.writeValueAsString(s), "MANUAL", row.status(), row.version(), "owner", 0, 0, null);
+        row = new Row(row.taskType(), "task", json.writeValueAsString(s), "MANUAL", row.status(), row.version(), "owner", 0, 0, null);
     }
 
-    @Test void partialInternalRecoversTenOfTwentyAcrossRestart() throws Exception {
-        var drive = publishEpisodes(20);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"series,TV", "anime,ANIME"})
+    void partialInternalRecoversTenOfTwentyAcrossRestart(String type, String category) throws Exception {
+        var drive = publishEpisodes(20, type, category);
         assertThat(manual.status(row).message()).contains("10/20");
         assertThat(manual.status(row).actions()).isEmpty();
         assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis());
@@ -495,8 +501,8 @@ class ManualOrganizationTest {
         assertThat(drive.moves).hasSize(2);
         assertThat(drive.moves.get(1)).isEqualTo(drive.moves.get(0).subList(10, 20));
         assertThat(row.status()).as(manual.status(row).message()).isEqualTo("COMPLETE");
-        verify(delivery).enqueue(eq("TV"), anyString(), argThat(v -> v.size() == 20), any());
-        verify(acceptance).recordCompletion(eq("series"), eq("task"), any());
+        verify(delivery).enqueue(eq(category), anyString(), argThat(v -> v.size() == 20), any());
+        verify(acceptance).recordCompletion(eq(type), eq("task"), any());
         assertThat(drive.deletes).isZero();
         restart(drive).cleanup(row);
         assertThat(drive.deletes).isOne();
@@ -581,6 +587,30 @@ class ManualOrganizationTest {
         assertThat(drive.deletes).isOne();
         assertThat(drive.tree).containsEntry(TARGET + "/E1.mkv", 101L);
         verify(delivery).enqueue(any(), any(), any(), any());
+    }
+
+    @Test void lateFileAfterFinalCheckSurvivesCleanup() {
+        var drive = publishEpisodes(2);
+        drive.lateFile = true;
+        restart(drive).cleanup(row);
+        assertThat(drive.tree).containsEntry(STAGE + "/Pack/late.mkv", 1L);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.deletes).isZero();
+    }
+
+    @Test void delayedSuccessfulRepairDoesNotResend() throws Exception {
+        var drive = publishEpisodes(20);
+        drive.delayedMove = true;
+        for (int i = 0; i < 6; i++) {
+            restart(drive).run(row);
+            elapseRecoveryWindow();
+        }
+        assertThat(drive.moves).hasSize(2);
+        for (String source : drive.moves.get(1))
+            drive.tree.put(TARGET + source.substring(source.lastIndexOf('/')), drive.tree.remove(source));
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(2);
+        assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
     @Test void cleanupUnknownReceiptNeverRepeatsDelete() {

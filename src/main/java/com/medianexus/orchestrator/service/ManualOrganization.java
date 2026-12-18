@@ -371,7 +371,7 @@ class ManualOrganization {
     }
 
     private static boolean media(Row row) {
-        return "movie".equals(row.taskType()) || "series".equals(row.taskType());
+        return Set.of("movie", "series", "anime").contains(row.taskType());
     }
 
     private static long nextCheck(int attempt) {
@@ -506,8 +506,8 @@ class ManualOrganization {
                     || remaining.isEmpty() || !s.sentSources.entrySet().containsAll(remaining.entrySet())
                     || sources.stream().anyMatch(path -> !path.startsWith(s.temp + "/"))) return false;
             // 无回执只允许有实际进展的 Skip 移动。未知改名、整批未动或相同差额只观察。
-            if (batch.returned() == null && (!Set.of("publishFiles", "supplement", "gather").contains(operation)
-                    || remaining.size() >= s.sentSources.size())) return false;
+            if (remaining.size() >= s.sentSources.size()) return false;
+            if (batch.returned() == null && !Set.of("publishFiles", "supplement", "gather").contains(operation)) return false;
             long now = System.currentTimeMillis();
             observed = true;
             if (!remaining.equals(s.observedSources)) {

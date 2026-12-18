@@ -89,7 +89,7 @@ public interface OrganizationJournalMapper {
         SELECT task_type AS taskType,task_id AS taskId,payload,phase,status,version,owner_token AS ownerToken,
                next_check AS nextCheck,attempt,last_error AS lastError
         FROM library_organization_journal WHERE status='COMPLETE' AND next_check BETWEEN 1 AND #{now}
-          AND phase='MANUAL' AND task_type IN ('movie','series') ORDER BY next_check LIMIT 1
+          AND phase='MANUAL' AND task_type IN ('movie','series','anime') ORDER BY next_check LIMIT 1
         """)
     Row dueCleanup(@Param("now") long now);
 

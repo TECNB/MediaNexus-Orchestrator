@@ -20,6 +20,8 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     public int deletes;
     public boolean loseDelete;
     public boolean loseMove;
+    public boolean delayedMove;
+    public boolean lateFile;
     public boolean failRead;
     public String swapped;
     public Runnable onStageRead = () -> {};
@@ -50,6 +52,7 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     @Override public void move(List<String> sources, String directory) {
         moves.add(List.copyOf(sources));
         assertThat(directory).isEqualTo(TARGET);
+        if (delayedMove) return;
         if (loseMove) throw new CloudDrive2ClientException("lost", Status.Code.INTERNAL, null);
         for (String source : sources.stream().limit(10).toList()) {
             String dest = join(directory, fileName(source));
@@ -59,11 +62,18 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
         if (sources.size() > 10) throw new CloudDrive2ClientException("partial", Status.Code.INTERNAL, null);
     }
 
-    @Override public void delete(List<String> paths) {
-        assertThat(paths).containsExactly(STAGE);
-        deletes++;
-        if (loseDelete) throw new CloudDrive2ClientException("lost", Status.Code.DEADLINE_EXCEEDED, null);
-        tree.keySet().removeIf(p -> p.equals(STAGE) || p.startsWith(STAGE + "/"));
+    @Override public void delete(List<String> paths) { throw new AssertionError("禁止递归删除"); }
+
+    @Override public void removeEmptyDirectory(java.nio.file.Path mount, java.nio.file.Path relative) {
+        String path = "/Cloud/" + relative;
+        if (lateFile) tree.put(STAGE + "/Pack/late.mkv", 1L);
+        if (tree.keySet().stream().anyMatch(p -> p.startsWith(path + "/")))
+            throw new IllegalStateException("nonempty");
+        if (path.equals(STAGE)) {
+            deletes++;
+            if (loseDelete) throw new CloudDrive2ClientException("lost", Status.Code.DEADLINE_EXCEEDED, null);
+        }
+        assertThat(tree.remove(path)).isEqualTo(-1L);
     }
 
     @Override public void createFolder(String parent, String folder) { throw new AssertionError(); }

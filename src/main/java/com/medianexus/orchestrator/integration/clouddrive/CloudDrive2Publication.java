@@ -294,7 +294,16 @@ final class CloudDrive2Publication implements AutoCloseable {
                 checkpoint.blockedBeforeWrite(key);
                 throw unsent;
             }
-            step.write().run();
+            // CD2 DeleteFiles 递归删除。挂载端只允许对冻结的目录逐层 rmdir。
+            for (String directory : before.keySet().stream()
+                    .filter(path -> path.equals(stage) || path.startsWith(stage + "/"))
+                    .sorted(java.util.Comparator.reverseOrder()).toList()) {
+                var relative = java.nio.file.Path.of(paths.ingest()).relativize(java.nio.file.Path.of(directory));
+                var mount = java.nio.file.Path.of(paths.media());
+                if (!paths.fromMedia(mount.resolve(relative).toString()).equals(paths.fromIngest(directory)))
+                    throw blocked("清理挂载路径不符");
+                files.removeEmptyDirectory(mount, relative);
+            }
             checkpoint.returned(key);
             if (stagePresent(snapshot, stage, before)) throw blocked("等待清理结果");
         }
