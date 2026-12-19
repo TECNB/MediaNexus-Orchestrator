@@ -137,13 +137,15 @@ public class LocalSubtitleImport {
         try {
             long size = 0;
             long expanded = 0;
+            int entries = 0;
             for (var upload : uploads) {
                 var extracted = archives.extract(upload);
                 dirs.add(extracted.workDir());
                 skipped.addAll(extracted.ignoredEntries());
                 expanded += extracted.entries().stream().mapToLong(ExtractedSubtitleEntry::size).sum();
+                entries += extracted.entries().size();
                 if (expanded > limits.getMaxTotalExtractedSize().toBytes()
-                        || plans.size() + extracted.entries().size() > limits.getMaxEntryCount())
+                        || entries > limits.getMaxEntryCount())
                     throw new BusinessException(ErrorCode.BAD_REQUEST, "字幕总数或解压大小超过限制");
                 try (var paths = Files.walk(extracted.workDir())) {
                     for (Path p : paths.filter(Files::isRegularFile).toList()) size += Files.size(p);
@@ -156,28 +158,28 @@ public class LocalSubtitleImport {
                         int episode = episode(entry.originalName(), selected.video().season());
                         hits = scope.stream().filter(t -> t.video().episode() == episode).toList();
                     }
-                    int index = plans.size();
-                    if (hits.size() != 1) {
-                        plans.add(new Plan(new Candidate(index, entry.originalPath(), "", "",
-                                hits.isEmpty() ? "未匹配本季视频" : "同集有多个版本", "und", List.of(), false), "", "", null, null));
+                    if (hits.isEmpty()) {
+                        plans.add(new Plan(new Candidate(plans.size(), entry.originalPath(), "", "",
+                                "未匹配本季视频", "und", List.of(), false), "", "", null, null));
                         continue;
                     }
-                    Target t = hits.get(0);
                     String evidence = old == null ? detected(entry) : old.language();
                     String lang = evidence.equals("und") && old == null ? fallback : evidence;
-                    Path path = t.video().path();
-                    String base = old == null ? stem(path) + "." + lang : stem(old.path());
-                    Path dest = path.resolveSibling(base + "." + entry.extension());
-                    String blocked = blocked(t, lang, dest, old);
-                    var options = old == null && !blocked.isEmpty()
-                            ? t.files().stream().filter(f -> f.language().equals(lang)).toList() : List.<FileRef>of();
-                    var ids = options.stream().filter(f -> blocked(t, lang, dest, f).isEmpty()).map(FileRef::id).toList();
-                    boolean automatic = options.size() == 1 && ids.size() == 1 && !lang.equals("zh") && !lang.equals("und")
-                            && evidence.equals(lang) && !ambiguousLanguage(entry.originalPath())
-                            && !ambiguousLanguage(options.get(0).path().getFileName().toString());
-                    var row = new Candidate(index, entry.originalPath(), t.id(), dest.getFileName().toString(),
-                            blocked, lang, ids, automatic);
-                    plans.add(new Plan(row, t.id(), lang, entry.localPath(), dest));
+                    for (Target t : hits) {
+                        Path path = t.video().path();
+                        String base = old == null ? stem(path) + "." + lang : stem(old.path());
+                        Path dest = path.resolveSibling(base + "." + entry.extension());
+                        String blocked = blocked(t, lang, dest, old);
+                        var options = old == null && !blocked.isEmpty()
+                                ? t.files().stream().filter(f -> f.language().equals(lang)).toList() : List.<FileRef>of();
+                        var ids = options.stream().filter(f -> blocked(t, lang, dest, f).isEmpty()).map(FileRef::id).toList();
+                        boolean automatic = options.size() == 1 && ids.size() == 1 && !lang.equals("zh") && !lang.equals("und")
+                                && evidence.equals(lang) && !ambiguousLanguage(entry.originalPath())
+                                && !ambiguousLanguage(options.get(0).path().getFileName().toString());
+                        var row = new Candidate(plans.size(), entry.originalPath(), t.id(), dest.getFileName().toString(),
+                                blocked, lang, ids, automatic);
+                        plans.add(new Plan(row, t.id(), lang, entry.localPath(), dest));
+                    }
                 }
             }
             String id = UUID.randomUUID().toString();
@@ -221,7 +223,7 @@ public class LocalSubtitleImport {
     private static boolean ambiguousLanguage(String name) {
         String text = name.toLowerCase(Locale.ROOT);
         return text.matches(".*(简繁|繁简|簡繁|繁簡).*")
-                || text.matches(".*(chs|zh[-_]cn|简体|简中|簡體).*") && text.matches(".*(cht|zh[-_]tw|繁体|繁中|繁體).*");
+                || text.matches(".*(chs|zh[-_]cn|简体|简中|簡中|簡體).*") && text.matches(".*(cht|zh[-_]tw|繁体|繁中|繁體).*");
     }
 
     private String detected(ExtractedSubtitleEntry entry) throws IOException {

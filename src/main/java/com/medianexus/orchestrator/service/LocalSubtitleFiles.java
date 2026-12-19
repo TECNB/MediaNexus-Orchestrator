@@ -53,7 +53,7 @@ public class LocalSubtitleFiles {
 
     static String language(String text) {
         String code = text.toLowerCase(Locale.ROOT).replace('_','-');
-        if (code.matches(".*(简中|简体|简英|簡英|簡體).*") || token(code,"chs|zh-cn|zh-hans|gb|gbk|sc|simplified")) return "zh-CN";
+        if (code.matches(".*(简中|簡中|简体|简英|簡英|簡體).*") || token(code,"chs|zh-cn|zh-hans|gb|gbk|sc|simplified")) return "zh-CN";
         if (code.matches(".*(繁中|繁体|繁英|繁體).*") || token(code,"cht|zh-tw|zh-hk|zh-hant|big5|tc|traditional")) return "zh-TW";
         if (token(code,"zh|zho|chi|chinese") || code.contains("中文")) return "zh";
         if (token(code,"en|eng|english") || code.contains("英文")) return "en";

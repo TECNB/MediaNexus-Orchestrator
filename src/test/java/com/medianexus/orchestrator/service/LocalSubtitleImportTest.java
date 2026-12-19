@@ -134,6 +134,27 @@ class LocalSubtitleImportTest {
         assertTrue(Files.exists(keep) && Files.exists(first));
     }
 
+    @Test void episodeVersions() throws Exception {
+        var item = new ObjectMapper().createObjectNode().put("SeriesId","2").put("Id","ep1")
+                .put("ParentIndexNumber",1).put("IndexNumber",1);
+        var sources = item.putArray("MediaSources");
+        for (String quality : List.of("1080p", "2160p")) {
+            Path path = Files.writeString(dir.resolve("Show.S01E01." + quality + ".strm"), "video");
+            sources.addObject().put("Id",quality).put("Path",path.toString());
+        }
+        when(emby.subtitleItems(isNull(),eq("2"),eq("Episode"),anyString())).thenReturn(List.of(item));
+        var versions = imports.list("tv","2");
+        var preview = imports.preview("tv","2",versions.get(0).id(),"","und",
+                List.of(sub("少年法庭.S01E01.第.1.集.簡中.srt"), sub("S02E01.srt")));
+        assertEquals(3, preview.files().size());
+        assertEquals(versions.stream().map(v -> v.id()).toList(),
+                preview.files().stream().limit(2).map(c -> c.video()).toList());
+        assertEquals("未匹配本季视频", preview.files().get(2).reason());
+        assertEquals(2, imports.commit(new Selection(preview.id(), List.of(0,1))).completed());
+        for (String quality : List.of("1080p", "2160p"))
+            assertEquals(SRT, Files.readString(dir.resolve("Show.S01E01." + quality + ".zh-CN.srt")));
+    }
+
     @Test void season() throws Exception {
         Path original = Files.writeString(dir.resolve("Show.S01E01.chs.ass"), "existing");
         var p = imports.preview("tv","2",video,"","zh-CN",
