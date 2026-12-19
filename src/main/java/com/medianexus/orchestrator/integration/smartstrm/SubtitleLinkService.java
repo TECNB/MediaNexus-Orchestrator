@@ -59,6 +59,42 @@ public final class SubtitleLinkService {
 
     public record Expected(Path pointer, Path track, Path original) {}
 
+    public static String sharedStem(Path pointer) {
+        String name = pointer.getFileName().toString();
+        String stem = name.substring(0, name.lastIndexOf('.'));
+        int split = stem.lastIndexOf(" - ");
+        return split > 0 && LABEL.matcher(stem.substring(split + 3)).matches()
+                ? stem.substring(0, split) : stem;
+    }
+
+    /** 只接受本目录内由当前原件和内容修订推导出的链接。 */
+    public static Map<Path, Path> linkedOriginals(Path dir) throws IOException {
+        var originals = new HashMap<Path, Path>();
+        for (var entry : plan(dir, new HashMap<>(), null)) {
+            Path link = entry.track();
+            if (Files.isSymbolicLink(link) && Files.readSymbolicLink(link).equals(entry.original().getFileName()))
+                originals.put(link, entry.original());
+        }
+        return originals;
+    }
+
+    /** 手动补充只维护本次选中的播放源，不能借机清理同目录的其他字幕。 */
+    public static Map<Path, List<Expected>> syncOriginals(Path dir, Map<Path, Set<Path>> pointers) throws IOException {
+        if (!dir.toRealPath().equals(dir)) throw new IOException("字幕目录已变化");
+        synchronized (LOCKS[Math.floorMod(dir.hashCode(), LOCKS.length)]) {
+            var changed = new LinkedHashMap<Path, List<Expected>>();
+            var stale = new HashMap<Path, Path>();
+            var selected = new ArrayList<Expected>();
+            for (var entry : plan(dir, stale, null)) {
+                if (pointers.getOrDefault(entry.original(), Set.of()).contains(entry.pointer())) selected.add(entry);
+                else stale.remove(entry.track());
+            }
+            stale.entrySet().removeIf(e -> !pointers.containsKey(dir.resolve(e.getValue())));
+            apply(dir, selected, stale, changed);
+            return changed;
+        }
+    }
+
     public static List<Expected> expected(Path pointer) throws IOException {
         var dir = pointer.getParent();
         if (!Files.isRegularFile(pointer, NOFOLLOW_LINKS) || Files.isSymbolicLink(dir))
@@ -89,9 +125,8 @@ public final class SubtitleLinkService {
                 if (!name.endsWith(".strm") || pointer != null && !file.equals(pointer)) continue;
                 if (attrs.size() == 0) throw new IOException("指针未完成");
                 String stem = name.substring(0, name.length() - 5);
-                int split = stem.lastIndexOf(" - ");
-                if (split > 0 && LABEL.matcher(stem.substring(split + 3)).matches())
-                    groups.computeIfAbsent(stem.substring(0, split), k -> new ArrayList<>()).add(stem);
+                String base = sharedStem(file);
+                if (!base.equals(stem)) groups.computeIfAbsent(base, k -> new ArrayList<>()).add(stem);
             }
         }
         for (var group : groups.entrySet()) {
@@ -146,7 +181,12 @@ public final class SubtitleLinkService {
 
     private static void reconcile(Path dir, Path alias, Map<Path, List<Expected>> changed) throws IOException {
         var stale = new HashMap<Path, Path>();
-        for (var entry : plan(dir, stale, null)) {
+        apply(alias, plan(dir, stale, null), stale, changed);
+    }
+
+    private static void apply(Path alias, List<Expected> entries, Map<Path, Path> stale,
+                              Map<Path, List<Expected>> changed) throws IOException {
+        for (var entry : entries) {
             Path link = entry.track();
             Path target = entry.original().getFileName();
             if (!entry.original().equals(link)) {

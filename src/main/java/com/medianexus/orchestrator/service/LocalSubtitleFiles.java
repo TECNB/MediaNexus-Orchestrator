@@ -7,6 +7,7 @@ import com.medianexus.orchestrator.dto.subtitle.LocalSubtitles.*;
 import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.emby.SubtitleContent;
 import com.medianexus.orchestrator.service.SubtitleLibrary.VideoSource;
+import com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -34,7 +35,11 @@ public class LocalSubtitleFiles {
         });
     }
 
-    record FileRef(Path path, String id, String language, String format, long size) {}
+    record FileRef(Path path, Path track, String version, String language, String format, long size) {
+        String id() {
+            return path.equals(track) ? version : trackId(version, track);
+        }
+    }
     record Target(VideoSource video, String id, List<FileRef> files, List<String> internal, List<String> other) {
         FileRef require(String fileId) {
             return files.stream().filter(f -> f.id().equals(fileId)).findFirst()
@@ -79,12 +84,16 @@ public class LocalSubtitleFiles {
 
     List<Target> inspect(List<VideoSource> sources) throws IOException {
         Map<Path,List<Path>> directories = new HashMap<>();
+        Map<Path, Path> linked = new HashMap<>();
         List<Target> results = new ArrayList<>();
         for (var video : sources) {
             Path dir = video.path().getParent();
             if (!directories.containsKey(dir)) {
                 try (var stream = Files.list(dir)) {
-                    directories.put(dir, stream.sorted().toList());
+                    var paths = stream.sorted().toList();
+                    directories.put(dir, paths);
+                    if (paths.stream().anyMatch(p -> p.getFileName().toString().contains(".rmn") && Files.isSymbolicLink(p)))
+                        linked.putAll(SubtitleLinkService.linkedOriginals(dir));
                 }
             }
             List<Path> siblings = directories.get(dir);
@@ -97,9 +106,10 @@ public class LocalSubtitleFiles {
                 if (!FORMATS.contains(format)) continue;
                 // 同目录可能同时存在 Movie.strm 与 Movie.4K.strm，字幕归最长视频名。
                 if (belongsToLongerVideo(path, prefix)) continue;
-                var attr = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                Path original = linked.getOrDefault(path, path);
+                var attr = Files.readAttributes(original, BasicFileAttributes.class, NOFOLLOW_LINKS);
                 if (!attr.isRegularFile()) continue;
-                files.add(new FileRef(path, identity(path, attr), language(stem(path).substring(prefix.length())),
+                files.add(new FileRef(original, path, identity(original, attr), language(stem(path).substring(prefix.length())),
                         format, attr.size()));
             }
             List<String> internal = new ArrayList<>(), other = new ArrayList<>();
@@ -126,9 +136,9 @@ public class LocalSubtitleFiles {
 
     private static boolean refersTo(JsonNode track, FileRef file, VideoSource video) {
         String ref = track.path("Path").asText("");
-        if (file.path().toString().equals(ref) || video.indexedPath(file.path()).equals(ref)) return true;
+        if (file.track().toString().equals(ref) || video.indexedPath(file.track()).equals(ref)) return true;
         String source = video.source().path("Path").asText("");
-        return source.startsWith("/") && Path.of(source).resolveSibling(file.path().getFileName()).toString().equals(ref);
+        return source.startsWith("/") && Path.of(source).resolveSibling(file.track().getFileName()).toString().equals(ref);
     }
 
     Video describe(Target target) {
@@ -164,7 +174,7 @@ public class LocalSubtitleFiles {
                 }
                 break;
             }
-            if (!currentId(file.path()).equals(file.id())) throw conflict("核验期间字幕已变化，请刷新");
+            if (!currentId(file.path()).equals(file.version())) throw conflict("核验期间字幕已变化，请刷新");
             var log = new ArrayList<>(events.getOrDefault(file.id(), List.of()));
             if (log.isEmpty()) log.add(now("发现本地文件"));
             if (!log.get(log.size()-1).text().equals(status)) log.add(now(status));
@@ -183,8 +193,18 @@ public class LocalSubtitleFiles {
         });
     }
 
+    private static String trackId(String version, Path track) {
+        return UUID.nameUUIDFromBytes((version + "|" + track).getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    void linked(Target target, Path original, Path track) throws IOException {
+        String version = currentId(original);
+        events.put(trackId(version, track), events.getOrDefault(version, List.of()));
+        record(target, "已关联 " + original.getFileName());
+    }
+
     void remove(Target target, FileRef file) throws IOException {
-        if (!currentId(target.video().path()).equals(target.id()) || !currentId(file.path()).equals(file.id()))
+        if (!currentId(target.video().path()).equals(target.id()) || !currentId(file.path()).equals(file.version()))
             throw conflict("删除目标已变化，请刷新");
         Files.delete(file.path());
         record(target, "已删除 " + file.path().getFileName());
@@ -199,7 +219,7 @@ public class LocalSubtitleFiles {
             Files.copy(source, temp, StandardCopyOption.REPLACE_EXISTING);
             Files.setPosixFilePermissions(temp, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
             if (belongsToLongerVideo(destination, stem(video))) throw conflict("同目录存在更匹配的视频");
-            if (old != null && !currentId(old.path()).equals(old.id())) throw conflict("原字幕已变化");
+            if (old != null && !currentId(old.path()).equals(old.version())) throw conflict("原字幕已变化");
             if (old != null && old.path().equals(destination)) {
                 Files.move(temp, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } else {
@@ -207,7 +227,7 @@ public class LocalSubtitleFiles {
                 Files.createLink(destination, temp);
                 if (old != null) {
                     try {
-                        if (!currentId(old.path()).equals(old.id())) throw conflict("原字幕已变化");
+                        if (!currentId(old.path()).equals(old.version())) throw conflict("原字幕已变化");
                         Files.delete(old.path());
                     } catch (IOException | RuntimeException failure) {
                         if (Files.isSameFile(destination, temp)) Files.delete(destination);

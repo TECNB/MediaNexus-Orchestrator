@@ -23,7 +23,8 @@ public final class LocalSubtitles {
     public record Preview(String id, List<Candidate> files, List<String> skipped) {}
     @Schema(description = "匹配到的字幕；reason 非空不可直接新增，replaceIds 为可明确替换的原文件版本")
     public record Candidate(int index, String original, String video, String target, String reason,
-                            String language, List<String> replaceIds, boolean autoReplace) {}
+                            String language, List<String> replaceIds, boolean autoReplace,
+                            @Schema(description = "本次预览内同一落盘原件共用的编号，未匹配为 -1") int originalIndex) {}
     @Schema(description = "确认预览中勾选的条目")
     public record Selection(String id, List<Integer> indexes,
             @Schema(description = "可选，每个替换项必须明确指定原文件版本") List<Replacement> replacements) {

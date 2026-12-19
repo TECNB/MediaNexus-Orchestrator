@@ -9,6 +9,7 @@ import com.medianexus.orchestrator.service.LocalSubtitleFiles.*;
 import com.medianexus.orchestrator.service.SubtitleArchiveExtractor.*;
 import jakarta.annotation.PreDestroy;
 import com.medianexus.orchestrator.model.User;
+import com.medianexus.orchestrator.integration.smartstrm.SubtitleLinkService;
 import java.io.IOException;
 import java.nio.file.*;
 import java.time.Instant;
@@ -43,7 +44,7 @@ public class LocalSubtitleImport {
         this.emby = emby;
     }
 
-    private record Plan(Candidate row, String videoId, String language, Path source, Path destination) {}
+    private record Plan(Candidate row, String videoId, String language, Path source, Path destination, String reuse) {}
     private record Pending(Long owner, Instant expiry, String type, String work, String oldId,
                            List<Plan> plans, List<Path> dirs, long bytes, List<Event> trace) {}
     private final Map<String, Pending> pending = new HashMap<>();
@@ -132,6 +133,7 @@ public class LocalSubtitleImport {
         var scope = old == null ? scope(type, targets, video) : List.of(selected);
         List<Path> dirs = new ArrayList<>();
         List<Plan> plans = new ArrayList<>();
+        Map<Path, Integer> originals = new HashMap<>();
         List<String> skipped = new ArrayList<>();
         var received = now("已接收字幕");
         try {
@@ -160,16 +162,22 @@ public class LocalSubtitleImport {
                     }
                     if (hits.isEmpty()) {
                         plans.add(new Plan(new Candidate(plans.size(), entry.originalPath(), "", "",
-                                "未匹配本季视频", "und", List.of(), false), "", "", null, null));
+                                "未匹配本季视频", "und", List.of(), false, -1), "", "", null, null, null));
                         continue;
                     }
                     String evidence = old == null ? detected(entry) : old.language();
                     String lang = evidence.equals("und") && old == null ? fallback : evidence;
                     for (Target t : hits) {
                         Path path = t.video().path();
-                        String base = old == null ? stem(path) + "." + lang : stem(old.path());
+                        String stem = stem(path);
+                        if (!"movies".equals(type) && t.files().stream().noneMatch(f ->
+                                f.language().equals(lang) && f.track().equals(f.path())))
+                            stem = SubtitleLinkService.sharedStem(path);
+                        String base = old == null ? stem + "." + lang : stem(old.path());
                         Path dest = path.resolveSibling(base + "." + entry.extension());
-                        String blocked = blocked(t, lang, dest, old);
+                        String reuse = old == null && !stem.equals(stem(path))
+                                ? reusable(t, lang, dest, entry.localPath()) : null;
+                        String blocked = reuse == null ? blocked(t, lang, dest, old) : "";
                         var options = old == null && !blocked.isEmpty()
                                 ? t.files().stream().filter(f -> f.language().equals(lang)).toList() : List.<FileRef>of();
                         var ids = options.stream().filter(f -> blocked(t, lang, dest, f).isEmpty()).map(FileRef::id).toList();
@@ -177,8 +185,8 @@ public class LocalSubtitleImport {
                                 && evidence.equals(lang) && !ambiguousLanguage(entry.originalPath())
                                 && !ambiguousLanguage(options.get(0).path().getFileName().toString());
                         var row = new Candidate(plans.size(), entry.originalPath(), t.id(), dest.getFileName().toString(),
-                                blocked, lang, ids, automatic);
-                        plans.add(new Plan(row, t.id(), lang, entry.localPath(), dest));
+                                blocked, lang, ids, automatic, originals.computeIfAbsent(dest, key -> originals.size()));
+                        plans.add(new Plan(row, t.id(), lang, entry.localPath(), dest, reuse));
                     }
                 }
             }
@@ -248,13 +256,24 @@ public class LocalSubtitleImport {
         return "und";
     }
 
+    // 单独给另一版补链接时，只有与预览来源逐字节相同的原件才可直接复用。
+    private static String reusable(Target target, String lang, Path dest, Path source) throws IOException {
+        if (!Files.isRegularFile(dest, LinkOption.NOFOLLOW_LINKS) || hasLanguage(target, lang)) return null;
+        String version = currentId(dest);
+        return Files.mismatch(dest, source) == -1 ? version : null;
+    }
+
+    private static boolean hasLanguage(Target target, String lang) {
+        return target.files().stream().anyMatch(f -> f.language().equals(lang)
+                || ("zh".equals(lang) || "zh".equals(f.language()))
+                && lang.startsWith("zh") && f.language().startsWith("zh"));
+    }
+
     private static String blocked(Target target, String lang, Path dest, FileRef old) {
         if (belongsToLongerVideo(dest, stem(target.video().path()))) return "同目录有更匹配的视频";
         if ((old == null || !dest.equals(old.path())) && Files.exists(dest, LinkOption.NOFOLLOW_LINKS))
             return "同名文件已存在";
-        if (old == null && target.files().stream().anyMatch(f -> f.language().equals(lang)
-                || ("zh".equals(lang) || "zh".equals(f.language()))
-                && lang.startsWith("zh") && f.language().startsWith("zh")))
+        if (old == null && hasLanguage(target, lang))
             return "同语言已存在，保留原文件";
         return "";
     }
@@ -287,7 +306,9 @@ public class LocalSubtitleImport {
         }
         var targets = files.inspect(library.videos(user, p.type(), p.work()));
         Set<String> occupied = new HashSet<>();
-        List<Plan> ready = new ArrayList<>();
+        Map<Path, List<Write>> ready = new LinkedHashMap<>();
+        Set<FileRef> replacing = new HashSet<>();
+        Map<Path, Path> revisions = new HashMap<>();
         for (Integer i : picked) {
             if (i == null || i < 0 || i >= p.plans().size()) throw conflict("无效的预览选项");
             Plan plan = p.plans().get(i);
@@ -306,29 +327,118 @@ public class LocalSubtitleImport {
                 if (!options.equals(plan.row().replaceIds()) || (plan.row().autoReplace() && current.size() != 1))
                     throw conflict("同语言字幕已变化，请重新预览");
             }
-            if (!blocked(t, plan.language(), plan.destination(), old).isEmpty())
+            if (plan.reuse() != null) {
+                if (!plan.reuse().equals(reusable(t, plan.language(), plan.destination(), plan.source())))
+                    throw conflict("共享原件已变化，请重新预览");
+            } else if (!blocked(t, plan.language(), plan.destination(), old).isEmpty())
                 throw conflict("已有文件发生变化，请重新预览");
-            ready.add(plan);
+            if (old != null) {
+                replacing.add(old);
+                Path previous = revisions.put(old.path(), plan.destination());
+                if (previous != null && !previous.equals(plan.destination()))
+                    throw conflict("同一份共享字幕只能替换为一种格式");
+            }
+            var group = ready.computeIfAbsent(plan.destination(), ignored -> new ArrayList<>());
+            if (!group.isEmpty()) {
+                var first = group.get(0);
+                if (!first.plan().source().equals(plan.source()) || !Objects.equals(first.previous(), old == null ? null : old.path()))
+                    throw conflict("同一份共享字幕请选择同一个来源和替换目标");
+            }
+            group.add(new Write(plan, t, old));
         }
+        requireAllTracks(replacing);
         pending.remove(selection.id());
         List<String> warnings = new ArrayList<>();
         List<String> added = new ArrayList<>(), removed = new ArrayList<>();
         try {
-            for (var plan : ready) {
-                Target target = single(targets, plan.videoId());
-                String original = replacements.getOrDefault(plan.row().index(), p.oldId());
-                var old = original.isEmpty() ? null : target.require(original);
+            var links = new LinkedHashMap<Path, Map<Path, Set<Path>>>();
+            var linked = new ArrayList<Write>();
+            for (var group : ready.values()) {
+                var first = group.get(0);
+                var plan = first.plan();
+                Path dest = plan.destination();
                 try {
-                    files.write(target, plan.source(), plan.destination(), old, p.trace());
-                    added.add(target.video().indexedPath(plan.destination()));
-                    if (old != null && !old.path().equals(plan.destination())) removed.add(target.video().indexedPath(old.path()));
+                    for (var write : group) {
+                        var target = write.target();
+                        if (!currentId(target.video().path()).equals(target.id())) throw conflict("视频路径已变化");
+                    }
+                    if (plan.reuse() == null) files.write(first.target(), plan.source(), dest, first.old(), p.trace());
+                    else if (!plan.reuse().equals(currentId(dest))) throw conflict("共享原件已变化");
+                    for (var write : group) {
+                        var video = write.target().video();
+                        if (write.old() != null) {
+                            if (!write.old().track().equals(dest)) removed.add(video.indexedPath(write.old().track()));
+                            if (!write.old().track().equals(write.previous())) pointers(links, write.previous());
+                        }
+                        if (dest.getFileName().toString().startsWith(stem(video.path()) + ".")) {
+                            added.add(video.indexedPath(dest));
+                        } else {
+                            pointers(links, dest).add(video.path());
+                            linked.add(write);
+                        }
+                    }
                 } catch (IOException | BusinessException failure) {
                     warnings.add(plan.row().target() + " 未能确认写入，请重新检查文件");
                 }
             }
+            var tracks = sync(links, warnings);
+            for (var write : linked) {
+                var video = write.target().video();
+                var dest = write.plan().destination();
+                var entry = tracks.getOrDefault(video.path(), List.of()).stream()
+                        .filter(e -> e.original().equals(dest)).findFirst();
+                if (entry.isEmpty()) {
+                    warnings.add(video.path().getFileName() + " 共享字幕链接未确认");
+                    continue;
+                }
+                Path track = entry.get().track();
+                files.linked(write.target(), dest, track);
+                added.add(video.indexedPath(track));
+            }
+            removed.removeAll(added);
             return notifyChanges(added, removed, added.size(), warnings);
         } finally {
             p.dirs().forEach(archives::deleteQuietly);
+        }
+    }
+
+    private record Write(Plan plan, Target target, FileRef old) {
+        Path previous() { return old == null ? null : old.path(); }
+    }
+
+    private static Set<Path> pointers(Map<Path, Map<Path, Set<Path>>> links, Path original) {
+        return links.computeIfAbsent(original.getParent(), ignored -> new HashMap<>())
+                .computeIfAbsent(original, ignored -> new HashSet<>());
+    }
+
+    private static Map<Path, List<SubtitleLinkService.Expected>> sync(
+            Map<Path, Map<Path, Set<Path>>> links, List<String> warnings) {
+        var tracks = new HashMap<Path, List<SubtitleLinkService.Expected>>();
+        for (var dir : links.entrySet()) {
+            try {
+                tracks.putAll(SubtitleLinkService.syncOriginals(dir.getKey(), dir.getValue()));
+            } catch (IOException failure) {
+                warnings.add("共享字幕链接更新未确认，请重新核验");
+            }
+        }
+        return tracks;
+    }
+
+    private static void requireAllTracks(Set<FileRef> selected) throws IOException {
+        Set<Path> originals = new HashSet<>(), tracks = new HashSet<>(), dirs = new HashSet<>();
+        for (var file : selected) {
+            originals.add(file.path());
+            tracks.add(file.track());
+            dirs.add(file.path().getParent());
+        }
+        for (Path dir : dirs) {
+            try (var paths = Files.newDirectoryStream(dir)) {
+                for (Path path : paths) {
+                    if (!Files.isSymbolicLink(path) || tracks.contains(path)) continue;
+                    if (originals.contains(dir.resolve(Files.readSymbolicLink(path)).normalize()))
+                        throw conflict("共享字幕请在批量操作中选中关联的全部版本");
+                }
+            }
         }
     }
 
@@ -339,30 +449,44 @@ public class LocalSubtitleImport {
             throw conflict("请选择不重复的外挂文件");
         var selected = new HashSet<>(ids);
         Map<FileRef, Target> batch = new LinkedHashMap<>();
-        for (Target t : scope(type, inspect(type, work), video)) {
+        var targets = inspect(type, work);
+        for (Target t : scope(type, targets, video)) {
             for (FileRef file : t.files()) {
                 if (selected.contains(file.id())) batch.put(file, t);
             }
         }
         if (batch.size() != ids.size()) throw conflict("字幕已变化或不在当前范围，请刷新后重新选择");
+        requireAllTracks(batch.keySet());
+        return removeOriginals(batch);
+    }
+
+    private Outcome removeOriginals(Map<FileRef, Target> batch) {
         List<String> removed = new ArrayList<>(), warnings = new ArrayList<>();
+        var links = new LinkedHashMap<Path, Map<Path, Set<Path>>>();
+        Set<Path> deleted = new HashSet<>();
         batch.forEach((file, target) -> {
             try {
-                files.remove(target, file);
-                removed.add(target.video().indexedPath(file.path()));
+                if (!deleted.contains(file.path())) {
+                    files.remove(target, file);
+                    deleted.add(file.path());
+                }
+                if (!file.track().equals(file.path())) pointers(links, file.path());
+                removed.add(target.video().indexedPath(file.track()));
             } catch (IOException | BusinessException failure) {
                 warnings.add(file.path().getFileName() + " 删除未确认，请刷新核对");
             }
         });
-        return notifyChanges(List.of(), removed, removed.size(), warnings);
+        sync(links, warnings);
+        return notifyChanges(List.of(), removed, deleted.size(), warnings);
     }
 
     public synchronized Outcome delete(String type, String work, String video, String id) throws IOException {
         auth.requireAdminUser();
-        var target = single(inspect(type, work), video);
+        var targets = inspect(type, work);
+        var target = single(targets, video);
         var file = target.require(id);
-        files.remove(target, file);
-        return notifyChanges(List.of(), List.of(target.video().indexedPath(file.path())), 1, new ArrayList<>());
+        requireAllTracks(Set.of(file));
+        return removeOriginals(Map.of(file, target));
     }
 
     private Outcome notifyChanges(List<String> added, List<String> removed, int completed, List<String> warnings) {

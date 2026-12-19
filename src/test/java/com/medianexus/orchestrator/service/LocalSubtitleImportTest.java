@@ -134,16 +134,24 @@ class LocalSubtitleImportTest {
         assertTrue(Files.exists(keep) && Files.exists(first));
     }
 
-    @Test void episodeVersions() throws Exception {
+    private List<Video> episodeVersions() throws Exception {
         var item = new ObjectMapper().createObjectNode().put("SeriesId","2").put("Id","ep1")
                 .put("ParentIndexNumber",1).put("IndexNumber",1);
         var sources = item.putArray("MediaSources");
-        for (String quality : List.of("1080p", "2160p")) {
-            Path path = Files.writeString(dir.resolve("Show.S01E01." + quality + ".strm"), "video");
+        for (String quality : List.of("1080p 2.2Mbps", "2160p 17.1Mbps HDR")) {
+            Path path = Files.writeString(dir.resolve("Show - S01E01 - " + quality + ".strm"), "video");
             sources.addObject().put("Id",quality).put("Path",path.toString());
         }
         when(emby.subtitleItems(isNull(),eq("2"),eq("Episode"),anyString())).thenReturn(List.of(item));
-        var versions = imports.list("tv","2");
+        return imports.list("tv","2");
+    }
+
+    private List<Path> links() throws Exception {
+        try (var paths = Files.list(dir)) { return paths.filter(Files::isSymbolicLink).toList(); }
+    }
+
+    @Test void sharedEpisode() throws Exception {
+        var versions = episodeVersions();
         var preview = imports.preview("tv","2",versions.get(0).id(),"","und",
                 List.of(sub("少年法庭.S01E01.第.1.集.簡中.srt"), sub("S02E01.srt")));
         assertEquals(3, preview.files().size());
@@ -151,8 +159,68 @@ class LocalSubtitleImportTest {
                 preview.files().stream().limit(2).map(c -> c.video()).toList());
         assertEquals("未匹配本季视频", preview.files().get(2).reason());
         assertEquals(2, imports.commit(new Selection(preview.id(), List.of(0,1))).completed());
-        for (String quality : List.of("1080p", "2160p"))
-            assertEquals(SRT, Files.readString(dir.resolve("Show.S01E01." + quality + ".zh-CN.srt")));
+        Path body = dir.resolve("Show - S01E01.zh-CN.srt");
+        assertEquals(SRT, Files.readString(body));
+        var before = links();
+        assertEquals(2, before.size());
+        for (var path : before) assertEquals(body.getFileName(), Files.readSymbolicLink(path));
+        var listed = imports.list("tv","2");
+        for (var v : listed) {
+            assertEquals(1, v.files().size());
+            assertEquals(body.toString(), v.files().get(0).path());
+            assertEquals("zh-CN", v.files().get(0).language());
+        }
+        String id = versions.get(0).id();
+        assertThrows(BusinessException.class, () -> imports.delete("tv","2",id,listed.get(0).files().get(0).id()));
+        var replacement = imports.preview("tv","2",id,"","und",List.of(
+                new MockMultipartFile("file","S01E01.chs.srt","text/plain",SRT.replace("你好","再见").getBytes())));
+        var choices = replacement.files().stream().map(c -> new Replacement(c.index(), c.replaceIds().get(0))).toList();
+        assertThrows(BusinessException.class, () -> imports.commit(new Selection(replacement.id(),List.of(0),choices.subList(0,1))));
+        assertEquals(2, imports.commit(new Selection(replacement.id(),List.of(0,1),choices)).completed());
+        assertEquals(2, links().size());
+        assertTrue(java.util.Collections.disjoint(before, links()));
+        for (var path : links()) assertTrue(Files.readString(path).contains("再见"));
+        var ids = imports.list("tv","2").stream().map(v -> v.files().get(0).id()).toList();
+        assertEquals(1, imports.remove("tv","2",id,new Removal(ids)).completed());
+        assertTrue(links().isEmpty());
+        assertFalse(Files.exists(body));
+    }
+
+    @Test void addSecondVersionLater() throws Exception {
+        var versions = episodeVersions();
+        var id = versions.get(0).id();
+        var first = imports.preview("tv","2",id,"","und",List.of(sub("S01E01.chs.srt")));
+        assertEquals(first.files().get(0).originalIndex(),first.files().get(1).originalIndex());
+        assertEquals(1, imports.commit(new Selection(first.id(), List.of(0))).completed());
+        assertEquals(1, links().size());
+        Path body = dir.resolve("Show - S01E01.zh-CN.srt");
+        String version = LocalSubtitleFiles.currentId(body);
+        var second = imports.preview("tv","2",id,"","und",List.of(sub("S01E01.chs.srt")));
+        assertFalse(second.files().get(0).reason().isEmpty());
+        assertEquals(1, imports.commit(new Selection(second.id(), List.of(1))).completed());
+        assertEquals(2, links().size());
+        assertEquals(version,LocalSubtitleFiles.currentId(body));
+    }
+
+    @Test void automaticSharedEpisode() throws Exception {
+        var versions = episodeVersions();
+        var missing = java.util.Set.of(versions.get(0).id(),versions.get(1).id());
+        var work = library.work("tv","2");
+        var card = new SubhdSubtitles.Card("1","","剧","简体","0");
+        assertEquals(2,imports.fillMissing(admin,work,missing,card,sub("S01E01.chs.srt")).completed());
+        assertEquals(2, links().size());
+        assertEquals(0,imports.fillMissing(admin,work,missing,card,sub("S01E01.chs.srt")).completed());
+    }
+
+    @Test void preserveIndependentVersion() throws Exception {
+        var versions = episodeVersions();
+        Path independent = Files.writeString(dir.resolve("Show - S01E01 - 1080p 2.2Mbps.zh-CN.srt"),"keep");
+        var plan = imports.preview("tv","2",versions.get(0).id(),"","und",List.of(sub("S01E01.chs.srt")));
+        assertFalse(plan.files().get(0).reason().isEmpty());
+        assertEquals(1,imports.commit(new Selection(plan.id(),List.of(1))).completed());
+        assertEquals("keep", Files.readString(independent));
+        assertEquals(1,links().size());
+        assertTrue(links().get(0).getFileName().toString().contains("2160p"));
     }
 
     @Test void season() throws Exception {
