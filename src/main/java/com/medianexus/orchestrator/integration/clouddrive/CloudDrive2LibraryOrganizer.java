@@ -39,9 +39,10 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
         void deferCleanup(String key);
         void freezeSources(Map<Integer, String> stamps);
         void repairNotSent();
+        void moveErrorReturned(String key);
         void confirmObservation(String key, Runnable verifyFormal);
         boolean authorizeRepair(String key, String operation, List<String> sources, List<String> targets,
-                                Map<Integer, String> remaining, long settleMillis);
+                                Map<Integer, String> remaining, long settleMillis, Runnable verifyObservation);
     }
 
     public void verifyDelivery(Snapshot snapshot, String cleanupKey) {

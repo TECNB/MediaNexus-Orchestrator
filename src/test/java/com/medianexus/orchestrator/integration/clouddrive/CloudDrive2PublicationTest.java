@@ -1115,6 +1115,26 @@ class CloudDrive2PublicationTest {
         assertThat(drive.deleted).containsExactly(CLOUD);
     }
 
+    @Test void legacyMoveKeepsItsOriginalCheckpointWhenNewPlansSplitAtTen() throws Exception {
+        drive.put(FINAL, -1);
+        var entries = java.util.stream.IntStream.rangeClosed(1, 16).mapToObj(i ->
+                source(i, "Pack/" + i + ".mkv", i + ".mkv", "VIDEO", 100 + i)).toArray(Entry[]::new);
+        var captured = organizer.captureSupplement(plan(entries), Map.of());
+        assertThat(captured.serialFileMoves()).isFalse();
+        var snapshot = captured.withSerialFileMoves();
+        var json = new ObjectMapper();
+        var node = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(snapshot);
+        node.remove("serialFileMoves");
+        var legacy = json.treeToValue(node, Snapshot.class);
+        assertThat(new CloudDrive2PublicationSteps(snapshot, drive).steps()).extracting(s -> s.sources().size())
+                .containsExactly(10, 6, 1);
+        assertThat(new CloudDrive2PublicationSteps(legacy, drive).steps()).extracting(s -> s.sources().size())
+                .containsExactly(16, 1);
+        states.put("CD2_STAGED:0:supplement", SENT);
+        assertThatThrownBy(() -> organizer().resume(legacy, states, states::put)).hasMessageContaining("待核查");
+        assertThat(drive.moves).isEmpty();
+    }
+
     @Test void legacyEmptySeasonKeepsSentSupplement() throws Exception {
         var json = new ObjectMapper();
         var node = json.valueToTree(emptySeason());

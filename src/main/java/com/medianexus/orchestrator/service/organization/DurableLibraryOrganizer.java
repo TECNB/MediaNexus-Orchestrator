@@ -16,7 +16,15 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
     record Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                     List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
                     Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason,
-                    Map<String, OldVideo> replaced) {
+                    Map<String, OldVideo> replaced, boolean serialFileMoves) {
+        // 缺少 serialFileMoves 的历史 JSON 保持原波次和操作编号。
+        public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
+                        List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
+                        Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason,
+                        Map<String, OldVideo> replaced) {
+            this(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof, retainedFiles,
+                    existingEmptySeason, vacateEmptySeason, replaced, false);
+        }
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths,
                         List<FileEvidence> files, String provider, Map<String, String> directoryIds, String accountProof,
                         Map<String, Long> retainedFiles, boolean existingEmptySeason, boolean vacateEmptySeason) {
@@ -36,6 +44,11 @@ public interface DurableLibraryOrganizer extends LibraryOrganizer {
         public Snapshot(LibraryOrganizationPlan plan, String namespaceProof, Map<String, String> cloudPaths, List<FileEvidence> files) {
             this(plan, namespaceProof, cloudPaths, files, "CD2", Map.of(), null);
         }
+        public Snapshot withSerialFileMoves() {
+            return new Snapshot(plan, namespaceProof, cloudPaths, files, provider, directoryIds, accountProof,
+                    retainedFiles, existingEmptySeason, vacateEmptySeason, replaced, true);
+        }
+
         public Snapshot {
             replaced = replaced == null ? Map.of() : Map.copyOf(replaced);
             retainedFiles = retainedFiles == null ? Map.of() : Map.copyOf(retainedFiles);

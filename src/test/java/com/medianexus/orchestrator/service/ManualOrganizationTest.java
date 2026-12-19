@@ -450,11 +450,13 @@ class ManualOrganizationTest {
     }
 
     private RecoveryDrive publishEpisodes(int count) {
-        return publishEpisodes(count, "series", "TV");
+        return publishEpisodes(count, "series", "TV", new RecoveryDrive());
     }
 
-    private RecoveryDrive publishEpisodes(int count, String type, String category) {
-        return publishEpisodes(count, type, category, new RecoveryDrive());
+    private RecoveryDrive partialMove(String type, String category) {
+        var drive = new RecoveryDrive();
+        drive.partial = true;
+        return publishEpisodes(20, type, category, drive);
     }
 
     private RecoveryDrive publishEpisodes(int count, String type, String category, RecoveryDrive drive) {
@@ -488,9 +490,9 @@ class ManualOrganizationTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"series,TV", "anime,ANIME"})
-    void partialInternalRecoversTenOfTwentyAcrossRestart(String type, String category) throws Exception {
-        var drive = publishEpisodes(20, type, category);
-        assertThat(manual.status(row).message()).contains("10/20");
+    void partialInternalRepairsOnlyFourThenSendsNextTenAcrossRestart(String type, String category) throws Exception {
+        var drive = partialMove(type, category);
+        assertThat(manual.status(row).message()).contains("6/10");
         assertThat(manual.status(row).actions()).isEmpty();
         assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis());
         assertThat(manual.status(row).batches().get(0).returned()).isNull();
@@ -499,12 +501,13 @@ class ManualOrganizationTest {
         restart(drive).run(row);
         drive.failRead = false;
         restart(drive).run(row);
-        assertThat(manual.read(row).observedSources).hasSize(10);
+        assertThat(manual.read(row).observedSources).hasSize(4);
         assertThat(drive.moves).hasSize(1);
         elapseRecoveryWindow();
         restart(drive).run(row);
-        assertThat(drive.moves).hasSize(2);
-        assertThat(drive.moves.get(1)).isEqualTo(drive.moves.get(0).subList(10, 20));
+        assertThat(drive.moves).hasSize(3);
+        assertThat(drive.moves.get(1)).isEqualTo(drive.moves.get(0).subList(6, 10));
+        assertThat(drive.moves.get(2)).hasSize(10).doesNotContainAnyElementsOf(drive.moves.get(0));
         assertThat(row.status()).as(manual.status(row).message()).isEqualTo("COMPLETE");
         verify(delivery).enqueue(eq(category), anyString(), argThat(v -> v.size() == 20), any());
         verify(acceptance).recordCompletion(eq(type), eq("task"), any());
@@ -515,7 +518,7 @@ class ManualOrganizationTest {
     }
 
     @Test void failedRepairGateRestoresEvidenceButUnknownSubsetIsNeverReplayed() throws Exception {
-        var drive = publishEpisodes(20);
+        var drive = partialMove("series", "TV");
         restart(drive).run(row);
         elapseRecoveryWindow();
         var reads = new java.util.concurrent.atomic.AtomicInteger();
@@ -524,12 +527,12 @@ class ManualOrganizationTest {
         };
         restart(drive).run(row);
         assertThat(drive.moves).hasSize(1);
-        assertThat(manual.read(row).sentSources).hasSize(20);
+        assertThat(manual.read(row).sentSources).hasSize(10);
         restart(drive).run(row);
         elapseRecoveryWindow();
         drive.loseMove = true;
         restart(drive).run(row);
-        assertThat(manual.read(row).sentSources).hasSize(10);
+        assertThat(manual.read(row).sentSources).hasSize(4);
         for (int i = 0; i < 5; i++) {
             elapseRecoveryWindow();
             restart(drive).run(row);
@@ -595,8 +598,35 @@ class ManualOrganizationTest {
         assertThat(drive.postMoveReads).doesNotContain("F " + STAGE + "/Pack");
     }
 
-    @Test void stablePartialMoveStillWaitsForOperationAndVisibilityTimeouts() throws Exception {
-        var drive = publishEpisodes(20);
+    @Test void freshContradictionCannotStartRepairWindow() throws Exception {
+        var drive = partialMove("series", "TV");
+        drive.staleFormal = true;
+        restart(drive).run(row);
+        assertThat(manual.read(row).observedSources).isEmpty();
+        elapseRecoveryWindow();
+        drive.staleFormal = false;
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(manual.read(row).observedSources).hasSize(4);
+    }
+
+    @Test void stableReturnedMoveRepairsBeforeCombinedTimeout() throws Exception {
+        var drive = partialMove("series", "TV");
+        restart(drive).run(row);
+        var state = manual.read(row);
+        state.observedAt -= 16_000;
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        restart(drive).run(row);
+        assertThat(drive.moves).extracting(List::size).containsExactly(10, 4, 10);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void disconnectedPartialWaitsForBudgetThenOnlyRepairsOutstandingFiles(boolean late) throws Exception {
+        var drive = new RecoveryDrive();
+        drive.partial = drive.disconnect = true;
+        publishEpisodes(16, "series", "TV", drive);
         restart(drive).run(row);
         var state = manual.read(row);
         state.observedAt -= 30_000;
@@ -606,14 +636,37 @@ class ManualOrganizationTest {
         restart(drive).run(row);
         assertThat(drive.moves).hasSize(1);
         verifyNoInteractions(delivery);
+        assertThat(manual.status(row).message()).contains("移动回执未知");
+        if (late) {
+            for (String path : drive.moves.get(0).subList(6, 10))
+                drive.tree.put(TARGET + path.substring(path.lastIndexOf('/')), drive.tree.remove(path));
+        }
         elapseRecoveryWindow();
         restart(drive).run(row);
-        assertThat(drive.moves).hasSize(2);
+        if (late) assertThat(drive.moves).extracting(List::size).containsExactly(10, 6);
+        else {
+            assertThat(drive.moves).extracting(List::size).containsExactly(10, 4, 6);
+            assertThat(drive.moves.get(1)).isEqualTo(drive.moves.get(0).subList(6, 10));
+        }
         assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
+    @Test void legacyPartialNeedsFrozenIdentityEvenAfterBudget() throws Exception {
+        var drive = partialMove("series", "TV");
+        var state = manual.read(row);
+        state.sentSources = Map.of();
+        state.returnedMoveError = null;
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        for (int i = 0; i < 3; i++) {
+            elapseRecoveryWindow();
+            restart(drive).run(row);
+        }
+        assertThat(drive.moves).hasSize(1);
+        verifyNoInteractions(delivery);
+    }
+
     @Test void activeChecksDispatchWithoutEarlyRepair() throws Exception {
-        var drive = publishEpisodes(20);
+        var drive = partialMove("series", "TV");
         var journal = new OrganizationRecoveryJournal(mapper, json, scheduler, client, drive.organizer(client), acceptance);
         var runner = restart(drive);
         org.springframework.test.util.ReflectionTestUtils.setField(journal, "manual", runner);
@@ -656,13 +709,13 @@ class ManualOrganizationTest {
     }
 
     @Test void contradictoryOrReplacedSourceNeverAuthorizesRepair() throws Exception {
-        var drive = publishEpisodes(20);
+        var drive = partialMove("series", "TV");
         restart(drive).run(row);
         elapseRecoveryWindow();
-        drive.tree.put(TARGET + "/E11.mkv", 111L);
+        drive.tree.put(TARGET + "/E7.mkv", 107L);
         restart(drive).run(row);
-        drive.tree.remove(TARGET + "/E11.mkv");
-        drive.swapped = STAGE + "/Pack/E11.mkv";
+        drive.tree.remove(TARGET + "/E7.mkv");
+        drive.swapped = STAGE + "/Pack/E7.mkv";
         restart(drive).run(row);
         assertThat(drive.moves).hasSize(1);
         assertThat(manual.read(row).observedSources).isEmpty();
@@ -703,7 +756,7 @@ class ManualOrganizationTest {
     }
 
     @Test void delayedSuccessfulRepairDoesNotResend() throws Exception {
-        var drive = publishEpisodes(20);
+        var drive = partialMove("series", "TV");
         drive.delayedMove = true;
         for (int i = 0; i < 6; i++) {
             restart(drive).run(row);
@@ -712,8 +765,9 @@ class ManualOrganizationTest {
         assertThat(drive.moves).hasSize(2);
         for (String source : drive.moves.get(1))
             drive.tree.put(TARGET + source.substring(source.lastIndexOf('/')), drive.tree.remove(source));
+        drive.delayedMove = false;
         restart(drive).run(row);
-        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.moves).extracting(List::size).containsExactly(10, 4, 10);
         assertThat(row.status()).isEqualTo("COMPLETE");
     }
 

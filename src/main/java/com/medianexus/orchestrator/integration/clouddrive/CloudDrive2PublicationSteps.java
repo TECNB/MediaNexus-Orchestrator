@@ -46,6 +46,7 @@ final class CloudDrive2PublicationSteps {
     }
 
     private final CloudDrive2FileOperations files;
+    private final int moveBatchSize;
     private final String stage;
     private final String target;
     private final String sourceCloud;
@@ -57,6 +58,7 @@ final class CloudDrive2PublicationSteps {
 
     CloudDrive2PublicationSteps(Snapshot snapshot, CloudDrive2FileOperations files) {
         this.files = files;
+        moveBatchSize = snapshot.serialFileMoves() ? MAX_MUTATION_ITEMS : MUTATION_WAVE_SIZE;
         var publication = snapshot.plan().publication();
         stage = publication.stagingDirectory();
         target = snapshot.plan().targetDirectory();
@@ -239,12 +241,16 @@ final class CloudDrive2PublicationSteps {
     }
 
     private void moveFiles(String operation, List<String> paths, String directory, String destination) {
-        for (int i = 0; i < paths.size(); i += MUTATION_WAVE_SIZE) {
-            var wave = List.copyOf(paths.subList(i, Math.min(i + MUTATION_WAVE_SIZE, paths.size())));
+        for (int i = 0; i < paths.size(); i += moveBatchSize) {
+            var wave = List.copyOf(paths.subList(i, Math.min(i + moveBatchSize, paths.size())));
             var sources = wave.stream().map(this::cloud).toList();
             add(operation, wave, wave.stream().map(path -> join(directory, fileName(path))).toList(),
                     manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
-                    new FileBatch(wave.size(), indices -> files.move(indices.stream().map(sources::get).toList(), destination)));
+                    new FileBatch(wave.size(), indices -> {
+                        var selected = indices.stream().map(sources::get).toList();
+                        if (moveBatchSize == MAX_MUTATION_ITEMS) files.moveStagedBatch(selected, destination);
+                        else files.move(selected, destination);
+                    }));
         }
     }
 

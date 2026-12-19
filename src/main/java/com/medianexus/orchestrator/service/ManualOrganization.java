@@ -126,6 +126,7 @@ class ManualOrganization {
         }
         public Snapshot snapshot;
         public int retryCount;
+        public String returnedMoveError;
         public long uncertainSince;
         public long formalProbeAt;
         public String cleanupKey;
@@ -475,6 +476,7 @@ class ManualOrganization {
 
     private final class MediaSession extends Session implements CloudDrive2LibraryOrganizer.AutomaticRecovery {
         boolean observed;
+        private String priorMoveError;
         private PublicationBatch priorBatch;
         private Map<Integer, String> priorSources;
         private long priorUncertainSince;
@@ -500,6 +502,7 @@ class ManualOrganization {
         @Override public void deferCleanup(String key) { s.cleanupKey = key; }
 
         @Override public void repairNotSent() {
+            s.returnedMoveError = priorMoveError;
             s.batches.put(priorBatch.key(), priorBatch);
             s.sentSources = priorSources;
             s.uncertainSince = priorUncertainSince;
@@ -531,14 +534,20 @@ class ManualOrganization {
             verifyFormal.run();
         }
 
+        @Override public void moveErrorReturned(String key) {
+            s.returnedMoveError = key;
+            save(0);
+        }
+
         @Override public void freezeSources(Map<Integer, String> stamps) {
+            s.returnedMoveError = null;
             s.sentSources = Map.copyOf(stamps);
             s.observedSources = Map.of();
             s.observedAt = 0;
         }
 
         @Override public boolean authorizeRepair(String key, String operation, List<String> sources, List<String> targets,
-                                                  Map<Integer, String> remaining, long settleMillis) {
+                                                  Map<Integer, String> remaining, long settleMillis, Runnable verifyObservation) {
             requirePlan();
             var batch = s.batches.get(key);
             if (s.step != Step.PUBLISH || batch == null || !key.equals(batch.key()) || !operation.equals(batch.operation())
@@ -546,19 +555,25 @@ class ManualOrganization {
                     || batch.blocked() || batch.confirmed() != null || !sources.equals(batch.sources()) || !targets.equals(batch.targets())
                     || remaining.isEmpty() || !s.sentSources.entrySet().containsAll(remaining.entrySet())
                     || sources.stream().anyMatch(path -> !path.startsWith(s.temp + "/"))) return false;
-            // 无回执只允许有实际进展的 Skip 移动。未知改名、整批未动或相同差额只观察。
             if (remaining.size() >= s.sentSources.size()) return false;
-            if (batch.returned() == null && !Set.of("publishFiles", "supplement", "gather").contains(operation)) return false;
+            boolean skipMove = Set.of("publishFiles", "supplement", "gather").contains(operation);
+            if (!skipMove && batch.returned() == null) return false;
+            // 只有新快照的单次 Skip 返回可免除旧预算。失联、旧波次和改名不享受此优化。
+            boolean returnedMove = skipMove && s.snapshot.serialFileMoves()
+                    && (batch.returned() != null || key.equals(s.returnedMoveError));
             long now = System.currentTimeMillis();
-            observed = true;
             if (!remaining.equals(s.observedSources)) {
+                if (skipMove) verifyObservation.run();
+                observed = true;
                 s.observedSources = Map.copyOf(remaining);
-                s.observedAt = now;
+                s.observedAt = System.currentTimeMillis();
                 save(nextCheck(0));
                 return false;
             }
-            if (now - s.observedAt < 15_000 || now - batch.registered() < settleMillis) return false;
+            observed = true;
+            if (now - s.observedAt < 15_000 || !returnedMove && now - batch.registered() < settleMillis) return false;
             mapping();
+            priorMoveError = s.returnedMoveError;
             priorBatch = batch;
             priorSources = s.sentSources;
             priorUncertainSince = s.uncertainSince;
@@ -632,6 +647,11 @@ class ManualOrganization {
             } else {
                 long now = System.currentTimeMillis();
                 if (pending.returned() == null && s.uncertainSince < pending.registered()) s.uncertainSince = now;
+                if (pending.returned() == null && !pending.key().equals(s.returnedMoveError)
+                        && Set.of("publishFiles", "supplement", "gather").contains(pending.operation())) {
+                    s.message = reason + "。移动回执未知，保留任务锁并自动复查；"
+                            + "到齐后续接，仅在原文件身份和缩小的缺项均已核实时补移";
+                }
                 // 写后已经立即读过一次。后续间隔从本轮读完算起，不占用整理队列。
                 long due = now + switch (s.retryCount++) {
                     case 0 -> 2_000;
@@ -814,6 +834,8 @@ class ManualOrganization {
                             : s.publication != null ? cd2.captureSupplement(plan, s.publication.retained())
                             : s.supplement == null ? cd2.capture(plan)
                             : cd2.captureSupplement(plan, s.supplement.files());
+                    if (this instanceof MediaSession && "CD2_STAGED".equals(s.snapshot.provider()))
+                        s.snapshot = s.snapshot.withSerialFileMoves();
                     save(0);
                 }
                 if (!plan.equals(s.snapshot.plan()) || !s.snapshot.replaced().equals(
@@ -1037,6 +1059,7 @@ class ManualOrganization {
                 s.retryCount = 0;
                 s.uncertainSince = 0;
                 s.formalProbeAt = 0;
+                s.returnedMoveError = null;
                 s.sentSources = Map.of();
                 s.observedSources = Map.of();
                 if (key.equals(s.cleanupKey)) s.cleanupKey = null;

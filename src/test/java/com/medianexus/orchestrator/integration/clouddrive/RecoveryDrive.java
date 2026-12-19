@@ -21,6 +21,8 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     public boolean loseDelete;
     public boolean loseMove;
     public boolean loseReceipt;
+    public boolean partial;
+    public boolean disconnect;
     public boolean staleFormal;
     public String sourceHash;
     public String targetHash;
@@ -62,12 +64,19 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
         assertThat(directory).isEqualTo(TARGET);
         if (delayedMove) return;
         if (loseMove) throw new CloudDrive2ClientException("lost", Status.Code.INTERNAL, null);
-        for (String source : sources.stream().limit(10).toList()) {
+        assertThat(sources).hasSizeLessThanOrEqualTo(10);
+        boolean firstPartial = partial && moves.size() == 1;
+        for (String source : sources.stream().limit(firstPartial ? 6 : 10).toList()) {
             String dest = join(directory, fileName(source));
             assertThat(tree).containsKey(source).doesNotContainKey(dest);
             tree.put(dest, tree.remove(source));
         }
-        if (loseReceipt || sources.size() > 10) throw new CloudDrive2ClientException("partial", Status.Code.INTERNAL, null);
+        if (firstPartial) {
+            var failure = CloudDrive2MoveFailure.recordFailure(Status.INTERNAL.asRuntimeException(), "", sources.size(), System.nanoTime());
+            if (!disconnect) failure.serverResponded();
+            throw failure;
+        }
+        if (loseReceipt) throw new CloudDrive2ClientException("partial", Status.Code.INTERNAL, null);
     }
 
     @Override public void delete(List<String> paths) { throw new AssertionError("禁止递归删除"); }

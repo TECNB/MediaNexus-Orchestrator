@@ -38,6 +38,34 @@ class CloudDrive2GrpcClientBatchTest {
         assertThat(used).containsExactlyInAnyOrderElementsOf(requests);
     }
 
+    @Test void stagedBatchIsOneSkipRequestAndDistinguishesServerErrorFromTimeout() throws Exception {
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<MoveFileRequest>();
+        var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {
+            @Override public void moveFile(MoveFileRequest request, StreamObserver<FileOperationResult> response) {
+                calls.add(request);
+                response.onError((calls.size() == 1 ? io.grpc.Status.INTERNAL : io.grpc.Status.DEADLINE_EXCEEDED)
+                        .asRuntimeException());
+            }
+        }).build().start();
+        var properties = new CloudDrive2Properties();
+        properties.setOrganizationEnabled(true);
+        properties.setHost("127.0.0.1"); properties.setPort(server.getPort()); properties.setApiToken("test");
+        var client = new CloudDrive2GrpcClient(properties);
+        try {
+            var paths = IntStream.range(0, 10).mapToObj(i -> "/stage/" + i).toList();
+            for (boolean returned : List.of(true, false))
+                assertThatThrownBy(() -> client.moveStagedBatch(paths, "/dest"))
+                        .isInstanceOfSatisfying(CloudDrive2MoveFailure.class, ex -> assertThat(ex.returnedError()).isEqualTo(returned));
+            assertThat(calls).hasSize(2).allSatisfy(request -> {
+                assertThat(request.getConflictPolicy()).isEqualTo(MoveFileRequest.ConflictPolicy.Skip);
+                assertThat(request.getTheFilePathsList()).isEqualTo(paths);
+            });
+        } finally {
+            client.close();
+            server.shutdownNow();
+        }
+    }
+
     @Test void allPhysicalWritesShareOneReceiptAndNeverRetryOrLogPrivateData() throws Exception {
         var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
         var accepted = FileOperationResult.newBuilder().setSuccess(true).build();

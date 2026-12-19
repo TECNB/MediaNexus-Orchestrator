@@ -159,6 +159,35 @@ class CloudDrive2GrpcClient implements CloudDrive2FileOperations {
         });
     }
 
+    /** 一个整理断点只对应一次 Skip 请求，不经过通用移动的并行拆分。 */
+    @Override
+    public void moveStagedBatch(List<String> sources, String destination) {
+        if (sources.isEmpty() || sources.size() > MAX_MUTATION_ITEMS)
+            throw new IllegalArgumentException("整理移动批次必须包含 1 至 10 个文件");
+        var request = MoveFileRequest.newBuilder().addAllTheFilePaths(sources).setDestPath(destination)
+                .setConflictPolicy(MoveFileRequest.ConflictPolicy.Skip).build();
+        var response = new MoveResponse();
+        try {
+            executeMutation("move", sources.size(), request, (stub, batch) ->
+                    io.grpc.stub.ClientCalls.blockingUnaryCall(stub.getChannel(), CloudDriveFileSrvGrpc.getMoveFileMethod(),
+                            stub.getCallOptions().withStreamTracerFactory(response), batch));
+        } catch (CloudDrive2MoveFailure failure) {
+            if (response.received) failure.serverResponded();
+            throw failure;
+        }
+    }
+
+    // 本地连接异常也可能映射成 INTERNAL。只有收到服务端 trailers 才有远端返回证据。
+    private static final class MoveResponse extends io.grpc.ClientStreamTracer.Factory {
+        private volatile boolean received;
+
+        @Override public io.grpc.ClientStreamTracer newClientStreamTracer(io.grpc.ClientStreamTracer.StreamInfo info, Metadata headers) {
+            return new io.grpc.ClientStreamTracer() {
+                @Override public void inboundTrailers(Metadata trailers) { received = true; }
+            };
+        }
+    }
+
     @Override
     public List<String> moveKeepingBoth(String sourcePath, String targetDirectory) {
         MoveFileRequest request = MoveFileRequest.newBuilder()

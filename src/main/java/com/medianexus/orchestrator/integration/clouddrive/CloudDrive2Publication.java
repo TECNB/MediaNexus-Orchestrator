@@ -225,8 +225,9 @@ final class CloudDrive2Publication implements AutoCloseable {
         } else if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery) {
             if (!matches(layout.roots(), expected, new View())) throw blocked("源与目标清单不符 · " + lastDifference);
         } else awaitManifest(layout, expected, next == 0 ? "sourceGate" : "resume");
+        var firstSources = fresh("freezeSources");
         if (next == 0 && !snapshot.replaced().isEmpty()) {
-            var source = readTree(snapshot.plan().publication().stagingDirectory(), fresh("stagedIdentity"));
+            var source = readTree(snapshot.plan().publication().stagingDirectory(), firstSources);
             for (var file : snapshot.files()) {
                 if (file.providerFileId() == null || !file.providerFileId().equals(source.identities().get(file.originalPath())))
                     throw blocked("暂存文件已变化，未开始替换");
@@ -245,9 +246,12 @@ final class CloudDrive2Publication implements AutoCloseable {
                 awaitManifest(layout, expected, step.operation() + "Gate");
             timing.begin(step.operation(), operationLabel(step.operation()) + "前核验", null);
             checkpoint.scope(step.key(), step.operation(), step.sources(), step.targets());
-            if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery recovery && step.write() instanceof FileBatch)
-                recovery.freezeSources(sourceStamps(step, fresh("freezeSources"),
-                        java.util.stream.IntStream.range(0, step.sources().size()).boxed().toList()));
+            if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery recovery && step.write() instanceof FileBatch) {
+                var stamps = sourceStamps(step, i == next ? firstSources : fresh("freezeSources"),
+                        java.util.stream.IntStream.range(0, step.sources().size()).boxed().toList());
+                // 部分身份不能作为完整发送范围，否则缺失的身份会被误计为移动进展。
+                recovery.freezeSources(stamps.size() == step.sources().size() ? stamps : Map.of());
+            }
             var before = expected;
             recorded.start(step.key(), () -> {
                 // 意图提交期间可能有迟到文件，删除前重新核对被删除子树，不能复用上一波的结果。
@@ -428,9 +432,16 @@ final class CloudDrive2Publication implements AutoCloseable {
             }
         }
 
+        private void recordResponse(Checkpoint checkpoint, CloudDrive2ClientException failure) {
+            if (failure == null) checkpoint.returned(step.key());
+            else if (snapshot.serialFileMoves() && failure instanceof CloudDrive2MoveFailure move && move.returnedError()
+                    && checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery recovery)
+                recovery.moveErrorReturned(step.key());
+        }
+
         void execute(Checkpoint checkpoint) {
             var failure = submit(step.operation(), batch);
-            if (failure == null) checkpoint.returned(step.key());
+            recordResponse(checkpoint, failure);
             timing.begin(step.operation(), "核对" + operationLabel(step.operation()) + "结果", null);
             var check = ordinary();
             if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery) {
@@ -469,7 +480,10 @@ final class CloudDrive2Publication implements AutoCloseable {
                 throw unavailable;
             }
             if (failure == null && check.complete()) return;
-            var pending = review(check, failure == null ? "等待下一轮双端复查" : "回执未知，等待跨缓存期复查");
+            String reason = failure == null ? "等待下一轮双端复查" : "回执未知，等待跨缓存期复查";
+            if (failure instanceof CloudDrive2MoveFailure move && move.returnedError())
+                reason = "移动已返回错误，等待双端复查";
+            var pending = review(check, reason);
             if (failure != null) pending.addSuppressed(failure);
             throw pending;
         }
@@ -492,8 +506,15 @@ final class CloudDrive2Publication implements AutoCloseable {
             if (!check.canRepair()) throw review(check, "清单不一致，未" + verb);
             Map<Integer, String> stamps = sourceStamps(step, view, check.remaining());
             if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery recovery) {
-                if (stamps.size() != check.remaining().size() || !recovery.authorizeRepair(step.key(), step.operation(),
-                        step.sources(), step.targets(), stamps, properties.getOperationTimeout().plus(properties.getVisibilityTimeout()).toMillis()))
+                if (stamps.size() != check.remaining().size()) throw review(check, "缺少源文件身份，未补齐");
+                if (!recovery.authorizeRepair(step.key(), step.operation(), step.sources(), step.targets(), stamps,
+                        properties.getOperationTimeout().plus(properties.getVisibilityTimeout()).toMillis(), () -> {
+                            // 首次差额不能只来自缓存。稳定后由登记后的 repairGate 复核整树及源身份。
+                            var refreshed = fresh("repairObservation");
+                            var verified = inspect(refreshed::entries);
+                            if (!check.equals(verified) || !stamps.equals(sourceStamps(step, refreshed, check.remaining())))
+                                throw review(verified, "普通与刷新证据矛盾，未补移");
+                        }))
                     throw review(check, "等待稳定的双端证据");
             } else if (!(checkpoint instanceof CloudDrive2LibraryOrganizer.PublishRecheck manual)
                     || !manual.consumeFileRecheck(step.key(), step.operation(), step.sources(), step.targets()))
@@ -519,7 +540,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                 return;
             }
             var failure = submitRepair(check);
-            if (failure == null) checkpoint.returned(step.key());
+            recordResponse(checkpoint, failure);
             if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery) {
                 observeResult(failure, ordinary());
                 return;
