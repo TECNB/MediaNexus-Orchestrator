@@ -41,6 +41,12 @@ public record MetadataResult(String id, String source, String name, String statu
         this(id, source, name, status, detail, code, null, null, null, null, null, null, null);
     }
 
+    MetadataResult collectionIssue(String outcome, String reason) {
+        if (!"OK".equals(status) && !"FIXED".equals(status)) return this;
+        return new MetadataResult(id, source, name, outcome, reason, code, created, before, after, identity, version,
+                changes, evidence);
+    }
+
     MetadataResult withStatus(String value) {
         return new MetadataResult(id, source, name, value, detail, code, created, before, after, identity, version, changes, evidence);
     }

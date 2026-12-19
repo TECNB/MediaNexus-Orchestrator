@@ -625,6 +625,14 @@ public class EmbyClient {
         postJson("/Items/" + encodePath(id), Map.of(), writeJson(item));
     }
 
+    public boolean collectionEditable(String id, String owner) {
+        var value = get("/Users/" + encodePath(owner) + "/Items/" + encodePath(id),
+                Map.of("Fields", "Settings,LockedFields,IsLocked,LockData"));
+        return id.equals(value.path("Id").asText()) && "BoxSet".equals(value.path("Type").asText())
+                && !value.path("LockData").asBoolean(true) && !value.path("IsLocked").asBoolean()
+                && value.path("LockedFields").isArray() && value.path("LockedFields").isEmpty();
+    }
+
     public boolean fillRating(String id, String user, String path, double score) {
         String url = "/Users/" + encodePath(user) + "/Items/" + encodePath(id);
         boolean submitted = false;

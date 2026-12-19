@@ -48,4 +48,24 @@ public interface SehuatangScoreMapper {
           AND (featured=1 OR EXISTS (SELECT 1 FROM sehuatang_daily_best WHERE tid=#{tid}))
         """)
     int claim(long tid, String path, String original, String badged);
+
+    // Collection posts use their directory as the score key. Singles retain their exact file key.
+    record Member(long tid, String sourcePath, String title) {}
+
+    @Update("""
+        CREATE TABLE IF NOT EXISTS sehuatang_members (
+          tid BIGINT NOT NULL, source_path VARCHAR(700) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
+          title TEXT NOT NULL, FOREIGN KEY (tid) REFERENCES sehuatang_scores(tid)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+    void createMembers();
+
+    @Select("SELECT tid,source_path AS sourcePath,title FROM sehuatang_members WHERE tid=#{tid} ORDER BY source_path")
+    java.util.List<Member> members(long tid);
+
+    @Update("""
+        UPDATE sehuatang_scores SET original_sha=#{previous},badged_sha=#{next}
+        WHERE tid=#{tid} AND source_path=#{path} AND badged_sha <=> #{expected}
+        """)
+    int claimPoster(long tid, String path, String expected, String previous, String next);
 }

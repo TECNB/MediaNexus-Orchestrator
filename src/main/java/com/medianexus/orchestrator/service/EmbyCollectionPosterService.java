@@ -69,6 +69,12 @@ public class EmbyCollectionPosterService {
         }
     }
 
+    byte[] renderCollection(String collectionId) throws IOException {
+        var images = sourcePosters(collectionId);
+        if (images.isEmpty()) throw new IllegalStateException("暂无可用成员封面");
+        return encodeJpeg(compose(images));
+    }
+
     private List<BufferedImage> sourcePosters(String collectionId) {
         List<BufferedImage> images = new ArrayList<>();
         Set<String> imageHashes = new HashSet<>();

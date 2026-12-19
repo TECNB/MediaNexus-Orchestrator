@@ -18,11 +18,14 @@ public class SehuatangMetadata {
     private final LocalStrmDeletion pointers;
     private final SehuatangScoreMapper scores;
     private final TelegramForwardBadge badge;
+    private final SehuatangCollections collections;
     private final Path mediaRoot;
     private final Path libraryRoot;
 
     public SehuatangMetadata(EmbyClient emby, LocalStrmDeletion pointers, SehuatangScoreMapper scores,
-                             TelegramForwardBadge badge, CloudDrive2Properties cloud) {
+                             TelegramForwardBadge badge, CloudDrive2Properties cloud,
+                             SehuatangCollections collections) {
+        this.collections = collections;
         this.emby = emby;
         this.pointers = pointers;
         this.scores = scores;
@@ -40,43 +43,61 @@ public class SehuatangMetadata {
         scores.createTable();
         scores.createPosts();
         scores.createDailyBest();
+        scores.createMembers();
         String library = libraries.get(0).id();
         var movies = emby.metadataInventory(library, ids);
         if (movies.isEmpty()) return List.of();
         String owner = emby.listUsers().stream().filter(u -> u.administrator() && !u.disabled())
                 .findFirst().orElseThrow().id();
         List<MetadataResult> results = new ArrayList<>();
+        var pending = new java.util.LinkedHashMap<SehuatangCollections.Post, List<Integer>>();
         for (var movie : movies) {
             progress.accept(results.size(), movies.size());
             String id = movie.path("Id").asText();
             String name = movie.path("Name").asText();
             try {
-                results.add(complete(movie, library, owner, id, name));
+                var source = checkedSource(movie.path("Path").asText());
+                var post = collections.lookup(source);
+                results.add(complete(movie, library, owner, id, name, source, post));
+                if (post != null) pending.computeIfAbsent(post, key -> new ArrayList<>()).add(results.size() - 1);
             } catch (RuntimeException | IOException unavailable) {
                 results.add(new MetadataResult(id, "Sehuatang", name, "SYSTEM", "请核对影片路径、标题、评分与封面状态", null)
                         .observed(movie, null, "待核实", "待核实", null));
             }
         }
+        pending.forEach((post, indexes) -> {
+            try {
+                if (!collections.sync(post, library, owner))
+                    indexes.forEach(i -> results.set(i, results.get(i).collectionIssue("WAIT", "等待合集成员、封面或解除锁定")));
+            } catch (RuntimeException | IOException failed) {
+                indexes.forEach(i -> results.set(i, results.get(i).collectionIssue("SYSTEM", "请核对同名合集、成员归属及拼接封面")));
+            }
+        });
         return results;
     }
 
-    private MetadataResult complete(JsonNode movie, String library, String owner, String id, String name) throws IOException {
-        String path = movie.path("Path").asText();
+    private String checkedSource(String path) {
         String source = pointers.resolveOwnedMediaSourcePath(path);
         if (!matches(path, source) || !source.equals(pointers.resolveMediaSourcePath(path)))
             throw new IllegalStateException("播放入口与源文件不符");
-        var row = scores.find(source);
-        if (row == null || !source.equals(row.sourcePath()))
+        return source;
+    }
+
+    private MetadataResult complete(JsonNode movie, String library, String owner, String id, String name,
+                                    String source, SehuatangCollections.Post post) throws IOException {
+        String path = movie.path("Path").asText();
+        var row = post == null ? scores.find(source) : post.score();
+        if (row == null || (post == null && !source.equals(row.sourcePath())))
             return new MetadataResult(id, "Sehuatang", name, "MISSING", "未登记帖子评分", null)
                     .observed(movie, movie, "待核实", "待核实", null);
-        String before = mark(id, movie, row);
+        String before = post == null ? mark(id, movie, row) : "不适用";
         if (!movie.path("ImageTags").hasNonNull("Primary")) emby.refreshMissingImage(id);
         emby.fillRating(id, owner, path, row.rating());
-        if ((row.featured() || row.dailyBest()) && emby.hasPrimaryImage(id) && !movie.path("LockData").asBoolean()) {
+        if (post == null && (row.featured() || row.dailyBest()) && emby.hasPrimaryImage(id) && !movie.path("LockData").asBoolean()) {
             if (!source.equals(pointers.resolveMediaSourcePath(path))) throw new IllegalStateException("源文件已变化");
             stamp(id, row);
         }
-        String title = scores.postTitle(row.tid());
+        String title = post == null ? scores.postTitle(row.tid()) : post.title(source);
         boolean generated = generatedTitle(name, path);
         if (generated && title != null && !title.isBlank() && !title.equals(name)) {
             if (!source.equals(pointers.resolveMediaSourcePath(path))) throw new IllegalStateException("源文件已变化");
@@ -85,7 +106,7 @@ public class SehuatangMetadata {
         var read = emby.metadataInventory(library, Set.of(id));
         if (read.size() != 1 || !path.equals(read.get(0).path("Path").asText())) throw new IllegalStateException("读回不匹配");
         var current = read.get(0);
-        String after = mark(id, current, scores.find(source));
+        String after = post == null ? mark(id, current, scores.find(source)) : "不适用";
         boolean ready = current.hasNonNull("CommunityRating") && current.path("ImageTags").hasNonNull("Primary")
                 && !"暂无".equals(after);
         String actual = current.path("Name").asText();

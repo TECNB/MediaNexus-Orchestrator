@@ -53,7 +53,7 @@ class SehuatangMetadataTest {
         var pointers = mock(LocalStrmDeletion.class);
         var scores = mock(SehuatangScoreMapper.class);
         var props = new CloudDrive2Properties();
-        var service = new SehuatangMetadata(emby, pointers, scores, new TelegramForwardBadge(), props);
+        var service = new SehuatangMetadata(emby, pointers, scores, new TelegramForwardBadge(), props, mock(SehuatangCollections.class));
         String root = props.getStrmPathPrefix()+"/Adult/Sehuatang";
         String path = root+"/2026-12-01/a.strm";
         String source = props.getMediaSourcePathPrefix()+"/Media/Adult/Other/色花堂/2026-12-01/a.mp4";
