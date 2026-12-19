@@ -610,6 +610,21 @@ public class EmbyClient {
         }
     }
 
+    public void fillPostTitle(String id, String user, String path, String expected, String title) {
+        String url = "/Users/" + encodePath(user) + "/Items/" + encodePath(id);
+        JsonNode value = get(url, Map.of("Fields", "Path,CommunityRating,Settings,LockedFields,IsLocked,LockData"));
+        if (!(value instanceof com.fasterxml.jackson.databind.node.ObjectNode item)
+                || !id.equals(item.path("Id").asText()) || !path.equals(item.path("Path").asText())
+                || !"Movie".equals(item.path("Type").asText()))
+            throw new EmbyClientException("原帖标题目标不匹配");
+        if (!expected.equals(item.path("Name").asText()) || item.path("LockData").asBoolean(true)
+                || item.path("IsLocked").asBoolean() || !item.path("LockedFields").isArray()) return;
+        for (var field : item.path("LockedFields")) if ("Name".equalsIgnoreCase(field.asText())) return;
+        item.remove("UserData");
+        item.put("Name", title);
+        postJson("/Items/" + encodePath(id), Map.of(), writeJson(item));
+    }
+
     public boolean fillRating(String id, String user, String path, double score) {
         String url = "/Users/" + encodePath(user) + "/Items/" + encodePath(id);
         boolean submitted = false;

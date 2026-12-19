@@ -17,6 +17,16 @@ public interface SehuatangScoreMapper {
         """)
     void createTable();
 
+    @Update("""
+        CREATE TABLE IF NOT EXISTS sehuatang_posts (
+          tid BIGINT PRIMARY KEY, title TEXT NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+    void createPosts();
+
+    @Select("SELECT title FROM sehuatang_posts WHERE tid=#{tid}")
+    String postTitle(long tid);
+
     @Select("""
         SELECT tid,source_path AS sourcePath,rating,featured,original_sha AS originalSha,badged_sha AS badgedSha
         FROM sehuatang_scores WHERE source_path=#{path}

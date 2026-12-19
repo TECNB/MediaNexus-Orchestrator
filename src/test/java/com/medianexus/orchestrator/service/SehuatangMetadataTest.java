@@ -32,6 +32,13 @@ class SehuatangMetadataTest {
         assertThat(file).exists();
     }
 
+    @Test void replacesOnlyGeneratedTitles() {
+        String path = "/Adult/Sehuatang/2026-11-29/sample - SHT123.strm";
+        for (String name : List.of("11-29", "2026-11-29", "sample - SHT123", ""))
+            assertThat(SehuatangMetadata.generatedTitle(name, path)).isTrue();
+        assertThat(SehuatangMetadata.generatedTitle("人工片名 11-29", path)).isFalse();
+    }
+
     @Test void readsBackFeaturedPosterAndPreservesManualReplacement() throws Exception {
         var emby = mock(EmbyClient.class);
         var pointers = mock(LocalStrmDeletion.class);
@@ -44,12 +51,15 @@ class SehuatangMetadataTest {
         when(emby.hasPrimaryImage("1")).thenReturn(true);
         when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("lib","Adult-Sehuatang",List.of(root))));
         when(emby.listUsers()).thenReturn(List.of(new EmbyUserAccount("user","",true,false)));
-        var movie = new ObjectMapper().createObjectNode().put("Id","1").put("Path",path).put("CommunityRating",9.9);
+        var movie = new ObjectMapper().createObjectNode().put("Id","1").put("Name","12-01").put("Path",path).put("CommunityRating",9.9);
         movie.putObject("ImageTags").put("Primary","yes");
         when(emby.metadataInventory("lib", Set.of("1"))).thenReturn(List.of(movie));
         when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn(source);
         when(pointers.resolveMediaSourcePath(path)).thenReturn(source);
         var row = new AtomicReference<>(new SehuatangScoreMapper.Score(1,source,9.9,true,null,null));
+        String title = "【原帖】示例标题【1V/1.2G】";
+        when(scores.postTitle(1)).thenReturn(title);
+        doAnswer(i -> { movie.put("Name", title); return null; }).when(emby).fillPostTitle("1","user",path,"12-01",title);
         when(scores.find(source)).thenAnswer(i -> row.get());
         when(scores.claim(eq(1L),eq(source),anyString(),anyString())).thenAnswer(i -> {
             row.set(new SehuatangScoreMapper.Score(1,source,9.9,true,i.getArgument(2),i.getArgument(3)));
@@ -63,6 +73,7 @@ class SehuatangMetadataTest {
         for(int i=0;i<2;i++) assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("热门精选");
         poster.set(new byte[]{1,2,3});
         assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("自选封面");
+        verify(emby).fillPostTitle("1","user",path,"12-01",title);
         verify(emby).uploadPrimaryImage(eq("1"),any());
     }
 }

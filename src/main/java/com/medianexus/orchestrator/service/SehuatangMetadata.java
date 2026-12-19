@@ -38,6 +38,7 @@ public class SehuatangMetadata {
         if (libraries.size() != 1 || !libraries.get(0).locations().equals(List.of(libraryRoot.toString())))
             throw new IllegalStateException("色花堂库入口不唯一或路径已变化");
         scores.createTable();
+        scores.createPosts();
         String library = libraries.get(0).id();
         var movies = emby.metadataInventory(library, ids);
         if (movies.isEmpty()) return List.of();
@@ -51,7 +52,7 @@ public class SehuatangMetadata {
             try {
                 results.add(complete(movie, library, owner, id, name));
             } catch (RuntimeException | IOException unavailable) {
-                results.add(new MetadataResult(id, "Sehuatang", name, "SYSTEM", "请核对影片路径、评分与封面状态", null)
+                results.add(new MetadataResult(id, "Sehuatang", name, "SYSTEM", "请核对影片路径、标题、评分与封面状态", null)
                         .observed(movie, null, "待核实", "待核实", null));
             }
         }
@@ -74,15 +75,32 @@ public class SehuatangMetadata {
             if (!source.equals(pointers.resolveMediaSourcePath(path))) throw new IllegalStateException("源文件已变化");
             stamp(id, row);
         }
+        String title = scores.postTitle(row.tid());
+        boolean generated = generatedTitle(name, path);
+        if (generated && title != null && !title.isBlank() && !title.equals(name)) {
+            if (!source.equals(pointers.resolveMediaSourcePath(path))) throw new IllegalStateException("源文件已变化");
+            emby.fillPostTitle(id, owner, path, name, title);
+        }
         var read = emby.metadataInventory(library, Set.of(id));
         if (read.size() != 1 || !path.equals(read.get(0).path("Path").asText())) throw new IllegalStateException("读回不匹配");
         var current = read.get(0);
         String after = mark(id, current, scores.find(source));
         boolean ready = current.hasNonNull("CommunityRating") && current.path("ImageTags").hasNonNull("Primary")
                 && !"暂无".equals(after);
-        return new MetadataResult(id, "Sehuatang", name, ready ? "OK" : "WAIT",
-                ready ? "保留已有评分与封面" : "等待补全评分、封面或角标", null)
+        String actual = current.path("Name").asText();
+        if ((generated || generatedTitle(actual, path)) && !actual.equals(title)) {
+            String reason = title == null || title.isBlank() ? "未登记原帖标题" : "标题仍未更新，请检查标题锁定状态";
+            return new MetadataResult(id, "Sehuatang", actual, "MISSING", reason, null)
+                    .observed(movie, current, before, after, null);
+        }
+        return new MetadataResult(id, "Sehuatang", actual, ready ? "OK" : "WAIT",
+                ready ? "已核对标题、评分与封面" : "等待补全评分、封面或角标", null)
                 .observed(movie, current, before, after, null);
+    }
+
+    static boolean generatedTitle(String name, String path) {
+        String file = Path.of(path).getFileName().toString();
+        return MetadataResult.dateTitle(name) || file.equals(name + ".strm");
     }
 
     private boolean matches(String path, String source) {

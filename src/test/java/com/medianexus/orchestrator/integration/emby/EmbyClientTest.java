@@ -33,6 +33,45 @@ class EmbyClientTest {
         server.stop(0);
     }
 
+    @Test void updatesOnlyUnchangedUnlockedTitle() throws Exception {
+        var json = new ObjectMapper();
+        var item = json.createObjectNode().put("Id","1").put("Type","Movie").put("Name","11-29")
+                .put("Path","/a.strm").put("CommunityRating",9.9).put("LockData",false);
+        item.putObject("UserData").put("Played",true);
+        item.putArray("LockedFields").add("Name");
+        var writes = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/Users/u/Items/1", exchange -> {
+            byte[] response = json.writeValueAsBytes(item);
+            exchange.sendResponseHeaders(200,response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.createContext("/Items/1", exchange -> {
+            writes.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(204,-1);
+            exchange.close();
+        });
+        server.start();
+        var props = new EmbyProperties();
+        props.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort());
+        props.setApiKey("test");
+        props.setTimeout(Duration.ofSeconds(2));
+        var client = new EmbyClient(props,json);
+        String title = "【原帖】完整标题【1V/1.2G】";
+        client.fillPostTitle("1","u","/a.strm","11-29",title);
+        item.putArray("LockedFields");
+        item.put("Name","自选片名");
+        client.fillPostTitle("1","u","/a.strm","11-29",title);
+        assertThat(writes).isEmpty();
+        item.put("Name","11-29");
+        client.fillPostTitle("1","u","/a.strm","11-29",title);
+        assertThat(writes).hasSize(1);
+        var sent = json.readTree(writes.get(0));
+        assertThat(sent.path("Name").asText()).isEqualTo(title);
+        assertThat(sent.has("UserData")).isFalse();
+        assertThat(sent.path("CommunityRating").asDouble()).isEqualTo(9.9);
+    }
+
     @Test void sourceInventoryOnlyRequestsUserMetadata() {
         var paths = new java.util.concurrent.CopyOnWriteArrayList<String>();
         server.createContext("/", exchange -> {
