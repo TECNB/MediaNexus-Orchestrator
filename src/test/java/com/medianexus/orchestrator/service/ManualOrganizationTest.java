@@ -471,6 +471,8 @@ class ManualOrganizationTest {
             drive.tree.put(STAGE + "/Pack/" + file, 100L + i);
             entries.add(new LibraryOrganizationPlan.Entry(i, stage + "/Pack/" + file, file, 100L + i, i, "VIDEO", ""));
         }
+        if (drive.tree.containsKey(STAGE + "/notes.txt"))
+            entries.add(new LibraryOrganizationPlan.Entry(count + 1, stage + "/notes.txt", null, 5L, null, "RETAIN", ""));
         when(planner.plan(eq(stage), eq(season), anyList(), eq(series))).thenReturn(
                 new ManualIngestPlanner.Decision(LibraryOrganizationPlan.publish(stage, season, entries), List.of(), "PASS"));
         when(delivery.status("manual_" + type, "task")).thenReturn("COMPLETE");
@@ -541,6 +543,44 @@ class ManualOrganizationTest {
         assertThat(row.nextCheck()).isBetween(System.currentTimeMillis() + 9_000, System.currentTimeMillis() + 10_000);
         assertThat(manual.status(row).actions()).isEmpty();
         verifyNoInteractions(delivery);
+    }
+
+    @Test void retainedFilesRecheckReadFailureAfterLastMoveOnRestart() {
+        var drive = new RecoveryDrive();
+        drive.tree.put(STAGE + "/notes.txt", 5L);
+        drive.staleFormal = true;
+        publishEpisodes(2, "series", "TV", drive);
+        assertThat(manual.read(row).cleanupKey).isNull();
+        assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(1000L, 2000L);
+        drive.failRead = true;
+        restart(drive).run(row);
+        assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(4000L, 5000L);
+        verifyNoInteractions(delivery);
+        drive.failRead = drive.staleFormal = false;
+        restart(drive).run(row);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.tree).containsEntry(STAGE + "/notes.txt", 5L);
+        assertThat(drive.deletes).isZero();
+    }
+
+    @Test void completedWritesRecheckMissingAndUnavailableManifestWithoutReplaying() {
+        var drive = new RecoveryDrive();
+        drive.staleFormal = true;
+        publishEpisodes(2, "series", "TV", drive);
+        for (long delay : List.of(2000L, 5000L, 10000L, 10000L)) {
+            assertThat(row.status()).isEqualTo("RUNNING");
+            assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(delay - 1000, delay);
+            assertThat(drive.moves).hasSize(1);
+            assertThat(drive.deletes).isZero();
+            verifyNoInteractions(delivery);
+            drive.failRead = !drive.failRead;
+            restart(drive).run(row);
+        }
+        drive.staleFormal = false;
+        restart(drive).run(row);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.moves).hasSize(1);
     }
 
     @Test void normalMoveReadsOrdinarilyBeforeIndependentDelivery() {
@@ -775,6 +815,7 @@ class ManualOrganizationTest {
         var drive = publishEpisodes(2);
         drive.loseDelete = true;
         restart(drive).cleanup(row);
+        assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(14000L, 15000L);
         restart(drive).cleanup(row);
         assertThat(drive.deletes).isOne();
         assertThat(manual.read(row).cleanupKey).isNotNull();

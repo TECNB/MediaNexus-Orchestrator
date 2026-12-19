@@ -36,6 +36,7 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
 
     /** 由手动整理日志持久化每次观察及本轮实际授权的子集。 */
     public interface AutomaticRecovery extends PublishRecheck {
+        void checkingFinalManifest();
         void deferCleanup(String key);
         void freezeSources(Map<Integer, String> stamps);
         void repairNotSent();

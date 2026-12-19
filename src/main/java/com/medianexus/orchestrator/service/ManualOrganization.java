@@ -444,6 +444,7 @@ class ManualOrganization {
                     paused.s.observedSources = Map.of();
                     paused.s.observedAt = 0;
                 }
+                paused.checkingManifest = media.checkingManifest;
                 paused.retry(reason + " · " + detail);
                 return;
             }
@@ -499,6 +500,7 @@ class ManualOrganization {
             });
         }
 
+        @Override public void checkingFinalManifest() { checkingManifest = true; }
         @Override public void deferCleanup(String key) { s.cleanupKey = key; }
 
         @Override public void repairNotSent() {
@@ -591,6 +593,7 @@ class ManualOrganization {
     private class Session implements CloudDrive2LibraryOrganizer.PublishRecheck {
         Row row;
         final State s;
+        boolean checkingManifest;
         Session(Row row) { this.row = row; this.s = read(row); }
         Row predecessor() {
             String[] key = s.predecessor.split(":", 2);
@@ -642,7 +645,10 @@ class ManualOrganization {
                     ? s.actions.entrySet().stream().filter(e -> e.getValue() == ActionState.SENT)
                         .map(e -> s.batches.get(e.getKey())).filter(Objects::nonNull).filter(b -> !b.blocked()).findFirst().orElse(null)
                     : null;
-            if (pending == null) {
+            if (checkingManifest && s.step == Step.PUBLISH && s.snapshot != null && !s.actions.isEmpty()
+                    && s.actions.values().stream().allMatch(a -> a == ActionState.DONE)) {
+                scheduleActiveCheck(System.currentTimeMillis());
+            } else if (pending == null) {
                 save(nextCheck(s.retryCount++));
             } else {
                 long now = System.currentTimeMillis();
@@ -652,17 +658,21 @@ class ManualOrganization {
                     s.message = reason + "。移动回执未知，保留任务锁并自动复查；"
                             + "到齐后续接，仅在原文件身份和缩小的缺项均已核实时补移";
                 }
-                // 写后已经立即读过一次。后续间隔从本轮读完算起，不占用整理队列。
-                long due = now + switch (s.retryCount++) {
-                    case 0 -> 2_000;
-                    case 1 -> 5_000;
-                    default -> 10_000;
-                };
-                save(due);
-                wakeups.add(due);
+                scheduleActiveCheck(now);
             }
             if (s.retryCount == 1 || s.retryCount == 6)
                 log("MOUNT".equals(s.phase) ? "strm_delivery" : "organizing", s.message);
+        }
+
+        void scheduleActiveCheck(long now) {
+            // 写后已经立即读过一次。后续间隔从本轮读完算起，不占用整理队列。
+            long due = now + switch (s.retryCount++) {
+                case 0 -> 2_000;
+                case 1 -> 5_000;
+                default -> 10_000;
+            };
+            save(due);
+            wakeups.add(due);
         }
 
         void log(String stage, String message) {
@@ -852,7 +862,9 @@ class ManualOrganization {
                     receipts.remove(new Attempt(row.taskType(), row.taskId()));
                 }
                 s.publishRecheckProcess = null;
+                checkingManifest = this instanceof MediaSession;
                 verifyDelivery();
+                checkingManifest = false;
                 s.milestones.put("T4", System.currentTimeMillis());
                 s.step = Step.ENQUEUE;
                 transition("MOUNT", "整理完成，正在核对挂载与交付清单");

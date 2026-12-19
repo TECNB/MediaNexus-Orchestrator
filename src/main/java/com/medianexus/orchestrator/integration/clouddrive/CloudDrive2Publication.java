@@ -222,7 +222,9 @@ final class CloudDrive2Publication implements AutoCloseable {
                 }
                 awaitManifest(layout, result, "sentRecovery");
             });
-        } else if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery) {
+        } else if (checkpoint instanceof CloudDrive2LibraryOrganizer.AutomaticRecovery recovery) {
+            // 无延期清理的计划在重启后会先读完整清单，不能把仅完成前几批当作终验。
+            if (next == layout.steps().size()) recovery.checkingFinalManifest();
             if (!matches(layout.roots(), expected, new View())) throw blocked("源与目标清单不符 · " + lastDifference);
         } else awaitManifest(layout, expected, next == 0 ? "sourceGate" : "resume");
         var firstSources = fresh("freezeSources");
