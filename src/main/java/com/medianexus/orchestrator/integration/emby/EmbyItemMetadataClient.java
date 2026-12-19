@@ -122,7 +122,8 @@ public class EmbyItemMetadataClient implements EmbyItemMetadataLookup {
 
     private String watchCategory(EmbyLibrary library, String itemType) {
         if (library == null) return "unknown";
-        if (library.name().equalsIgnoreCase("Adult - Other") || library.name().equalsIgnoreCase("Adult-JAV")) {
+        if (java.util.Arrays.stream(com.medianexus.orchestrator.service.AdminMediaLibraryScope.values())
+                .anyMatch(scope -> scope.adult() && scope.matchesName(library.name()))) {
             return "adult";
         }
         boolean ordinaryLibrary = java.util.Set.of("Movies", "TV", "Anime", "综艺", "国产剧").stream()

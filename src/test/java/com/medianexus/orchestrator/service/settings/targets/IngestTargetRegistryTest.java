@@ -147,11 +147,14 @@ class IngestTargetRegistryTest {
         var bindings = original.bindings().stream().map(b -> !b.category().equals("ADULT") ? b :
                 new IngestTargetState.Binding(b.category(), b.rootPath(), b.animePathTemplate(), b.asUuid(),
                         b.asRequestBodyJson(), b.strmRootPath(), "other", List.of(
-                        new IngestTargetState.LibraryBinding("other", "Other"), new IngestTargetState.LibraryBinding("jav", "JAV"))))
+                        new IngestTargetState.LibraryBinding("other", "Other"), new IngestTargetState.LibraryBinding("jav", "JAV"),
+                        new IngestTargetState.LibraryBinding("forum", "Sehuatang"))))
                 .toList();
         var target = new IngestTargetState.Target(original.id(), original.displayName(), original.ingestPrefix(),
                 original.cloudDrivePrefix(), original.mediaSourcePrefix(), true, bindings);
         store(new IngestTargetState(1, 2, true, List.of(target, state.targets().get(1)), state.categoryDefaults()));
+        assertThat(registry.bindingForPath("ADULT", "/old/Adult/Other/色花堂/2026-11-29").orElseThrow().embyLibraryId()).isEqualTo("forum");
+        assertThat(registry.bindingForPath("ADULT", "/old/Adult/Other/电报").orElseThrow().embyLibraryId()).isEqualTo("other");
         assertThat(registry.requireAdultJavLibrary("/old/Adult/JAV/12.11")).isEqualTo("jav");
         assertThatThrownBy(() -> registry.requireAdultJavLibrary("/old/Adult/Other/12.11")).isInstanceOf(BusinessException.class);
     }

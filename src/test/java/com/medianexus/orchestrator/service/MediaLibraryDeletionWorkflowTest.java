@@ -143,13 +143,13 @@ class MediaLibraryDeletionWorkflowTest {
                 .containsExactly("movie-1", "movie-2");
         assertThat(new ObjectMapper().readValue(task.getSourcePaths(), String[].class))
                 .containsExactly(
-                        "/srv/media/CloudNAS/PikPak/Media/Adult/Other/Creator collection/one.mp4",
-                        "/srv/media/CloudNAS/PikPak/Media/Adult/Other/Creator collection/two.mp4"
+                        "/srv/media/CloudNAS/PikPak/Media/Adult/Other/电报/Creator collection/one.mp4",
+                        "/srv/media/CloudNAS/PikPak/Media/Adult/Other/电报/Creator collection/two.mp4"
                 );
         assertThat(new ObjectMapper().readValue(task.getStrmPaths(), String[].class))
                 .containsExactly(
-                        "/srv/media/STRM/Adult/Other/Creator collection/one.strm",
-                        "/srv/media/STRM/Adult/Other/Creator collection/two.strm"
+                        "/srv/media/STRM/Adult/Other/电报/Creator collection/one.strm",
+                        "/srv/media/STRM/Adult/Other/电报/Creator collection/two.strm"
                 );
         verify(taskMapper).countActiveTarget("collection-1");
 
@@ -157,15 +157,15 @@ class MediaLibraryDeletionWorkflowTest {
         workflow.executeNext();
 
         verify(mediaSourceDeletion).delete(
-                List.of("/srv/media/CloudNAS/PikPak/Media/Adult/Other/Creator collection"),
+                List.of("/srv/media/CloudNAS/PikPak/Media/Adult/Other/电报/Creator collection"),
                 "Creator collection"
         );
         verify(localStrmDeletion).delete(List.of(
-                "/srv/media/STRM/Adult/Other/Creator collection"
+                "/srv/media/STRM/Adult/Other/电报/Creator collection"
         ));
         verify(embyClient).notifyMediaDeleted(List.of(
-                "/srv/media/STRM/Adult/Other/Creator collection/one.strm",
-                "/srv/media/STRM/Adult/Other/Creator collection/two.strm"
+                "/srv/media/STRM/Adult/Other/电报/Creator collection/one.strm",
+                "/srv/media/STRM/Adult/Other/电报/Creator collection/two.strm"
         ));
         assertThat(task.getStatus()).isEqualTo("SUCCEEDED");
     }
@@ -301,10 +301,10 @@ class MediaLibraryDeletionWorkflowTest {
                 id,
                 name,
                 "Movie",
-                "/srv/media/STRM/Adult/Other/Creator collection/" + name + ".strm",
+                "/srv/media/STRM/Adult/Other/电报/Creator collection/" + name + ".strm",
                 null,
                 "2026-09-16T16:12:21Z",
-                List.of("/srv/media/CloudNAS/PikPak/Media/Adult/Other/Creator collection/" + name + ".mp4")
+                List.of("/srv/media/CloudNAS/PikPak/Media/Adult/Other/电报/Creator collection/" + name + ".mp4")
         );
     }
 

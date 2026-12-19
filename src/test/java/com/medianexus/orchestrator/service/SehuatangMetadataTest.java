@@ -1,0 +1,68 @@
+package com.medianexus.orchestrator.service;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import com.medianexus.orchestrator.integration.emby.*;
+import com.medianexus.orchestrator.mapper.SehuatangScoreMapper;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class SehuatangMetadataTest {
+    @Test void refusesCrossLibraryAndRepointedAlias(@TempDir Path tmp) throws Exception {
+        Path root = tmp.toRealPath();
+        Path real = Files.createDirectories(root.resolve("Adult/Other/色花堂"));
+        Path tg = Files.createDirectories(root.resolve("Adult/Other/电报"));
+        Path alias = Files.createSymbolicLink(root.resolve("Adult/Sehuatang"), real);
+        var props = new CloudDrive2Properties();
+        props.setStrmPathPrefix(root.toString());
+        var pointers = new LocalStrmDeletion(props);
+        var file = Files.writeString(real.resolve("a.strm"), "/sample.mp4");
+        var visible = pointers.embyPath(file.toString());
+        assertThat(pointers.resolveMediaSourcePath(visible)).isEqualTo("/sample.mp4");
+        assertThat(AdminMediaLibraryScope.ADULT_OTHER.ownsPath(visible)).isFalse();
+        assertThat(AdminMediaLibraryScope.ADULT_SEHUATANG.ownsPath(tg.resolve("a.mp4").toString())).isFalse();
+        Files.delete(alias);
+        Files.createSymbolicLink(alias, tg);
+        assertThatThrownBy(() -> pointers.delete(List.of(visible))).isInstanceOf(IllegalStateException.class);
+        assertThat(file).exists();
+    }
+
+    @Test void readsBackFeaturedPosterAndPreservesManualReplacement() throws Exception {
+        var emby = mock(EmbyClient.class);
+        var pointers = mock(LocalStrmDeletion.class);
+        var scores = mock(SehuatangScoreMapper.class);
+        var props = new CloudDrive2Properties();
+        var service = new SehuatangMetadata(emby, pointers, scores, new TelegramForwardBadge(), props);
+        String root = props.getStrmPathPrefix()+"/Adult/Sehuatang";
+        String path = root+"/2026-12-01/a.strm";
+        String source = props.getMediaSourcePathPrefix()+"/Media/Adult/Other/色花堂/2026-12-01/a.mp4";
+        when(emby.hasPrimaryImage("1")).thenReturn(true);
+        when(emby.listLibraries()).thenReturn(List.of(new EmbyLibrary("lib","Adult-Sehuatang",List.of(root))));
+        when(emby.listUsers()).thenReturn(List.of(new EmbyUserAccount("user","",true,false)));
+        var movie = new ObjectMapper().createObjectNode().put("Id","1").put("Path",path).put("CommunityRating",9.9);
+        movie.putObject("ImageTags").put("Primary","yes");
+        when(emby.metadataInventory("lib", Set.of("1"))).thenReturn(List.of(movie));
+        when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn(source);
+        when(pointers.resolveMediaSourcePath(path)).thenReturn(source);
+        var row = new AtomicReference<>(new SehuatangScoreMapper.Score(1,source,9.9,true,null,null));
+        when(scores.find(source)).thenAnswer(i -> row.get());
+        when(scores.claim(eq(1L),eq(source),anyString(),anyString())).thenAnswer(i -> {
+            row.set(new SehuatangScoreMapper.Score(1,source,9.9,true,i.getArgument(2),i.getArgument(3)));
+            return 1;
+        });
+        var image = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(300,450,1),"png",image);
+        var poster = new AtomicReference<>(image.toByteArray());
+        when(emby.getPrimaryImage("1")).thenAnswer(i -> poster.get());
+        doAnswer(i -> {poster.set(i.getArgument(1));return null;}).when(emby).uploadPrimaryImage(eq("1"),any());
+        for(int i=0;i<2;i++) assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("热门精选");
+        poster.set(new byte[]{1,2,3});
+        assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("自选封面");
+        verify(emby).uploadPrimaryImage(eq("1"),any());
+    }
+}

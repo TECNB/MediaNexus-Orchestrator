@@ -271,7 +271,7 @@ public class StrmDeliveryService {
             Manifest m = decode(saved).manifest();
             if (!"ADULT".equals(m.category()) || library.equals(m.libraryId())
                     || emby.listLibraries().stream().noneMatch(l -> l.id().equals(m.libraryId())
-                    && "Adult-Other".equalsIgnoreCase(l.name().replace(" ", ""))))
+                    && AdminMediaLibraryScope.ADULT_OTHER.matchesName(l.name())))
                 return "交付记录与实际播放文件不符，已停止写入";
             var exact = expected(m).stream().filter(e -> source.equals(e.source())
                     && Path.of(output).getParent().equals(e.parent())).toList();
@@ -687,15 +687,18 @@ public class StrmDeliveryService {
         for (String path : paths) {
             int index = indices.get(path);
             List<EmbyItem> items;
+            String indexedPath = path;
             try {
-                items = manifest.pilot() == null ? emby.findVideoItemsByPath(path)
-                        : emby.findLibraryVideoItemsByPath(manifest.libraryId(), path);
+                boolean forum = "ADULT".equals(manifest.category()) && path.startsWith(manifest.outputRoot() + "/Other/色花堂/");
+                if (forum) indexedPath = strm.embyPath(path);
+                items = manifest.pilot() == null && !forum ? emby.findVideoItemsByPath(path)
+                        : emby.findLibraryVideoItemsByPath(manifest.libraryId(), indexedPath);
             } catch (RuntimeException failure) {
                 progress.indexed(index, "UNKNOWN");
                 unavailable = true;
                 continue;
             }
-            if (items.size() != 1 || !path.equals(items.get(0).path()) || items.get(0).id() == null
+            if (items.size() != 1 || !indexedPath.equals(items.get(0).path()) || items.get(0).id() == null
                     || items.get(0).id().isBlank()) {
                 progress.indexed(index, items.isEmpty() ? "PENDING" : "FAILED");
                 continue;

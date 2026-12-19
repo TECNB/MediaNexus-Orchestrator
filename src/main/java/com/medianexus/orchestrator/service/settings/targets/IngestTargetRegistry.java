@@ -224,8 +224,15 @@ public class IngestTargetRegistry {
         }
         IngestTargetState.Target target = targetForPath(state, path, IngestTargetState.Target::ingestPrefix);
         IngestTargetState.Binding binding = bindingForPath(state, category, path);
+        String libraryId = binding.embyLibraryId();
+        if ("ADULT".equals(category) && within(path, binding.rootPath() + "/Other/色花堂")) {
+            var matches = binding.embyLibraries().stream().filter(l -> "Sehuatang".equals(l.relativePath())).toList();
+            if (matches.size() != 1 || matches.get(0).libraryId().equals(libraryId))
+                throw conflict("未登记唯一独立的 Adult-Sehuatang 媒体库");
+            libraryId = matches.get(0).libraryId();
+        }
         return Optional.of(new CategoryBinding(target.id(), target.displayName(), category, binding.rootPath(),
-                binding.asUuid(), binding.asRequestBodyJson(), binding.strmRootPath(), binding.embyLibraryId()));
+                binding.asUuid(), binding.asRequestBodyJson(), binding.strmRootPath(), libraryId));
     }
 
     /** Resolve a named sub-library; the first binding need not own this subdirectory. */

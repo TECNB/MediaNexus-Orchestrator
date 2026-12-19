@@ -99,7 +99,7 @@ public class MediaLibrarySyncService {
                 continue;
             }
             String source = resolveMediaSourcePath(item);
-            if (!supportedSource(source)) {
+            if (!scope.ownsPath(item.path()) || !scope.ownsPath(source) || !supportedSource(source)) {
                 skipped++;
                 addDetail(skippedMedia, item.name(), item.path());
                 continue;
@@ -129,6 +129,11 @@ public class MediaLibrarySyncService {
             Path localTarget = libraryShallow
                     ? topLevelLocalPath(localPath, scope)
                     : (fileCheck ? localPath : localDirectory);
+            if (!scope.ownsPath(localTarget.toString()) || !scope.ownsPath(remoteTarget)) {
+                skipped++;
+                addDetail(skippedMedia, item.name(), item.path());
+                continue;
+            }
             String key = remoteTarget + "\n" + localTarget;
             targets.computeIfAbsent(key, ignored -> new SyncTarget(remoteTarget, localTarget))
                     .paths.add(item.path());
@@ -188,7 +193,7 @@ public class MediaLibrarySyncService {
         Map<String, AdminMediaLibrarySyncTargetResponse> results = new LinkedHashMap<>();
         for (EmbyDeletionItem item : embyClient.listLibraryMediaItemsForSync(catalogService.resolveLibrary(scope).id())) {
             String source = resolveMediaSourcePath(item);
-            if (!supportedSource(source) || !StringUtils.hasText(item.path())) {
+            if (!scope.ownsPath(item.path()) || !scope.ownsPath(source) || !supportedSource(source) || !StringUtils.hasText(item.path())) {
                 continue;
             }
             Path file = Path.of(item.path()).toAbsolutePath().normalize();
@@ -255,7 +260,8 @@ public class MediaLibrarySyncService {
             case ANIME -> new String[]{"/Anime/"};
             case TV -> new String[]{"/TV/"};
             case VARIETY -> new String[]{"/Variety/", "/综艺/"};
-            case ADULT_OTHER -> new String[]{"/Adult/Other/", "/Other/"};
+            case ADULT_OTHER -> new String[]{"/Adult/Other/电报/"};
+            case ADULT_SEHUATANG -> new String[]{"/Adult/Other/色花堂/", "/Adult/Sehuatang/"};
             case ADULT_JAV -> new String[]{"/Adult/JAV/", "/JAV/"};
             case MOVIES -> new String[]{"/Movies/", "/Movie/"};
         };
@@ -380,7 +386,8 @@ public class MediaLibrarySyncService {
                 case TV -> new String[]{"/Media/TV/", "/TV/", "/Series/"};
                 case VARIETY -> new String[]{"/Media/综艺/", "/综艺/", "/Media/Variety/", "/Variety/"};
                 case ANIME -> new String[]{"/Media/Anime/", "/Anime/"};
-                case ADULT_OTHER -> new String[]{"/Media/Adult/Other/", "/Adult/Other/", "/Other/"};
+                case ADULT_OTHER -> new String[]{"/Adult/Other/电报/"};
+                case ADULT_SEHUATANG -> new String[]{"/Adult/Other/色花堂/", "/Adult/Sehuatang/"};
                 case ADULT_JAV -> new String[]{"/Media/Adult/JAV/", "/Adult/JAV/", "/JAV/"};
             };
             for (String markerValue : markers) {
@@ -406,7 +413,8 @@ public class MediaLibrarySyncService {
             case TV -> new String[]{"/TV/", "/Series/"};
             case VARIETY -> new String[]{"/综艺/", "/Variety/"};
             case ANIME -> new String[]{"/Anime/"};
-            case ADULT_OTHER -> new String[]{"/Adult/Other/"};
+            case ADULT_OTHER -> new String[]{"/Adult/Other/电报/"};
+            case ADULT_SEHUATANG -> new String[]{"/Adult/Other/色花堂/", "/Adult/Sehuatang/"};
             case ADULT_JAV -> new String[]{"/Adult/JAV/"};
         };
         for (String marker : markers) {

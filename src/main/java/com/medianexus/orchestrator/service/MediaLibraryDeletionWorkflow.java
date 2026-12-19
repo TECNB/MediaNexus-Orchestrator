@@ -166,6 +166,7 @@ public class MediaLibraryDeletionWorkflow {
         if (link != null && !Objects.equals(link.seasonNumber(), plan.seasonNumber())) {
             throw new BusinessException(ErrorCode.CONFLICT, "目标季度已变化，未创建删除任务", HttpStatus.CONFLICT);
         }
+        requireScope(scope, plan.sourcePaths(), plan.strmPaths());
         requireNoStorageOverlap(plan.sourcePaths());
         return queue(scope.requestValue(), item.id(), item.title(), json(plan.sourcePaths()), plan, link);
     }
@@ -379,8 +380,13 @@ public class MediaLibraryDeletionWorkflow {
         }
     }
 
+    private void requireScope(AdminMediaLibraryScope scope, List<String> sources, List<String> links) {
+        if (!sources.stream().allMatch(scope::ownsPath) || !links.stream().allMatch(scope::ownsPath))
+            throw conflict("媒体路径超出所选库，已停止删除");
+    }
+
     private boolean requiresCloudManifest(AdminMediaLibraryScope scope, List<String> sources) {
-        return scope != AdminMediaLibraryScope.ADULT_OTHER && scope != AdminMediaLibraryScope.ADULT_JAV
+        return !scope.adult()
                 && !mediaSourceDeletion.usesQuark(sources);
     }
 
@@ -451,15 +457,16 @@ public class MediaLibraryDeletionWorkflow {
             strmDeletionTargets = collectionDeletionTargets(task.getTitle(), strmPaths);
         }
         AdminMediaLibraryScope scope = AdminMediaLibraryScope.fromRequest(task.getLibrary());
+        requireScope(scope, sourceDeletionTargets, strmDeletionTargets);
         boolean wholeWork = task.getSeasonId() == null
-                && scope != AdminMediaLibraryScope.ADULT_OTHER && scope != AdminMediaLibraryScope.ADULT_JAV;
+                && !scope.adult();
         localStrmDeletion.requireNoReplacementBackups(strmDeletionTargets);
         if (requiresCloudManifest(scope, sourcePaths)) {
             removeCloudFiles(task, scope, sourcePaths, strmPaths);
         } else {
             mediaSourceDeletion.delete(sourceDeletionTargets, wholeWork ? null : sourceDirectoryName(task));
         }
-        if (scope == AdminMediaLibraryScope.ADULT_OTHER || scope == AdminMediaLibraryScope.ADULT_JAV) {
+        if (scope.adult()) {
             Function<String, String> mapping = storage.sourcePathMapping();
             capacities.invalidate(sourceDeletionTargets.stream().map(mapping).filter(java.util.Objects::nonNull).toList());
         }
@@ -528,6 +535,7 @@ public class MediaLibraryDeletionWorkflow {
         Set<String> embyIds = new LinkedHashSet<>();
         for (String link : localStrmDeletion.allStrmFiles()) {
             if (contains(target, mapping.apply(localStrmDeletion.resolveMediaSourcePath(link)))) {
+                if (scope == AdminMediaLibraryScope.ADULT_SEHUATANG) link = localStrmDeletion.embyPath(link);
                 requireBelowLibraryRoot(link, library);
                 paths.add(link);
             }
@@ -604,7 +612,7 @@ public class MediaLibraryDeletionWorkflow {
             EmbyMediaLibraryItem collection
     ) {
         if (scope != AdminMediaLibraryScope.ADULT_OTHER) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "只有 Adult - Other 支持整套合集删除");
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "只有 Adult-Telegram 支持整套合集删除");
         }
         List<EmbyDeletionItem> members = embyClient.listCollectionItemsForDeletion(collection.id());
         if (members.isEmpty()) {

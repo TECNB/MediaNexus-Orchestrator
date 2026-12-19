@@ -18,21 +18,35 @@ import org.springframework.stereotype.Component;
 @Component
 public class TelegramForwardBadge {
     private final BufferedImage badge;
+    private final BufferedImage featured;
 
     public TelegramForwardBadge() throws IOException {
-        try (InputStream input = TelegramForwardBadge.class.getResourceAsStream("/telegram/dangri.png")) {
+        badge = load("/telegram/dangri.png");
+        featured = load("/telegram/featured.png");
+    }
+
+    private static BufferedImage load(String resource) throws IOException {
+        try (InputStream input = TelegramForwardBadge.class.getResourceAsStream(resource)) {
             if (input == null) {
-                throw new IOException("当日最佳角标缺失");
+                throw new IOException(resource + " 角标缺失");
             }
             BufferedImage image = ImageIO.read(input);
             if (image == null) {
-                throw new IOException("当日最佳角标无法读取");
+                throw new IOException(resource + " 角标无法读取");
             }
-            badge = image;
+            return image;
         }
     }
 
     public byte[] apply(byte[] posterBytes) throws IOException {
+        return apply(posterBytes, badge);
+    }
+
+    byte[] featured(byte[] posterBytes) throws IOException {
+        return apply(posterBytes, featured);
+    }
+
+    private byte[] apply(byte[] posterBytes, BufferedImage badge) throws IOException {
         BufferedImage poster = ImageIO.read(new ByteArrayInputStream(posterBytes));
         if (poster == null) {
             throw new IOException("主海报无法读取");

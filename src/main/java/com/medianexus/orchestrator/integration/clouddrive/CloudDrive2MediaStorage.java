@@ -36,7 +36,8 @@ public class CloudDrive2MediaStorage {
     public List<String> adultRoots(String library) {
         String subdirectory = switch (library) {
             case "adult-jav" -> "JAV";
-            case "adult-other" -> "Other";
+            case "adult-other" -> "Other/电报";
+            case "adult-sehuatang" -> "Other/色花堂";
             default -> throw new BusinessException(ErrorCode.BAD_REQUEST, "只有 Adult 媒体库支持网盘文件夹视图");
         };
         return mappedRoots("ADULT", openList.getAdultRootPath()).stream()

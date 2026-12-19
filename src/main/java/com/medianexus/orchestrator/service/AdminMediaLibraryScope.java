@@ -11,7 +11,8 @@ public enum AdminMediaLibraryScope {
     TV("tv", "TV", "Series"),
     VARIETY("variety", "综艺", "Series"),
     ANIME("anime", "Anime", "Series"),
-    ADULT_OTHER("adult-other", "Adult - Other", "Movie"),
+    ADULT_SEHUATANG("adult-sehuatang", "Adult-Sehuatang", "Movie"),
+    ADULT_OTHER("adult-other", "Adult-Telegram", "Movie"),
     ADULT_JAV("adult-jav", "Adult-JAV", "Movie");
 
     private final String requestValue;
@@ -40,6 +41,30 @@ public enum AdminMediaLibraryScope {
         return this == ADULT_OTHER ? "BoxSet" : itemType;
     }
 
+    public boolean adult() {
+        return this == ADULT_OTHER || this == ADULT_JAV || this == ADULT_SEHUATANG;
+    }
+
+    public boolean matchesName(String name) {
+        return embyName.equalsIgnoreCase(name) || this == ADULT_OTHER && "Adult - Other".equalsIgnoreCase(name);
+    }
+
+    public static boolean telegramName(String configured, String name) {
+        return ADULT_OTHER.matchesName(configured) ? ADULT_OTHER.matchesName(name) : configured.equalsIgnoreCase(name);
+    }
+
+    public boolean ownsPath(String value) {
+        if (this != ADULT_OTHER && this != ADULT_SEHUATANG) return true;
+        if (value == null || value.contains("\\")) return false;
+        var path = java.nio.file.Path.of(value);
+        if (!path.isAbsolute() || !path.normalize().toString().equals(value)) return false;
+        int start = value.indexOf("/Adult/");
+        if (start < 0) return false;
+        String relative = value.substring(start + "/Adult/".length());
+        if (this == ADULT_OTHER) return relative.startsWith("Other/电报/");
+        return relative.startsWith("Other/色花堂/") || relative.startsWith("Sehuatang/");
+    }
+
     public boolean episodic() {
         return "Series".equals(itemType);
     }
@@ -53,7 +78,7 @@ public enum AdminMediaLibraryScope {
                 .findFirst()
                 .orElseThrow(() -> new BusinessException(
                         ErrorCode.BAD_REQUEST,
-                        "媒体库只能是 movies、tv、variety、anime、adult-other 或 adult-jav"
+                        "媒体库只能是 movies、tv、variety、anime、adult-other、adult-sehuatang 或 adult-jav"
                 ));
     }
 }

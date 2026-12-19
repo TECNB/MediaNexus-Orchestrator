@@ -39,6 +39,7 @@ public class MetadataCompletionService {
     private final ObjectMapper json;
     private final JavLibraryInspection jav;
     private final TelegramForwardScoreSync telegram;
+    private final SehuatangMetadata forum;
     private final AtomicBoolean running = new AtomicBoolean();
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "metadata-inspection");
@@ -48,7 +49,8 @@ public class MetadataCompletionService {
     private volatile Report report = new Report(null, List.of(), null);
 
     public MetadataCompletionService(SystemSettingMapper settings, MetadataReportMapper reports, ObjectMapper json,
-                                     JavLibraryInspection jav, TelegramForwardScoreSync telegram) {
+                                     JavLibraryInspection jav, TelegramForwardScoreSync telegram, SehuatangMetadata forum) {
+        this.forum = forum;
         this.settings = settings;
         this.reports = reports;
         this.json = json;
@@ -146,6 +148,8 @@ public class MetadataCompletionService {
             if (!config().ingest()) return;
             try { telegram.inspect(ids); }
             catch (RuntimeException ex) { log.warn("电报入库补全待日检 type={}", ex.getClass().getSimpleName()); }
+            try { forum.inspect(ids, (done, total) -> {}); }
+            catch (RuntimeException ex) { log.warn("色花堂入库补全待日检 type={}", ex.getClass().getSimpleName()); }
             try { jav.inspect(ids, null); }
             catch (RuntimeException ex) { log.warn("JAV 入库补全待日检 type={}", ex.getClass().getSimpleName()); }
         });
@@ -155,14 +159,17 @@ public class MetadataCompletionService {
         Set<String> ids = action == null ? null : Set.of(action.id());
         List<MetadataResult> next = new ArrayList<>(report.items());
         List<String> errors = new ArrayList<>();
-        for (String source : List.of("JAVDB", "Telegram")) {
+        for (String source : List.of("JAVDB", "Telegram", "Sehuatang")) {
             if (action != null && !source.equals(action.source())) continue;
             try {
                 java.util.function.BiConsumer<Integer,Integer> update = (done, total) ->
                         progress = new Progress(source, action == null ? null : action.id(), done, total);
                 update.accept(0, 0);
-                List<MetadataResult> checked = source.equals("JAVDB")
-                        ? jav.inspect(ids, action == null ? null : action.code(), update) : telegram.inspect(ids, update);
+                List<MetadataResult> checked = switch (source) {
+                    case "JAVDB" -> jav.inspect(ids, action == null ? null : action.code(), update);
+                    case "Telegram" -> telegram.inspect(ids, update);
+                    default -> forum.inspect(ids, update);
+                };
                 update.accept(checked.size(), checked.size());
                 if (action != null && checked.isEmpty()) {
                     errors.add("影片已变化，请重新检查全库");

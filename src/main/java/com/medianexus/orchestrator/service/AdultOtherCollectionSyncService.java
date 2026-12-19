@@ -770,6 +770,7 @@ public class AdultOtherCollectionSyncService {
 
     private List<String> relativeParts(String path, List<String> libraryLocations) {
         String normalizedPath = normalizePath(path);
+        if (normalizedPath.contains("/Adult/Other/色花堂/")) return List.of();
         for (String libraryLocation : libraryLocations.stream()
                 .filter(StringUtils::hasText)
                 .map(this::normalizePath)
@@ -820,7 +821,7 @@ public class AdultOtherCollectionSyncService {
                 ? embyProperties.getAdultOtherLibraryName().trim()
                 : "Adult - Other";
         return embyClient.listLibraries().stream()
-                .filter(library -> libraryName.equalsIgnoreCase(library.name()))
+                .filter(library -> AdminMediaLibraryScope.telegramName(libraryName, library.name()))
                 .findFirst()
                 .orElseThrow(() -> new BusinessException(
                         ErrorCode.NOT_FOUND,

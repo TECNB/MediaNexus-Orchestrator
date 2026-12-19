@@ -110,7 +110,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
         String name = StringUtils.hasText(embyProperties.getAdultOtherLibraryName())
                 ? embyProperties.getAdultOtherLibraryName().trim() : "Adult - Other";
         List<EmbyLibrary> libraries = embyClient.listLibraries().stream()
-                .filter(l -> name.equalsIgnoreCase(l.name())).toList();
+                .filter(l -> AdminMediaLibraryScope.telegramName(name, l.name())).toList();
         if (libraries.size() != 1) throw new IllegalStateException("电报媒体库不唯一");
         return libraries.get(0).id();
     }
@@ -371,7 +371,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
     }
 
     /** A stored badge hash that still matches is done. Anything other than the saved original is a user replacement. */
-    private boolean leaveUnchanged(String currentSha, String storedBadge, String originalSha) {
+    static boolean leaveUnchanged(String currentSha, String storedBadge, String originalSha) {
         if (storedBadge == null) {
             return false;
         }
@@ -409,7 +409,7 @@ public class TelegramForwardScoreSync implements TelegramForwardPosterGuard {
         }
     }
 
-    private static String sha256(byte[] bytes) {
+    static String sha256(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException exception) {

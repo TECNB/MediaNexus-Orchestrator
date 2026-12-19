@@ -47,13 +47,37 @@ public class LocalStrmDeletion {
             throw new IllegalStateException("目录中有整理任务的播放入口备份，请先核查原任务");
     }
 
+    // Emby sees a sibling root. Only this exact alias can name the physical SmartSTRM directory.
+    private Path physical(Path path) {
+        Path alias = root.resolve("Adult/Sehuatang");
+        if (!path.startsWith(alias)) return path;
+        Path actual = root.resolve("Adult/Other/色花堂");
+        try {
+            if (!path.equals(path.normalize()) || !Files.isSymbolicLink(alias)
+                    || !alias.toRealPath().equals(actual) || !actual.toRealPath().equals(actual))
+                throw new IllegalStateException("色花堂入口已变化");
+            return actual.resolve(alias.relativize(path));
+        } catch (IOException unavailable) {
+            throw new IllegalStateException("色花堂入口不可用", unavailable);
+        }
+    }
+
+    String embyPath(String value) {
+        Path path = Path.of(value);
+        Path actual = root.resolve("Adult/Other/色花堂");
+        if (!path.startsWith(actual)) return value;
+        Path alias = root.resolve("Adult/Sehuatang").resolve(actual.relativize(path));
+        if (!physical(alias).equals(path)) throw new IllegalStateException("色花堂入口不匹配");
+        return alias.toString();
+    }
+
     public String resolveMediaSourcePath(String value) {
         if (value == null || !value.startsWith(root.toString())) {
             return value;
         }
         if (!value.endsWith(".strm")) return value;
         if (!isLocalStrm(value)) return null;
-        Path path = Path.of(value);
+        Path path = physical(Path.of(value));
         try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             // Read one byte beyond the limit to reject oversized pointers without loading media into the heap.
             byte[] bytes = input.readNBytes(16_385);
@@ -104,7 +128,7 @@ public class LocalStrmDeletion {
     }
 
     boolean isLocalStrm(String value) {
-        Path path = Path.of(value);
+        Path path = physical(Path.of(value));
         if (!path.isAbsolute() || !path.equals(path.normalize()) || !path.startsWith(root) || path.equals(root)
                 || !value.endsWith(".strm") || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
             return false;
@@ -122,10 +146,11 @@ public class LocalStrmDeletion {
 
     private Path allowedPath(String value) {
         Path path = Path.of(value).toAbsolutePath().normalize();
-        if (path.equals(root) || !path.startsWith(root)) {
+        if (path.equals(root) || !path.startsWith(root) || path.equals(root.resolve("Adult/Sehuatang"))
+                || path.equals(root.resolve("Adult/Other/色花堂")) || path.equals(root.resolve("Adult/Other/电报"))) {
             throw new IllegalArgumentException("STRM 删除路径超出媒体库范围: " + path);
         }
-        return path;
+        return physical(path);
     }
 
     private void deleteRecursively(Path path) {

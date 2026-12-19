@@ -28,7 +28,7 @@ class MetadataCompletionServiceTest {
         var jav = mock(JavLibraryInspection.class);
         var telegram = mock(TelegramForwardScoreSync.class);
         var json = new ObjectMapper();
-        var service = new MetadataCompletionService(settings, store, json, jav, telegram);
+        var service = new MetadataCompletionService(settings, store, json, jav, telegram, mock(SehuatangMetadata.class));
         var one = new MetadataResult("1","JAVDB","ABC-123","CONFIRM","核对","ABC-123");
         var two = MetadataResult.telegram("2","视频","SYSTEM","文件冲突");
         when(jav.inspect(isNull(),isNull(),any())).thenReturn(List.of(one));

@@ -334,7 +334,7 @@ public class AdminMediaLibraryCatalogService {
 
     EmbyLibrary resolveLibrary(AdminMediaLibraryScope allowedLibrary) {
         return embyClient.listLibraries().stream()
-                .filter(library -> allowedLibrary.embyName().equalsIgnoreCase(library.name()))
+                .filter(library -> allowedLibrary.matchesName(library.name()))
                 .findFirst()
                 .orElseThrow(() -> new EmbyClientException(
                         "Allowed Emby library is missing: " + allowedLibrary.embyName()

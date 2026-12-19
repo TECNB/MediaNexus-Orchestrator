@@ -164,7 +164,7 @@ public class AdultOtherLibraryAutomationRunner {
         if (targetIds.isEmpty()) {
             log.info("Adult Other automation ignored new batch because no scoped items were found requested={}",
                     requestedIds.size());
-            automationRunRecorder.completeIgnored(automationRunId, "未找到 Adult - Other 范围内的媒体");
+            automationRunRecorder.completeIgnored(automationRunId, "未找到 Adult-Telegram 范围内的媒体");
             return;
         }
 
@@ -516,6 +516,7 @@ public class AdultOtherLibraryAutomationRunner {
             return false;
         }
         String normalizedPath = normalizePath(path);
+        if (normalizedPath.contains("/Adult/Other/色花堂/")) return false;
         return libraryLocations.stream()
                 .filter(StringUtils::hasText)
                 .map(this::normalizePath)
@@ -528,7 +529,7 @@ public class AdultOtherLibraryAutomationRunner {
                 ? properties.getAdultOtherLibraryName().trim()
                 : "Adult - Other";
         return embyClient.listLibraries().stream()
-                .filter(library -> expectedName.equalsIgnoreCase(library.name()))
+                .filter(library -> AdminMediaLibraryScope.telegramName(expectedName, library.name()))
                 .findFirst()
                 .orElseThrow(() -> new IllegalStateException("Adult Other Emby library not found: " + expectedName));
     }
