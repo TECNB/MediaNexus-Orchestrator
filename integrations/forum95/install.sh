@@ -7,7 +7,7 @@ source_dir="$(cd "$(dirname "$0")" && pwd)"
 docker volume inspect "$volume" >/dev/null
 docker image inspect local/forum95-browser:1 >/dev/null
 docker inspect "$name" >/dev/null
-docker run --rm --network none -v "$source_dir:/app:ro" local/forum95-browser:1 python3 -B -c 'import runpy;runpy.run_path("/app/browser.py")'
+docker run --rm --network none -v "$source_dir:/app:ro" local/forum95-browser:1 python3 -B -c 'import runpy;runpy.run_path("/app/browser.py");runpy.run_path("/app/desktop.py")'
 old="$name-prev-$(date +%s)"
 docker stop -t 20 "$name" >/dev/null
 docker rename "$name" "$old"

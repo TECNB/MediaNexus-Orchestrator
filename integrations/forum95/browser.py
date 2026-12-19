@@ -1,4 +1,4 @@
-"""Single private reader. Chromium uses an inherited pipe, with no debugging listener."""
+"""Single private reader. Use the dedicated desktop and the current Chromium tab."""
 import datetime
 import glob
 import http.server
@@ -10,7 +10,8 @@ import re
 import signal
 import socket
 import subprocess
-import tempfile
+import html
+import urllib.parse
 import time
 import threading
 
@@ -23,137 +24,133 @@ class Login(Exception):
     pass
 
 
+class Challenge(Login):
+    pass
+
+
+class Limited(Login):
+    pass
+
+
+def text(fragment):
+    return ' '.join(html.unescape(re.sub(r'<[^>]*>', ' ', fragment)).split())
+
+
+def anchors(fragment):
+    for href, title in re.findall(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', fragment, re.S):
+        url = urllib.parse.urlparse(html.unescape(href))
+        if url.scheme != 'https' or url.netloc != 'www.sehuatang.org' or url.path != '/forum.php':
+            continue
+        yield text(title), dict(urllib.parse.parse_qsl(url.query)), url
+
+
+def listing(fragment, page):
+    rows = []
+    for row in re.findall(r'<tr\b.*?</tr>', fragment, re.S):
+        cells = [v for _, v in re.findall(r'<(td|th)\b[^>]*>(.*?)</\1>', row, re.S)]
+        if len(cells) != 5 or '置顶' in row:
+            continue
+        links = list(anchors(cells[1]))
+        posts = [(k, q['tid']) for k, q, _ in links
+                 if q.get('mod') == 'viewthread' and q.get('tid', '').isdigit() and k]
+        if not posts:
+            continue
+        title, tid = max(posts, key=lambda pair: len(pair[0]))
+        nums = re.fullmatch(r'(\d+)\s+(\d+)', text(cells[3]).replace(',', ''))
+        day = re.search(r'20\d\d-\d+-\d+', cells[2])
+        if not nums or not day or not any(k == '情色分享' and q.get('fid') == '95'
+                                         for k, q, _ in links):
+            return None
+        date = datetime.datetime.strptime(day[0], "%Y-%m-%d").date()
+        rows.append(dict(tid=int(tid), title=title, day=date.isoformat(), views=int(nums[2]), replies=int(nums[1])))
+    if rows and any(k == '下一页' and q.get('fid') == '95' and q.get('typeid') == '716'
+                    and q.get('orderby') == 'dateline' and q.get('page') == str(page + 1)
+                    for k, q, _ in anchors(fragment)):
+        return rows
+    return None
+
+
+def main_post(fragment, tid):
+    parts = fragment.split('id="postmessage_', 2)
+    if len(parts) < 2 or 'id="thread_subject"' not in parts[0]:
+        return None
+    if not re.search(r'[?&;]tid=' + str(tid) + r'\b', parts[0]):
+        return None
+    return parts[1].partition('>')[2].partition('</td>')[0]
+
+
+def visit(ui, url, parse):
+    ui.go(url)
+    for delay in (2.3, 2, 4):
+        time.sleep(delay)
+        fragment = ui.read()
+        if 'logout' not in fragment and re.search(r'id="lsform"|id="loginform|name="password"', fragment):
+            raise Login()
+        result = parse(fragment)
+        if result is not None:
+            return result
+        head = text(fragment[:12000])
+        if re.search('访问过于频繁|请求过于频繁|Too Many Requests', head, re.I):
+            raise Limited()
+        if re.search('请完成安全验证|Verify you are human|Just a moment|Cloudflare Ray ID|验证您是真人|正在验证您', head, re.I):
+            raise Challenge()
+        if re.search('您需要登录|请先登录|登录后才能|登录才能', head):
+            raise Login()
+    raise ValueError()
+
+
+def attachment(ui, url):
+    directory = Path('/dev/shm/forum95-downloads')
+    before = set(directory.iterdir())
+    ui.go(url.geturl())
+    for _ in range(40):
+        time.sleep(.25)
+        files = [p for p in set(directory.iterdir()) - before if p.suffix.lower() == '.txt']
+        if not files:
+            continue
+        if len(files) != 1 or files[0].is_symlink() or files[0].stat().st_size > 1024 * 1024:
+            raise ValueError()
+        try:
+            return LINK.findall(files[0].read_text(errors='replace'))
+        finally:
+            files[0].unlink()
+    raise ValueError()
+
+
+def detail(ui, tid):
+    main = visit(ui, THREAD + str(tid), lambda s: main_post(s, tid))
+    hrefs = ' '.join(html.unescape(x) for x in re.findall(r'href="([^"]+)"', main))
+    found = LINK.findall(text(main) + ' ' + hrefs)
+    if not found and not re.search('购买附件|售价|支付金钱', text(main)):
+        files = dict.fromkeys(url for name, q, url in anchors(main)
+                              if q.get('mod') == 'attachment' and name.lower().endswith('.txt'))
+        for url in files:
+            found.extend(attachment(ui, url))
+    return list({x.split('|')[4].lower(): x for x in found}.values())
+
+
 class Browser:
     def __init__(self):
-        rx, tx = os.pipe()
-        rd, wr = os.pipe()
-        # Map only the child ends to the Chromium protocol descriptors.
         self.chrome = subprocess.Popen([
-            "bash", "-c", f'exec 3<&{rx} 4>&{wr}; exec "$@"', "chrome",
             glob.glob('/ms-playwright/chromium-*/chrome-linux-arm64/chrome')[0],
-            "--no-sandbox", "--disable-dev-shm-usage", "--disable-sync", "--no-first-run",
-            "--no-default-browser-check", "--disable-session-crashed-bubble", "--start-maximized",
-            "--remote-debugging-pipe", "--restore-last-session",
-            "--user-data-dir=/home/pwuser/.config/google-chrome-for-testing", ORIGIN
-        ], pass_fds=(rx, wr), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.close(rx)
-        os.close(wr)
-        self.pipe = os.fdopen(tx, 'wb', buffering=0)
-        self.read = rd
-        self.buffer = bytearray()
-        self.sequence = 0
-        self.session = None
-
-    def call(self, method, **params):
-        self.sequence += 1
-        request = dict(id=self.sequence, method=method, params=params)
-        if self.session and method.startswith(('Page.', 'Runtime.')):
-            request['sessionId'] = self.session
-        self.pipe.write(json.dumps(request).encode() + b'\0')
-        while True:
-            while 0 not in self.buffer:
-                block = os.read(self.read, 65536)
-                if not block:
-                    raise EOFError()
-                self.buffer.extend(block)
-            end = self.buffer.index(0)
-            data = json.loads(self.buffer[:end])
-            del self.buffer[:end+1]
-            if data.get('id') == self.sequence:
-                return data['result']
-
-    def js(self, expression):
-        result = self.call('Runtime.evaluate', expression=expression, returnByValue=True)
-        return result['result'].get('value')
-
-    def open(self, url, selector):
-        self.call('Page.navigate', url=url)
-        for delay in [1.8, 2, 4, 6]:
-            time.sleep(delay)
-            state = self.js("""(()=>{
-              if(location.origin!=='https://www.sehuatang.org')return 'wait';
-              if(document.querySelector('.enter-btn')||!document.querySelector('a[href*=logout]'))return 'login';
-              return location.href===%s && document.querySelector(%s)?'ok':'wait'
-            })()""" % (json.dumps(url), json.dumps(selector)))
-            if state == 'ok':
-                return
-            if state == 'login' and delay >= 4:
-                raise Login()
-        raise ValueError()
-
-    def listing(self, page):
-        if not 1 <= page <= 200:
-            raise ValueError()
-        self.open(ORIGIN + '/forum.php?mod=forumdisplay&fid=95&filter=typeid&typeid=716&orderby=dateline&page=' + str(page),
-                  '#threadlisttableid')
-        result = self.js("""(()=>{
-          const rows=[];
-          for(const row of document.querySelectorAll('#threadlisttableid tbody[id^=normalthread_]')){
-            const a=row.querySelector('th a.s.xst, th a.xst');
-            const date=row.querySelector('td.by em span');
-            const text=e=>e?.innerText.trim()||'';
-            const num=s=>Number(s.replaceAll(',',''));
-            if (!a || !date) return null;
-            const q=new URL(a.href).searchParams;
-            rows.push({tid:Number(q.get('tid')),title:text(a),
-              day:(date.title||date.querySelector('[title]')?.title||text(date)).slice(0,10),
-              category:text(row.querySelector('th em a')),views:num(text(row.querySelector('td.num em'))),
-              replies:num(text(row.querySelector('td.num a')))});
-          }
-          let next=document.querySelector('a.nxt');
-          const q=next && new URL(next.href).searchParams;
-          return {rows,next:q && q.get('typeid')==='716' && q.get('orderby')==='dateline' ? Number(q.get('page')) : 0}
-        })()""")
-        if not result or not result['rows'] or result['next'] != page+1:
-            raise ValueError()
-        for r in result['rows']:
-            if not r['tid'] or not r['title'] or r['category'] != '情色分享' or min(r['views'], r['replies']) < 0:
-                raise ValueError()
-            datetime.date.fromisoformat(r['day'])
-            del r['category']
-        return result['rows']
-
-    def detail(self, tid):
-        if tid <= 0:
-            raise ValueError()
-        self.open(THREAD + str(tid), '[id^=postmessage_]')
-        data = self.js("""(()=>{
-          const body=document.querySelector('[id^=postmessage_]');
-          const links=[...body.querySelectorAll('a[href]')];
-          const attachments=links.filter(a=>a.origin===location.origin &&
-            new URL(a.href).searchParams.get('mod')==='attachment' && /[.]txt$/i.test(a.innerText.trim()));
-          return {text:body.innerText+' '+links.map(a=>a.href).join(' '),
-            files:/购买附件|售价|支付金钱/.test(body.innerText)?[]:attachments.map(a=>a.href)};
-        })()""")
-        found = LINK.findall(data['text'])
-        if not found:
-            for url in dict.fromkeys(data['files']):
-                with tempfile.TemporaryDirectory(dir='/dev/shm') as temp:
-                    self.call('Browser.setDownloadBehavior', behavior='allow', downloadPath=temp)
-                    try:
-                        nav = self.call('Page.navigate', url=url, referrer=THREAD+str(tid))
-                        if not nav.get('isDownload'):
-                            raise ValueError()
-                        for _ in range(40):
-                            time.sleep(.25)
-                            files = [f for f in Path(temp).iterdir() if f.suffix.lower()=='.txt']
-                            if files:
-                                break
-                        if len(files)!=1 or files[0].stat().st_size > 1024*1024:
-                            raise ValueError()
-                        found.extend(LINK.findall(files[0].read_text(errors='replace')))
-                    finally:
-                        self.call('Browser.setDownloadBehavior', behavior='default')
-        return list({x.split('|')[4].lower():x for x in found}.values())
+            '--disable-dev-shm-usage', '--no-sandbox', '--disable-sync', '--disable-background-networking',
+            '--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble',
+            '--user-data-dir=/home/pwuser/.config/google-chrome-for-testing', '--start-maximized',
+            '--restore-last-session', ORIGIN + '/'
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run(self, route, value):
-        tab = self.call('Target.createTarget', url='about:blank')['targetId']
+        from desktop import Desktop
+        if value <= 0 or (route == '/list' and value > 200):
+            raise ValueError()
+        ui = Desktop()
         try:
-            self.session = self.call('Target.attachToTarget', targetId=tab, flatten=True)['sessionId']
-            return self.listing(value) if route == '/list' else self.detail(value)
+            if route == '/detail':
+                return detail(ui, value)
+            url = ORIGIN + '/forum.php?mod=forumdisplay&fid=95&filter=typeid&typeid=716&orderby=dateline&page='
+            return visit(ui, url + str(value), lambda s: listing(s, value))
         finally:
-            self.session = None
-            self.call('Target.closeTarget', targetId=tab)
+            ui.close()
 
 
 class Reader(http.server.BaseHTTPRequestHandler):
@@ -171,8 +168,8 @@ class Reader(http.server.BaseHTTPRequestHandler):
             if not 0 < n <= 12:
                 raise ValueError()
             result = browser.run(self.path, int(self.rfile.read(n)))
-        except Login:
-            return self.send_error(401)
+        except Login as reason:
+            return self.send_error(401, type(reason).__name__)
         except Exception:
             return self.send_error(502)
         self.send_response(200)

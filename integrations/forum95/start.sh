@@ -12,4 +12,8 @@ private=$(python3 -c 'import ipaddress,os,subprocess;net=ipaddress.ip_network(os
 websockify --web=/usr/share/novnc "$private:6080" 127.0.0.1:5901 >/dev/null 2>&1 &
 profile="$HOME/.config/google-chrome-for-testing"
 rm -f "$profile/SingletonLock" "$profile/SingletonCookie" "$profile/SingletonSocket"
+mkdir -p /dev/shm/forum95-downloads
+if [ ! -e "$HOME/Downloads" ] && [ ! -L "$HOME/Downloads" ]; then
+  ln -s /dev/shm/forum95-downloads "$HOME/Downloads"
+fi
 exec python3 -B /opt/forum95/browser.py
