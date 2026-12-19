@@ -852,6 +852,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             timing.reading(path, force);
             return files.list(path, force);
         } catch (CloudDrive2ClientException failure) {
+            timing.readFailure(path, reason, failure.getStatusCode());
             timing.issue("目录读取异常 · " + failure.getStatusCode());
             throw failure;
         } finally {

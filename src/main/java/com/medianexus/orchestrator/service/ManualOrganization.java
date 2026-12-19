@@ -392,6 +392,31 @@ class ManualOrganization {
         return System.currentTimeMillis() + Math.min(3_600_000L, 15_000L << Math.min(8, attempt));
     }
 
+    private static long activeDelay(int attempt) {
+        return switch (attempt) {
+            case 0 -> 2_000;
+            case 1 -> 5_000;
+            default -> 10_000;
+        };
+    }
+
+    void resumeFinalCheck(Row row, State state) {
+        long now = System.currentTimeMillis();
+        if (!media(row) || !"RUNNING".equals(row.status()) || row.nextCheck() == Long.MAX_VALUE
+                || row.nextCheck() <= now + 10_000 || state.step != Step.PUBLISH || state.retryCount < 1
+                || state.snapshot == null || state.existing != null || state.revalidating
+                || state.publication != null && !state.directPublication || !state.milestones.containsKey("CHECKED")) return;
+        try {
+            if (!cd2.publicationWritesComplete(state.snapshot, state.actions)) return;
+        } catch (RuntimeException invalidPlan) {
+            // 历史计划无法重建时沿用原排期，不阻塞其余任务安装目录锁。
+            return;
+        }
+        long due = now + activeDelay(state.retryCount - 1);
+        if (mapper.checkpoint(row, row.payload(), row.phase(), row.status(), due, row.attempt(), row.lastError()) == 1)
+            wakeups.add(due);
+    }
+
     void run(Row row) {
         Session session = media(row) ? new MediaSession(row) : new Session(row);
         State s = session.s;
@@ -666,11 +691,7 @@ class ManualOrganization {
 
         void scheduleActiveCheck(long now) {
             // 写后已经立即读过一次。后续间隔从本轮读完算起，不占用整理队列。
-            long due = now + switch (s.retryCount++) {
-                case 0 -> 2_000;
-                case 1 -> 5_000;
-                default -> 10_000;
-            };
+            long due = now + activeDelay(s.retryCount++);
             save(due);
             wakeups.add(due);
         }

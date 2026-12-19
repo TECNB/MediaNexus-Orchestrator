@@ -315,6 +315,8 @@ public class OrganizationRecoveryJournal {
             if ("MANUAL".equals(row.phase())) {
                 var state = manual.read(row);
                 scheduler.retainOrganizationRecovery(row.taskType() + ":" + row.taskId(), state.directory, state.hash);
+                if ("RUNNING".equals(row.status()) && priorProcessGone(row.ownerToken()))
+                    manual.resumeFinalCheck(row, state);
                 if ("WAITING".equals(row.status()) && state.pausedAfterPublication()
                         && (process.equals(row.ownerToken()) || priorProcessGone(row.ownerToken())))
                     scheduler.markRecoveryIsolated(row.taskType() + ":" + row.taskId(), state.replacementTarget());

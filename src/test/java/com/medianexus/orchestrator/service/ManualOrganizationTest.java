@@ -545,6 +545,38 @@ class ManualOrganizationTest {
         verifyNoInteractions(delivery);
     }
 
+    @Test void startupShortensOnlyOrphanedFinalManifestWait() throws Exception {
+        var drive = new RecoveryDrive();
+        drive.tree.put(STAGE + "/notes.txt", 5L);
+        drive.staleFormal = true;
+        publishEpisodes(2, "series", "TV", drive);
+        var journal = new OrganizationRecoveryJournal(mapper, json, scheduler, client, drive.organizer(client), acceptance);
+        var runner = restart(drive);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "manual", runner);
+        when(mapper.unfinished()).thenAnswer(call -> List.of(row));
+        long later = System.currentTimeMillis() + 960_000;
+        var state = manual.read(row);
+        state.retryCount = 7;
+        String payload = json.writeValueAsString(state);
+        row = new Row("series", "task", payload, "MANUAL", "RUNNING", row.version(), "unknown", later, 0, null);
+        journal.startupGuardInstalled();
+        assertThat(row.nextCheck()).isEqualTo(later);
+        state.actions.clear();
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(),
+                "RETIRED:old", later, 0, null);
+        journal.startupGuardInstalled();
+        assertThat(row.nextCheck()).isEqualTo(later);
+        row = new Row("series", "task", payload, "MANUAL", "RUNNING", row.version(), "RETIRED:old", later, 0, null);
+        int reads = drive.postMoveReads.size();
+        journal.startupGuardInstalled();
+        assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(9000L, 10000L);
+        assertThat(row.payload()).isEqualTo(payload);
+        assertThat(runner.activeCheckDue(row.nextCheck())).isTrue();
+        assertThat(drive.postMoveReads).hasSize(reads);
+        assertThat(drive.moves).hasSize(1);
+        verifyNoInteractions(delivery);
+    }
+
     @Test void retainedFilesRecheckReadFailureAfterLastMoveOnRestart() {
         var drive = new RecoveryDrive();
         drive.tree.put(STAGE + "/notes.txt", 5L);

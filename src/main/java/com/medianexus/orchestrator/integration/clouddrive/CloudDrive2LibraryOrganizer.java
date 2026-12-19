@@ -46,6 +46,16 @@ public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.
                                 Map<Integer, String> remaining, long settleMillis, Runnable verifyObservation);
     }
 
+    /** 仅从冻结计划重建步骤。启动时不访问云盘，不把已完成前缀当作整份计划。 */
+    public boolean publicationWritesComplete(Snapshot snapshot, Map<String, ActionState> actions) {
+        if (!CloudDrive2Publication.PROVIDER.equals(snapshot.provider()) || snapshot.vacateEmptySeason()
+                || actions.isEmpty() || actions.values().stream().anyMatch(value -> value != ActionState.DONE)) return false;
+        var steps = new CloudDrive2PublicationSteps(snapshot, fileOperations).steps();
+        int count = steps.size();
+        if (count > 0 && "cleanup".equals(steps.get(count - 1).operation())) count--;
+        return actions.size() == count && steps.subList(0, count).stream().allMatch(step -> actions.containsKey(step.key()));
+    }
+
     public void verifyDelivery(Snapshot snapshot, String cleanupKey) {
         try (var publication = publication(snapshot.plan(), "verify")) {
             publication.verifyDelivery(snapshot, cleanupKey);

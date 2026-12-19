@@ -84,6 +84,14 @@ final class CloudDrive2PublicationTiming {
         if (staging != null) checking.remove(staging, this);
     }
 
+    void readFailure(String path, String reason, io.grpc.Status.Code code) {
+        if (!"resume".equals(phase) && !"verify".equals(phase)) return;
+        String area = path.contains("/MediaNexus-Ingest/") ?
+                (path.contains("/Subs/") ? "subtitleChild" : path.endsWith("/Subs") ? "subtitles" : "staging")
+                : path.endsWith("/MediaNexus-Ingest") ? "stagingParent" : "targetTree";
+        log.warn("CD2_STAGED taskId={} phase={} area={} read={} status={}", task, phase, area, reason, code);
+    }
+
     void retainedParked() {
         log.warn("CD2_STAGED taskId={} preservedParkedDirectory=true reason=non207", task);
     }
