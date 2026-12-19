@@ -57,19 +57,37 @@ class Desktop:
         x.XSync(self.display, 0)
         time.sleep(.08)
 
-    def go(self, url):
-        self.key("Control_L", "l")
-        gtk.gtk_clipboard_set_text(self.clip, url.encode(), -1)
+    def paste(self, value):
+        gtk.gtk_clipboard_set_text(self.clip, value.encode(), -1)
         self.key("Control_L", "v")
         for _ in range(30):
             while gtk.gtk_events_pending():
                 gtk.gtk_main_iteration()
             time.sleep(.01)
+
+    def go(self, url):
+        self.key("Control_L", "l")
+        self.paste(url)
         self.key("Return")
 
-    def read(self):
-        gtk.gtk_clipboard_set_text(self.clip, b"", 0)
+    def find_link(self, label):
+        self.key("Escape")
+        self.key("Control_L", "Home")
+        self.key("Control_L", "f")
+        time.sleep(.3)
         self.key("Control_L", "a")
+        self.paste(label)
+        time.sleep(.2)
+        self.key("Escape")
+        time.sleep(.25)
+        return self.selection()
+
+    def read(self):
+        self.key("Control_L", "a")
+        return self.selection()
+
+    def selection(self):
+        gtk.gtk_clipboard_set_text(self.clip, b"", 0)
         self.key("Control_L", "c")
         time.sleep(.2)
         selection = ptr(call(gtk, "gtk_clipboard_wait_for_contents", ptr, self.clip, self.atom(b"text/html")))
@@ -87,3 +105,65 @@ class Desktop:
     def close(self):
         gtk.gtk_clipboard_set_text(self.clip, b"", 0)
         x.XCloseDisplay(self.display)
+
+    def property_value(self, window, name):
+        kind, bits, count, rest, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), ptr()
+        x.XGetWindowProperty(self.display, c.c_ulong(window), x.XInternAtom(self.display, name, 0),
+                             0, 4096, 0, 0, c.byref(kind), c.byref(bits), c.byref(count),
+                             c.byref(rest), c.byref(data))
+        if not data:
+            return None
+        try:
+            if bits.value == 32:
+                return c.cast(data, c.POINTER(c.c_ulong))[:count.value]
+            return c.string_at(data, count.value)
+        finally:
+            x.XFree(data)
+
+    def save_dialog(self):
+        root = call(x, "XDefaultRootWindow", c.c_ulong, self.display)
+        active = self.property_value(root, b"_NET_ACTIVE_WINDOW")
+        if not active or active == [self.focus]:
+            return False
+        dialog = active[0]
+        if self.property_value(dialog, b"WM_TRANSIENT_FOR") != [self.focus]:
+            return False
+        title = (self.property_value(dialog, b"_NET_WM_NAME") or b"").decode(errors="replace").lower()
+        return (b"chrom" in (self.property_value(dialog, b"WM_CLASS") or b"").lower()
+                and x.XInternAtom(self.display, b"_NET_WM_WINDOW_TYPE_DIALOG", 0)
+                in (self.property_value(dialog, b"_NET_WM_WINDOW_TYPE") or [])
+                and any(word in title for word in ("save", "另存", "保存")))
+
+    def save_txt(self, destination):
+        if not self.save_dialog() or destination.exists():
+            raise RuntimeError()
+        # The dialog has a separate input focus. Never send keys to the underlying tab.
+        owner = self.focus
+        child = self.active()
+        if child <= 1 or child == owner:
+            raise RuntimeError()
+        try:
+            self.focus = child
+            gtk.gtk_clipboard_set_text(self.clip, b"", 0)
+            self.key("Control_L", "a")
+            self.key("Control_L", "c")
+            time.sleep(.2)
+            value = call(gtk, "gtk_clipboard_wait_for_text", ptr, self.clip)
+            if not value:
+                raise RuntimeError()
+            try:
+                filename = c.string_at(value).decode(errors="replace")
+            finally:
+                gtk.g_free(ptr(value))
+            if not filename.lower().endswith(".txt") or "/" in filename:
+                raise RuntimeError()
+            self.paste(str(destination))
+        finally:
+            self.focus = owner
+        if not self.save_dialog() or self.active() != child:
+            raise RuntimeError()
+        try:
+            self.focus = child
+            self.key("Return")
+        finally:
+            self.focus = owner

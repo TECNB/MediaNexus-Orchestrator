@@ -8,12 +8,32 @@ docker volume inspect "$volume" >/dev/null
 docker image inspect local/forum95-browser:1 >/dev/null
 docker inspect "$name" >/dev/null
 docker run --rm --network none -v "$source_dir:/app:ro" local/forum95-browser:1 python3 -B -c 'import runpy;runpy.run_path("/app/browser.py");runpy.run_path("/app/desktop.py")'
-# Upgrade the embedded 8787 reader without ending the existing Chromium session.
-# The old listener stays idle until the next ordinary container restart.
-if docker exec "$name" grep -q "8787),Reader" /opt/forum95/browser.py; then
+# Only replace the standalone reader. Chromium owns the private session.
+reader_pid() {
+  docker exec "$name" python3 -c '
+from pathlib import Path
+for p in Path("/proc").glob("[0-9]*/cmdline"):
+    try:
+        args = p.read_bytes().split(bytes(1))
+    except FileNotFoundError:
+        continue
+    if args[1:4] == [b"-B", b"/opt/forum95/browser.py", b"--reader-only"]:
+        print(p.parent.name)'
+}
+pid=$(reader_pid)
+if [[ "$pid" =~ ^[0-9]+$ ]] || docker exec "$name" grep -q "8787),Reader" /opt/forum95/browser.py; then
   docker exec "$name" test -S /tmp/.X11-unix/X91
+  backup="/opt/forum95-previous-$(date +%s)"
+  docker exec -u 0 "$name" cp -a /opt/forum95 "$backup"
   docker cp "$source_dir/." "$name:/opt/forum95/"
-  docker exec -d -e DISPLAY=:91 -e HOME=/home/pwuser "$name" python3 -B /opt/forum95/browser.py --reader-only
+  start_reader() {
+    docker exec -d -e DISPLAY=:91 -e HOME=/home/pwuser "$name" python3 -B /opt/forum95/browser.py --reader-only
+  }
+  if [[ -n "$pid" ]]; then
+    docker exec "$name" kill -TERM "$pid"
+    sleep 1
+  fi
+  start_reader
   for i in {1..10}; do
     sleep 1
     if docker exec "$name" python3 -c 'import socket;socket.create_connection(("127.0.0.1",8788),2).close()' 2>/dev/null; then
@@ -21,6 +41,8 @@ if docker exec "$name" grep -q "8787),Reader" /opt/forum95/browser.py; then
       exit 0
     fi
   done
+  docker exec -u 0 "$name" cp -a "$backup/." /opt/forum95/
+  if [[ -n "$pid" && -z "$(reader_pid)" ]]; then start_reader; fi
   echo 'ERROR: reader upgrade failed; existing browser retained' >&2
   exit 1
 fi

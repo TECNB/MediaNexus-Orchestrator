@@ -40,14 +40,48 @@ class ReaderTest(unittest.TestCase):
     def test_attachment_failure_is_local_without_retry(self, path, sleep):
         path.return_value.iterdir.return_value = []
         ui = Mock()
+        url = browser.urllib.parse.urlparse(browser.ORIGIN + '/forum.php?mod=attachment')
+        ui.find_link.return_value = f'<a href="{url.geturl()}">a.txt</a>'
+        ui.save_dialog.return_value = False
         for page, status in [('Security verification · Ray ID · Cloudflare', 424),
                              ('Not Found', 410), ('unavailable', 408)]:
             ui.reset_mock()
             ui.read.return_value = page
             with self.assertRaises(browser.AttachmentError) as caught:
-                browser.attachment(ui, Mock())
+                browser.attachment(ui, 'a.txt', url)
             self.assertEqual(caught.exception.args, (status,))
-            ui.go.assert_called_once()
+            ui.go.assert_not_called()
+            ui.key.assert_called_once_with('Control_L', 'Shift_L', 'Return')
         ui.read.return_value = '请先登录'
         with self.assertRaises(browser.Login):
-            browser.attachment(ui, Mock())
+            browser.attachment(ui, 'a.txt', url)
+
+    def test_wrong_attachment_is_never_clicked(self):
+        ui = Mock()
+        ui.find_link.return_value = f'<a href="{browser.ORIGIN}/forum.php?mod=attachment&amp;aid=2">a.txt</a>'
+        url = browser.urllib.parse.urlparse(browser.ORIGIN + '/forum.php?mod=attachment&aid=1')
+        with patch('browser.Path'), self.assertRaises(browser.AttachmentError):
+            browser.attachment(ui, 'a.txt', url)
+        ui.key.assert_not_called()
+        ui.go.assert_not_called()
+
+    @patch('browser.time.sleep')
+    def test_two_save_dialogs_from_same_thread(self, sleep):
+        import tempfile
+        from pathlib import Path
+        ui = Mock()
+        links = {label: f'<a href="{browser.ORIGIN}/forum.php?mod=attachment&amp;aid={i}">{label}</a>'
+                 for i, label in enumerate(['a.txt', 'b.txt'])}
+        ui.read.return_value = ('<a href="?tid=12"></a><div id="thread_subject"></div>'
+                                '<td id="postmessage_1">' + ''.join(links.values()) + '</td>')
+        ui.find_link.side_effect = links.get
+        ui.save_dialog.return_value = True
+        hashes = iter(('a', 'b'))
+        def save(path):
+            path.write_text('ed2k://|file|demo.mp4|123|' + next(hashes)*32 + '|/', encoding='utf-16')
+        ui.save_txt.side_effect = save
+        with tempfile.TemporaryDirectory() as directory, patch('browser.Path', return_value=Path(directory)):
+            self.assertEqual(len(browser.detail(ui,12)), 2)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            ui.go.assert_called_once_with(browser.THREAD + '12')
+            self.assertEqual(ui.save_txt.call_count, 2)

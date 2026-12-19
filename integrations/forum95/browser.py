@@ -13,6 +13,7 @@ import socket
 import subprocess
 import html
 import urllib.parse
+import uuid
 import time
 import threading
 
@@ -113,21 +114,33 @@ def check_access(fragment):
         raise Login()
 
 
-def attachment(ui, url):
+def attachment(ui, label, url):
     directory = Path('/dev/shm/forum95-downloads')
     before = set(directory.iterdir())
-    ui.go(url.geturl())
-    for _ in range(40):
+    selection = ui.find_link(label)
+    if not any(t == label and link == url for t, _, link in anchors(selection)):
+        raise AttachmentError(408)
+    ui.key("Control_L", "Shift_L", "Return")
+    destination = None
+    for _ in range(48):
         time.sleep(.25)
+        if destination is None and ui.save_dialog():
+            destination = directory / (uuid.uuid4().hex + '.txt')
+            ui.save_txt(destination)
         files = [p for p in set(directory.iterdir()) - before if p.suffix.lower() == '.txt']
         if not files:
             continue
-        if len(files) != 1 or files[0].is_symlink() or files[0].stat().st_size > 1024 * 1024:
-            raise ValueError()
+        if len(files) != 1 or (destination and files[0] != destination):
+            raise AttachmentError(408)
+        file = files[0]
+        if file.is_symlink() or not file.is_file() or not 0 < file.stat().st_size <= 1024 * 1024:
+            raise AttachmentError(408)
         try:
-            return LINK.findall(files[0].read_text(errors='replace'))
+            data = file.read_bytes()
+            encoding = 'utf-16' if data.startswith((bytes.fromhex('fffe'), bytes.fromhex('feff'))) else 'utf-8-sig'
+            return LINK.findall(data.decode(encoding, errors='replace'))
         finally:
-            files[0].unlink()
+            file.unlink()
     # A download can navigate to a challenge even after a successful thread read.
     fragment = ui.read()
     try:
@@ -143,11 +156,16 @@ def detail(ui, tid):
     main = visit(ui, THREAD + str(tid), lambda s: main_post(s, tid))
     hrefs = ' '.join(html.unescape(x) for x in re.findall(r'href="([^"]+)"', main))
     found = LINK.findall(text(main) + ' ' + hrefs)
-    if not found and not re.search('购买附件|售价|支付金钱', text(main)):
-        files = dict.fromkeys(url for name, q, url in anchors(main)
+    if not found and not re.search('购买附件|售价|支付金钱|付费附件|购买主题|扣除积分|下载需支付|购买后', text(main)):
+        files = dict.fromkeys((name, url) for name, q, url in anchors(main)
                               if q.get('mod') == 'attachment' and name.lower().endswith('.txt'))
-        for url in files:
-            found.extend(attachment(ui, url))
+        for index, (label, url) in enumerate(files):
+            if index:
+                # A download may leave its tab active. Confirm the original post before the next click.
+                time.sleep(.6)
+                if main_post(ui.read(), tid) is None:
+                    raise AttachmentError(408)
+            found.extend(attachment(ui, label, url))
     return list({x.split('|')[4].lower(): x for x in found}.values())
 
 
