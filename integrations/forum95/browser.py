@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sys
 import socket
 import subprocess
 import html
@@ -21,6 +22,10 @@ LINK = re.compile(r'ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}\|(?:h=[a-z2-7
 
 
 class Login(Exception):
+    pass
+
+
+class AttachmentError(Exception):
     pass
 
 
@@ -124,8 +129,14 @@ def attachment(ui, url):
         finally:
             files[0].unlink()
     # A download can navigate to a challenge even after a successful thread read.
-    check_access(ui.read())
-    raise ValueError()
+    fragment = ui.read()
+    try:
+        check_access(fragment)
+    except Challenge:
+        raise AttachmentError(424) from None
+    if "not found" in text(fragment).lower():
+        raise AttachmentError(410)
+    raise AttachmentError(408)
 
 
 def detail(ui, tid):
@@ -150,7 +161,8 @@ class Browser:
             '--restore-last-session', ORIGIN + '/'
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def run(self, route, value):
+    @staticmethod
+    def run(route, value):
         from desktop import Desktop
         if value <= 0 or (route == '/list' and value > 200):
             raise ValueError()
@@ -178,7 +190,9 @@ class Reader(http.server.BaseHTTPRequestHandler):
             n = int(self.headers['Content-Length'])
             if not 0 < n <= 12:
                 raise ValueError()
-            result = browser.run(self.path, int(self.rfile.read(n)))
+            result = Browser.run(self.path, int(self.rfile.read(n)))
+        except AttachmentError as reason:
+            return self.send_error(reason.args[0])
         except Login as reason:
             return self.send_error(401, type(reason).__name__)
         except Exception:
@@ -190,7 +204,7 @@ class Reader(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(result).encode())
 
 
-if __name__ == '__main__':
+if __name__ == '__main__' and '--reader-only' not in sys.argv:
     browser = Browser()
     def stop(*args):
         browser.chrome.terminate()
@@ -198,4 +212,6 @@ if __name__ == '__main__':
         raise SystemExit()
     signal.signal(signal.SIGTERM, stop)
     threading.Thread(target=lambda: os._exit(browser.chrome.wait() or 1),daemon=True).start()
-    http.server.HTTPServer(('0.0.0.0',8787),Reader).serve_forever()
+
+if __name__ == '__main__':
+    http.server.HTTPServer(('0.0.0.0',8788),Reader).serve_forever()

@@ -93,12 +93,19 @@ class ForumDelivery {
         try {
             if(art)finish(j);
             else advance(j);
+        }catch(ForumReader.AttachmentUnavailable e){
+            stage(j,"读取 TXT 附件");
+            save(j,"FAILED",e.getMessage(),0);
         }catch(ForumReader.SessionRequired e){
             store.db.update("UPDATE forum_settings SET paused=1 WHERE id=1");
             save(j,"QUEUED","等待论坛验证",0);
         }catch(Exception failure){
             // Discard partial in-memory changes when a database transaction has rolled back.
             String stage=j.plan.stage;
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("论坛交付阶段异常 stage={} type={} line={}",stage,
+                    failure.getClass().getSimpleName(),Arrays.stream(failure.getStackTrace())
+                    .filter(frame->frame.getClassName().equals(ForumDelivery.class.getName()))
+                    .map(StackTraceElement::getLineNumber).findFirst().orElse(-1));
             var persisted=store.decode(store.db.queryForObject("SELECT payload FROM forum_jobs WHERE tid=?",String.class,j.tid),Plan.class);
             j=new Job(j.tid,j.manual,j.title,j.day,j.rating,j.badge,persisted);
             j.plan.stage=stage;
@@ -137,11 +144,24 @@ class ForumDelivery {
                 s.key=f.downloadKey();s.name=f.filename();s.bytes=f.sizeBytes();p.sources.add(s);
             }
             if(p.sources.isEmpty()){save(j,"SKIPPED","重复或没有支持的文件",0);return;}
-            again(j,0);return;
+            save(j,"WORK","",0);
+            var first=p.sources.get(0);
+            submit(j,first,raw.get(first.key));
+            return;
         }
         for(Source s:p.sources)if(!s.finished){source(j,s);return;}
         if(!p.registered){register(j);return;}
         deliver(j);
+    }
+    private void submit(Job j,Source s,String url){
+        String path=remote(TEMP+j.tid+"/"+s.key.substring(5));
+        if(!pat.usesAdultAccount(path) || Ed2kFileLink.parse(url).orElseThrow().sizeBytes()!=s.bytes)
+            throw new IllegalStateException();
+        stage(j,"云端离线 "+(j.plan.sources.indexOf(s)+1)+"/"+j.plan.sources.size());
+        s.task="?";
+        save(j,"WORK","提交结果待核对",20);
+        s.task=Objects.requireNonNull(pat.submit(path,url));
+        again(j,5);
     }
     private void source(Job j,Source s){
         String dir=TEMP+j.tid+"/"+s.key.substring(5);
@@ -149,12 +169,7 @@ class ForumDelivery {
         if(!pat.usesAdultAccount(path))throw new IllegalStateException();
         if(s.extract==null)stage(j,"云端离线 "+(j.plan.sources.indexOf(s)+1)+"/"+j.plan.sources.size());
         if(s.task==null){
-            String url=Objects.requireNonNull(links(j.tid).get(s.key));
-            if(Ed2kFileLink.parse(url).orElseThrow().sizeBytes()!=s.bytes)throw new IllegalStateException();
-            s.task="?";
-            save(j,"WORK","提交结果待核对",20);
-            s.task=Objects.requireNonNull(pat.submit(path,url));
-            again(j,5);return;
+            submit(j,s,links(j.tid).get(s.key));return;
         }
         if(!s.task.equals("?")){
             var task=pat.task(s.task);

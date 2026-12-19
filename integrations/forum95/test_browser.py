@@ -37,13 +37,17 @@ class ReaderTest(unittest.TestCase):
 
     @patch('browser.time.sleep')
     @patch('browser.Path')
-    def test_attachment_challenge_pauses_without_retry(self, path, sleep):
+    def test_attachment_failure_is_local_without_retry(self, path, sleep):
         path.return_value.iterdir.return_value = []
         ui = Mock()
-        ui.read.return_value = 'Security verification · Ray ID · Cloudflare'
-        with self.assertRaises(browser.Challenge):
-            browser.attachment(ui, Mock())
-        ui.go.assert_called_once()
-        ui.read.return_value = 'unavailable'
-        with self.assertRaises(ValueError):
+        for page, status in [('Security verification · Ray ID · Cloudflare', 424),
+                             ('Not Found', 410), ('unavailable', 408)]:
+            ui.reset_mock()
+            ui.read.return_value = page
+            with self.assertRaises(browser.AttachmentError) as caught:
+                browser.attachment(ui, Mock())
+            self.assertEqual(caught.exception.args, (status,))
+            ui.go.assert_called_once()
+        ui.read.return_value = '请先登录'
+        with self.assertRaises(browser.Login):
             browser.attachment(ui, Mock())
