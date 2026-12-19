@@ -23,6 +23,7 @@ class ReaderTest(unittest.TestCase):
     def test_page_states(self, sleep):
         ui = Mock()
         for body, error in [('请先登录', browser.Login), ('Verify you are human', browser.Challenge),
+                            ('Security verification · Ray ID · Cloudflare', browser.Challenge),
                             ('访问过于频繁', browser.Limited), ('', ValueError)]:
             ui.read.return_value = body
             with self.assertRaises(error) as raised:

@@ -92,7 +92,8 @@ def visit(ui, url, parse):
         head = text(fragment[:12000])
         if re.search('访问过于频繁|请求过于频繁|Too Many Requests', head, re.I):
             raise Limited()
-        if re.search('请完成安全验证|Verify you are human|Just a moment|Cloudflare Ray ID|验证您是真人|正在验证您', head, re.I):
+        if (re.search('请完成安全验证|Verify you are human|Just a moment|验证您是真人|正在验证您', head, re.I)
+                or ('cloudflare' in head.lower() and re.search('Ray ID|security verification', head, re.I))):
             raise Challenge()
         if re.search('您需要登录|请先登录|登录后才能|登录才能', head):
             raise Login()
