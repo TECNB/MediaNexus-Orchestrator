@@ -120,7 +120,7 @@ public class AdultOtherAutomationRunRecorder {
                 item.setPrimaryAfter(state.hasPrimaryImage());
                 if (!scopedItemIds.contains(itemId)) {
                     item.setStatus("SKIPPED");
-                    item.setMessage("不属于 Adult-Telegram 电影范围");
+                    item.setMessage("不属于电报或色花堂电影范围");
                 } else {
                     item.setStatus(state.hasPrimaryImage() ? "NATURAL_READY" : "WAITING_PRIMARY");
                 }

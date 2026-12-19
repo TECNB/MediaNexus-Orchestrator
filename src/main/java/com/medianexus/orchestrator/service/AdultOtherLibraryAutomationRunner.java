@@ -136,13 +136,21 @@ public class AdultOtherLibraryAutomationRunner {
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         List<EmbyItemState> fetchedStates = embyClient.listItemStates(requestedIds);
         logUnresolvedItems(requestedIds, fetchedStates);
-        List<EmbyItemState> initialStates = scopedStates(fetchedStates, library.locations());
+        List<String> locations = new ArrayList<>(library.locations());
+        embyClient.listLibraries().stream()
+                .filter(l -> AdminMediaLibraryScope.ADULT_SEHUATANG.matchesName(l.name()))
+                .flatMap(l -> l.locations().stream())
+                .filter(path -> path.endsWith("/Adult/Sehuatang"))
+                .forEach(locations::add);
+        List<EmbyItemState> initialStates = scopedStates(fetchedStates, locations);
+        // Both libraries share the poster queue. Only Telegram owns collection membership.
+        var telegramItems = initialStates.stream().filter(state -> isUnderLibrary(state.path(), library.locations())).toList();
         Set<String> targetIds = initialStates.stream()
                 .map(EmbyItemState::id)
                 .filter(StringUtils::hasText)
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         Map<String, String> collectionNamesByItemId = new java.util.LinkedHashMap<>();
-        for (EmbyItemState state : initialStates) {
+        for (EmbyItemState state : telegramItems) {
             if (!StringUtils.hasText(state.id())) {
                 continue;
             }
@@ -164,7 +172,7 @@ public class AdultOtherLibraryAutomationRunner {
         if (targetIds.isEmpty()) {
             log.info("Adult Other automation ignored new batch because no scoped items were found requested={}",
                     requestedIds.size());
-            automationRunRecorder.completeIgnored(automationRunId, "未找到 Adult-Telegram 范围内的媒体");
+            automationRunRecorder.completeIgnored(automationRunId, "未找到电报或色花堂库内的媒体");
             return;
         }
 
@@ -178,7 +186,7 @@ public class AdultOtherLibraryAutomationRunner {
                 .filter(StringUtils::hasText)
                 .collect(Collectors.toCollection(LinkedHashSet::new));
 
-        AdultOtherCollectionSyncRunResponse initialSync = collectionSyncService.reconcileAutomatic();
+        AdultOtherCollectionSyncRunResponse initialSync = telegramItems.isEmpty() ? null : collectionSyncService.reconcileAutomatic();
         automationRunRecorder.recordWaiting(automationRunId);
         List<EmbyItemState> settledStates = observeNormalPrimaryProgress(targetIds, initialStates);
         List<String> missingIds = settledStates.stream()
@@ -207,7 +215,7 @@ public class AdultOtherLibraryAutomationRunner {
                 targetIds.size() - finalReadyCount
         );
 
-        AdultOtherCollectionSyncRunResponse finalSync = collectionSyncService.reconcileAutomatic();
+        AdultOtherCollectionSyncRunResponse finalSync = telegramItems.isEmpty() ? null : collectionSyncService.reconcileAutomatic();
         ArtworkRefreshSummary artwork = refreshAffectedCollections(
                 affectedCollectionNames,
                 initialSync,

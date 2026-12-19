@@ -45,6 +45,20 @@ class AdultOtherLibraryAutomationRunnerTest {
     );
 
     @Test
+    void forumSharesPosterQueueButNeverReconcilesDateFolders() {
+        String root = "/srv/media/STRM/Adult/Sehuatang";
+        var forum = new EmbyLibrary("forum", "Adult-Sehuatang", List.of(root));
+        when(embyClient.listLibraries()).thenReturn(List.of(adultOtherLibrary(), forum));
+        var missing = state("film", false, root + "/2026-12-10/film.strm");
+        when(embyClient.listItemStates(Set.of("film"))).thenReturn(List.of(missing))
+                .thenReturn(List.of(state("film", true, missing.path())));
+        runner.processNewItems(Set.of("film"));
+        verify(embyClient).refreshItemImages("film");
+        verify(collectionSyncService, never()).reconcileAutomatic();
+        verify(collectionSyncService, never()).collectionNameForPath(any(), any());
+    }
+
+    @Test
     void refreshesOnlyMissingPrimaryThenReconcilesMembershipAndArtwork() {
         when(automationRunRecorder.start("NEW_ITEMS", 2)).thenReturn("automation-1");
         EmbyItemState missing = state("item-1", false, "/srv/media/STRM/Adult/Other/7.11/Creator/a.strm");
