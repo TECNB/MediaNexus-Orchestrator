@@ -13,6 +13,11 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(browser.listing(page, 1), [dict(tid=12, day='2026-12-18', title='测试',
                                                         replies=7, views=1000)])
         self.assertIsNone(browser.listing(page, 2))
+        notice = f'''<tr><td></td><th><a href="{link}mod=viewthread&amp;tid=99">公告</a></th>
+            <td>2026-12-18</td><td></td><td></td></tr>'''
+        self.assertEqual(browser.listing(notice + page, 1), browser.listing(page, 1))
+        malformed = page.replace('测试', '公告测试').replace('<a>7</a><em>1,000</em>', '')
+        self.assertIsNone(browser.listing(malformed + page, 1))
 
     def test_thread_and_first_post_only(self):
         page = '<a href="?tid=12"></a><div id="thread_subject"></div><td id="postmessage_1">main</td><td id="postmessage_2">reply</td>'
@@ -29,3 +34,16 @@ class ReaderTest(unittest.TestCase):
             with self.assertRaises(error) as raised:
                 browser.visit(ui, 'test', lambda s: None)
             self.assertIs(type(raised.exception), error)
+
+    @patch('browser.time.sleep')
+    @patch('browser.Path')
+    def test_attachment_challenge_pauses_without_retry(self, path, sleep):
+        path.return_value.iterdir.return_value = []
+        ui = Mock()
+        ui.read.return_value = 'Security verification · Ray ID · Cloudflare'
+        with self.assertRaises(browser.Challenge):
+            browser.attachment(ui, Mock())
+        ui.go.assert_called_once()
+        ui.read.return_value = 'unavailable'
+        with self.assertRaises(ValueError):
+            browser.attachment(ui, Mock())

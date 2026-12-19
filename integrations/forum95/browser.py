@@ -58,6 +58,10 @@ def listing(fragment, page):
         title, tid = max(posts, key=lambda pair: len(pair[0]))
         nums = re.fullmatch(r'(\d+)\s+(\d+)', text(cells[3]).replace(',', ''))
         day = re.search(r'20\d\d-\d+-\d+', cells[2])
+        # Discuz announcements also carry a thread link, but have no statistics or last post.
+        if '公告' in row and not text(cells[3]) and not text(cells[4]) and not any(
+                q.get('mod') == 'forumdisplay' for _, q, _ in links):
+            continue
         if not nums or not day or not any(k == '情色分享' and q.get('fid') == '95'
                                          for k, q, _ in links):
             return None
@@ -89,15 +93,19 @@ def visit(ui, url, parse):
         result = parse(fragment)
         if result is not None:
             return result
-        head = text(fragment[:12000])
-        if re.search('访问过于频繁|请求过于频繁|Too Many Requests', head, re.I):
-            raise Limited()
-        if (re.search('请完成安全验证|Verify you are human|Just a moment|验证您是真人|正在验证您', head, re.I)
-                or ('cloudflare' in head.lower() and re.search('Ray ID|security verification', head, re.I))):
-            raise Challenge()
-        if re.search('您需要登录|请先登录|登录后才能|登录才能', head):
-            raise Login()
+        check_access(fragment)
     raise ValueError()
+
+
+def check_access(fragment):
+    head = text(fragment[:12000])
+    if re.search('访问过于频繁|请求过于频繁|Too Many Requests', head, re.I):
+        raise Limited()
+    if (re.search('请完成安全验证|Verify you are human|Just a moment|验证您是真人|正在验证您', head, re.I)
+            or ('cloudflare' in head.lower() and re.search('Ray ID|security verification', head, re.I))):
+        raise Challenge()
+    if re.search('您需要登录|请先登录|登录后才能|登录才能', head):
+        raise Login()
 
 
 def attachment(ui, url):
@@ -115,6 +123,8 @@ def attachment(ui, url):
             return LINK.findall(files[0].read_text(errors='replace'))
         finally:
             files[0].unlink()
+    # A download can navigate to a challenge even after a successful thread read.
+    check_access(ui.read())
     raise ValueError()
 
 
