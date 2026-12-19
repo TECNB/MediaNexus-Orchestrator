@@ -18,6 +18,7 @@ class ForumDelivery {
     static final String ROOT="/Media/Adult/Other/色花堂/";
     static final String TEMP="/MediaNexus-Forum95/";
     private final ForumStore store;
+    private final ForumSizeIndex index;
     private final ForumReader reader;
     private final PikPakPatClient pat;
     private final ForumMover mover;
@@ -28,10 +29,10 @@ class ForumDelivery {
     private final EmbyClient emby;
     private final SehuatangMetadata metadata;
     private final AdultArtworkQueue artwork;
-    ForumDelivery(ForumStore store, ForumReader reader, PikPakPatClient pat, ForumMover mover,
+    ForumDelivery(ForumStore store, ForumSizeIndex index, ForumReader reader, PikPakPatClient pat, ForumMover mover,
                   CloudDrive2Properties cloud, IngestTargetRegistry targets, SmartStrmGeneration smart,
                   LocalStrmDeletion pointers, EmbyClient emby, SehuatangMetadata metadata,AdultArtworkQueue artwork){
-        this.store=store;this.reader=reader;this.pat=pat;this.mover=mover;this.cloud=cloud;
+        this.store=store;this.index=index;this.reader=reader;this.pat=pat;this.mover=mover;this.cloud=cloud;
         this.targets=targets;this.smart=smart;this.pointers=pointers;this.emby=emby;
         this.metadata=metadata;this.artwork=artwork;
     }
@@ -237,25 +238,7 @@ class ForumDelivery {
             else if(video(f.name()) && f.completed())found.add(item(dir,pat.fileById(remote(dir),f.id())));
         }
     }
-    private long indexed;
-    private final Map<Long,List<String>> sizes=new HashMap<>();
-    private Set<String> existing(List<Video> videos) throws Exception {
-        if(indexed==0 || System.currentTimeMillis()-indexed>300000){
-            indexed=0;sizes.clear();
-            var paths=pointers.strmFiles(Path.of(cloud.getStrmPathPrefix(),"Adult"));
-            if(paths.isEmpty())throw new IllegalStateException();
-            for(String pointer:paths){
-                String value=pointers.resolveMediaSourcePath(pointer);
-                if(value==null || !value.startsWith(mounted("/Media/Adult/")))continue;
-                Path path=Path.of(value);
-                if(!path.normalize().equals(path))throw new IllegalStateException();
-                try {
-                    sizes.computeIfAbsent(Files.size(path),k->new ArrayList<>())
-                            .add(remote(value.substring(cloud.getMediaSourcePathPrefix().length())));
-                } catch(NoSuchFileException missing){ /* stale pointer */ }
-            }
-            indexed=System.currentTimeMillis();
-        }
+    private Set<String> existing(List<Video> videos, Map<Long,List<String>> sizes) {
         Set<String> known=new HashSet<>();
         try(var round=pat.readRound()){
             for(long size:videos.stream().map(Video::bytes).distinct().toList()){
@@ -274,7 +257,12 @@ class ForumDelivery {
         if(!j.manual && (p.videos.size()!=1 || !eligible(p.videos.get(0).bytes))){
             save(j,"MANUAL","实际数量或大小需手动确认",0);return;
         }
-        var known=existing(p.videos);
+        var snapshot=index.snapshot();
+        if(snapshot.isEmpty()){
+            save(j,"WORK",index.progress(),5);
+            return;
+        }
+        var known=existing(p.videos,snapshot.get());
         List<Video> fresh=new ArrayList<>();
         for(var v:p.videos)if(known.add(v.gcid) && claim(j.tid,"gcid:"+v.gcid))fresh.add(v);
         if(fresh.isEmpty()){save(j,"SKIPPED","视频已存在或已在其他任务登记",0);return;}

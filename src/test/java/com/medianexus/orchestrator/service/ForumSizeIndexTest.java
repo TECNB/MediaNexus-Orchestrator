@@ -1,0 +1,53 @@
+package com.medianexus.orchestrator.service;
+
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.*;
+import java.util.List;
+import java.util.concurrent.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class ForumSizeIndexTest {
+    @Test void sharesScanAndNeverPublishesPartialResults(@TempDir Path dir) throws Exception {
+        var cloud = new CloudDrive2Properties();
+        cloud.setMediaSourcePathPrefix(dir.toString());
+        var file = Files.createDirectories(dir.resolve("Media/Adult/JAV")).resolve("test.mp4");
+        Files.write(file, new byte[12]);
+        var pointers = mock(LocalStrmDeletion.class);
+        when(pointers.strmFiles(any())).thenReturn(List.of("first","second"));
+        var release = new CountDownLatch(1);
+        var started = new CountDownLatch(1);
+        when(pointers.resolveMediaSourcePath("first")).thenReturn(file.toString());
+        when(pointers.resolveMediaSourcePath("second")).thenAnswer(call -> {
+            started.countDown();
+            if (!release.await(5,TimeUnit.SECONDS)) throw new IllegalStateException();
+            return dir.resolve("Media/Adult/missing").toString();
+        });
+        var index = new ForumSizeIndex(pointers,cloud);
+        try {
+            assertTrue(index.snapshot().isEmpty());
+            assertTrue(started.await(3,TimeUnit.SECONDS));
+            assertTrue(index.snapshot().isEmpty());
+            release.countDown();
+            for(int i=0; i<150 && index.snapshot().isEmpty(); i++) Thread.sleep(10);
+            assertEquals(List.of("/pikpak/Media/Adult/JAV/test.mp4"),index.snapshot().orElseThrow().get(12L));
+            verify(pointers,times(1)).strmFiles(any());
+        } finally { release.countDown();index.stop(); }
+    }
+
+    @Test void doesNotAcceptAnUnavailableLibrary() throws Exception {
+        var pointers = mock(LocalStrmDeletion.class);
+        when(pointers.strmFiles(any())).thenReturn(List.of());
+        var index = new ForumSizeIndex(pointers,new CloudDrive2Properties());
+        try {
+            assertThrows(CompletionException.class,()->{
+                for(int i=0;i<150;i++){
+                    assertTrue(index.snapshot().isEmpty());
+                    Thread.sleep(10);
+                }
+            });
+        } finally {index.stop();}
+    }
+}
