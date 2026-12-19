@@ -143,7 +143,8 @@ class CloudDrive2PublicationTest {
         assertThat(drive.tree).doesNotContainKey(FINAL);
         drive.put(CLOUD + "/Pack/E01.mkv", 42);
         drive.delayed = CLOUD + "/Pack";
-        assertThat(organizer.readStaging(STAGE)).containsExactly(new OpenListFileInfo("E01.mkv", 42L, false, STAGE + "/Pack"));
+        assertThat(organizer.readStaging(STAGE)).containsExactly(new OpenListFileInfo(
+                "E01.mkv", 42L, false, STAGE + "/Pack", "path-id:" + CLOUD + "/Pack/E01.mkv"));
         assertThatThrownBy(() -> organizer.prepareStaging(STAGE)).hasMessageContaining("非空");
         assertThatThrownBy(() -> organizer.prepareStaging("/pikpak/TV/Show")).hasMessageContaining("暂存");
     }
@@ -845,7 +846,7 @@ class CloudDrive2PublicationTest {
     @Test void patHandoffAndRenameUseSeparateReadScopes() {
         var plan = plan(source(1, "raw.mkv", "movie.mkv", "VIDEO", 42));
         organizer.readStaging(STAGE);
-        assertThat(drive.reads).containsExactly("F " + CLOUD, "F " + CLOUD);
+        assertThat(drive.reads).containsExactly("F " + CLOUD, "N " + CLOUD);
         var snapshot = organizer.capture(plan);
         organizer.resume(snapshot, states, (key, state) -> {
             if (key.endsWith(":rename")) {
@@ -1063,7 +1064,7 @@ class CloudDrive2PublicationTest {
         assertThat(observations).hasSize(2);
         var latest = observations.get(1);
         assertThat(latest.label()).isEqualTo("核对下载清单");
-        assertThat(latest.forced()).isEqualTo(2);
+        assertThat(latest.forced()).isEqualTo(1);
         assertThat(latest.rounds()).isEqualTo(2);
         assertThat(latest.timeoutMs()).isEqualTo(80);
         assertThat(organizer.verification(STAGE)).isNull();

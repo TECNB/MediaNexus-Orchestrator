@@ -354,6 +354,11 @@ public class OrganizationRecoveryJournal {
         }
     }
 
+    @Scheduled(fixedDelay = 200, initialDelay = 2000)
+    public void wakeActiveChecks() {
+        if (ready && !stopping && manual.activeCheckDue(System.currentTimeMillis())) dispatch();
+    }
+
     @Scheduled(fixedDelay = 2000, initialDelay = 2000)
     public synchronized void dispatch() {
         if (stopping || !ready) return;
@@ -493,7 +498,7 @@ public class OrganizationRecoveryJournal {
                 row = mapper.get(type, id);
             }
             if ("MANUAL".equals(row.phase())) {
-                if (process.equals(row.ownerToken())) manual.run(row);
+                if (process.equals(row.ownerToken()) && row.nextCheck() <= System.currentTimeMillis()) manual.run(row);
                 return;
             }
             Session session = new Session(row, decode(row.payload()));

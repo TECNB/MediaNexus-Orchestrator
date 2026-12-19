@@ -454,7 +454,10 @@ class ManualOrganizationTest {
     }
 
     private RecoveryDrive publishEpisodes(int count, String type, String category) {
-        var drive = new RecoveryDrive();
+        return publishEpisodes(count, type, category, new RecoveryDrive());
+    }
+
+    private RecoveryDrive publishEpisodes(int count, String type, String category, RecoveryDrive drive) {
         String stage = STAGE.replace("/Cloud", "/pikpak");
         String season = TARGET.replace("/Cloud", "/pikpak");
         var series = new ManualIngestPlanner.Input(category, 42, "Show", null, null, 1, null, null);
@@ -476,6 +479,8 @@ class ManualOrganizationTest {
     private void elapseRecoveryWindow() throws Exception {
         var s = manual.read(row);
         s.observedAt -= 300_000;
+        s.uncertainSince -= 300_000;
+        if (s.formalProbeAt != 0) s.formalProbeAt -= 300_000;
         s.batches.replaceAll((key,b) -> new OrganizationRecoveryJournal.PublicationBatch(key, b.operation(), b.sources(),
                 b.targets(), b.registered() - 300_000, b.returned(), b.confirmed(), b.blocked()));
         row = new Row(row.taskType(), "task", json.writeValueAsString(s), "MANUAL", row.status(), row.version(), "owner", 0, 0, null);
@@ -530,8 +535,107 @@ class ManualOrganizationTest {
             restart(drive).run(row);
         }
         assertThat(drive.moves).hasSize(2);
-        assertThat(row.nextCheck()).isGreaterThan(System.currentTimeMillis() + 60_000);
+        assertThat(row.nextCheck()).isBetween(System.currentTimeMillis() + 9_000, System.currentTimeMillis() + 10_000);
         assertThat(manual.status(row).actions()).isEmpty();
+        verifyNoInteractions(delivery);
+    }
+
+    @Test void normalMoveReadsOrdinarilyBeforeIndependentDelivery() {
+        var drive = publishEpisodes(2);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.postMoveReads.subList(0, 2)).containsExactly("N " + STAGE + "/Pack", "N " + TARGET);
+        assertThat(drive.postMoveReads).contains("F " + TARGET).doesNotContain("F " + STAGE + "/Pack");
+    }
+
+    @Test void unknownAllVisibleWaitsForFormalCacheAcrossRestart() throws Exception {
+        var drive = new RecoveryDrive();
+        drive.loseReceipt = true;
+        publishEpisodes(2, "series", "TV", drive);
+        assertThat(row.status()).isEqualTo("RUNNING");
+        for (int i = 0; i < 4; i++) restart(drive).run(row);
+        assertThat(drive.postMoveReads).allMatch(read -> read.startsWith("N "));
+        drive.staleFormal = true;
+        crossStagingCache();
+        restart(drive).run(row);
+        drive.staleFormal = false;
+        restart(drive).run(row);
+        assertThat(drive.postMoveReads).filteredOn(("F " + TARGET)::equals).hasSize(1);
+        verifyNoInteractions(delivery);
+        drive.tree.put(STAGE + "/Pack/E1.mkv", 101L);
+        elapseRecoveryWindow();
+        restart(drive).run(row);
+        verifyNoInteractions(delivery);
+        drive.tree.remove(STAGE + "/Pack/E1.mkv");
+        restart(drive).run(row);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.moves).hasSize(1);
+    }
+
+    private void crossStagingCache() throws Exception {
+        var state = manual.read(row);
+        state.uncertainSince -= 20_000;
+        state.batches.replaceAll((key,b) -> new OrganizationRecoveryJournal.PublicationBatch(key, b.operation(), b.sources(),
+                b.targets(), b.registered() - 20_000, null, null, false));
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+    }
+
+    @Test void crossCacheProofDoesNotWaitFiveMinutesOrRequireMissingHash() throws Exception {
+        var drive = new RecoveryDrive();
+        drive.loseReceipt = true;
+        drive.sourceHash = "a".repeat(40);
+        publishEpisodes(2, "series", "TV", drive);
+        crossStagingCache();
+        drive.targetHash = "b".repeat(40);
+        restart(drive).run(row);
+        verifyNoInteractions(delivery);
+        drive.targetHash = null;
+        restart(drive).run(row);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.postMoveReads).doesNotContain("F " + STAGE + "/Pack");
+    }
+
+    @Test void stablePartialMoveStillWaitsForOperationAndVisibilityTimeouts() throws Exception {
+        var drive = publishEpisodes(20);
+        restart(drive).run(row);
+        var state = manual.read(row);
+        state.observedAt -= 30_000;
+        state.batches.replaceAll((key,b) -> new OrganizationRecoveryJournal.PublicationBatch(key, b.operation(), b.sources(),
+                b.targets(), b.registered() - 230_000, null, null, false));
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(1);
+        verifyNoInteractions(delivery);
+        elapseRecoveryWindow();
+        restart(drive).run(row);
+        assertThat(drive.moves).hasSize(2);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+    }
+
+    @Test void activeChecksDispatchWithoutEarlyRepair() throws Exception {
+        var drive = publishEpisodes(20);
+        var journal = new OrganizationRecoveryJournal(mapper, json, scheduler, client, drive.organizer(client), acceptance);
+        var runner = restart(drive);
+        org.springframework.test.util.ReflectionTestUtils.setField(journal, "manual", runner);
+        String process = (String) org.springframework.test.util.ReflectionTestUtils.getField(journal, "process");
+        journal.startupGuardInstalled();
+        when(mapper.due(anyLong(), anyString(), anyString())).thenAnswer(call ->
+                row.nextCheck() <= call.<Long>getArgument(0) ? List.of(row) : List.of());
+        doAnswer(call -> { call.<Runnable>getArgument(2).run(); return null; })
+                .when(scheduler).enqueueManualRecovery(eq("series:task"), any(), any());
+        for (long delay : List.of(2000L, 5000L, 10000L, 10000L)) {
+            assertThat(row.nextCheck() - System.currentTimeMillis()).isBetween(delay - 1000, delay);
+            journal.dispatch();
+            long version = row.version();
+            row = new Row("series", "task", row.payload(), "MANUAL", "RUNNING", version, process, 0, 0, null);
+            journal.dispatch();
+            assertThat(row.version()).isGreaterThan(version);
+            assertThat(runner.activeCheckDue(row.nextCheck() - 1)).isFalse();
+            assertThat(runner.activeCheckDue(row.nextCheck())).isTrue();
+            assertThat(runner.activeCheckDue(row.nextCheck())).isFalse();
+            assertThat(drive.moves).hasSize(1);
+        }
+        verify(scheduler, times(4)).enqueueManualRecovery(eq("series:task"), any(), any());
         verifyNoInteractions(delivery);
     }
 

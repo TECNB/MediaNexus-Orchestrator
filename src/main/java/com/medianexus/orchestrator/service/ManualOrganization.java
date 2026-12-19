@@ -25,6 +25,17 @@ class ManualOrganization {
     private static final String REVIEWED_SERIES = "989b35f8-c532-4c00-8a42-20be7e98ece1";
     private static final long SERIES_IDENTITY_WAIT_MILLIS = 30_000L;
     private static final long SERIES_RECHECK_MILLIS = 3_000L;
+    // 仅作唤醒提示。重启丢失时仍由持久化到期查询接管，绝不据此直接写入。
+    private final java.util.concurrent.ConcurrentSkipListSet<Long> wakeups = new java.util.concurrent.ConcurrentSkipListSet<>();
+
+    boolean activeCheckDue(long now) {
+        if (wakeups.isEmpty()) return false;
+        var due = wakeups.headSet(now, true);
+        if (due.isEmpty()) return false;
+        due.clear();
+        return true;
+    }
+
     private final String processId = UUID.randomUUID().toString();
     private final OrganizationJournalMapper mapper;
     private final ObjectMapper json;
@@ -115,6 +126,8 @@ class ManualOrganization {
         }
         public Snapshot snapshot;
         public int retryCount;
+        public long uncertainSince;
+        public long formalProbeAt;
         public String cleanupKey;
         public Map<Integer, String> sentSources = Map.of();
         public Map<Integer, String> observedSources = Map.of();
@@ -464,6 +477,8 @@ class ManualOrganization {
         boolean observed;
         private PublicationBatch priorBatch;
         private Map<Integer, String> priorSources;
+        private long priorUncertainSince;
+        private long priorFormalProbeAt;
 
         MediaSession(Row row) { super(row); }
 
@@ -487,7 +502,33 @@ class ManualOrganization {
         @Override public void repairNotSent() {
             s.batches.put(priorBatch.key(), priorBatch);
             s.sentSources = priorSources;
+            s.uncertainSince = priorUncertainSince;
+            s.formalProbeAt = priorFormalProbeAt;
             save(nextCheck(s.retryCount));
+        }
+
+        @Override public void confirmObservation(String key, Runnable verifyFormal) {
+            var batch = s.batches.get(key);
+            if (batch == null || batch.blocked() || !key.equals(batch.key()) || s.actions.get(key) != ActionState.SENT)
+                throw new CloudDrive2FileReview("缺少原操作登记，保留现场");
+            if (batch.returned() != null) return;
+            long now = System.currentTimeMillis();
+            // RPC 耗时不算作缓存年龄。每次恢复均已普通读取两端，暂存跨期前不能采信全齐。
+            if (s.uncertainSince < batch.registered() || now - s.uncertainSince < 5_000)
+                throw new CloudDrive2FileReview("写入回执未知，等待暂存缓存到期后复核");
+            String stagingRoot = LibraryOrganizationPlan.parentPath(s.temp) + "/";
+            if (java.util.stream.Stream.concat(batch.sources().stream(), batch.targets().stream())
+                    .allMatch(path -> path.startsWith(stagingRoot))) return;
+            // 正式目录独立取证一次。若读取失败或与普通结果矛盾，等该次缓存到期再采信两端。
+            if (s.formalProbeAt != 0) {
+                if (now - s.formalProbeAt < 300_000)
+                    throw new CloudDrive2FileReview("正式目录独立核验未通过，等待缓存到期后复核");
+                return;
+            }
+            if (now - s.uncertainSince >= 300_000) return;
+            s.formalProbeAt = now;
+            save(0);
+            verifyFormal.run();
         }
 
         @Override public void freezeSources(Map<Integer, String> stamps) {
@@ -520,6 +561,10 @@ class ManualOrganization {
             mapping();
             priorBatch = batch;
             priorSources = s.sentSources;
+            priorUncertainSince = s.uncertainSince;
+            priorFormalProbeAt = s.formalProbeAt;
+            s.formalProbeAt = 0;
+            s.uncertainSince = 0;
             if (remaining.size() < priorSources.size()) s.retryCount = 0;
             freezeSources(remaining);
             s.batches.put(key, new PublicationBatch(key, operation, sources, targets, now, null, null, false));
@@ -578,7 +623,24 @@ class ManualOrganization {
         void retry(String reason) {
             s.message = reason + "。已保留现场，系统将自动复查";
             s.phase = s.step.ordinal() >= Step.ENQUEUE.ordinal() ? "MOUNT" : "ORGANIZING";
-            save(nextCheck(s.retryCount++));
+            var pending = s.step == Step.PUBLISH && s.snapshot != null && "CD2_STAGED".equals(s.snapshot.provider())
+                    ? s.actions.entrySet().stream().filter(e -> e.getValue() == ActionState.SENT)
+                        .map(e -> s.batches.get(e.getKey())).filter(Objects::nonNull).filter(b -> !b.blocked()).findFirst().orElse(null)
+                    : null;
+            if (pending == null) {
+                save(nextCheck(s.retryCount++));
+            } else {
+                long now = System.currentTimeMillis();
+                if (pending.returned() == null && s.uncertainSince < pending.registered()) s.uncertainSince = now;
+                // 写后已经立即读过一次。后续间隔从本轮读完算起，不占用整理队列。
+                long due = now + switch (s.retryCount++) {
+                    case 0 -> 2_000;
+                    case 1 -> 5_000;
+                    default -> 10_000;
+                };
+                save(due);
+                wakeups.add(due);
+            }
             if (s.retryCount == 1 || s.retryCount == 6)
                 log("MOUNT".equals(s.phase) ? "strm_delivery" : "organizing", s.message);
         }
@@ -928,6 +990,10 @@ class ManualOrganization {
                 mapping();
                 if (s.publishRetryConsumed != null) throw new IllegalStateException("本次补移机会已用完");
                 s.publishRetryConsumed = System.currentTimeMillis();
+                s.retryCount = 0;
+                s.batches.put(key, new PublicationBatch(key, "publish", sources, targets, s.publishRetryConsumed, null, null, false));
+                s.uncertainSince = 0;
+                s.formalProbeAt = 0;
                 s.publishRecheckProcess = null;
                 save(0); // 先以原任务版本和执行者提交，再允许发出唯一一次补移。
             });
@@ -942,6 +1008,7 @@ class ManualOrganization {
                     archive.requireOriginal(s.publication.original());
                 }
             }
+            if (s.step == Step.PUBLISH) s.retryCount = 0;
             s.batches.put(key, new PublicationBatch(key, operation, sources, targets, System.currentTimeMillis(),
                     null, null, false));
         }
@@ -968,6 +1035,8 @@ class ManualOrganization {
                     prior.observed(prior.returned(), System.currentTimeMillis(), prior.blocked()));
             if (state == ActionState.DONE) {
                 s.retryCount = 0;
+                s.uncertainSince = 0;
+                s.formalProbeAt = 0;
                 s.sentSources = Map.of();
                 s.observedSources = Map.of();
                 if (key.equals(s.cleanupKey)) s.cleanupKey = null;

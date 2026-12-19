@@ -20,6 +20,11 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     public int deletes;
     public boolean loseDelete;
     public boolean loseMove;
+    public boolean loseReceipt;
+    public boolean staleFormal;
+    public String sourceHash;
+    public String targetHash;
+    public final List<String> postMoveReads = new ArrayList<>();
     public boolean delayedMove;
     public boolean lateFile;
     public boolean failRead;
@@ -41,12 +46,15 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     }
 
     @Override public List<CloudDrive2FileEntry> list(String path, boolean force) {
+        if (!moves.isEmpty()) postMoveReads.add((force ? "F " : "N ") + path);
+        if (force && staleFormal && path.equals(TARGET) && !moves.isEmpty()) return List.of();
         if (failRead) throw new CloudDrive2ClientException("unavailable", Status.Code.UNAVAILABLE, null);
         if (STAGE.equals(path)) onStageRead.run();
         assertThat(tree).containsEntry(path, -1L);
         return tree.entrySet().stream().filter(e -> parentPath(e.getKey()).equals(path))
                 .map(e -> new CloudDrive2FileEntry(fileName(e.getKey()), e.getKey(), e.getValue(),
-                        e.getValue() == -1L, (e.getKey().equals(swapped) ? "new:" : "id:") + e.getKey())).toList();
+                        e.getValue() == -1L, "id:" + e.getKey(), path.equals(TARGET) ? targetHash : sourceHash,
+                        (e.getKey().equals(swapped) ? "new:" : "id:") + e.getKey())).toList();
     }
 
     @Override public void move(List<String> sources, String directory) {
@@ -59,7 +67,7 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
             assertThat(tree).containsKey(source).doesNotContainKey(dest);
             tree.put(dest, tree.remove(source));
         }
-        if (sources.size() > 10) throw new CloudDrive2ClientException("partial", Status.Code.INTERNAL, null);
+        if (loseReceipt || sources.size() > 10) throw new CloudDrive2ClientException("partial", Status.Code.INTERNAL, null);
     }
 
     @Override public void delete(List<String> paths) { throw new AssertionError("禁止递归删除"); }
