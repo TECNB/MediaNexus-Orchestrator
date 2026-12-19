@@ -83,7 +83,7 @@ class ForumDelivery {
     }
     void tick(boolean art){
         var jobs=store.db.query("""
-          SELECT j.tid,j.manual,r.title,r.post_day,r.rating,r.badge,j.payload FROM forum_jobs j
+          SELECT j.tid,j.is_manual AS `manual`,r.title,r.post_day,r.rating,r.badge,j.payload FROM forum_jobs j
           JOIN forum_ranks r ON j.batch=r.batch AND j.tid=r.tid
           WHERE j.due<=NOW() AND j.state IN ("""+(art?"'ART'":"'QUEUED','WORK'")+") ORDER BY j.due,r.position_no LIMIT 1",
           (r,i)->new Job(r.getLong(1),r.getBoolean(2),r.getString(3),r.getString(4),r.getDouble(5),r.getString(6),

@@ -42,7 +42,7 @@ class ForumStore {
           title TEXT NOT NULL,views BIGINT,replies BIGINT,heat DOUBLE,rating DOUBLE,badge VARCHAR(20),reason VARCHAR(120),
           PRIMARY KEY(batch,tid),INDEX(batch,position_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
         db.execute("""
-          CREATE TABLE IF NOT EXISTS forum_jobs(tid BIGINT PRIMARY KEY,batch VARCHAR(40) NOT NULL,manual BOOLEAN NOT NULL,
+          CREATE TABLE IF NOT EXISTS forum_jobs(tid BIGINT PRIMARY KEY,batch VARCHAR(40) NOT NULL,is_manual BOOLEAN NOT NULL,
           state VARCHAR(24) NOT NULL,stage VARCHAR(64) NOT NULL,detail VARCHAR(255) NOT NULL DEFAULT '',
           payload LONGTEXT NOT NULL,due DATETIME DEFAULT CURRENT_TIMESTAMP,updated DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3)
           ON UPDATE CURRENT_TIMESTAMP(3),INDEX(state,due)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
@@ -86,7 +86,7 @@ class ForumStore {
           j.stage,j.detail,j.batch AS origin FROM forum_ranks r LEFT JOIN forum_jobs j ON j.tid=r.tid
           LEFT JOIN sehuatang_scores s ON s.tid=r.tid WHERE r.batch=? ORDER BY r.position_no=0,r.position_no,r.tid""",selected);
         var jobs=db.queryForList("""
-          SELECT j.tid,j.batch,j.state,j.stage,j.detail,j.manual,r.title,CAST(j.updated AS CHAR) AS updated
+          SELECT j.tid,j.batch,j.state,j.stage,j.detail,j.is_manual AS `manual`,r.title,CAST(j.updated AS CHAR) AS updated
           FROM forum_jobs j JOIN forum_ranks r ON r.batch=j.batch AND r.tid=j.tid ORDER BY j.updated DESC LIMIT 300""");
         return new View(settings(),paused(),all,selected,rows,jobs);
     }
@@ -103,16 +103,16 @@ class ForumStore {
     }
     void fill(Window w) {
         Integer count=db.queryForObject("""
-          SELECT COUNT(*) FROM forum_jobs WHERE batch=? AND manual=0
+          SELECT COUNT(*) FROM forum_jobs WHERE batch=? AND is_manual=0
           AND state IN ('QUEUED','WORK','ART','DONE','ART_FAILED','UNCERTAIN')""",Integer.class,w.id());
         if (count>=w.quota()) {
             db.update("""
               UPDATE forum_windows SET state='FINISHED',detail='自动目标已达成' WHERE id=?
-              AND NOT EXISTS(SELECT 1 FROM forum_jobs WHERE batch=? AND manual=0 AND state IN ('QUEUED','WORK'))""",w.id(),w.id());
+              AND NOT EXISTS(SELECT 1 FROM forum_jobs WHERE batch=? AND is_manual=0 AND state IN ('QUEUED','WORK'))""",w.id(),w.id());
             return;
         }
         int inserted=db.update("""
-          INSERT IGNORE INTO forum_jobs(tid,batch,manual,state,stage,payload)
+          INSERT IGNORE INTO forum_jobs(tid,batch,is_manual,state,stage,payload)
           SELECT r.tid,r.batch,0,'QUEUED','排队','{}' FROM forum_ranks r
           LEFT JOIN forum_jobs j ON j.tid=r.tid LEFT JOIN sehuatang_scores s ON s.tid=r.tid
           WHERE r.batch=? AND j.tid IS NULL AND s.tid IS NULL AND r.reason='' AND r.position_no>0
@@ -132,11 +132,11 @@ class ForumStore {
     }
     void manual(String batch,long tid) {
         int n=db.update("""
-          INSERT IGNORE INTO forum_jobs(tid,batch,manual,state,stage,payload)
+          INSERT IGNORE INTO forum_jobs(tid,batch,is_manual,state,stage,payload)
           SELECT r.tid,r.batch,1,'QUEUED','手动排队','{}' FROM forum_ranks r
           WHERE r.tid=? AND r.batch=? AND position_no>0 AND NOT EXISTS(SELECT 1 FROM sehuatang_scores s WHERE s.tid=r.tid)""",tid,batch);
         if(n==0)n=db.update("""
-          UPDATE forum_jobs SET manual=1,state='QUEUED',stage='手动排队',due=NOW()
+          UPDATE forum_jobs SET is_manual=1,state='QUEUED',stage='手动排队',due=NOW()
           WHERE tid=? AND state='MANUAL' AND EXISTS(SELECT 1 FROM forum_ranks r WHERE r.tid=forum_jobs.tid AND r.batch=? AND r.position_no>0)""",tid,batch);
         if(n==0)throw invalid("已处理、正在入库或不属于本次榜单");
     }
