@@ -16,6 +16,13 @@ class Match(unittest.TestCase):
         popup.expect_download.assert_not_called()
         popup.close.assert_called_once()
 
+    def test_same_title_film(self):
+        query = dict(title='少年法庭', original='소년심판', year='2022', season=1, version='1080p')
+        card = dict(name='少年法庭', title='Juvenile.Court.1973.20p.WEBRip', summary='简体 SRT')
+        self.assertIsNone(rank(query, card))
+        self.assertIsNotNone(rank(query, dict(card, title='官方字幕')))
+        self.assertIsNotNone(rank(dict(query, season=2), dict(card, title='Show.S02.2024')))
+
     def test_season_and_movie(self):
         query = dict(title='绝命毒师', original='Breaking Bad', year='2008', season=1, version='1080p.BluRay')
         card = dict(name='绝命毒师 第一季', title='Breaking.Bad.S01.BluRay', summary='简体 ASS')

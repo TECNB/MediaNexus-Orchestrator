@@ -36,11 +36,12 @@ def rank(query, card):
     if not normalized(base) or normalized(base) not in names:
         return None
     seasons = [int(s) for s in re.findall(r'(?i)(?<![a-z0-9])S(\d{1,2})(?!\d)', release)]
-    if season < 0:
-        if base != title or seasons or re.search(r'第\d+[集话]|\bEP?\d{1,3}\b', release, re.I):
-            return None
+    if season in (-1, 1):
         years = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', release)
         if query['year'] and years and query['year'] not in years:
+            return None
+    if season < 0:
+        if base != title or seasons or re.search(r'第\d+[集话]|\bEP?\d{1,3}\b', release, re.I):
             return None
     else:
         if base != title and title[len(base):].strip() not in (season_label(season), f'第{season}季'):
