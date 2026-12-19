@@ -45,6 +45,18 @@ class AdultOtherLibraryAutomationRunnerTest {
     );
 
     @Test
+    void backgroundQueueDoesNotWaitOrRefreshAgain() {
+        String root = "/srv/media/STRM/Adult/Sehuatang";
+        when(embyClient.listLibraries()).thenReturn(List.of(adultOtherLibrary(),
+                new EmbyLibrary("forum","Adult-Sehuatang",List.of(root))));
+        when(embyClient.listItemStates(Set.of("film"))).thenReturn(List.of(state("film",false,root+"/2026-12-10/film.strm")));
+        runner.processBatch(Set.of("film"),false);
+        verify(embyClient,times(1)).listItemStates(Set.of("film"));
+        verify(embyClient,never()).refreshItemImages("film");
+        verify(collectionSyncService,never()).reconcileAutomatic();
+    }
+
+    @Test
     void forumSharesPosterQueueButNeverReconcilesDateFolders() {
         String root = "/srv/media/STRM/Adult/Sehuatang";
         var forum = new EmbyLibrary("forum", "Adult-Sehuatang", List.of(root));

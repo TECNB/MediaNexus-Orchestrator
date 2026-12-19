@@ -1,0 +1,44 @@
+package com.medianexus.orchestrator.integration.clouddrive;
+
+import com.medianexus.orchestrator.config.CloudDrive2Properties;
+import java.nio.file.Path;
+import java.util.List;
+import org.springframework.stereotype.Component;
+
+@Component
+public class ForumMover {
+    private final CloudDrive2FileOperations files;
+    private final CloudDrive2Properties cloud;
+    public ForumMover(CloudDrive2FileOperations files, CloudDrive2Properties cloud) {
+        this.files=files;
+        this.cloud=cloud;
+    }
+
+    // Reconcile one mutation per pass. A destination is accepted only after PAT identity verification.
+    public void advance(String source,String destination,long bytes) {
+        Path from=Path.of(source), to=Path.of(destination);
+        Path base=Path.of(cloud.getCloudDrivePathPrefix());
+        Path root=Path.of("/Media/Adult/Other/色花堂");
+        if (!from.normalize().equals(from) || !to.normalize().equals(to)
+                || !from.startsWith("/MediaNexus-Forum95") || !to.startsWith(root)) throw new IllegalArgumentException();
+        String parent=base+root.toString();
+        for (Path segment:root.relativize(to.getParent())) {
+            String name=segment.toString();
+            var hit=files.list(parent,true).stream().filter(e->e.name().equals(name)).findFirst();
+            if (hit.isEmpty()) { files.createFolder(parent,name); return; }
+            if (!hit.get().directory()) throw new IllegalStateException();
+            parent+="/"+name;
+        }
+        String name=to.getFileName().toString();
+        if (files.list(parent,true).stream().anyMatch(e->e.name().equalsIgnoreCase(name))) return;
+        String dir=base+from.getParent().toString();
+        var listing=files.list(dir,true);
+        String original=from.getFileName().toString();
+        if (listing.stream().noneMatch(e->e.name().equals(original) && e.size()==bytes && !e.directory())) return;
+        if (original.equals(name)) files.move(List.of(dir+"/"+name),parent);
+        else {
+            if (listing.stream().anyMatch(e->e.name().equalsIgnoreCase(name))) throw new IllegalStateException();
+            files.rename(List.of(new CloudDrive2RenameOperation(dir+"/"+original,name)));
+        }
+    }
+}

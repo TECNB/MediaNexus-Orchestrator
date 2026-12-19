@@ -1,0 +1,143 @@
+package com.medianexus.orchestrator.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.mapper.SehuatangScoreMapper;
+import jakarta.annotation.PostConstruct;
+import jakarta.validation.constraints.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.time.*;
+import java.util.*;
+
+@Component
+class ForumStore {
+    record Settings(boolean enabled, @NotNull @Pattern(regexp="(?:[01][0-9]|2[0-3]):[0-5]\\d") String time,
+                    @Min(1) @Max(100) int quota, @Min(1) int minimum, @Max(1000000) int maximum) {}
+    record Window(String id, String first, String last, boolean history, int quota, String state, String detail) {}
+    record View(Settings settings, boolean paused, List<Window> windows, String selected,
+                List<Map<String,Object>> rows,List<Map<String,Object>> jobs) {}
+    static final ZoneId ZONE=ZoneId.of("Asia/Shanghai");
+    final JdbcTemplate db;
+    final ObjectMapper json;
+    final TransactionTemplate tx;
+    private final SehuatangScoreMapper scores;
+    ForumStore(JdbcTemplate db,ObjectMapper json,TransactionTemplate tx,SehuatangScoreMapper scores) {
+        this.db=db; this.json=json; this.tx=tx; this.scores=scores;
+    }
+    @PostConstruct void init() {
+        scores.createTable();scores.createPosts();scores.createDailyBest();scores.createMembers();
+        db.execute("""
+          CREATE TABLE IF NOT EXISTS forum_settings(id INT PRIMARY KEY,config TEXT NOT NULL,paused BOOLEAN NOT NULL DEFAULT false)
+          ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
+        db.update("INSERT IGNORE INTO forum_settings(id,config) VALUES(1,?)",write(new Settings(true,"03:00",5,100,10000)));
+        db.execute("""
+          CREATE TABLE IF NOT EXISTS forum_windows(id VARCHAR(40) PRIMARY KEY,day_from DATE NOT NULL,day_to DATE NOT NULL,
+          history BOOLEAN NOT NULL,quota INT NOT NULL,state VARCHAR(20) NOT NULL,detail VARCHAR(255) NOT NULL DEFAULT '',
+          created DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
+        db.execute("""
+          CREATE TABLE IF NOT EXISTS forum_ranks(batch VARCHAR(40),tid BIGINT,position_no INT NOT NULL,post_day DATE NOT NULL,
+          title TEXT NOT NULL,views BIGINT,replies BIGINT,heat DOUBLE,rating DOUBLE,badge VARCHAR(20),reason VARCHAR(120),
+          PRIMARY KEY(batch,tid),INDEX(batch,position_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
+        db.execute("""
+          CREATE TABLE IF NOT EXISTS forum_jobs(tid BIGINT PRIMARY KEY,batch VARCHAR(40) NOT NULL,manual BOOLEAN NOT NULL,
+          state VARCHAR(24) NOT NULL,stage VARCHAR(64) NOT NULL,detail VARCHAR(255) NOT NULL DEFAULT '',
+          payload LONGTEXT NOT NULL,due DATETIME DEFAULT CURRENT_TIMESTAMP,updated DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3)
+          ON UPDATE CURRENT_TIMESTAMP(3),INDEX(state,due)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
+        db.execute("""
+          CREATE TABLE IF NOT EXISTS forum_files(identity_key VARCHAR(160) PRIMARY KEY,tid BIGINT NOT NULL)
+          ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
+    }
+
+    String write(Object value) {
+        try {return json.writeValueAsString(value);} catch(Exception e){throw new IllegalStateException();}
+    }
+    <T> T decode(String value,Class<T> type) {
+        try {return json.readValue(value,type);} catch(Exception e){throw new IllegalStateException();}
+    }
+    Settings settings(){return decode(db.queryForObject("SELECT config FROM forum_settings WHERE id=1",String.class),Settings.class);}
+    boolean paused(){return Boolean.TRUE.equals(db.queryForObject("SELECT paused FROM forum_settings WHERE id=1",Boolean.class));}
+    static BusinessException invalid(String detail){return new BusinessException(ErrorCode.BAD_REQUEST,detail);}
+    void configure(Settings s) {
+        if (s.minimum()>s.maximum()) throw invalid("最小容量不能大于最大容量");
+        db.update("UPDATE forum_settings SET config=? WHERE id=1",write(s));
+    }
+    synchronized String create(LocalDate first, LocalDate last, int quota, boolean history) {
+        if (first==null || last==null || first.isAfter(last) || !last.isBefore(LocalDate.now(ZONE))
+                || first.plusDays(30).compareTo(last)<=0 || quota<0 || quota>100)
+            throw invalid("请选择截至昨天、最多 30 天的区间，数量为 0 到 100");
+        String id=(history?"H":"D")+first+"_"+last;
+        db.update("INSERT IGNORE INTO forum_windows(id,day_from,day_to,history,quota,state) VALUES(?,?,?,?,?,'QUEUED')",
+                id,first,last,history,quota);
+        return id;
+    }
+    List<Window> windows(){
+        return db.query("SELECT id,day_from,day_to,history,quota,state,detail FROM forum_windows ORDER BY created DESC",
+                (r,i)->new Window(r.getString(1),r.getString(2),r.getString(3),r.getBoolean(4),r.getInt(5),r.getString(6),r.getString(7)));
+    }
+    View view(String id) {
+        var all=windows();
+        String selected=id==null || id.isBlank()?all.isEmpty()?"":all.get(0).id():id;
+        var rows=db.queryForList("""
+          SELECT r.tid,r.position_no AS pos,r.title,r.views,r.replies,r.heat,r.rating,r.badge,r.reason,
+          CAST(r.post_day AS CHAR) AS day,COALESCE(j.state,IF(s.tid IS NULL,'','DONE')) AS state,
+          j.stage,j.detail,j.batch AS origin FROM forum_ranks r LEFT JOIN forum_jobs j ON j.tid=r.tid
+          LEFT JOIN sehuatang_scores s ON s.tid=r.tid WHERE r.batch=? ORDER BY r.position_no=0,r.position_no,r.tid""",selected);
+        var jobs=db.queryForList("""
+          SELECT j.tid,j.batch,j.state,j.stage,j.detail,j.manual,r.title,CAST(j.updated AS CHAR) AS updated
+          FROM forum_jobs j JOIN forum_ranks r ON r.batch=j.batch AND r.tid=j.tid ORDER BY j.updated DESC LIMIT 300""");
+        return new View(settings(),paused(),all,selected,rows,jobs);
+    }
+    void snapshot(Window window,List<ForumRanking.Row> rows){
+        tx.executeWithoutResult(status->{
+            db.batchUpdate("INSERT INTO forum_ranks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              rows,200,(s,r)->{
+                s.setString(1,window.id());s.setLong(2,r.post().tid());s.setInt(3,r.position());s.setString(4,r.post().day());
+                s.setString(5,r.post().title());s.setLong(6,r.post().views());s.setLong(7,r.post().replies());
+                s.setDouble(8,r.heat());s.setDouble(9,r.rating());s.setString(10,r.badge());s.setString(11,r.reason());
+              });
+            db.update("UPDATE forum_windows SET state='READY',detail=? WHERE id=?",rows.size()+" 条",window.id());
+        });
+    }
+    void fill(Window w) {
+        Integer count=db.queryForObject("""
+          SELECT COUNT(*) FROM forum_jobs WHERE batch=? AND manual=0
+          AND state IN ('QUEUED','WORK','ART','DONE','ART_FAILED','UNCERTAIN')""",Integer.class,w.id());
+        if (count>=w.quota()) {
+            db.update("""
+              UPDATE forum_windows SET state='FINISHED',detail='自动目标已达成' WHERE id=?
+              AND NOT EXISTS(SELECT 1 FROM forum_jobs WHERE batch=? AND manual=0 AND state IN ('QUEUED','WORK'))""",w.id(),w.id());
+            return;
+        }
+        int inserted=db.update("""
+          INSERT IGNORE INTO forum_jobs(tid,batch,manual,state,stage,payload)
+          SELECT r.tid,r.batch,0,'QUEUED','排队','{}' FROM forum_ranks r
+          LEFT JOIN forum_jobs j ON j.tid=r.tid LEFT JOIN sehuatang_scores s ON s.tid=r.tid
+          WHERE r.batch=? AND j.tid IS NULL AND s.tid IS NULL AND r.reason='' AND r.position_no>0
+          ORDER BY r.position_no LIMIT ?""",w.id(),w.quota()-count);
+        if (inserted==0) db.update("UPDATE forum_windows SET state='FINISHED',detail='候选已用完' WHERE id=?",w.id());
+    }
+    void retry(long tid) {
+        tx.executeWithoutResult(status->{
+            var payloads=db.queryForList("SELECT payload FROM forum_jobs WHERE tid=? AND state IN ('FAILED','ART_FAILED') FOR UPDATE",String.class,tid);
+            if(payloads.isEmpty())throw invalid("没有可重试的失败任务");
+            var plan=decode(payloads.get(0),ForumDelivery.Plan.class);
+            plan.polls=0;
+            db.update("""
+              UPDATE forum_jobs SET state=IF(state='ART_FAILED','ART','QUEUED'),due=NOW(),payload=?,detail=''
+              WHERE tid=?""",write(plan),tid);
+        });
+    }
+    void manual(String batch,long tid) {
+        int n=db.update("""
+          INSERT IGNORE INTO forum_jobs(tid,batch,manual,state,stage,payload)
+          SELECT r.tid,r.batch,1,'QUEUED','手动排队','{}' FROM forum_ranks r
+          WHERE r.tid=? AND r.batch=? AND position_no>0 AND NOT EXISTS(SELECT 1 FROM sehuatang_scores s WHERE s.tid=r.tid)""",tid,batch);
+        if(n==0)n=db.update("""
+          UPDATE forum_jobs SET manual=1,state='QUEUED',stage='手动排队',due=NOW()
+          WHERE tid=? AND state='MANUAL' AND EXISTS(SELECT 1 FROM forum_ranks r WHERE r.tid=forum_jobs.tid AND r.batch=? AND r.position_no>0)""",tid,batch);
+        if(n==0)throw invalid("已处理、正在入库或不属于本次榜单");
+    }
+}

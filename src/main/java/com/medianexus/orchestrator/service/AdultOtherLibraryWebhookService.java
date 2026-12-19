@@ -31,6 +31,7 @@ public class AdultOtherLibraryWebhookService {
     private static final String EVENT_DELETED = "library.deleted";
 
     @Autowired private MetadataCompletionService metadata;
+    @Autowired private AdultArtworkQueue artwork;
     private final EmbyProperties properties;
     private final ObjectMapper objectMapper;
     private final AdultOtherLibraryAutomationRunner automationRunner;
@@ -82,7 +83,8 @@ public class AdultOtherLibraryWebhookService {
             return;
         }
         if (EVENT_NEW.equals(event.event()) && ("movie".equals(event.itemType()) || "video".equals(event.itemType()))) {
-            enqueueNewItem(event.itemId());
+            if (artwork != null) artwork.enqueue(event.itemId());
+            else enqueueNewItem(event.itemId());
             return;
         }
         if (EVENT_DELETED.equals(event.event())

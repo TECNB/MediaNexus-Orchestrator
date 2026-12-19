@@ -100,6 +100,53 @@ public class PikPakPatClient {
         return "pat:" + account.key + ":" + taskId;
     }
 
+    private JsonNode archiveRequest(String path, String route, Object form) {
+        if (!usesAdultAccount(path)) throw new IllegalArgumentException();
+        HttpResult response = send(form == null ? "GET" : "POST", "/decompress/v1/" + route,
+                requiredAccount(path).token, form == null ? null : write(form));
+        requireSuccess(response);
+        return response.body;
+    }
+
+    public List<JsonNode> archiveFiles(String path, FileEntry zip) {
+        List<JsonNode> entries = new ArrayList<>();
+        var pending = new java.util.ArrayDeque<String>();
+        Set<String> seen = new HashSet<>();
+        pending.add("");
+        while (!pending.isEmpty()) {
+            String directory = pending.remove();
+            if (!seen.add(directory) || seen.size() > 128) throw new IllegalStateException();
+            var response = archiveRequest(path, "list", Map.of("file_id",zip.id(),"gcid",zip.gcid(),
+                    "password","","path",directory));
+            if (!"OK".equals(response.path("status").asText()) || !response.path("files").isArray())
+                throw new IllegalStateException();
+            for (var file : response.path("files")) {
+                String name = file.path("path").asText();
+                if (name.startsWith("/") || name.contains("\\") || name.isBlank()
+                        || List.of(name.split("/")).contains("..")) throw new IllegalStateException();
+                if (file.path("kind").asText().matches("(?i).*(folder|dir).*")) pending.add(name);
+                else {
+                    validateName(file.path("filename").asText());
+                    entries.add(file);
+                }
+            }
+        }
+        return entries;
+    }
+
+    public String extractVideos(String path, FileEntry zip, List<JsonNode> videos) {
+        if (videos.isEmpty()) throw new IllegalArgumentException();
+        String id = archiveRequest(path,"decompress",Map.of("file_id",zip.id(),"gcid",zip.gcid(),
+                "password","","files",videos,"default_parent",true)).path("task_id").asText();
+        validateId(id);
+        return id;
+    }
+
+    public String extractionPhase(String path, String id) {
+        validateId(id);
+        return archiveRequest(path,"progress?task_id="+id,null).path("phase").asText();
+    }
+
     public boolean matches(String path) {
         return match(normalize(path)) != null;
     }

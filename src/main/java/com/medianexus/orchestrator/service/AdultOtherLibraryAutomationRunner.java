@@ -107,13 +107,17 @@ public class AdultOtherLibraryAutomationRunner {
     }
 
     public void processNewItems(Set<String> itemIds) {
+        processBatch(itemIds, true);
+    }
+
+    void processBatch(Set<String> itemIds, boolean waitForImages) {
         if (itemIds == null || itemIds.isEmpty()) {
             return;
         }
 
         String automationRunId = automationRunRecorder.start("NEW_ITEMS", itemIds.size());
         try {
-            processNewItems(automationRunId, itemIds);
+            processNewItems(automationRunId, itemIds, waitForImages);
         } catch (RuntimeException exception) {
             automationRunRecorder.fail(automationRunId, exception);
             throw exception;
@@ -128,7 +132,7 @@ public class AdultOtherLibraryAutomationRunner {
         processNewItems(missingItemIds);
     }
 
-    private void processNewItems(String automationRunId, Set<String> itemIds) {
+    private void processNewItems(String automationRunId, Set<String> itemIds, boolean waitForImages) {
 
         EmbyLibrary library = adultOtherLibrary();
         Set<String> requestedIds = itemIds.stream()
@@ -188,7 +192,7 @@ public class AdultOtherLibraryAutomationRunner {
 
         AdultOtherCollectionSyncRunResponse initialSync = telegramItems.isEmpty() ? null : collectionSyncService.reconcileAutomatic();
         automationRunRecorder.recordWaiting(automationRunId);
-        List<EmbyItemState> settledStates = observeNormalPrimaryProgress(targetIds, initialStates);
+        List<EmbyItemState> settledStates = waitForImages ? observeNormalPrimaryProgress(targetIds, initialStates) : initialStates;
         List<String> missingIds = settledStates.stream()
                 .filter(state -> !state.hasPrimaryImage())
                 .map(EmbyItemState::id)
@@ -199,8 +203,8 @@ public class AdultOtherLibraryAutomationRunner {
                 (int) primaryReadyCount(settledStates),
                 missingIds.size()
         );
-        refreshMissingItems(missingIds);
-        List<EmbyItemState> finalStates = awaitRefreshCompletion(targetIds);
+        if (waitForImages) refreshMissingItems(missingIds);
+        List<EmbyItemState> finalStates = waitForImages ? awaitRefreshCompletion(targetIds) : settledStates;
         automationRunRecorder.recordItemResults(
                 automationRunId,
                 settledStates,
