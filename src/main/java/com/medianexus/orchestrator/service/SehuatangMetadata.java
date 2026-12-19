@@ -39,6 +39,7 @@ public class SehuatangMetadata {
             throw new IllegalStateException("色花堂库入口不唯一或路径已变化");
         scores.createTable();
         scores.createPosts();
+        scores.createDailyBest();
         String library = libraries.get(0).id();
         var movies = emby.metadataInventory(library, ids);
         if (movies.isEmpty()) return List.of();
@@ -71,7 +72,7 @@ public class SehuatangMetadata {
         String before = mark(id, movie, row);
         if (!movie.path("ImageTags").hasNonNull("Primary")) emby.refreshMissingImage(id);
         emby.fillRating(id, owner, path, row.rating());
-        if (row.featured() && emby.hasPrimaryImage(id) && !movie.path("LockData").asBoolean()) {
+        if ((row.featured() || row.dailyBest()) && emby.hasPrimaryImage(id) && !movie.path("LockData").asBoolean()) {
             if (!source.equals(pointers.resolveMediaSourcePath(path))) throw new IllegalStateException("源文件已变化");
             stamp(id, row);
         }
@@ -112,10 +113,10 @@ public class SehuatangMetadata {
     }
 
     private String mark(String id, JsonNode movie, SehuatangScoreMapper.Score row) {
-        if (!row.featured()) return "不适用";
+        if (!row.featured() && !row.dailyBest()) return "不适用";
         if (row.badgedSha() == null || !movie.path("ImageTags").hasNonNull("Primary")) return "暂无";
         String hash = TelegramForwardScoreSync.sha256(emby.getPrimaryImage(id));
-        if (hash.equals(row.badgedSha())) return "热门精选";
+        if (hash.equals(row.badgedSha())) return row.featured() ? "热门精选" : "当日最佳";
         return hash.equals(row.originalSha()) ? "暂无" : "自选封面";
     }
 
@@ -123,7 +124,7 @@ public class SehuatangMetadata {
         byte[] current = emby.getPrimaryImage(id);
         String original = TelegramForwardScoreSync.sha256(current);
         if (TelegramForwardScoreSync.leaveUnchanged(original, row.badgedSha(), row.originalSha())) return;
-        byte[] result = badge.featured(current);
+        byte[] result = row.featured() ? badge.featured(current) : badge.apply(current);
         String expected = TelegramForwardScoreSync.sha256(result);
         if (row.badgedSha() == null && scores.claim(row.tid(), row.sourcePath(), original, expected) != 1)
             throw new IllegalStateException("评分登记已变化");

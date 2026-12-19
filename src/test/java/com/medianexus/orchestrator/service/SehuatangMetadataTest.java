@@ -40,6 +40,15 @@ class SehuatangMetadataTest {
     }
 
     @Test void readsBackFeaturedPosterAndPreservesManualReplacement() throws Exception {
+        verifyPoster(true, false, "热门精选");
+    }
+
+    @Test void dailyUsesTelegramRibbonAndMonthlyTakesPriority() throws Exception {
+        verifyPoster(false, true, "当日最佳");
+        verifyPoster(true, true, "热门精选");
+    }
+
+    private void verifyPoster(boolean featured, boolean daily, String expected) throws Exception {
         var emby = mock(EmbyClient.class);
         var pointers = mock(LocalStrmDeletion.class);
         var scores = mock(SehuatangScoreMapper.class);
@@ -56,13 +65,13 @@ class SehuatangMetadataTest {
         when(emby.metadataInventory("lib", Set.of("1"))).thenReturn(List.of(movie));
         when(pointers.resolveOwnedMediaSourcePath(path)).thenReturn(source);
         when(pointers.resolveMediaSourcePath(path)).thenReturn(source);
-        var row = new AtomicReference<>(new SehuatangScoreMapper.Score(1,source,9.9,true,null,null));
+        var row = new AtomicReference<>(new SehuatangScoreMapper.Score(1,source,9.9,featured,daily,null,null));
         String title = "【原帖】示例标题【1V/1.2G】";
         when(scores.postTitle(1)).thenReturn(title);
         doAnswer(i -> { movie.put("Name", title); return null; }).when(emby).fillPostTitle("1","user",path,"12-01",title);
         when(scores.find(source)).thenAnswer(i -> row.get());
         when(scores.claim(eq(1L),eq(source),anyString(),anyString())).thenAnswer(i -> {
-            row.set(new SehuatangScoreMapper.Score(1,source,9.9,true,i.getArgument(2),i.getArgument(3)));
+            row.set(new SehuatangScoreMapper.Score(1,source,9.9,featured,daily,i.getArgument(2),i.getArgument(3)));
             return 1;
         });
         var image = new java.io.ByteArrayOutputStream();
@@ -70,7 +79,9 @@ class SehuatangMetadataTest {
         var poster = new AtomicReference<>(image.toByteArray());
         when(emby.getPrimaryImage("1")).thenAnswer(i -> poster.get());
         doAnswer(i -> {poster.set(i.getArgument(1));return null;}).when(emby).uploadPrimaryImage(eq("1"),any());
-        for(int i=0;i<2;i++) assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("热门精选");
+        for(int i=0;i<2;i++) assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo(expected);
+        var ribbons = new TelegramForwardBadge();
+        assertThat(poster.get()).isEqualTo(featured ? ribbons.featured(image.toByteArray()) : ribbons.apply(image.toByteArray()));
         poster.set(new byte[]{1,2,3});
         assertThat(service.inspect(Set.of("1"), (a,b)->{}).get(0).after().badge()).isEqualTo("自选封面");
         verify(emby).fillPostTitle("1","user",path,"12-01",title);

@@ -6,7 +6,7 @@ import org.apache.ibatis.annotations.Update;
 
 @Mapper
 public interface SehuatangScoreMapper {
-    record Score(long tid, String sourcePath, double rating, boolean featured, String originalSha, String badgedSha) {}
+    record Score(long tid, String sourcePath, double rating, boolean featured, boolean dailyBest, String originalSha, String badgedSha) {}
 
     @Update("""
         CREATE TABLE IF NOT EXISTS sehuatang_scores (
@@ -24,18 +24,28 @@ public interface SehuatangScoreMapper {
         """)
     void createPosts();
 
+    @Update("""
+        CREATE TABLE IF NOT EXISTS sehuatang_daily_best (
+          post_day DATE PRIMARY KEY, tid BIGINT NOT NULL UNIQUE
+        ) ENGINE=InnoDB
+        """)
+    void createDailyBest();
+
     @Select("SELECT title FROM sehuatang_posts WHERE tid=#{tid}")
     String postTitle(long tid);
 
     @Select("""
-        SELECT tid,source_path AS sourcePath,rating,featured,original_sha AS originalSha,badged_sha AS badgedSha
-        FROM sehuatang_scores WHERE source_path=#{path}
+        SELECT s.tid,s.source_path AS sourcePath,s.rating,s.featured,
+               (d.tid IS NOT NULL) AS dailyBest,s.original_sha AS originalSha,s.badged_sha AS badgedSha
+        FROM sehuatang_scores s LEFT JOIN sehuatang_daily_best d ON d.tid=s.tid
+        WHERE s.source_path=#{path}
         """)
     Score find(String path);
 
     @Update("""
         UPDATE sehuatang_scores SET original_sha=#{original},badged_sha=#{badged}
-        WHERE tid=#{tid} AND source_path=#{path} AND featured=1 AND badged_sha IS NULL
+        WHERE tid=#{tid} AND source_path=#{path} AND badged_sha IS NULL
+          AND (featured=1 OR EXISTS (SELECT 1 FROM sehuatang_daily_best WHERE tid=#{tid}))
         """)
     int claim(long tid, String path, String original, String badged);
 }
