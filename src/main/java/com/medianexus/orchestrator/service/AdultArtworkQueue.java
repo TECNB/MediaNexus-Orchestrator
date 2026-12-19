@@ -39,6 +39,23 @@ class AdultArtworkQueue {
           ON DUPLICATE KEY UPDATE version=version+1,attempts=0,due=LEAST(due,VALUES(due))""",id);
     }
     record Entry(String id,int attempts,long version){}
+    void refreshMissing(Entry item) {
+        if (item.attempts == 0) {
+            emby.refreshMissingImage(item.id);
+        } else if (item.attempts == 1 || item.attempts == 4 || item.attempts == 6) {
+            // Recheck immediately before requesting image replacement. Never replace a ready poster.
+            var states = emby.listItemStates(List.of(item.id));
+            if (states.size() != 1) return;
+            var live = states.get(0);
+            if (item.id.equals(live.id()) && !live.hasPrimaryImage() && inScope(live.path()))
+                emby.refreshItemImages(item.id);
+        }
+    }
+
+    private boolean inScope(String path) {
+        return path != null && (path.startsWith(root+"Other/电报/") || path.startsWith(root+"Sehuatang/"));
+    }
+
     void tick(){
         var entries=db.query("""
           SELECT item_id,attempts,version FROM adult_artwork_queue WHERE due<=NOW() AND attempts<12
@@ -54,12 +71,8 @@ class AdultArtworkQueue {
         for(var item:emby.listItemStates(pending.keySet())){
             Entry e=pending.get(item.id());
             if(e==null)continue;
-            String path=item.path()==null?"":item.path();
-            boolean scoped=path.startsWith(root+"Other/电报/") || path.startsWith(root+"Sehuatang/");
-            if(scoped && !item.hasPrimaryImage() && e.attempts<10){
-                if(e.attempts==0 || e.attempts==3 || e.attempts==7){
-                    try {emby.refreshMissingImage(item.id());} catch(RuntimeException ignored){ /* scheduled */ }
-                }
+            if(inScope(item.path()) && !item.hasPrimaryImage() && e.attempts<10){
+                try {refreshMissing(e);} catch(RuntimeException ignored){ /* scheduled */ }
             } else ready.add(e.id);
         }
         if(ready.isEmpty())return;

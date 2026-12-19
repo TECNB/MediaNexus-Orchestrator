@@ -14,6 +14,16 @@ public class ForumMover {
         this.cloud=cloud;
     }
 
+    /** Invalidate only the exact publication directory after PAT confirmed the move. */
+    public void refreshDirectory(String directory) {
+        Path root = Path.of("/Media/Adult/Other/色花堂");
+        Path path = Path.of(directory);
+        if (!path.normalize().equals(path) || !path.startsWith(root) || path.equals(root)
+                || root.relativize(path).getNameCount() > 2) throw new IllegalArgumentException();
+        java.time.LocalDate.parse(root.relativize(path).getName(0).toString());
+        files.list(cloud.getCloudDrivePathPrefix() + path, true);
+    }
+
     // Reconcile one mutation per pass. A destination is accepted only after PAT identity verification.
     public void advance(String source,String destination,long bytes) {
         Path from=Path.of(source), to=Path.of(destination);

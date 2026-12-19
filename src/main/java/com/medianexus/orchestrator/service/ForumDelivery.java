@@ -318,6 +318,10 @@ class ForumDelivery {
             stage(j,"生成 STRM");
             for(var e:expected.entrySet()){
                 if(!Files.isRegularFile(Path.of(e.getKey())) || Files.size(Path.of(e.getKey()))!=e.getValue()){
+                    if(p.polls==0 || p.polls==3 || p.polls==10) {
+                        try {mover.refreshDirectory(p.directory);}
+                        catch(RuntimeException unavailable){ /* next poll checks the mount again */ }
+                    }
                     again(j,10);return;
                 }
             }
