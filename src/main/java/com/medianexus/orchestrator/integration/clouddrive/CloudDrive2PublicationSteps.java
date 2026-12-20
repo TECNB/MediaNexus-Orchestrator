@@ -58,7 +58,8 @@ final class CloudDrive2PublicationSteps {
 
     CloudDrive2PublicationSteps(Snapshot snapshot, CloudDrive2FileOperations files) {
         this.files = files;
-        moveBatchSize = snapshot.serialFileMoves() ? MAX_MUTATION_ITEMS : MUTATION_WAVE_SIZE;
+        boolean adult = CloudDrive2Publication.ADULT_FILES.equals(snapshot.provider());
+        moveBatchSize = adult ? 1 : snapshot.serialFileMoves() ? MAX_MUTATION_ITEMS : MUTATION_WAVE_SIZE;
         var publication = snapshot.plan().publication();
         stage = publication.stagingDirectory();
         target = snapshot.plan().targetDirectory();
@@ -80,7 +81,7 @@ final class CloudDrive2PublicationSteps {
             if (!path.equals(stage) && !Long.valueOf(DIRECTORY).equals(initial.get(parentPath(path))))
                 throw blocked("源目录链不完整");
         }
-        if (publication.entries().stream().anyMatch(entry -> "RETAIN".equals(entry.kind()))) {
+        if (adult || publication.entries().stream().anyMatch(entry -> "RETAIN".equals(entry.kind()))) {
             // 混有未选视频时仅删除计划明确列出的附件，保留其余所有文件及目录。
             var keep = new LinkedHashSet<>(current.keySet());
             publication.entries().stream().filter(entry -> "DISCARD".equals(entry.kind()))
@@ -136,7 +137,9 @@ final class CloudDrive2PublicationSteps {
             add("createTarget", List.of(), List.of(target), manifest -> manifest.put(target, DIRECTORY),
                     () -> files.createFolder(parentPath(targetCloud), fileName(targetCloud)));
         }
-        renameFiles(snapshot.files());
+        if (CloudDrive2Publication.ADULT_FILES.equals(snapshot.provider()))
+            snapshot.files().forEach(file -> renameFiles(List.of(file)));
+        else renameFiles(snapshot.files());
         removeOld(snapshot, false);
         var groups = new LinkedHashMap<String, List<String>>();
         for (var file : snapshot.files())
@@ -248,7 +251,7 @@ final class CloudDrive2PublicationSteps {
                     manifest -> wave.forEach(path -> relocate(manifest, path, join(directory, fileName(path)))),
                     new FileBatch(wave.size(), indices -> {
                         var selected = indices.stream().map(sources::get).toList();
-                        if (moveBatchSize == MAX_MUTATION_ITEMS) files.moveStagedBatch(selected, destination);
+                        if (moveBatchSize <= MAX_MUTATION_ITEMS) files.moveStagedBatch(selected, destination);
                         else files.move(selected, destination);
                     }));
         }

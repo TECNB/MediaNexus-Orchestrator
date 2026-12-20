@@ -106,6 +106,16 @@ public class AdultMagnetIngestService {
     @Autowired
     private AdultPublication publication;
 
+    private final java.util.concurrent.ScheduledExecutorService publicationTimer =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                var thread = new Thread(r, "adult-publication-timer");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    @jakarta.annotation.PreDestroy
+    void stopPublicationTimer() { publicationTimer.shutdownNow(); }
+
     private final Set<String> activePublications = ConcurrentHashMap.newKeySet();
 
     @Autowired
@@ -660,11 +670,13 @@ public class AdultMagnetIngestService {
                 .orderByAsc(AdultMagnetIngestTask::getCreatedAt));
         // 先恢复已有远端写入的认领，纯排队批次由调度器依序取得目录，避免同日互锁。
         for (var task : tasks) {
-            List<String> keys;
-            try { keys = publication.claimedKeys(task.getId()); }
-            catch (RuntimeException unavailable) { keys = task.getMagnetHashes().lines().toList(); }
-            for (String key : keys)
-                offlineScheduler.retainRestartClaim("adult:" + task.getId(), task.getTargetPath(), key);
+            // 离线下载只占专属暂存目录。正式目录仍在调度器的串行整理阶段逐项核验。
+            String owner = "adult:" + task.getId();
+            try {
+                publication.restartClaims(task).forEach((key, staging) -> offlineScheduler.retainRestartClaim(owner, staging, key));
+            } catch (RuntimeException unavailable) {
+                task.getMagnetHashes().lines().forEach(key -> offlineScheduler.retainRestartClaim(owner, task.getTargetPath(), key));
+            }
         }
         tasks.forEach(this::schedulePublication);
     }
@@ -705,7 +717,7 @@ public class AdultMagnetIngestService {
                     case "QUEUED", "ACCEPTED" -> requests.add(publicationDownload(item, link));
                     case "DOWNLOADED", "PLANNED", "FILES" -> requests.add(OfflineIngestScheduler.DownloadRequest.finished(
                             task.getTargetPath(), item.key, () -> publishItem(item, link)));
-                    case "SUBMIT_SENT", "CANCEL_SENT", "PUBLISHED", "FAILED" -> { }
+                    case "SUBMIT_SENT", "CANCEL_SENT", "PUBLISHED", "FAILED", "ISOLATED" -> { }
                     default -> throw new IllegalStateException("Adult 条目状态未知");
                 }
             }
@@ -727,9 +739,8 @@ public class AdultMagnetIngestService {
                         updateStatus(id, "SUBMITTED", "submitted", null);
                     }
                     public String submit() {
-                        offlineScheduler.retainRestartClaim("adult:" + id, target, item.key);
-                        item.transition("SUBMIT_SENT");
-                        return openListClient.addOfflineDownload(item.staging, link, offlineToolForAdultLink(link));
+                        offlineScheduler.retainRestartClaim("adult:" + id, item.staging, item.key);
+                        return item.submit(link);
                     }
                     public void submitted(String upstreamId) {
                         item.accepted(upstreamId);
@@ -775,18 +786,50 @@ public class AdultMagnetIngestService {
         String id = item.task.getId();
         try {
             updateStatus(id, "ORGANIZING", "organizing", null);
-            item.publish(link, message -> publicationLog(item, message));
+            boundedPublication(() -> item.publish(link, message -> publicationLog(item, message)));
         } catch (RuntimeException unavailable) {
             writeLog(id, "WARN", "organizing", "CD2 整理尚未核实，保留原清单和操作记录",
                     "index=" + item.index + ", phase=" + item.phase());
         }
     }
 
+    private void boundedPublication(Runnable operation) {
+        try (var context = io.grpc.Context.current().withDeadlineAfter(10, java.util.concurrent.TimeUnit.SECONDS, publicationTimer)) {
+            context.run(operation);
+        }
+    }
+
     private void finishPublication(AdultMagnetIngestTask task, Map<String, String> links,
                                    List<AdultPublication.Item> previouslyPublished) {
         String id = task.getId();
+        boolean deferred = false;
         try {
             var items = publication.items(task, List.copyOf(links.keySet()));
+            int retrySeconds = 0;
+            for (var item : items) {
+                if (item.organizing()) {
+                    retrySeconds = Math.max(retrySeconds, item.deferOrIsolate());
+                } else if (item.published() && previouslyPublished.stream().anyMatch(old -> old.index == item.index)) {
+                    try {
+                        boundedPublication(item::verifyPublished);
+                        continue;
+                    } catch (RuntimeException unavailable) {
+                        retrySeconds = Math.max(retrySeconds, item.deferOrIsolate());
+                    }
+                } else continue;
+                if (item.failed()) {
+                    writeLog(id, "WARN", "organizing", "CD2 自动复核已达上限，隔离本项并保留原断点", "index=" + item.index);
+                }
+            }
+            if (retrySeconds > 0) {
+                updateStatus(id, "ORGANIZING", "organizing", null);
+                publicationTimer.schedule(() -> {
+                    try { executorService.submit(() -> runPublication(task)); }
+                    catch (java.util.concurrent.RejectedExecutionException stopped) { activePublications.remove(id); }
+                }, retrySeconds, java.util.concurrent.TimeUnit.SECONDS);
+                deferred = true;
+                return;
+            }
             var failures = items.stream().filter(AdultPublication.Item::failed).map(item -> {
                 String link = links.get(item.key);
                 return new AdultMagnetFailureResponse(adultNumber(link, item.index), link);
@@ -803,7 +846,7 @@ public class AdultMagnetIngestService {
                 // 调度器会释放已结束轮询的认领，缺失回执仍须保护原任务。
                 for (var item : items) {
                     if ("ACCEPTED".equals(item.phase()) || "CANCEL_SENT".equals(item.phase()))
-                        offlineScheduler.retainRestartClaim("adult:" + id, task.getTargetPath(), item.key);
+                        offlineScheduler.retainRestartClaim("adult:" + id, item.staging, item.key);
                 }
                 reviewPublication(id, "部分下载或整理结果待核查，保留暂存目录，待全批确认后交付");
                 return;
@@ -811,8 +854,6 @@ public class AdultMagnetIngestService {
             if (videos.isEmpty()) {
                 markFinished(id, "FAILED", "stopped", "本批次没有可交付的正式视频");
             } else {
-                // 其他条目可能在数次重启后才结清，交付前只读复核早先发布的原快照。
-                previouslyPublished.forEach(AdultPublication.Item::verifyPublished);
                 if ("JAV".equals(task.getCategory()) && javMetadataCompletion != null && javMetadataProperties.isEnabled()) {
                     for (var item : published) registerPublication(item, links.get(item.key));
                 }
@@ -833,7 +874,7 @@ public class AdultMagnetIngestService {
         } catch (RuntimeException | JsonProcessingException unavailable) {
             reviewPublication(id, "全批发布清单或交付状态待核查，请在原任务继续");
         } finally {
-            activePublications.remove(id);
+            if (!deferred) activePublications.remove(id);
         }
     }
 

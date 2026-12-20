@@ -35,6 +35,12 @@ import java.util.function.Supplier;
 /** 仅操作同盘专属暂存区。CD2 的 ID 随路径改变，恢复依据是已冻结的完整清单和已提交的写入意图。 */
 final class CloudDrive2Publication implements AutoCloseable {
     private final CloudDrive2PublicationTiming timing;
+    static final String ADULT_FILES = "CD2_ADULT_FILES";
+    private static final String ADULT_DIRECTORY = "CD2_ADULT_DIRECTORY";
+
+    private static boolean adultPlan(Snapshot snapshot) {
+        return ADULT_FILES.equals(snapshot.provider()) || ADULT_DIRECTORY.equals(snapshot.provider());
+    }
     static final String PROVIDER = "CD2_STAGED";
     private static final int MAX_TREE_ENTRIES = 20_000;
     private static final int MAX_TREE_DEPTH = 64;
@@ -64,7 +70,7 @@ final class CloudDrive2Publication implements AutoCloseable {
     void prepareStaging(String staging) {
         requireStaging(staging);
         ensureDirectory(staging);
-        if (!list(staging, fresh("stagingEmpty")).isEmpty()) throw blocked("任务暂存目录非空");
+        if (!list(staging, accounts.usesAdultPat(staging) ? new View() : fresh("stagingEmpty")).isEmpty()) throw blocked("任务暂存目录非空");
     }
 
     void prepareParent(String target) {
@@ -95,10 +101,10 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     List<OpenListFileInfo> readStaging(String staging) {
         requireStaging(staging);
-        // 下载刚完成时可能只能看到部分子目录。仅首次定向刷新，随后通过普通列表复查。
+        boolean adult = accounts.usesAdultPat(staging);
         var previous = new LinkedHashMap<String, Long>();
         return await("handoff", "核对下载清单", () -> {
-            Tree tree = verified(() -> readTree(staging, previous.isEmpty() ? fresh("patHandoff") : new View()));
+            Tree tree = verified(() -> readTree(staging, !adult && previous.isEmpty() ? fresh("patHandoff") : new View()));
             if (!tree.manifest().equals(previous)) {
                 previous.clear();
                 previous.putAll(tree.manifest());
@@ -150,7 +156,8 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
         timing.begin("publish", "核验目标目录及已有文件", null);
         String destination = paths.fromIngest(plan.targetDirectory());
-        var baseline = fresh("targetCapture");
+        boolean adult = accounts.usesAdultPat(stage) && !supplement && retained.isEmpty() && replaced.isEmpty();
+        var baseline = adult ? new View() : fresh("targetCapture");
         boolean emptySeason = supplement && retained.isEmpty() || retained.isEmpty() && plan.publication().entries().stream()
                 .anyMatch(entry -> "VIDEO".equals(entry.kind()) && entry.episode() != null)
                 && baseline.directoryPresent(parentPath(destination), fileName(destination));
@@ -159,7 +166,11 @@ final class CloudDrive2Publication implements AutoCloseable {
         baseline.entries(parentPath(mappedStage)).stream().filter(e -> mappedStage.equals(e.fullPath()))
                 .map(CloudDrive2FileEntry::stamp).filter(id -> id != null && !id.isBlank()).findFirst()
                 .ifPresent(id -> directories.put(stage, id));
-        Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, PROVIDER,
+        // 同一父目录且不含旁版时沿用整目录发布，避免将一次移动拆成多个文件操作。
+        boolean whole = evidence.stream().map(file -> parentPath(file.originalPath())).distinct().count() == 1
+                && plan.publication().entries().stream().noneMatch(entry -> "RETAIN".equals(entry.kind()));
+        String provider = !adult ? PROVIDER : whole ? ADULT_DIRECTORY : ADULT_FILES;
+        Snapshot snapshot = new Snapshot(plan, proof, mappings(plan, evidence), evidence, provider,
                 directories, account, retained, emptySeason && replaced.isEmpty(), false, replaced);
         var layout = new CloudDrive2PublicationSteps(snapshot, files);
         // 同一轮捕获只枚举一次暂存树，额外核验根的归属和正式目标。
@@ -196,6 +207,10 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     void resume(Snapshot snapshot, Map<String, ActionState> actions, Checkpoint checkpoint) {
         var layout = recoveryLayout(snapshot, actions);
+        if (adultPlan(snapshot)) {
+            resumeAdult(snapshot, layout, actions, checkpoint);
+            return;
+        }
         var recorded = new RecordedFileActions(actions, checkpoint);
         var expected = new LinkedHashMap<>(layout.initial());
         int next = replay(layout, actions, expected);
@@ -281,6 +296,187 @@ final class CloudDrive2Publication implements AutoCloseable {
             });
             expected = after;
         }
+    }
+
+    private void resumeAdult(Snapshot snapshot, CloudDrive2PublicationSteps layout, Map<String, ActionState> actions,
+                             Checkpoint checkpoint) {
+        var expected = new LinkedHashMap<>(layout.initial());
+        var primary = new LinkedHashMap<>(actions);
+        for (var step : layout.steps()) {
+            if (!step.publishesFiles()) continue;
+            for (String prefix : List.of("retry:", "duplicate:")) {
+                if (primary.remove(prefix + step.key()) != null && !actions.containsKey(step.key()))
+                    throw blocked("缺少原移动断点");
+            }
+        }
+        int next = replay(layout, primary, expected);
+        var recorded = new RecordedFileActions(actions, checkpoint);
+        for (int i = next; i < layout.steps().size(); i++) {
+            var step = layout.steps().get(i);
+            requireMapping(snapshot);
+            var after = new LinkedHashMap<>(expected);
+            step.apply(after);
+            var before = expected;
+            if (recorded.unregistered(step.key())) {
+                var gate = new View();
+                requireAdultManifest(snapshot, layout, before, gate);
+                if (io.grpc.Context.current().isCancelled()) throw blocked("本轮核验时间已用尽");
+                recorded.start(step.key(), () -> {
+                    if (step.publishesFiles()) {
+                        var source = adultEntry(step.sources().get(0), gate);
+                        if (source.stamp() != null && !source.stamp().isBlank())
+                            checkpoint.save("source:" + step.key() + ":" + source.stamp(), ActionState.DONE);
+                    }
+                    if ("discard".equals(step.operation()) || "cleanup".equals(step.operation())) {
+                        var guard = fresh(step.operation());
+                        requireAdultManifest(snapshot, layout, before, guard);
+                        for (String source : step.sources()) {
+                            String stamp = adultEntry(source, gate).stamp();
+                            if (stamp == null || stamp.isBlank() || !stamp.equals(adultEntry(source, guard).stamp())
+                                    || "cleanup".equals(step.operation()) && !stamp.equals(snapshot.directoryIds().get(source)))
+                                throw blocked("暂存附件身份变化");
+                        }
+                    }
+                    var failure = submit(step.operation(), step.write());
+                    if (step.publishesFiles()) {
+                        if (failure == null) checkpoint.save("returned:" + step.key(), ActionState.DONE);
+                        else if (failure instanceof CloudDrive2MoveFailure move && move.returnedError())
+                            checkpoint.save("rejected:" + step.key(), ActionState.DONE);
+                    }
+                    var view = new View();
+                    requireAdultManifest(snapshot, layout, after, view);
+                    if (failure != null && step.publishesFiles()) requireMovedIdentity(snapshot, step, view);
+                });
+            } else {
+                recorded.confirm(step.key(), () -> {
+                    if (step.publishesFiles())
+                        reconcileAdultMove(snapshot, layout, step, before, after, actions, recorded);
+                    else requireAdultManifest(snapshot, layout, after, new View());
+                });
+            }
+            expected = after;
+        }
+    }
+
+    private void requireAdultManifest(Snapshot snapshot, CloudDrive2PublicationSteps layout,
+                                      Map<String, Long> expected, View view) {
+        if (!matches(layout.roots(), expected, view)) throw blocked("Adult 双端清单未确认");
+        for (var file : snapshot.files()) {
+            if (file.gcid() == null) continue;
+            String path = expected.containsKey(file.finalPath()) ? file.finalPath()
+                    : expected.containsKey(file.originalPath()) ? file.originalPath() : file.renamedPath();
+            if (!expected.containsKey(path)) {
+                // 整目录已改名但尚未移出暂存区。
+                var paths = expected.keySet().stream().filter(candidate -> fileName(candidate).equals(fileName(file.finalPath()))
+                        && expected.get(candidate) == file.bytes()).toList();
+                if (paths.size() != 1) throw blocked("Adult 目录改名后文件归属不明");
+                path = paths.get(0);
+            }
+            if (!file.gcid().equals(adultEntry(path, view).hash())) throw blocked("Adult 文件摘要变化");
+        }
+    }
+
+    private CloudDrive2FileEntry adultEntry(String path, View view) {
+        return list(parentPath(path), view).stream().filter(entry -> entry.name().equals(fileName(path)))
+                .findFirst().orElse(null);
+    }
+
+    private FileEvidence movedFile(Snapshot snapshot, CloudDrive2PublicationSteps.Step step) {
+        return snapshot.files().stream().filter(file -> file.finalPath().equals(step.targets().get(0)))
+                .findFirst().orElseThrow();
+    }
+
+    private void requireMovedIdentity(Snapshot snapshot, CloudDrive2PublicationSteps.Step step, View view) {
+        var file = movedFile(snapshot, step);
+        if (file.gcid() == null || !file.gcid().equals(adultEntry(file.finalPath(), view).hash()))
+            throw blocked("无法核实移动文件身份");
+    }
+
+    private void reconcileAdultMove(Snapshot snapshot, CloudDrive2PublicationSteps layout,
+            CloudDrive2PublicationSteps.Step step, Map<String, Long> before, Map<String, Long> after,
+            Map<String, ActionState> actions, RecordedFileActions recorded) {
+        var file = movedFile(snapshot, step);
+        String source = file.renamedPath();
+        String target = file.finalPath();
+        var view = new View();
+        var from = adultEntry(source, view);
+        var to = adultEntry(target, view);
+        if (from == null && to != null) {
+            requireAdultManifest(snapshot, layout, after, view);
+            if (file.gcid() != null || actions.get("returned:" + step.key()) != ActionState.DONE)
+                requireMovedIdentity(snapshot, step, view);
+            return;
+        }
+        // 未知回执后仍只见原文件，不能排除远端正在执行，也没有列表矛盾需要 PAT 仲裁。
+        if (from != null && to == null && actions.get("returned:" + step.key()) != ActionState.DONE
+                && actions.get("rejected:" + step.key()) != ActionState.DONE)
+            throw blocked("原移动回执未知，只读复核");
+        // 普通列表与已发移动矛盾。PAT 只能核实身份，不能单独授权 CD2 写入。
+
+        OpenListClient.FileIdentity original;
+        OpenListClient.FileIdentity destination;
+        try (var round = accounts.identityRound()) {
+            if (file.gcid() == null) {
+                String stage = snapshot.plan().publication().stagingDirectory();
+                String id = accounts.organizationDirectoryId(stage);
+                if (id == null || id.isBlank() || actions.get(CloudDrive2LibraryOrganizer.adultStagingProof(id)) != ActionState.DONE)
+                    throw blocked("PAT 暂存根身份不符");
+                original = accounts.readAdultChild(source);
+                destination = accounts.readAdultChild(target);
+            } else {
+                original = accounts.readIdentity(source);
+                destination = accounts.readIdentity(target);
+            }
+        }
+        if (original == null && file.gcid() != null && sameContent(file, destination, target)) {
+            // CD2 缓存仍显示旧源或缺少目标时，只定向刷新本次发生矛盾的两个父目录。
+            var confirmed = new View() {
+                @Override List<CloudDrive2FileEntry> load(String path) {
+                    if (path.equals(paths.fromIngest(parentPath(source))) || path.equals(paths.fromIngest(parentPath(target))))
+                        return read(path, true, "adultConflict");
+                    return super.load(path);
+                }
+            };
+            requireAdultManifest(snapshot, layout, after, confirmed);
+            return;
+        }
+        if (!sameContent(file, original, source) || from == null
+                || file.gcid() != null && !file.gcid().equals(from.hash()) || from.stamp() == null || from.stamp().isBlank()
+                || actions.get("source:" + step.key() + ":" + from.stamp()) != ActionState.DONE)
+            throw blocked("移动源待复核");
+        var gate = new LinkedHashMap<>(before);
+        String key;
+        Runnable write;
+        if (destination == null && to == null) {
+            key = "retry:" + step.key();
+            write = step.write();
+        } else if (sameContent(file, destination, target) && to != null
+                && (file.gcid() == null || file.gcid().equals(to.hash()))
+                && original.gcid() != null && original.gcid().matches("(?i)[0-9a-f]{40}")
+                && original.gcid().equalsIgnoreCase(destination.gcid())
+                && !original.providerFileId().equals(destination.providerFileId())) {
+            gate.put(target, file.bytes());
+            key = "duplicate:" + step.key();
+            write = () -> files.delete(List.of(snapshot.cloudPaths().get(source)));
+        } else throw blocked("源与目标身份不一致");
+        requireAdultManifest(snapshot, layout, gate, view);
+        if (!recorded.unregistered(key) || actions.containsKey("duplicate:" + step.key()))
+            throw blocked("补偿操作已发出，只读复核");
+        recorded.start(key, () -> {
+            requireMapping(snapshot);
+            var latest = destination == null ? new View() : fresh("adultDuplicate");
+            requireAdultManifest(snapshot, layout, gate, latest);
+            if (!from.equals(adultEntry(source, latest)) || !java.util.Objects.equals(to, adultEntry(target, latest)))
+                throw blocked("补偿前文件身份变化");
+            submit(step.operation(), write);
+            requireAdultManifest(snapshot, layout, after, new View());
+        });
+    }
+
+    private static boolean sameContent(FileEvidence file, OpenListClient.FileIdentity identity, String path) {
+        return identity != null && path.equals(identity.path()) && identity.bytes() == file.bytes()
+                && (file.gcid() == null || file.gcid().equalsIgnoreCase(identity.gcid()))
+                && identity.providerFileId() != null && !identity.providerFileId().isBlank();
     }
 
     private CloudDrive2ClientException submit(String operation, Runnable write) {
@@ -843,6 +1039,10 @@ final class CloudDrive2Publication implements AutoCloseable {
         if (snapshot.vacateEmptySeason()) layout.steps().stream().filter(step -> step.operation().equals("cleanupEmpty"))
                 .forEach(step -> roots.removeAll(step.sources()));
         var complete = layout.complete();
+        if (adultPlan(snapshot)) {
+            requireAdultManifest(snapshot, layout, complete, new View());
+            return;
+        }
         poll(() -> matches(roots, complete, fresh("final")) ? Boolean.TRUE : null, "CD2 最终清单不符");
     }
 
@@ -922,7 +1122,7 @@ final class CloudDrive2Publication implements AutoCloseable {
     }
 
     private CloudDrive2PublicationSteps validated(Snapshot snapshot) {
-        if (!PROVIDER.equals(snapshot.provider()) || snapshot.plan().publication() == null
+        if (!(PROVIDER.equals(snapshot.provider()) || adultPlan(snapshot)) || snapshot.plan().publication() == null
                 || !evidence(snapshot.plan()).equals(snapshot.files().stream().map(f -> new FileEvidence(
                         f.originalPath(), f.renamedPath(), f.finalPath(), null, null, f.bytes())).toList()))
             throw blocked("发布快照不符");
@@ -932,6 +1132,10 @@ final class CloudDrive2Publication implements AutoCloseable {
 
     private void requireMapping(Snapshot snapshot) {
         var plan = snapshot.plan();
+        if (adultPlan(snapshot) && (!accounts.usesAdultPat(plan.targetDirectory())
+                || !accounts.usesAdultPat(plan.publication().stagingDirectory()) || !snapshot.replaced().isEmpty()
+                || !snapshot.retainedFiles().isEmpty() || snapshot.vacateEmptySeason() || snapshot.existingEmptySeason()))
+            throw blocked("Adult 发布账号或原计划不符");
         if (!paths.equals(registry.organizationPaths(plan.targetDirectory(), properties))
                 || !registry.matchesOrganizationNamespaceProof(snapshot.namespaceProof())
                 || !accountProof(plan.publication().stagingDirectory(), plan.targetDirectory()).equals(snapshot.accountProof())

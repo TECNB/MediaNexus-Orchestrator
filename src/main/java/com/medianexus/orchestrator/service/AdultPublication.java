@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 /** 仅新手动批次有逐项记录。原链接只存于父任务，逐项记录固定账号、暂存路径和整理证据。 */
 @Service
 public class AdultPublication {
+    private static final List<Integer> RECHECK_SECONDS = List.of(2, 5, 10, 10, 10, 10, 10, 10, 10);
     private final AdultPublicationMapper mapper;
     private final ObjectMapper json;
     private final ManualIngestPaths paths;
@@ -49,11 +50,11 @@ public class AdultPublication {
     boolean enabled() { return paths.enabled(); }
 
     record Evidence(String key, String staging, OpenListClient.OfflineDirectory account, String upstreamId,
-                    Decision decision, Snapshot snapshot, Map<String, ActionState> actions) {}
+                    Decision decision, Snapshot snapshot, Map<String, ActionState> actions, int rechecks) {}
 
     void create(AdultMagnetIngestTask task, int index, String key) {
         String staging = paths.adult(task.getId(), index, task.getTargetPath());
-        var evidence = new Evidence(key, staging, account(staging), null, null, null, Map.of());
+        var evidence = new Evidence(key, staging, account(staging), null, null, null, Map.of(), 0);
         if (mapper.insert(task.getId(), index, encode(evidence)) != 1)
             throw new IllegalStateException("Adult 暂存路径未保存");
     }
@@ -68,6 +69,18 @@ public class AdultPublication {
     List<String> claimedKeys(String taskId) {
         return mapper.items(taskId).stream().filter(row -> !"QUEUED".equals(row.phase()) && !"FAILED".equals(row.phase()))
                 .map(row -> decode(row).key()).toList();
+    }
+
+    Map<String, String> restartClaims(AdultMagnetIngestTask task) {
+        var claims = new LinkedHashMap<String, String>();
+        for (var row : mapper.items(task.getId())) {
+            if (List.of("QUEUED", "FAILED", "ISOLATED").contains(row.phase())) continue;
+            var saved = decode(row);
+            String staging = paths.adult(task.getId(), row.itemIndex(), task.getTargetPath());
+            if (!staging.equals(saved.staging())) throw new IllegalStateException("Adult 暂存路径变化");
+            claims.put(saved.key(), staging);
+        }
+        return claims;
     }
 
     public List<Decision> decisions(String taskId) {
@@ -131,7 +144,19 @@ public class AdultPublication {
         String phase() { return phase; }
         String upstreamId() { return evidence.upstreamId(); }
         boolean published() { return "PUBLISHED".equals(phase); }
-        boolean failed() { return "FAILED".equals(phase); }
+        boolean failed() { return "FAILED".equals(phase) || "ISOLATED".equals(phase); }
+
+        boolean organizing() { return List.of("DOWNLOADED", "PLANNED", "FILES").contains(phase); }
+
+        int deferOrIsolate() {
+            if (evidence.rechecks() >= RECHECK_SECONDS.size()) {
+                transition("ISOLATED");
+                return 0;
+            }
+            save(phase, new Evidence(key, staging, evidence.account(), upstreamId(), evidence.decision(),
+                    evidence.snapshot(), evidence.actions(), evidence.rechecks() + 1));
+            return RECHECK_SECONDS.get(evidence.rechecks() - 1);
+        }
 
         void prepare() {
             if (!evidence.account().equals(account(staging))) throw new IllegalStateException("Adult 暂存账号已变化");
@@ -153,9 +178,15 @@ public class AdultPublication {
 
         void transition(String next) { save(next, evidence); }
 
+        String submit(String link) {
+            return client.submitAdultDownload(staging, link, parent -> save("SUBMIT_SENT",
+                    new Evidence(key, staging, evidence.account(), null, null, null,
+                            Map.of(CloudDrive2LibraryOrganizer.adultStagingProof(parent), ActionState.DONE), 0)));
+        }
+
         void accepted(String id) {
             if (!"SUBMIT_SENT".equals(phase) || !validReceipt(id)) throw new IllegalStateException("Adult 提交回执与账号不匹配");
-            save("ACCEPTED", new Evidence(key, staging, evidence.account(), id, null, null, Map.of()));
+            save("ACCEPTED", new Evidence(key, staging, evidence.account(), id, null, null, evidence.actions(), 0));
         }
 
         void recoverAccepted(String id) {
@@ -173,7 +204,7 @@ public class AdultPublication {
             if ("DOWNLOADED".equals(phase)) {
                 var files = cd2.readStaging(staging);
                 var decision = plan(task, staging, link, files);
-                save("PLANNED", new Evidence(key, staging, evidence.account(), upstreamId(), decision, null, Map.of()));
+                save("PLANNED", new Evidence(key, staging, evidence.account(), upstreamId(), decision, null, evidence.actions(), evidence.rechecks()));
                 log.accept("CD2 完整清单已保存，共 " + files.size() + " 个文件");
             }
             if ("PLANNED".equals(phase)) {
@@ -181,7 +212,7 @@ public class AdultPublication {
                 if ("PASS".equals(decision.verdict())
                         && destinations.contains(decision.plan().targetDirectory())) {
                     decision = conflict(decision, "同批其他条目已认领该正式目录，保留本项暂存文件");
-                    save("FAILED", new Evidence(key, staging, evidence.account(), upstreamId(), decision, null, Map.of()));
+                    save("FAILED", new Evidence(key, staging, evidence.account(), upstreamId(), decision, null, evidence.actions(), evidence.rechecks()));
                     log.accept("同批正式目录重复，停止本项整理");
                     return;
                 }
@@ -193,7 +224,7 @@ public class AdultPublication {
                 if (!"PASS".equals(decision.verdict())) return;
                 cd2.prepareParent(decision.plan().targetDirectory(), staging);
                 var snapshot = cd2.capture(decision.plan());
-                save("FILES", new Evidence(key, staging, evidence.account(), upstreamId(), decision, snapshot, Map.of()));
+                save("FILES", new Evidence(key, staging, evidence.account(), upstreamId(), decision, snapshot, evidence.actions(), evidence.rechecks()));
                 destinations.add(decision.plan().targetDirectory());
             }
             if (!"FILES".equals(phase)) throw new IllegalStateException("Adult 整理记录不匹配");
@@ -201,7 +232,7 @@ public class AdultPublication {
                 var actions = new LinkedHashMap<>(evidence.actions());
                 actions.put(action, state);
                 save("FILES", new Evidence(key, staging, evidence.account(), upstreamId(), evidence.decision(),
-                        evidence.snapshot(), actions));
+                        evidence.snapshot(), actions, evidence.rechecks()));
             });
             cd2.verifyFiles(evidence.snapshot());
             transition("PUBLISHED");

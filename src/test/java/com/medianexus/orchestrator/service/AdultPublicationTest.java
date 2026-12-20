@@ -52,7 +52,22 @@ class AdultPublicationTest {
             mock(AuthService.class), null, json, executor, executor, null);
     private final List<OfflineIngestScheduler.DownloadRequest> requests = new ArrayList<>();
 
+    private final List<Long> delays = new ArrayList<>();
+    private final java.util.ArrayDeque<Runnable> rechecks = new java.util.ArrayDeque<>();
+
+    @org.junit.jupiter.api.AfterEach void close() { service.stopPublicationTimer(); }
+
     @BeforeEach void setup() throws Exception {
+        var timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            @Override public java.util.concurrent.ScheduledFuture<?> schedule(Runnable job, long delay,
+                    java.util.concurrent.TimeUnit unit) {
+                if (unit != java.util.concurrent.TimeUnit.SECONDS) return super.schedule(job, delay, unit);
+                delays.add(delay);
+                rechecks.add(job);
+                return null;
+            }
+        };
+        ReflectionTestUtils.setField(service, "publicationTimer", timer);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "adult"), AdultMagnetIngestTask.class);
         task.setId(id);
         task.setCategory("JAV");
@@ -160,7 +175,7 @@ class AdultPublicationTest {
         service.resumePublications();
         assertThat(rows).extracting(AdultPublicationMapper.Item::phase).containsExactly("PUBLISHED", "FAILED");
         verifyNoInteractions(delivery);
-        service.recheckPublication(id);
+        rechecks.remove().run();
         verify(cd2, times(2)).readStaging(anyString());
         verify(cd2).capture(any());
         verify(cd2).resume(any(), any(), any());
@@ -168,7 +183,7 @@ class AdultPublicationTest {
                 new StrmDeliveryService.Video(target + "/Original/Original.mp4", 900000000L))),
                 eq(new StrmDeliveryService.Completion("adult", id, "PARTIAL_SUCCESS", 0, 0)), any());
         verifyNoMoreInteractions(delivery);
-        verify(client, never()).addOfflineDownload(any(), any(), any());
+        verify(client, never()).submitAdultDownload(any(), any(), any());
     }
 
     @Test void restartObservesAcceptedIdAndNeverResubmitsUnknownItem() {
@@ -180,16 +195,20 @@ class AdultPublicationTest {
         assertThat(requests).hasSize(1);
         assertThat(requests.get(0).acceptedUpstreamId()).isEqualTo("pat:adult:first");
         assertThat(requests.get(0).path()).isEqualTo(target);
-        verify(scheduler).retainRestartClaim("adult:" + id, target, keys.get(1));
+        verify(scheduler).retainRestartClaim("adult:" + id, items.get(1).staging, keys.get(1));
+        verify(scheduler, never()).retainRestartClaim(eq("adult:" + id), eq(target), anyString());
         verify(scheduler, never()).completeRestartClaim(any(), any());
-        verify(client, never()).addOfflineDownload(any(), any(), any());
+        verify(client, never()).submitAdultDownload(any(), any(), any());
         verifyNoInteractions(cd2, delivery);
     }
 
     @Test void newBatchSubmitsToSeparateOriginalAccountDirectoriesAndDeliversTogether() {
         String second = staging.substring(0, staging.length() - 1) + "2";
-        when(client.addOfflineDownload(eq(staging), eq(links.get(0)), any())).thenReturn("pat:adult:first");
-        when(client.addOfflineDownload(eq(second), eq(links.get(1)), any())).thenReturn("pat:adult:second");
+        when(client.submitAdultDownload(anyString(), anyString(), any())).thenAnswer(call -> {
+            String name = staging.equals(call.getArgument(0)) ? "first" : "second";
+            call.<java.util.function.Consumer<String>>getArgument(2).accept("parent-" + name);
+            return "pat:adult:" + name;
+        });
         when(cd2.readStaging(anyString())).thenAnswer(call -> {
             String path = call.getArgument(0);
             return List.of(new OpenListFileInfo(path.equals(staging) ? "ABC-123.mp4" : "ABC-124.mp4", 900000000L, false, path));
@@ -216,6 +235,8 @@ class AdultPublicationTest {
             return null;
         }).when(scheduler).finishBatchAfter(anyList(), any());
         service.resumePublications();
+        assertThat(rows.get(0).payload()).contains("adult-stage:parent-first");
+        assertThat(rows.get(1).payload()).contains("adult-stage:parent-second");
         verify(cd2).prepareStaging(staging);
         verify(cd2).prepareStaging(second);
         verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(target), eq(List.of(
@@ -259,7 +280,7 @@ class AdultPublicationTest {
         assertThat(rows.get(0).phase()).isEqualTo("FILES");
         assertThat(publication.decisions(id)).containsExactly(decision);
         verifyNoInteractions(delivery);
-        service.recheckPublication(id);
+        rechecks.remove().run();
         verify(cd2).readStaging(staging);
         verify(cd2).capture(plan);
         verify(cd2).resume(eq(snapshot), eq(Map.of("move", ActionState.SENT)), any());
@@ -269,6 +290,59 @@ class AdultPublicationTest {
                 new StrmDeliveryService.Video(target + "/ABC-123/ABC-123.mp4", 900000000L))),
                 eq(new StrmDeliveryService.Completion("adult", id, "PARTIAL_SUCCESS", 0, 0)), any());
         verify(scheduler).completeRestartClaim("adult:" + id, keys.get(0));
-        verify(client, never()).addOfflineDownload(any(), any(), any());
+        verify(client, never()).submitAdultDownload(any(), any(), any());
+    }
+
+    @Test void boundedPatReadReleasesLaneAndIsolatesOnlyUnresolvedResource() throws Exception {
+        var real = realPlanning();
+        ReflectionTestUtils.setField(service, "publication", real);
+        real.items(task, keys).forEach(this::downloaded);
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var requestsSeen = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/", exchange -> {
+            requestsSeen.incrementAndGet();
+            try { release.await(16, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            finally { exchange.close(); }
+        });
+        server.start();
+        try {
+            var config = new com.medianexus.orchestrator.config.PikPakPatProperties();
+            config.setApiBase("http://127.0.0.1:" + server.getAddress().getPort());
+            config.setAdultPrefix("/adult");
+            config.setAdultToken("fixture");
+            var pat = new com.medianexus.orchestrator.integration.pikpak.PikPakPatClient(config, new OpenListProperties(), json);
+            when(cd2.readStaging(anyString())).thenAnswer(call -> List.of(new OpenListFileInfo(
+                    staging.equals(call.getArgument(0)) ? "ABC-123.mp4" : "DEF-456.mp4", 900000000L, false, call.getArgument(0))));
+            doAnswer(call -> {
+                if (call.<Snapshot>getArgument(0).plan().targetDirectory().endsWith("/ABC-123")) {
+                    if (requestsSeen.get() == 0) pat.fileAtPath("/adult/video.mp4");
+                    throw new IllegalStateException("unresolved");
+                }
+                return null;
+            }).when(cd2).resume(any(), anyMap(), any());
+            long start = System.nanoTime();
+            service.resumePublications();
+            long elapsed = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertThat(elapsed).isBetween(9000L, 13000L);
+            assertThat(requestsSeen.get()).isOne();
+            verify(scheduler).retainRestartClaim("adult:" + id, staging, keys.get(0));
+            verify(scheduler, never()).retainRestartClaim(eq("adult:" + id), eq(target), anyString());
+            assertThat(rows).extracting(AdultPublicationMapper.Item::phase).containsExactly("FILES", "PUBLISHED");
+            for (int i = 0; i < 9; i++) rechecks.remove().run();
+            assertThat(delays).containsExactly(2L, 5L, 10L, 10L, 10L, 10L, 10L, 10L, 10L);
+            assertThat(delays.stream().mapToLong(Long::longValue).sum()).isEqualTo(77L);
+            assertThat(rechecks).isEmpty();
+            assertThat(rows).extracting(AdultPublicationMapper.Item::phase).containsExactly("ISOLATED", "PUBLISHED");
+            verify(delivery).enqueueAndCheckpoint(eq("ADULT"), eq(target), eq(List.of(
+                    new StrmDeliveryService.Video(target + "/DEF-456/DEF-456.mp4", 900000000L))),
+                    eq(new StrmDeliveryService.Completion("adult", id, "PARTIAL_SUCCESS", 0, 0)), any());
+            verify(cd2, times(2)).capture(any());
+            verify(client, never()).submitAdultDownload(any(), any(), any());
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
     }
 }

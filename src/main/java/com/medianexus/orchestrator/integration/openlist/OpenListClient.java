@@ -63,6 +63,10 @@ public class OpenListClient {
     private final PikPakPatClient pikpakPat;
     @Autowired private com.medianexus.orchestrator.integration.clouddrive.MediaInventory inventory;
 
+    public boolean usesAdultPat(String path) {
+        return usesPat(path) && pikpakPat.usesAdultAccount(path);
+    }
+
     private boolean media(String path) { return usesPat(path) && !pikpakPat.usesAdultAccount(path); }
 
     public OpenListClient(OpenListProperties properties, ObjectMapper objectMapper) {
@@ -82,6 +86,11 @@ public class OpenListClient {
     /**
      * 创建 OpenList 离线下载任务并返回上游任务 id。
      */
+    public String submitAdultDownload(String path, String link, java.util.function.Consumer<String> saveParent) {
+        if (!usesAdultPat(path)) throw new OpenListClientException("Adult 暂存账号已改变");
+        return pikpakPat.submit(path, link, saveParent);
+    }
+
     public String addOfflineDownload(String path, String magnet) {
         return addOfflineDownload(path, magnet, offlineTool());
     }
@@ -638,6 +647,23 @@ public class OpenListClient {
 
     /** Only official PikPak identity leaves this boundary; signed download URLs never do. */
     public record FileIdentity(String providerFileId, String gcid, long bytes, String path) { }
+
+    /** 只供 Adult 移动冲突仲裁。列表项的 ID 必须能独立回查到同一父目录与文件。 */
+    public FileIdentity readAdultChild(String path) {
+        if (!usesAdultPat(path)) throw new OpenListClientException("Adult 文件不属于原账号");
+        int slash = path.lastIndexOf('/');
+        String parent = pikpakPat.directoryId(path.substring(0, slash));
+        if (parent == null || parent.isBlank()) throw new OpenListClientException("PAT 父目录身份不明");
+        var listed = pikpakPat.fileAtPath(path);
+        if (listed == null) return null;
+        var child = pikpakPat.fileById(path, listed.id());
+        if (child == null || child.directory() || !listed.completed() || !child.completed()
+                || !parent.equals(child.parentId()) || !parent.equals(listed.parentId())
+                || !path.substring(slash + 1).equals(child.name()) || child.bytes() != listed.bytes()
+                || !java.util.Objects.equals(child.gcid(), listed.gcid()))
+            throw new OpenListClientException("PAT 父子身份不符");
+        return new FileIdentity(child.id(), child.gcid(), child.bytes(), path);
+    }
 
     /** Null means positively absent, never malformed identity or failed observation. */
     public FileIdentity readIdentity(String path) {

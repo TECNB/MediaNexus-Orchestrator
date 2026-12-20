@@ -76,6 +76,10 @@ public class PikPakPatClient {
 
     /** 未命中已配置前缀时返回 null，由 OpenList 继续处理。 */
     public String submit(String path, String url) {
+        return submit(path, url, ignored -> {});
+    }
+
+    public String submit(String path, String url, java.util.function.Consumer<String> saveParent) {
         Account account = match(normalize(path));
         if (account == null) {
             return null;
@@ -83,11 +87,13 @@ public class PikPakPatClient {
         if (url == null || url.isBlank()) {
             throw new OpenListClientException("离线链接为空");
         }
+        String parent = resolveParent(account, path);
+        saveParent.accept(parent);
         String body = write(Map.of(
                 "kind", "drive#file",
                 "upload_type", "UPLOAD_TYPE_URL",
                 "url", Map.of("url", url),
-                "parent_id", resolveParent(account, path)));
+                "parent_id", parent));
         OfflineSubmissionRate.awaitTurn();
         HttpResult result = send("POST", "/drive/v1/files", account.token, body);
         if (result.status < 200 || result.status >= 300 || result.body == null) {
@@ -853,6 +859,14 @@ public class PikPakPatClient {
         return new Parsed(account, parts[2]);
     }
 
+    private Duration requestTimeout() {
+        var deadline = io.grpc.Context.current().getDeadline();
+        if (deadline == null) return timeout;
+        long remaining = deadline.timeRemaining(java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (remaining <= 0) throw new OpenListClientException("PAT 只读核对时间已用尽");
+        return Duration.ofMillis(Math.min(timeout.toMillis(), remaining));
+    }
+
     private HttpResult send(String method, String path, String token, String json) {
         long started = System.nanoTime();
         int status = 0;
@@ -860,7 +874,7 @@ public class PikPakPatClient {
         try {
             String base = path.equals("/v1/user/me") && apiBase().equals(API_ROOT) ? "https://user.mypikpak.com" : apiBase();
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
-                    .timeout(timeout)
+                    .timeout(requestTimeout())
                     .header("Authorization", "Bearer " + token);
             switch (method) {
                 case "GET" -> builder.GET();

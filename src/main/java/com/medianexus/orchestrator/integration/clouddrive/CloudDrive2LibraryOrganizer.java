@@ -28,6 +28,12 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class CloudDrive2LibraryOrganizer implements com.medianexus.orchestrator.service.organization.DurableLibraryOrganizer {
+    /** 下载提交请求中的 PAT parent_id，不使用 CD2 的路径 ID 代替。 */
+    public static String adultStagingProof(String id) {
+        if (id == null || id.isBlank()) throw new IllegalArgumentException("缺少 Adult 专属暂存目录身份");
+        return "adult-stage:" + id;
+    }
+
     /** 只有手动任务本次接受的核查可以提供整目录补移许可。 */
     public interface PublishRecheck extends Checkpoint {
         default boolean consumeFileRecheck(String key, String operation, List<String> sources, List<String> targets) { return false; }

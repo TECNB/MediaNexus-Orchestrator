@@ -877,7 +877,186 @@ class CloudDrive2PublicationTest {
         }
     }
 
+    private static final String HASH = "a".repeat(40);
+
+    private Snapshot adultWebDav() {
+        when(accounts.usesAdultPat(anyString())).thenReturn(true);
+        when(accounts.organizationDirectoryId(STAGE)).thenReturn("pat-stage");
+        states.put(CloudDrive2LibraryOrganizer.adultStagingProof("pat-stage"), DONE);
+        var snapshot = organizer.capture(plan(source(1, "main.mkv", "main.mkv", "VIDEO", 12),
+                source(2, "extra.mkv", null, "RETAIN", 15)));
+        assertThat(snapshot.files().get(0).gcid()).isNull();
+        return snapshot;
+    }
+
+    @Test void adultHashlessWebDavRetriesOnlyUnderOriginalPatRoot() {
+        var snapshot = adultWebDav();
+        pendingAdultMove(snapshot);
+        when(accounts.organizationDirectoryId(STAGE)).thenReturn("replacement", "pat-stage");
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("暂存根身份不符");
+        assertThat(drive.moves).hasSize(1);
+        drive.changed = CLOUD + "/main.mkv";
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待复核");
+        assertThat(drive.moves).hasSize(1);
+        drive.changed = null;
+        organizer.resume(snapshot, Map.copyOf(states), states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/main.mkv"), List.of(CLOUD + "/main.mkv"));
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultHashlessDuplicateRequiresIndependentIdsAndMatchingPatDigest() {
+        var snapshot = adultWebDav();
+        drive.skip = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).isInstanceOf(CloudDrive2ClientException.class);
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", HASH, 12, STAGE + "/main.mkv"));
+        when(accounts.readAdultChild(TARGET + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", HASH, 12, TARGET + "/main.mkv"),
+                new OpenListClient.FileIdentity("copy", null, 12, TARGET + "/main.mkv"),
+                new OpenListClient.FileIdentity("copy", HASH, 12, TARGET + "/main.mkv"));
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("身份不一致");
+            assertThat(drive.deleted).isEmpty();
+        }
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.deleted).containsExactly(CLOUD + "/main.mkv");
+        assertThat(drive.tree).containsEntry(CLOUD + "/extra.mkv", 15L).containsEntry(FINAL + "/main.mkv", 12L);
+    }
+
+    @Test void adultHashlessNormalDirectoryUsesOneMoveAndNoPat() {
+        when(accounts.usesAdultPat(anyString())).thenReturn(true);
+        var snapshot = organizer.capture(plan(source(1, "raw.mkv", "main.mkv", "VIDEO", 12),
+                source(2, "raw.srt", "main.srt", "SUBTITLE", 2)));
+        organizer.resume(snapshot, states, states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.moves).containsExactly(List.of("/Cloud/MediaNexus-Ingest/Season 01"));
+        assertThat(drive.reads).allMatch(read -> read.startsWith("N "));
+        org.mockito.Mockito.verify(accounts, org.mockito.Mockito.never()).identityRound();
+    }
+
+    @Test void adultPatChildRejectsUnrelatedParentDespiteSameNameAndSize() {
+        var pat = mock(com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.class);
+        var config = new com.medianexus.orchestrator.config.OpenListProperties();
+        config.setTimeout(Duration.ofSeconds(1));
+        var client = new OpenListClient(config, new ObjectMapper(), pat);
+        String path = STAGE + "/main.mkv";
+        when(pat.matches(path)).thenReturn(true);
+        when(pat.usesAdultAccount(path)).thenReturn(true);
+        when(pat.directoryId(STAGE)).thenReturn("owned");
+        when(pat.fileAtPath(path)).thenReturn(new com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.FileEntry(
+                "file-id", "main.mkv", "owned", 12, false, HASH));
+        when(pat.fileById(path, "file-id")).thenReturn(new com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.FileEntry(
+                "file-id", "main.mkv", "other", 12, false, HASH));
+        assertThatThrownBy(() -> client.readAdultChild(path)).hasMessageContaining("父子身份不符");
+    }
+
+    private Snapshot adultFiles() {
+        when(accounts.usesAdultPat(anyString())).thenReturn(true);
+        drive.hash = HASH;
+        return organizer.capture(plan(source(1, "main.mkv", "main.mkv", "VIDEO", 12),
+                source(2, "extra.mkv", null, "RETAIN", 15)));
+    }
+
+    private void pendingAdultMove(Snapshot snapshot) {
+        drive.omitDestination = FINAL;
+        drive.omitMoves = 1;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put))
+                .isInstanceOf(CloudDrive2ClientException.class);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/main.mkv"));
+    }
+
+    @Test void adultNormalAndLostReceiptNeedNoPatOrRefresh() {
+        var snapshot = adultFiles();
+        drive.loseReceipt = true;
+        organizer.resume(snapshot, states, states::put);
+        organizer.resume(snapshot, states, states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.tree).containsEntry(CLOUD + "/extra.mkv", 15L);
+        assertThat(drive.reads).allMatch(read -> read.startsWith("N "));
+        org.mockito.Mockito.verify(accounts, org.mockito.Mockito.never()).readIdentity(anyString());
+    }
+
+    @Test void adultOnlyRetriesConfirmedSourceOnce() {
+        var snapshot = adultFiles();
+        pendingAdultMove(snapshot);
+        when(accounts.readIdentity(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("original", HASH, 12, STAGE + "/main.mkv"));
+        organizer.resume(snapshot, states, states::put);
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/main.mkv"), List.of(CLOUD + "/main.mkv"));
+        assertThat(drive.deleted).isEmpty();
+        org.mockito.Mockito.verify(accounts).readIdentity(TARGET + "/main.mkv");
+    }
+
+    @Test void adultTimeoutThenLateSuccessNeverReplays() throws Exception {
+        var snapshot = adultFiles();
+        drive.loseReceipt = true;
+        pendingAdultMove(snapshot);
+        when(accounts.readIdentity(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("original", HASH, 12, STAGE + "/main.mkv"));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("只读复核");
+        org.mockito.Mockito.verify(accounts, org.mockito.Mockito.never()).readIdentity(anyString());
+        drive.relocate(CLOUD + "/main.mkv", FINAL + "/main.mkv");
+        var json = new ObjectMapper();
+        organizer.resume(json.readValue(json.writeValueAsBytes(snapshot), Snapshot.class), Map.copyOf(states), states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultFailedRetryCannotMoveAgainAfterRestart() {
+        var snapshot = adultFiles();
+        pendingAdultMove(snapshot);
+        drive.omitMoves = 1;
+        when(accounts.readIdentity(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("original", HASH, 12, STAGE + "/main.mkv"));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).isInstanceOf(CloudDrive2ClientException.class);
+        assertThatThrownBy(() -> organizer.resume(snapshot, Map.copyOf(states), states::put)).hasMessageContaining("只读复核");
+        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultBothAbsentOnlyReadsUntilDestinationAppears() {
+        var snapshot = adultFiles();
+        pendingAdultMove(snapshot);
+        drive.tree.remove(CLOUD + "/main.mkv");
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待复核");
+        org.mockito.Mockito.verify(accounts).readIdentity(STAGE + "/main.mkv");
+        org.mockito.Mockito.verify(accounts).readIdentity(TARGET + "/main.mkv");
+        drive.put(FINAL + "/main.mkv", 12);
+        organizer.resume(snapshot, states, states::put);
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultBothPresentCleansOnlyVerifiedSourceAndNeverSibling() {
+        var snapshot = adultFiles();
+        drive.skip = true;
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).isInstanceOf(CloudDrive2ClientException.class);
+        when(accounts.readIdentity(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("original", HASH, 12, STAGE + "/main.mkv"));
+        when(accounts.readIdentity(TARGET + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("other", "b".repeat(40), 12, TARGET + "/main.mkv"),
+                new OpenListClient.FileIdentity("copy", HASH, 12, TARGET + "/main.mkv"));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("身份不一致");
+        assertThat(drive.deleted).isEmpty();
+        drive.changed = CLOUD + "/main.mkv";
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待复核");
+        assertThat(drive.deleted).isEmpty();
+        drive.changed = null;
+        organizer.resume(snapshot, states, states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.deleted).containsExactly(CLOUD + "/main.mkv");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.tree).containsEntry(FINAL + "/main.mkv", 12L).containsEntry(CLOUD + "/extra.mkv", 15L);
+    }
+
     private static final class Drive implements CloudDrive2FileOperations {
+        String hash;
         final Map<String, Long> tree = new LinkedHashMap<>();
         final List<List<String>> moves = new ArrayList<>();
         final List<List<CloudDrive2RenameOperation>> renames = new ArrayList<>();
@@ -944,7 +1123,8 @@ class CloudDrive2PublicationTest {
             }
             return tree.entrySet().stream().filter(entry -> parentPath(entry.getKey()).equals(path))
                     .map(entry -> new CloudDrive2FileEntry(fileName(entry.getKey()), entry.getKey(), entry.getValue(),
-                            entry.getValue() == -1, (entry.getKey().equals(changed) ? "changed:" : "path-id:") + entry.getKey())).toList();
+                            entry.getValue() == -1, (entry.getKey().equals(changed) ? "changed:" : "path-id:") + entry.getKey(),
+                            hash, (entry.getKey().equals(changed) ? "changed:" : "path-id:") + entry.getKey())).toList();
         }
 
         @Override public void createFolder(String parent, String name) {
