@@ -118,7 +118,11 @@ public class AnimeFollowService {
             if (downloader.equals(instance.path("id").asText()) && "medianexus".equals(instance.path("provider").asText())) ready = true;
         }
         if (!ready) throw bad("指定的追更下载器不可用，未创建订阅");
-        var intent = bindings.verify(selection.rule, user.getId());
+        ObjectNode rule = resolvedRule(selection);
+        var intent = bindings.verify(rule, user.getId());
+        if (selection.numbering != null && selection.numbering.offset() != 0 && (selection.numbering.tmdbId() != intent.tmdbId()
+                || selection.numbering.offset() != intent.episodeOffset()))
+            throw bad("作品信息已变化，请重新搜索后订阅");
         Integer occupied = enabledConflict(rules, intent, 0);
         if (occupied != null) return new Subscription("exists", occupied, "该季已有启用的订阅，可查看原订阅或替换 RSS");
         String submissionKey = seasonKey(intent);
@@ -126,7 +130,6 @@ public class AnimeFollowService {
         catch (org.springframework.dao.DuplicateKeyException duplicate) {
             throw new BusinessException(ErrorCode.CONFLICT, "此作品已有提交记录，未重复投递；请在 AutoBangumi 核对规则", HttpStatus.CONFLICT);
         }
-        ObjectNode rule = selection.rule.deepCopy();
         rule.remove(List.of("id", "save_path", "rule_name"));
         rule.put("downloader_id", downloader);
         rule.put("deleted", false); rule.put("archived", false);
@@ -229,19 +232,18 @@ public class AnimeFollowService {
         try { feed = pending.join(); }
         catch (CompletionException unavailable) { return null; }
         Schedule schedule = schedule(selection.rule, schedules);
-        int offset = integer(selection.rule, "episode_offset");
+        Map<Integer, FeedItem> rows = matchingEpisodes(selection.rule, feed);
+        Numbering numbering = numbering(selection, schedule, rows);
+        int offset = numbering == null ? integer(selection.rule, "episode_offset") : numbering.offset();
         Map<Integer, Release> releases = new HashMap<>();
-        for (FeedItem row : feed.items()) {
-            Integer rawEpisode = releaseEpisode(row.title());
-            if (rawEpisode == null) continue;
-            long adjusted = (long) rawEpisode + offset;
+        for (var entry : rows.entrySet()) {
+            FeedItem row = entry.getValue();
+            long adjusted = (long) entry.getKey() + offset;
             if (adjusted <= 0 || adjusted > 9999) continue;
             int episode = (int) adjusted;
-            if (!matchesWork(row.title(), selection.rule) || !matchesGroup(row.title(), selection.rule)
-                    || !matchesVersion(row.title(), selection.rule)) continue;
             if (schedule.valid() ? !schedule.expected().contains(episode) : episode > 500) continue;
             Release release = new Release(episode, schedule.airDates().get(episode), row.published(), row.bytes());
-            releases.merge(episode, release, AnimeFollowService::earliestRelease);
+            releases.put(episode, release);
         }
         if (releases.isEmpty()) return null;
         List<Integer> episodes = releases.keySet().stream().sorted().toList();
@@ -348,14 +350,79 @@ public class AnimeFollowService {
                     LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")));
             Map<Integer, LocalDate> dates = new HashMap<>();
             parsed.dates().forEach((episode, date) -> dates.put(episode, LocalDate.parse(date)));
-            return new Schedule(parsed.expectedEpisodes(), parsed.airedEpisodes(), dates, parsed.ended(), parsed.fullCatalog());
+            return new Schedule(parsed.expectedEpisodes(), parsed.airedEpisodes(), dates, parsed.ended(), parsed.fullCatalog(), id, priorEpisodes(details, season));
         } catch (RuntimeException unavailable) { return Schedule.UNKNOWN; }
     }
 
-    private static Release earliestRelease(Release first, Release second) {
-        if (first.published() == null) return second.published() == null ? first : second;
-        if (second.published() == null) return first;
-        return second.published().isBefore(first.published()) ? second : first;
+    private static Map<Integer, FeedItem> matchingEpisodes(JsonNode rule, Feed feed) {
+        Map<Integer, FeedItem> rows = new HashMap<>();
+        for (FeedItem row : feed.items()) {
+            Integer raw = releaseEpisode(row.title());
+            if (raw == null || !matchesWork(row.title(), rule) || !matchesGroup(row.title(), rule)
+                    || !matchesVersion(row.title(), rule)) continue;
+            rows.merge(raw, row, (a, b) -> a.published() == null ||
+                    b.published() != null && b.published().isBefore(a.published()) ? b : a);
+        }
+        return rows;
+    }
+
+    // 前序正片季必须齐全，季 0 为特别篇，不计入连续编号。
+    private static int priorEpisodes(JsonNode details, int season) {
+        if (season <= 1 || details == null || !details.path("seasons").isArray()) return 0;
+        Set<Integer> seen = new HashSet<>();
+        long count = 0;
+        for (JsonNode item : details.path("seasons")) {
+            int n = item.path("season_number").asInt(-1);
+            if (n <= 0 || n >= season) continue;
+            JsonNode size = item.path("episode_count");
+            if (!seen.add(n) || !size.isIntegralNumber() || !size.canConvertToInt() || size.asInt() <= 0) return 0;
+            count += size.asInt();
+        }
+        return seen.size() == season - 1 && count <= Integer.MAX_VALUE ? (int) count : 0;
+    }
+
+    // 不从 RSS 最小集号猜偏移。要求所有样本都只能按总集号解释，且至少三集可核对播出日期。
+    private static Numbering numbering(Selection selection, Schedule schedule, Map<Integer, FeedItem> rows) {
+        if (selection.numbering != null) return selection.numbering;
+        if (!schedule.valid() || schedule.prior() == 0 || !unshifted(selection.rule)
+                || integer(selection.rule, "season_offset") != 0 || selection.rule.path("group_name").asText("").isBlank())
+            return null;
+        if (!rows.isEmpty() && schedule.expected().containsAll(rows.keySet())) {
+            selection.numbering = new Numbering(schedule.tmdbId(), 0);
+            return selection.numbering;
+        }
+        int dated = 0;
+        for (var entry : rows.entrySet()) {
+            int raw = entry.getKey(), local = raw - schedule.prior();
+            if (schedule.expected().contains(raw) || !schedule.expected().contains(local)) return null;
+            LocalDate air = schedule.airDates().get(local), published = entry.getValue().published();
+            if (air == null || published == null) continue;
+            if (published.isBefore(air)) return null;
+            dated++;
+        }
+        if (dated < 3) return null;
+        selection.numbering = new Numbering(schedule.tmdbId(), -schedule.prior());
+        return selection.numbering;
+    }
+
+    private static boolean unshifted(JsonNode rule) {
+        JsonNode offset = rule.path("episode_offset");
+        return offset.isMissingNode() || offset.isNull() ||
+                offset.isIntegralNumber() && offset.canConvertToInt() && offset.asInt() == 0;
+    }
+
+    // 手选可能早于分析结束。复用同一候选和 RSS，不改搜索原件或已保存的订阅。
+    private ObjectNode resolvedRule(Selection selection) {
+        ObjectNode rule = selection.rule.deepCopy();
+        String url = rule.path("rss_link").asText();
+        if (selection.numbering == null && tmdb != null && rule.path("season").asInt() > 1
+                && unshifted(rule) && validAnalysisUrl(url)
+                && !excludedRelease(rule.path("title_raw").asText(""))) {
+            analyzeSelection(selection, readFeed(url), new HashMap<>());
+        }
+        Numbering numbering = selection.numbering;
+        if (numbering != null && numbering.offset() != 0) rule.put("episode_offset", numbering.offset());
+        return rule;
     }
 
     private static boolean noAiredGap(Map<Integer, Release> releases, Schedule schedule) {
@@ -472,7 +539,7 @@ public class AnimeFollowService {
         Selection selection=selections.get(reference);
         if (selection==null || selection.owner!=owner || selection.expiresAt.isBefore(Instant.now()))
             throw bad("搜索候选已失效，请重新搜索后选择");
-        return selection.rule.deepCopy();
+        return resolvedRule(selection);
     }
 
     private JsonNode findRule(JsonNode rules, JsonNode selected) {
@@ -501,7 +568,9 @@ public class AnimeFollowService {
     private Integer ruleId(JsonNode rule) { return rule.path("id").canConvertToInt() ? rule.path("id").asInt() : null; }
     private String text(JsonNode node, String name) { String v = node.path(name).asText("").trim(); return v.isEmpty() ? null : v; }
     private BusinessException bad(String message) { return new BusinessException(ErrorCode.BAD_REQUEST, message); }
+    private record Numbering(int tmdbId, int offset) {}
     private static final class Selection {
+        volatile Numbering numbering;
         final String candidateRef; final long owner; final String site; final ObjectNode rule; final Instant expiresAt; boolean submitted;
         Selection(String candidateRef, long owner, String site, ObjectNode rule, Instant expiresAt) { this.candidateRef = candidateRef; this.owner = owner; this.site = site; this.rule = rule; this.expiresAt = expiresAt; }
     }
@@ -530,7 +599,7 @@ public class AnimeFollowService {
     private record CachedFeed(Feed feed, Instant expiresAt) {}
     private record Release(int episode, LocalDate airDate, LocalDate published, Long bytes) {}
     private record Schedule(List<Integer> expected, List<Integer> airedEpisodes, Map<Integer, LocalDate> airDates,
-                            boolean ended, boolean valid) {
-        static final Schedule UNKNOWN = new Schedule(List.of(), List.of(), Map.of(), false, false);
+                            boolean ended, boolean valid, int tmdbId, int prior) {
+        static final Schedule UNKNOWN = new Schedule(List.of(), List.of(), Map.of(), false, false, 0, 0);
     }
 }

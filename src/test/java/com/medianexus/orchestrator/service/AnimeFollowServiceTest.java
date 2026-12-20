@@ -125,8 +125,34 @@ class AnimeFollowServiceTest {
         assertThat(item.samples()).extracting(AnimeFollowService.Sample::episode).containsExactly(3, 1);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test void continuousNumbersApplyToAnalysisAndEarlySubscription() throws Exception {
+        var item = analyze("云光字幕组", "简体双语", 0, """
+                [云光字幕组] 间谍过家家第三季Spy x Family Season 3 [38][简体双语][1080p]
+                [云光字幕组] 间谍过家家第三季Spy x Family Season 3 [39][简体双语][1080p]
+                [云光字幕组] 间谍过家家第三季Spy x Family Season 3 [40][END][简体双语][1080p]
+                """, true);
+        assertThat(item.recommended()).isTrue();
+        assertThat(item.samples()).extracting(AnimeFollowService.Sample::episode).containsExactly(3, 2, 1);
+        assertThat(item.medianDelayDays()).isEqualTo(2);
+    }
+
+    @Test void mixedNumberingNeverShiftsLocalEpisodes() throws Exception {
+        var item = analyze("绿茶字幕组", "简日内嵌", 0, """
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [01][WebRip][1080p][简日内嵌]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [38][WebRip][1080p][简日内嵌]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [39][WebRip][1080p][简日内嵌]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [40][WebRip][1080p][简日内嵌]
+                """);
+        assertThat(item.coverageCount()).isEqualTo(1);
+        assertThat(item.recommended()).isFalse();
+    }
+
     private AnimeFollowService.AnalysisItem analyze(String group, String subtitle, int offset, String titles) throws Exception {
+        return analyze(group, subtitle, offset, titles, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private AnimeFollowService.AnalysisItem analyze(String group, String subtitle, int offset, String titles, boolean earlySubscribe) throws Exception {
         candidate();
         var rule = json.createObjectNode().put("official_title", "间谍过家家").put("title_raw", "Spy x Family")
                 .put("season", 3).put("group_name", group).put("dpi", "1080p").put("subtitle", subtitle)
@@ -137,6 +163,10 @@ class AnimeFollowServiceTest {
         var tmdb = mock(TmdbClient.class);
         when(tmdb.searchTv("间谍过家家", "zh-CN")).thenReturn(json.readTree("""
                 [{"id":120089,"name":"间谍过家家"}]
+                """));
+        when(tmdb.getTvDetails(120089, "zh-CN")).thenReturn(json.readTree("""
+                {"seasons":[{"season_number":0,"episode_count":2},{"season_number":1,"episode_count":25},
+                {"season_number":2,"episode_count":12},{"season_number":3,"episode_count":3}]}
                 """));
         when(tmdb.getTvSeasonDetails(120089, 3, "zh-CN")).thenReturn(json.readTree("""
                 {"season_number":3,"episodes":[{"episode_number":1,"air_date":"2025-12-13"},
@@ -151,8 +181,8 @@ class AnimeFollowServiceTest {
         var xml = new StringBuilder("<rss><channel>");
         for (String title : titles.lines().toList()) {
             boolean sample = title.contains("(2025)") && title.endsWith("[1080p][简繁内封]") && !title.contains("v2");
-            String date = title.contains("v2") ? "2026-01-01" : title.contains("[03]") ? "2025-12-29"
-                    : title.contains("[02]") ? "2025-12-22" : "2025-12-15";
+            String date = title.contains("v2") ? "2026-01-01" : (title.contains("[03]") || title.contains("[40]")) ? "2025-12-29"
+                    : (title.contains("[02]") || title.contains("[39]")) ? "2025-12-22" : "2025-12-15";
             xml.append("<item><title>").append(title).append("</title><torrent><pubDate>")
                     .append(date).append("T12:15:11.352")
                     .append("</pubDate></torrent><enclosure length='").append(sample ? 540000000 : 200000000)
@@ -162,6 +192,16 @@ class AnimeFollowServiceTest {
         try {
             var refs = follow.search("间谍过家家", "mikan").items().stream()
                     .map(AnimeFollowService.Candidate::candidateRef).toList();
+            if (earlySubscribe) {
+                when(bindings.verify(any(),eq(1L))).thenReturn(new AutoBangumiBindingRegistry.Intent(
+                        "http://ab", rule.path("rss_link").asText(), "Spy x Family", group, 3, 3, "", 0, -37,
+                        "media", "间谍过家家", "Spy x Family", 120089, 1L));
+                doThrow(new AutoBangumiClient.ApiFailure("TRANSPORT")).when(ab).subscribe(any(), eq("mikan"));
+                assertThatThrownBy(() -> follow.subscribe(refs.get(0))).hasMessageContaining("待核实");
+                verify(ab).subscribe(argThat(r -> r.path("episode_offset").asInt() == -37), eq("mikan"));
+                verify(bindings).verify(argThat(r -> r.path("episode_offset").asInt() == -37), eq(1L));
+                assertThat(rule.path("episode_offset").asInt()).isZero();
+            }
             var items = follow.analysis(refs).items();
             assertThat(items).extracting(AnimeFollowService.AnalysisItem::candidateRef).containsExactly(refs.get(0));
             return items.get(0);
