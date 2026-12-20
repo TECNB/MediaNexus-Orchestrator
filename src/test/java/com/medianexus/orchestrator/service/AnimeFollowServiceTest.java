@@ -11,6 +11,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import com.medianexus.orchestrator.integration.guangya.TorrentFileTable;
+import com.medianexus.orchestrator.integration.guangya.TorrentFileTable.Entry;
+import com.medianexus.orchestrator.integration.pansou.PanSouMagnetIdentity;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.Test;
 
@@ -206,5 +209,31 @@ class AnimeFollowServiceTest {
             assertThat(items).extracting(AnimeFollowService.AnalysisItem::candidateRef).containsExactly(refs.get(0));
             return items.get(0);
         } finally { follow.closeAnalysisReads(); }
+    }
+
+    @Test void languageSearchPreservesIdentityAndFormat() {
+        var rule = json.createObjectNode().put("group_name","绿茶字幕组").put("subtitle","繁简日内封")
+                .put("rss_link","https://mikanani.me/RSS/Search?searchstr=绿茶字幕组+SPY+FAMILY+第3期+繁简日内封+WebRip+1080p");
+        String expanded = java.net.URLDecoder.decode(AnimeFollowService.languageQuery(rule), StandardCharsets.UTF_8);
+        assertThat(expanded).contains("绿茶字幕组 SPY FAMILY 第3期 日 简 繁 内封 WebRip 1080p");
+        rule.put("subtitle","繁日内嵌");
+        assertThat(AnimeFollowService.languageQuery(rule)).isEqualTo(rule.path("rss_link").asText());
+    }
+
+    @Test void packRequiresUniqueCompleteSeasonAndChecksResolution() {
+        var id = new PanSouMagnetIdentity("a".repeat(40));
+        var files = List.of(new Entry("Spy x Family S3 - 01 [2160p AV1].mkv", 300L),
+                new Entry("Spy x Family S3 - 02 [2160p AV1].mkv", 500L), new Entry("poster.jpg", 20L));
+        var table = new TorrentFileTable(id, "Spy", files, 820);
+        var pack = AnimeSeasonPack.verify(table,"ref",1,3,2,37,0,"2160p");
+        assertThat(pack.median()).isEqualTo(400L);
+        assertThat(AnimeSeasonPack.verify(table,"ref",1,3,3,37,0,"2160p")).isNull();
+        assertThat(AnimeSeasonPack.verify(table,"ref",1,2,2,37,0,"2160p")).isNull();
+        assertThat(AnimeSeasonPack.verify(table,"ref",1,3,2,37,0,"1080p")).isNull();
+        var absolute = new TorrentFileTable(id, "Spy", List.of(new Entry("Spy [38].mkv",300),
+                new Entry("Spy [39].mkv",500)),800);
+        assertThat(AnimeSeasonPack.verify(absolute,"ref",1,3,2,37,0,"1080p").continuous()).isTrue();
+        assertThat(AnimeSeasonPack.verify(absolute,"ref",1,3,2,36,0,"1080p")).isNull();
+        assertThat(AnimeSeasonPack.supported("https://other.invalid/Download/20251228/" + id.btih() + ".torrent")).isFalse();
     }
 }

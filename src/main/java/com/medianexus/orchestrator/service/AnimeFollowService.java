@@ -10,6 +10,10 @@ import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
 import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
 import jakarta.annotation.PreDestroy;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import com.medianexus.orchestrator.integration.guangya.TorrentFileTable;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -119,6 +123,8 @@ public class AnimeFollowService {
         }
         if (!ready) throw bad("指定的追更下载器不可用，未创建订阅");
         ObjectNode rule = resolvedRule(selection);
+        if (!rule.path("rss_link").equals(selection.rule.path("rss_link")) && findRule(rules, rule) != null)
+            return new Subscription("exists", null, "该发布源已有订阅，未重复创建");
         var intent = bindings.verify(rule, user.getId());
         if (selection.numbering != null && selection.numbering.offset() != 0 && (selection.numbering.tmdbId() != intent.tmdbId()
                 || selection.numbering.offset() != intent.episodeOffset()))
@@ -208,22 +214,125 @@ public class AnimeFollowService {
                 if (selection == null || selection.owner != user.getId().longValue()
                         || selection.expiresAt.isBefore(Instant.now())) continue;
                 if (!validAnalysisUrl(selection.rule.path("rss_link").asText())) continue;
-                if (excludedRelease(selection.rule.path("title_raw").asText(""))) continue;
+
                 selected.add(selection);
             }
         }
         Map<String, CompletableFuture<Feed>> feeds = new HashMap<>();
-        for (Selection selection : selected)
-            feeds.computeIfAbsent(selection.rule.path("rss_link").asText(), this::readFeed);
+        for (Selection selection : selected) {
+            if (!SIMPLIFIED.matcher(selection.rule.path("subtitle").asText("")).find()) continue;
+            feeds.put(selection.candidateRef, candidateFeed(selection));
+        }
         Map<String, Schedule> schedules = new HashMap<>();
-        List<AnalysisItem> result = selected.stream()
-                .map(selection -> analyzeSelection(selection, feeds.get(selection.rule.path("rss_link").asText()), schedules))
-                .filter(Objects::nonNull)
-                .sorted(Comparator.comparing(AnalysisItem::recommended).reversed()
-                        .thenComparing(AnalysisItem::estimatedMbps, Comparator.nullsLast(Comparator.reverseOrder()))
-                        .thenComparing(AnalysisItem::medianDelayDays, Comparator.nullsLast(Comparator.naturalOrder()))
-                        .thenComparing(AnalysisItem::candidateRef)).toList();
-        return new Analysis(result);
+        Map<String, CompletableFuture<TorrentFileTable>> downloads = new LinkedHashMap<>();
+        List<CompletableFuture<AnimeSeasonPack>> packs = new ArrayList<>();
+        List<AnalysisItem> result = new ArrayList<>();
+        Map<String, String> related = new HashMap<>();
+        Map<Selection, Feed> available = new HashMap<>();
+        for (Selection selection : selected) {
+            var pending = feeds.get(selection.candidateRef);
+            if (pending == null) continue;
+            Feed feed;
+            try { feed = pending.join(); }
+            catch (CompletionException unavailable) { continue; }
+            available.put(selection, feed);
+            JsonNode rule = selection.rule;
+            Schedule schedule = schedule(rule, schedules);
+            if (schedule.ended() && schedule.valid() && integer(rule, "season_offset") == 0
+                    && !rule.path("group_name").asText("").isBlank()) {
+                for (FeedItem row : feed.items()) {
+                    if (!AnimeSeasonPack.supported(row.torrent()) || releaseEpisode(row.title()) != null
+                            || !matchesWork(row.title(), rule) || !matchesGroup(row.title(), rule)
+                            || !matchesVersion(row.title(), rule)) continue;
+                    if (downloads.size() >= 12 && !downloads.containsKey(row.torrent())) continue;
+                    var table = downloads.computeIfAbsent(row.torrent(), url ->
+                            CompletableFuture.supplyAsync(() -> AnimeSeasonPack.fetch(feedHttp, url), feedReads)
+                                    .completeOnTimeout(null, 10, TimeUnit.SECONDS));
+                    packs.add(table.thenApply(t -> AnimeSeasonPack.verify(t, selection.candidateRef, schedule.tmdbId(),
+                            rule.path("season").asInt(), schedule.expected().size(), schedule.prior(),
+                            integer(rule, "episode_offset"), rule.path("dpi").asText(""))).exceptionally(error -> null));
+                }
+            }
+            if (!excludedRelease(rule.path("title_raw").asText(""))) {
+                var item = analyzeSelection(selection, pending, schedules);
+                if (item != null) result.add(item);
+            }
+        }
+        Map<String, AnimeSeasonPack> unique = new LinkedHashMap<>();
+        for (var future : packs) {
+            var pack = future.join();
+            if (pack != null) unique.putIfAbsent(pack.tmdb() + ":" + pack.season() + ":" + pack.btih(), pack);
+        }
+        result.sort(Comparator.comparing(AnalysisItem::recommended).reversed()
+                .thenComparing(item -> Boolean.TRUE.equals(item.ended()) ? Long.valueOf(0) : item.medianDelayDays(),
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(AnalysisItem::estimatedMbps, Comparator.nullsLast(Comparator.reverseOrder())));
+        // 编码被上游当作片名时，只合并发布证据完全包含于同组同版本的窄查询。
+        for (var entry : available.entrySet()) {
+            var narrow = entry.getKey();
+            if (!codecOnly(narrow.rule.path("title_raw").asText())) continue;
+            var rows = matchingEpisodes(narrow.rule, entry.getValue());
+            if (rows.isEmpty()) continue;
+            for (var other : available.entrySet()) {
+                var broad = other.getKey();
+                if (codecOnly(broad.rule.path("title_raw").asText()) || !sameVersion(narrow.rule, broad.rule)) continue;
+                if (!other.getValue().items().containsAll(rows.values())) continue;
+                if (!matchingEpisodes(broad.rule, other.getValue()).entrySet().containsAll(rows.entrySet())) continue;
+                related.put(narrow.candidateRef, broad.candidateRef);
+                break;
+            }
+        }
+        return new Analysis(result, related, unique.values().stream()
+                .sorted(Comparator.comparing(AnimeSeasonPack::rate).reversed()).toList());
+    }
+
+    private static boolean codecOnly(String text) {
+        return normalize(text).matches("av1|hevc|h26[45]|x26[45]|avc");
+    }
+
+    private boolean sameVersion(JsonNode a, JsonNode b) {
+        return List.of("official_title", "season", "season_offset", "episode_offset", "group_name",
+                "dpi", "subtitle", "source").stream().allMatch(field -> same(a, b, field));
+    }
+
+    // 只拆分语言顺序，保留组、片名、季、片源、清晰度和封装；不放宽未知查询。
+    static String languageQuery(JsonNode rule) {
+        String original = rule.path("rss_link").asText();
+        String subtitle = rule.path("subtitle").asText("");
+        if (!subtitle.matches("[简繁日]{2,3}(内封|内嵌|外挂)") || !subtitle.contains("简")
+                || !validAnalysisUrl(original) || rule.path("group_name").asText("").isBlank()) return original;
+        URI uri = URI.create(original);
+        if (!"/RSS/Search".equalsIgnoreCase(uri.getPath()) || !uri.getRawQuery().startsWith("searchstr=")
+                || uri.getRawQuery().contains("&")) return original;
+        String term = URLDecoder.decode(uri.getRawQuery().substring(10), StandardCharsets.UTF_8);
+        List<String> words = new ArrayList<>(Arrays.asList(term.split(" +")));
+        int index = words.indexOf(subtitle);
+        if (index < 0 || words.size() < 4) return original;
+        String languages = subtitle.substring(0, subtitle.length() - 2);
+        words.set(index, String.join(" ", languages.chars().distinct().sorted().mapToObj(c -> Character.toString(c)).toList()) + " " + subtitle.substring(languages.length()));
+        return original.substring(0, original.indexOf('?')) + "?searchstr="
+                + URLEncoder.encode(String.join(" ", words), StandardCharsets.UTF_8);
+    }
+
+    private CompletableFuture<Feed> candidateFeed(Selection selection) {
+        var rule = selection.rule;
+        String original = rule.path("rss_link").asText();
+        String alternate = languageQuery(rule);
+        var initial = readFeed(original);
+        if (original.equals(alternate) || excludedRelease(rule.path("title_raw").asText(""))) return initial;
+        return initial.thenCombine(readFeed(alternate).exceptionally(error -> null), (base, wider) -> {
+            if (wider == null) return base;
+            var before = matchingEpisodes(rule, base);
+            var after = matchingEpisodes(rule, wider);
+            if (before.isEmpty() || after.size() <= before.size() || !after.keySet().containsAll(before.keySet())) return base;
+            for (var row : wider.items()) {
+                if (excludedRelease(row.title())) continue;
+                if (releaseEpisode(row.title()) == null || !matchesWork(row.title(), rule)
+                        || !matchesGroup(row.title(), rule) || !matchesVersion(row.title(), rule)) return base;
+            }
+            selection.expandedFeed = alternate;
+            return wider;
+        });
     }
 
     private AnalysisItem analyzeSelection(Selection selection, CompletableFuture<Feed> pending,
@@ -321,7 +430,8 @@ public class AnimeFollowService {
                     try { if (value != null && Long.parseLong(value) > 0) bytes = Long.parseLong(value); }
                     catch (NumberFormatException ignored) { }
                 }
-                items.add(new FeedItem(title, published, bytes));
+                String torrent = enclosures.getLength() == 0 ? null : ((Element) enclosures.item(0)).getAttribute("url");
+                items.add(new FeedItem(title, published, bytes, torrent));
             }
             return new Feed(List.copyOf(items));
         } catch (Exception failure) { throw new IllegalStateException("feed format rejected", failure); }
@@ -415,11 +525,12 @@ public class AnimeFollowService {
     private ObjectNode resolvedRule(Selection selection) {
         ObjectNode rule = selection.rule.deepCopy();
         String url = rule.path("rss_link").asText();
-        if (selection.numbering == null && tmdb != null && rule.path("season").asInt() > 1
-                && unshifted(rule) && validAnalysisUrl(url)
+        if (selection.numbering == null && tmdb != null && validAnalysisUrl(url)
+                && (rule.path("season").asInt() > 1 && unshifted(rule) || !url.equals(languageQuery(rule)))
                 && !excludedRelease(rule.path("title_raw").asText(""))) {
-            analyzeSelection(selection, readFeed(url), new HashMap<>());
+            analyzeSelection(selection, candidateFeed(selection), new HashMap<>());
         }
+        if (selection.expandedFeed != null && !selection.submitted) rule.put("rss_link", selection.expandedFeed);
         Numbering numbering = selection.numbering;
         if (numbering != null && numbering.offset() != 0) rule.put("episode_offset", numbering.offset());
         return rule;
@@ -456,6 +567,10 @@ public class AnimeFollowService {
                 || TRADITIONAL.matcher(title).find() != TRADITIONAL.matcher(expected).find()) return false;
         for (String format : List.of("内封", "内嵌", "外挂", "双语"))
             if (expected.contains(format) && !title.contains(format)) return false;
+        if (expected.matches("[简繁日]+(内封|内嵌|外挂)")) {
+            var languages = Pattern.compile("([简繁日]+)(内封|内嵌|外挂)").matcher(title);
+            if (!languages.find() || languages.group(1).contains("日") != expected.contains("日")) return false;
+        }
         String source = normalize(candidate.path("source").asText(""));
         if (!source.isEmpty() && !normalize(title).contains(source)) return false;
         var resolution = TAGS.parse(candidate.path("dpi").asText("")).resolutionTags();
@@ -470,7 +585,11 @@ public class AnimeFollowService {
                 || SEASON_BEFORE_EPISODE.matcher(title).replaceAll("$1 / ").matches(".*\\d\\s*[-~～]\\s*\\d.*");
     }
 
-    private static Integer releaseEpisode(String title) {
+    static String normalizeSeasonSeparator(String title) {
+        return SEASON_BEFORE_EPISODE.matcher(title).replaceAll("$1 / ");
+    }
+
+    static Integer releaseEpisode(String title) {
         if (excludedRelease(title) || title.matches(".*\\d+\\.\\d+.*")) return null;
         var match = Pattern.compile("(?i)S\\d{1,2}E(\\d{1,3})(?!\\d)").matcher(title);
         if (match.find()) return Integer.valueOf(match.group(1));
@@ -517,7 +636,8 @@ public class AnimeFollowService {
         String actual = normalize(title);
         for (String expected : List.of(candidate.path("official_title").asText(""), candidate.path("title_raw").asText(""))) {
             String value = normalize(expected);
-            if (value.length() >= 2 && (actual.contains(value) || value.contains(actual))) return true;
+            if (codecOnly(value)) continue;
+            if (value.length() >= 2 && actual.contains(value)) return true;
         }
         return false;
     }
@@ -571,6 +691,7 @@ public class AnimeFollowService {
     private record Numbering(int tmdbId, int offset) {}
     private static final class Selection {
         volatile Numbering numbering;
+        volatile String expandedFeed;
         final String candidateRef; final long owner; final String site; final ObjectNode rule; final Instant expiresAt; boolean submitted;
         Selection(String candidateRef, long owner, String site, ObjectNode rule, Instant expiresAt) { this.candidateRef = candidateRef; this.owner = owner; this.site = site; this.rule = rule; this.expiresAt = expiresAt; }
     }
@@ -583,7 +704,7 @@ public class AnimeFollowService {
     public record BindExistingRequest(@JsonProperty("rule_id") @jakarta.validation.constraints.Positive int ruleId) {}
     public record Subscription(String status, @JsonProperty("rule_id") Integer ruleId, String message) {}
 
-    public record Analysis(List<AnalysisItem> items) {}
+    public record Analysis(List<AnalysisItem> items, Map<String, String> related, List<AnimeSeasonPack> packs) {}
     public record AnalysisRequest(@JsonProperty("candidate_refs") List<String> candidateRefs) {}
     public record AnalysisItem(@JsonProperty("candidate_ref") String candidateRef, boolean recommended,
             @JsonProperty("aired_episode") Integer airedEpisode, @JsonProperty("total_episodes") Integer totalEpisodes,
@@ -595,7 +716,7 @@ public class AnimeFollowService {
                          @JsonProperty("published_date") LocalDate publishedDate, Long bytes,
                          @JsonProperty("delay_days") Long delayDays) {}
     private record Feed(List<FeedItem> items) {}
-    private record FeedItem(String title, LocalDate published, Long bytes) {}
+    private record FeedItem(String title, LocalDate published, Long bytes, String torrent) {}
     private record CachedFeed(Feed feed, Instant expiresAt) {}
     private record Release(int episode, LocalDate airDate, LocalDate published, Long bytes) {}
     private record Schedule(List<Integer> expected, List<Integer> airedEpisodes, Map<Integer, LocalDate> airDates,
