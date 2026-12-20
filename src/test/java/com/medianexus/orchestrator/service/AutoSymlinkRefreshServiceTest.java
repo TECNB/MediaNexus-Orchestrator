@@ -197,6 +197,22 @@ class AutoSymlinkRefreshServiceTest {
         assertThat(legacy.calls().get(0).requestBody().path("media_dir").asText()).isEqualTo("/mount/old/Movies");
     }
 
+    @Test void adultRefreshSkipsTelegramSubmissionWhenPlaybackMountIsMissing() {
+        var properties = completeProperties();
+        properties.getAdult().setUuid("adult-task");
+        properties.getAdult().setRequestBodyJson("{\"media_dir\":\"/media/Adult\"}");
+        var client = org.mockito.Mockito.mock(AutoSymlinkClient.class);
+        org.mockito.Mockito.when(client.isSmartStrmEnabled()).thenReturn(true);
+        var service = new AutoSymlinkRefreshService(properties, client, objectMapper, new IngestTargetFixtures().registry);
+        var mount = org.mockito.Mockito.mock(AdultPlaybackMount.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "adultPlayback", mount);
+        org.mockito.Mockito.doThrow(new IllegalStateException()).doNothing().when(mount).requireDirectory("/media/Adult");
+        assertThat(service.refreshAdult().status()).isEqualTo(AutoSymlinkRefreshService.Status.SKIPPED);
+        org.mockito.Mockito.verify(client, org.mockito.Mockito.never()).submitSyncTask(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        assertThat(service.refreshAdult().status()).isEqualTo(AutoSymlinkRefreshService.Status.SUBMITTED);
+        org.mockito.Mockito.verify(client).submitSyncTask(org.mockito.ArgumentMatchers.eq("adult-task"), org.mockito.ArgumentMatchers.any());
+    }
+
     private AutoSymlinkProperties completeProperties() {
         AutoSymlinkProperties properties = new AutoSymlinkProperties();
         properties.setBaseUrl("http://autos.example:8095");

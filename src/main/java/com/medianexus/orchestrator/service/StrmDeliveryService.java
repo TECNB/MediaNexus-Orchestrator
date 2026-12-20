@@ -30,6 +30,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** 持久交付只写一次生成/通知请求；结果未知时只读观察，不重下、不移动、不补全库扫描。 */
 @Service
 public class StrmDeliveryService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AdultPlaybackMount adultPlayback;
+
     public record Video(String path, long bytes, Integer group, ManualReplacement.Pointer previous) {
         public Video(String path, long bytes) { this(path, bytes, null, null); }
     }
@@ -250,7 +253,10 @@ public class StrmDeliveryService {
         List<Expected> matches = expected(manifest).stream()
                 .filter(e -> e.source().equals(source) && e.parent().equals(Path.of(output).getParent())).toList();
         if (matches.size() != 1) return false;
-        if (!manifest.ordinaryIngest() || !"COMPLETE".equals(row.phase()))
+        if (playbackCheck(manifest)) {
+            adultPlayback.requireReady();
+            mountedVideos.requireRegularFile(adultPlayback.resolve(source).toString(), matches.get(0).bytes());
+        } else if (!manifest.ordinaryIngest() || !"COMPLETE".equals(row.phase()))
             mountedVideos.requireRegularFile(source, matches.get(0).bytes());
         return true;
     }
@@ -372,6 +378,10 @@ public class StrmDeliveryService {
         }
     }
 
+    private boolean playbackCheck(Manifest manifest) {
+        return adultPlayback != null && "ADULT".equals(manifest.category()) && manifest.pilot() == null;
+    }
+
     private Row advance(Row row, Payload payload) {
         Progress progress = payload.progress();
         if ("FAILING".equals(row.phase())) {
@@ -390,12 +400,12 @@ public class StrmDeliveryService {
         if (!m.equals(manifest(m.category(), m.directory(), m.videos(), m.completion(), m.pilot())))
             throw new IllegalStateException("DELIVERY_BINDING_CHANGED");
         // A resumed pre-upgrade row may still show the old failed mount check.
-        if (m.ordinaryIngest() && !progress.files.isEmpty() && !"SKIPPED".equals(progress.files.get(0).mount())) {
+        if (!playbackCheck(m) && m.ordinaryIngest() && !progress.files.isEmpty() && !"SKIPPED".equals(progress.files.get(0).mount())) {
             for (int i = 0; i < progress.files.size(); i++) progress.mount(i, "SKIPPED", null);
         }
         switch (row.phase()) {
             case "PREPARE", "GENERATE" -> {
-                if (!m.ordinaryIngest()) requireSources(m, progress);
+                if (playbackCheck(m) || !m.ordinaryIngest()) requireSources(m, progress);
                 if (m.pilot() != null) { return checkpoint(row, payload, "PILOT_NEXT", null); }
                 try {
                     List<String> existing = verifyOutputs(m, progress);
@@ -450,7 +460,7 @@ public class StrmDeliveryService {
                 requireFrozenOutputs(payload);
                 var items = exactItems(payload, payload.paths());
                 if (items.isEmpty()) throw new IllegalStateException("DELIVERY_EMBY_PENDING");
-                if (!m.ordinaryIngest()) verifyMount(m, progress);
+                if (playbackCheck(m) || !m.ordinaryIngest()) verifyMount(m, progress);
                 progress.phase = "EMBY";
                 Row verified = checkpoint(row, payload, "VERIFY", null);
                 if (verified == null) return null;
@@ -518,7 +528,7 @@ public class StrmDeliveryService {
             if (payload.notified() == 0) payload.progress().observations.put("indexed", System.currentTimeMillis());
             return checkpoint(row, payload, "VERIFY", null);
         }
-        if (!payload.manifest().ordinaryIngest()) verifyMount(payload.manifest(), payload.progress());
+        if (playbackCheck(payload.manifest()) || !payload.manifest().ordinaryIngest()) verifyMount(payload.manifest(), payload.progress());
         int end = Math.min(payload.paths().size(), payload.notified() + 200);
         Payload unknown = payload.range(payload.notified(), end);
         Row saved = checkpoint(row, unknown, "NOTIFY_UNKNOWN", "DELIVERY_NOTIFICATION_UNKNOWN");
@@ -784,6 +794,12 @@ public class StrmDeliveryService {
 
     private void verifyMount(Manifest m, Progress progress) {
         List<Expected> files = expected(m);
+        if (playbackCheck(m)) {
+            progress.phase = "MOUNT";
+            adultPlayback.requireReady();
+            files = files.stream().map(file -> new Expected(adultPlayback.resolve(file.source()).toString(),
+                    file.bytes(), file.parent())).toList();
+        }
         boolean complete = true;
         for (int i = 0; i < files.size(); i++) {
             if (!verifyMountedFile(files.get(i), i, progress)) complete = false;

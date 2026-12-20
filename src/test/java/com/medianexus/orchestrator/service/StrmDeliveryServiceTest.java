@@ -284,6 +284,39 @@ class StrmDeliveryServiceTest {
         verify(refresh).submitDeliveryRefresh(anyString(), anyString());
     }
 
+    @Test void adultPlaybackRequiresReadMountAndKeepsOriginalPointerAcrossOutage() throws Exception {
+        var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "ADULT", "/ingest", "uuid",
+                new ObjectMapper().writeValueAsString(java.util.Map.of("media_dir", mounted.toString())), root.toString(), "library");
+        when(targets.bindingForPath("ADULT", "/ingest/Movie")).thenReturn(Optional.of(binding));
+        completion = new StrmDeliveryService.Completion("adult", "task", "SUCCEEDED", 1, 0);
+        Path read = Files.createDirectory(temp.resolve("readonly")).toRealPath();
+        Path file = Files.write(Files.createDirectories(read.resolve("Movie")).resolve("one.mkv"), new byte[32]);
+        Path info = Files.createFile(temp.resolve("mountinfo"));
+        String valid = "22 21 0:99 / " + read + " ro,nosuid - fuse.rclone medianexus-adult-read ro";
+        org.springframework.test.util.ReflectionTestUtils.setField(delivery, "adultPlayback",
+                new AdultPlaybackMount(mounted, read, info));
+        var output = pointer("one.strm", "one.mkv");
+        delivery.enqueue("ADULT", "/ingest/Movie", List.of(videos.get(0)), completion);
+        tick(1);
+        verifyNoInteractions(refresh, emby, events);
+        assertEquals("DELIVERY_MOUNT_PENDING", stored.get().lastError());
+        Files.writeString(info, valid);
+        tick(1);
+        verify(mountedVideos, atLeastOnce()).requireRegularFile(file.toString(), 32);
+        verify(refresh).requireDeliverySources("ADULT", "/ingest/Movie", java.util.Map.of(mounted + "/Movie/one.mkv", 32L));
+        verify(refresh, never()).submitDeliveryRefresh(any(), any());
+        Files.writeString(info, "");
+        indexed(output);
+        tick(1);
+        verifyNoInteractions(events);
+        Files.writeString(info, valid);
+        tick(2);
+        verify(events).publishEvent(new StrmDeliveryService.Delivered(completion));
+        assertEquals("COMPLETE", evidence().phase());
+        assertEquals("VERIFIED", evidence().files().get(0).mount());
+        assertEquals(mounted + "/Movie/one.mkv", Files.readString(output).trim());
+    }
+
     @Test void adultSubdirectoriesShareOneGenerationAndKeepIndependentPointerAndIndexEvidence() throws Exception {
         completion = new StrmDeliveryService.Completion("adult", "task", "SUCCEEDED", 2, 0);
         var binding = new IngestTargetRegistry.CategoryBinding("target", "target", "ADULT", "/ingest", "uuid",

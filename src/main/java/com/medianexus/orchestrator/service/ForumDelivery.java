@@ -15,6 +15,9 @@ import java.util.*;
 
 @Component
 class ForumDelivery {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AdultPlaybackMount adultPlayback;
+
     static final String ROOT="/Media/Adult/Other/色花堂/";
     static final String TEMP="/MediaNexus-Forum95/";
     private final ForumStore store;
@@ -312,9 +315,21 @@ class ForumDelivery {
                 expected.put(mounted(dest),v.bytes);paths.add(pointer(dest));
             }
         }
+        if (adultPlayback != null) {
+            try {
+                adultPlayback.requireReady();
+                for (var entry : expected.entrySet()) {
+                    Path read = adultPlayback.resolve(entry.getKey());
+                    if (!Files.isRegularFile(read, LinkOption.NOFOLLOW_LINKS) || Files.size(read) != entry.getValue())
+                        throw new IllegalStateException();
+                }
+            } catch (java.io.IOException | RuntimeException unavailable) {
+                stage(j,"等待 Adult 只读挂载"); again(j,10); return;
+            }
+        }
         if(!p.published){
             stage(j,"生成 STRM");
-            for(var e:expected.entrySet()){
+            if (adultPlayback == null) for(var e:expected.entrySet()){
                 if(!Files.isRegularFile(Path.of(e.getKey())) || Files.size(Path.of(e.getKey()))!=e.getValue()){
                     if(p.polls==0 || p.polls==3 || p.polls==10) {
                         try {mover.refreshDirectory(p.directory);}

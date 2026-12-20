@@ -22,6 +22,9 @@ import org.springframework.util.StringUtils;
  */
 @Service
 public class AutoSymlinkRefreshService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AdultPlaybackMount adultPlayback;
+
 
     private static final Logger log = LoggerFactory.getLogger(AutoSymlinkRefreshService.class);
 
@@ -63,6 +66,7 @@ public class AutoSymlinkRefreshService {
             body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(binding.asRequestBodyJson());
             String media = body.path("media_dir").asText().replaceAll("/+$", "")
                     + savePath.substring(binding.rootPath().length());
+            if (adultPlayback != null && "ADULT".equals(category)) adultPlayback.requireDirectory(media);
             body.put("media_dir", media);
         } catch (RuntimeException | JsonProcessingException unavailable) {
             return RefreshOutcome.skipped("正式源配置不可用，尚未提交生成");
@@ -186,7 +190,15 @@ public class AutoSymlinkRefreshService {
     }
 
     private RefreshOutcome refreshMountedPath(String taskKey, AutoSymlinkProperties.SyncTask task, String relative) {
-        if (cloudDriveProperties != null && cloudDriveProperties.isOrganizationEnabled()) {
+        if (adultPlayback != null && "adult".equals(taskKey)) {
+            try {
+                if (!autoSymlinkClient.isSmartStrmEnabled()) return RefreshOutcome.skipped("Adult 播放需要 SmartSTRM");
+                String media = objectMapper.readTree(task.getRequestBodyJson()).path("media_dir").asText();
+                adultPlayback.requireDirectory(media.replaceAll("/+$", "") + relative);
+            } catch (RuntimeException | JsonProcessingException unavailable) {
+                return RefreshOutcome.skipped("Adult 只读挂载不可用，未提交刷新");
+            }
+        } else if (cloudDriveProperties != null && cloudDriveProperties.isOrganizationEnabled()) {
             try {
                 JsonNode body = objectMapper.readTree(task.getRequestBodyJson());
                 String mediaDirectory = body.path("media_dir").asText("");
@@ -233,6 +245,11 @@ public class AutoSymlinkRefreshService {
             return RefreshOutcome.skipped("AutoSymlink 刷新请求体必须是 JSON 对象，已跳过");
         }
 
+        if (adultPlayback != null && "adult".equals(taskKey)) {
+            if (!autoSymlinkClient.isSmartStrmEnabled()) return RefreshOutcome.skipped("Adult 播放需要 SmartSTRM");
+            try { adultPlayback.requireDirectory(requestBody.path("media_dir").asText()); }
+            catch (RuntimeException unavailable) { return RefreshOutcome.skipped("Adult 只读挂载不可用，未提交刷新"); }
+        }
         int maxAttempts = autoSymlinkClient.isSmartStrmEnabled() ? 1 : properties.getMaxAttempts();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
