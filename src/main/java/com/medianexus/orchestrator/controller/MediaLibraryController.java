@@ -44,6 +44,7 @@ public class MediaLibraryController {
             return ApiResponse.success(presenceService.checkManual(mediaType, tmdbId, bgmId, seasonNumber, category));
         var check = presenceService.check(mediaType, tmdbId, bgmId, seasonNumber);
         return ApiResponse.success(new MediaLibraryPresenceResponse(check.checkAvailable(), check.exists(),
-                check.tmdbId(), check.matchedTitle(), check.seasonNumber(), paths.enabled() && check.tmdbId() != null));
+                check.tmdbId(), check.matchedTitle(), check.seasonNumber(), paths.enabled() && check.tmdbId() != null,
+                null, null, java.util.List.of(), check.activeTaskId(), check.embyUrl()));
     }
 }

@@ -18,12 +18,14 @@ public record MediaLibraryPresenceResponse(
         @Schema(description = "拒绝手动替换的原因，无冲突时为 null", nullable = true)
         @JsonProperty("replacement_conflict") String replacementConflict,
         @JsonProperty("replacement_version") String replacementVersion,
-        java.util.List<Version> versions
+        java.util.List<Version> versions,
+        @JsonProperty("active_task_id") String activeTaskId,
+        @JsonProperty("emby_url") String embyUrl
 ) {
     public record Version(String id, String label, java.util.List<String> migrations) {}
     public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title,
                                         Integer season, boolean enabled, String conflict, String revision) {
-        this(available, exists, tmdbId, title, season, enabled, conflict, revision, java.util.List.of());
+        this(available, exists, tmdbId, title, season, enabled, conflict, revision, java.util.List.of(), null, null);
     }
     public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title,
                                         Integer season, boolean enabled, String conflict) {
