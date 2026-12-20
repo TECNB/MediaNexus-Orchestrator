@@ -248,9 +248,14 @@ public class AnimeFollowService {
                     var table = downloads.computeIfAbsent(row.torrent(), url ->
                             CompletableFuture.supplyAsync(() -> AnimeSeasonPack.fetch(feedHttp, url), feedReads)
                                     .completeOnTimeout(null, 10, TimeUnit.SECONDS));
-                    packs.add(table.thenApply(t -> AnimeSeasonPack.verify(t, selection.candidateRef, schedule.tmdbId(),
-                            rule.path("season").asInt(), schedule.expected().size(), schedule.prior(),
-                            integer(rule, "episode_offset"), rule.path("dpi").asText(""))).exceptionally(error -> null));
+                    packs.add(table.thenApply(t -> {
+                        var pack = AnimeSeasonPack.verify(t, selection.candidateRef, schedule.tmdbId(),
+                                rule.path("season").asInt(), schedule.expected().size(), schedule.prior(),
+                                integer(rule, "episode_offset"), rule.path("dpi").asText(""));
+                        if (pack != null && pack.continuous())
+                            verifiedPacks.put(pack.ref() + ":" + pack.btih(), new AnimeSeasonPack.Verified(pack, t, rule.path("official_title").asText()));
+                        return pack;
+                    }).exceptionally(error -> null));
                 }
             }
             if (!excludedRelease(rule.path("title_raw").asText(""))) {
@@ -688,6 +693,21 @@ public class AnimeFollowService {
     private Integer ruleId(JsonNode rule) { return rule.path("id").canConvertToInt() ? rule.path("id").asInt() : null; }
     private String text(JsonNode node, String name) { String v = node.path(name).asText("").trim(); return v.isEmpty() ? null : v; }
     private BusinessException bad(String message) { return new BusinessException(ErrorCode.BAD_REQUEST, message); }
+    private final com.google.common.cache.Cache<String, AnimeSeasonPack.Verified> verifiedPacks =
+            com.google.common.cache.CacheBuilder.newBuilder().maximumSize(128)
+                    .expireAfterWrite(30, TimeUnit.MINUTES).build();
+
+    synchronized AnimeSeasonPack.Verified requirePack(String ref, String hash, Integer tmdb, int season) {
+        long owner = auth.requireAdminUser().getId();
+        var selection = selections.get(ref);
+        var verified = verifiedPacks.getIfPresent(ref + ":" + hash);
+        if (selection == null || selection.owner != owner || !selection.expiresAt.isAfter(Instant.now())
+                || verified == null || tmdb == null || verified.pack().tmdb() != tmdb
+                || verified.pack().season() != season)
+            throw bad("合集已过期或与目标季度不符，请重新搜索");
+        return verified;
+    }
+
     private record Numbering(int tmdbId, int offset) {}
     private static final class Selection {
         volatile Numbering numbering;

@@ -59,6 +59,29 @@ public class ReleaseSubmissionSafety {
         return checkManual(magnet, tmdbId == null ? target : seriesAliases.enrich(tmdbId, target), metadata);
     }
 
+    String checkAnimePack(int tmdbId, String magnet, ReleaseTarget requested, AnimeSeasonPack.Verified verified) {
+        var target = seriesAliases.enrich(tmdbId, requested);
+        var pack = verified.pack();
+        var table = verified.table();
+        if (!pack.continuous() || pack.tmdb() != tmdbId || !Integer.valueOf(pack.season()).equals(target.season())
+                || !table.identity().btih().equals(pack.btih()) || !magnet.equalsIgnoreCase("magnet:?xt=urn:btih:" + pack.btih())
+                || target.priorEpisodes() <= 0 || target.priorEpisodes() + 1 != pack.firstEpisode()
+                || !Integer.valueOf(pack.sizes().size()).equals(target.expectedEpisodes()))
+            throw rejected("无法核实前季集数或本季范围，请重新搜索");
+        var titles = new ArrayList<>(manualTitles(magnet, target, ReleaseIngestMetadata.manual()));
+        titles.add(verified.title());
+        if (titles.stream().anyMatch(title -> title.lines().count() != 1)) throw rejected("发布标题含换行");
+        requireSafeTable(pack.btih(), target, table);
+        var matches = new java.util.HashMap<String, Integer>();
+        for (var file : table.files()) {
+            var raw = AnimeSeasonPack.mainEpisode(file.path());
+            if (raw != null) matches.put(ManualReleaseFiles.fileKey(file.path(), file.sizeBytes()), raw - target.priorEpisodes());
+        }
+        var review = assessment.absoluteAnime(target, titles, table, matches);
+        if (!"RECOMMENDABLE".equals(review.status())) throw rejected(review.reason());
+        return requireWholeSeason(tableRecord(titles, table, "MIKAN_ABSOLUTE", "SELECTED_SERIES", review, matches));
+    }
+
     String cachedTiming(Integer id, Integer season) {
         if (id == null) return null;
         if (season != null) return TmdbTiming.encode(seriesAliases.runtimes(id, season));

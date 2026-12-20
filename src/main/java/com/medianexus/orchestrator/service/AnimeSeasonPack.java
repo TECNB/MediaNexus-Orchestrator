@@ -16,12 +16,20 @@ import java.util.regex.Pattern;
 /** 只核对公开种子目录，合集发布时间不能代替字幕组逐集发布日。 */
 public record AnimeSeasonPack(@JsonProperty("candidate_ref") String ref, @JsonProperty("tmdb_id") int tmdb,
                               int season, String btih, List<Long> sizes, @JsonProperty("median_bytes") long median,
-                              @JsonProperty("estimated_mbps") BigDecimal rate, boolean continuous) {
+                              @JsonProperty("estimated_mbps") BigDecimal rate, boolean continuous,
+                              @JsonProperty("first_episode") int firstEpisode) {
     private static final Pattern TORRENT = Pattern.compile(
             "https://(?:mikanani\\.me|mikanime\\.tv)/Download/[0-9]{8}/([a-fA-F0-9]{40})\\.torrent");
     private static final Pattern VIDEO = Pattern.compile("(?i)\\.(mkv|mp4|avi|m4v|ts|m2ts|webm)$");
     private static final Pattern EXTRA = Pattern.compile("(?i)(?:^|[\\W_])(?:sample|trailer|ncop|nced|ova|sp)\\d*(?:$|[\\W_])|特典|特别篇");
     private static final ReleaseTitleTagParser TAGS = new ReleaseTitleTagParser();
+
+    record Verified(AnimeSeasonPack pack, TorrentFileTable table, String title) {}
+
+    static Integer mainEpisode(String path) {
+        if (!VIDEO.matcher(path).find() || EXTRA.matcher(path).find()) return null;
+        return AnimeFollowService.releaseEpisode(path.substring(path.lastIndexOf('/') + 1));
+    }
 
     static boolean supported(String url) { return url != null && TORRENT.matcher(url).matches(); }
 
@@ -56,7 +64,7 @@ public record AnimeSeasonPack(@JsonProperty("candidate_ref") String ref, @JsonPr
             var heights = TAGS.parse(name).resolutionTags();
             if (!seasons.isEmpty() && !seasons.equals(expectedSeason)
                     || !heights.isEmpty() && !heights.equals(resolution)) return null;
-            Integer raw = AnimeFollowService.releaseEpisode(name);
+            Integer raw = mainEpisode(file.path());
             if (raw == null || raw <= 0 || file.sizeBytes() <= 0 || byEpisode.put(raw, file.sizeBytes()) != null)
                 return null;
         }
@@ -67,6 +75,6 @@ public record AnimeSeasonPack(@JsonProperty("candidate_ref") String ref, @JsonPr
         var sorted = sizes.stream().sorted().toList();
         long median = (sorted.get((count - 1) / 2) + sorted.get(count / 2)) / 2;
         return new AnimeSeasonPack(ref, tmdb, season, table.identity().btih(), sizes, median,
-                BigDecimal.valueOf(median).divide(BigDecimal.valueOf(180_000_000), 2, RoundingMode.HALF_UP), shift != 0);
+                BigDecimal.valueOf(median).divide(BigDecimal.valueOf(180_000_000), 2, RoundingMode.HALF_UP), shift != 0, byEpisode.firstKey());
     }
 }

@@ -85,6 +85,13 @@ final class ManualReleaseFiles {
     private final Set<String> bonusFiles = new HashSet<>();
     private static final Pattern HALF_EPISODE = Pattern.compile("^(.+?)\\s+-\\s+(\\d{1,3})\\.5(?=[ ._(\\[])");
     private int offset;
+    private boolean absoluteAnime;
+
+    void absoluteAnime() {
+        absoluteAnime = true;
+        if (target.priorEpisodes() <= 0 || target.expectedEpisodes() == null)
+            invalidTable("无法核实连续编号对应的前季集数");
+    }
     private static final Pattern CREDIT = Pattern.compile("(?i)(?:^|[ ._\\-])NC(?:OP|ED)[ ._\\-]*[0-9]{0,2}(?=$|[ ._\\[(-])");
     private static final Pattern ABSOLUTE = Pattern.compile("^(.+?)\\s+-\\s+(\\d{1,3})(?=[ ._(\\[])");
     private static final Pattern ORDINAL_EPISODE = Pattern.compile("(?i)\\d{1,2}(?:st|nd|rd|th)[ ._-]+season[ ._]+-[ ._]+(\\d{1,3})(?=[ ._(\\[])");
@@ -373,6 +380,8 @@ final class ManualReleaseFiles {
         // 仅剥离明确网址附件的最后一个后缀做危险路径检查，仍拒绝双后缀和异常父目录。
         String checked = seasonAttachment && name.toLowerCase(Locale.ROOT).endsWith(".url")
                 ? relative.substring(0, relative.length() - 4) : relative;
+        boolean archive = absoluteAnime && name.matches("(?i).+\\[(?:fonts|subtitles)]\\.zip");
+        if (archive) checked = relative.substring(0, relative.length() - 4);
         if (!adult && (UNSAFE_PATH.matcher(checked).find() || relative.endsWith("/"))) {
             invalid(path, bytes, "路径不安全或疑似伪装文件，不能隔离交付");
             return;
@@ -382,6 +391,10 @@ final class ManualReleaseFiles {
             return;
         }
         var file = new File(entries.size() + 1, path, name, bytes);
+        if (archive) {
+            entries.add(file.entry("RETAIN", null, null, "字体或字幕压缩包留在暂存区，不解压"));
+            return;
+        }
         if (!adult && rename.isSubtitle(name)) {
             if ((receiving || hasTable) && expected.merge(new Original(name, Long.toString(bytes)), -1, Integer::sum) < 0)
                 subtitleTableChanged = true;
@@ -490,13 +503,22 @@ final class ManualReleaseFiles {
         if (receiving) {
             Integer selected = assignments.remove(fileKey(name, bytes));
             // 只有原表和实收都同名唯一时才允许忽略字节数，避免误选另一版本。
-            if (selected == null && !repeatedNames.contains(name) && selectedNames.containsKey(name)) {
+            if (!absoluteAnime && selected == null && !repeatedNames.contains(name) && selectedNames.containsKey(name)) {
                 selected = assignments.remove(selectedNames.get(name));
                 if (selected != null) warnings.add("第 " + selected + " 集大小变化，按实收文件交付");
             }
             if (selected == null) {
+                if (absoluteAnime && AnimeSeasonPack.mainEpisode(name) != null)
+                    invalidTable("实收视频不在已核实的连续编号清单内");
                 if (!originalVideos.contains(name)) warnings.add("新增视频未选中：" + name);
                 entries.add(file.entry("RETAIN", null, null, "未匹配到所选视频，留在暂存区"));
+                return;
+            }
+            if (absoluteAnime) {
+                var raw = AnimeSeasonPack.mainEpisode(name);
+                if (raw == null || raw - target.priorEpisodes() != selected || repeatedNames.contains(name))
+                    invalidTable("实收视频与连续编号映射不符");
+                addVideo(file, rename.assignedVideo(name, fileTitle, target.season(), selected));
                 return;
             }
             var detected = episode(episodeName);
@@ -614,6 +636,13 @@ final class ManualReleaseFiles {
 
     private Entry subtitle(File file) {
         String name = file.name();
+        if (absoluteAnime) {
+            var raw = AnimeFollowService.releaseEpisode(name);
+            var video = raw == null ? null : videos.get(raw - target.priorEpisodes());
+            if (video == null || duplicateVideos.contains(video.episodeNumber()))
+                return file.entry("RETAIN", null, null, "字幕无法唯一对应连续编号，保留原字幕");
+            return matchedSubtitle(file, video);
+        }
         RenameResult detected = series ? episode(name.substring(0, name.lastIndexOf('.')) + ".mkv") : null;
         RenameResult video = videos.get(detected == null ? null : detected.episodeNumber());
         if (series && detected == null && !verifiedStems.isEmpty())
@@ -621,6 +650,11 @@ final class ManualReleaseFiles {
         if (video == null || duplicateVideos.contains(video.episodeNumber())
                 || !adult && !series && !movieSubtitleMatches(name))
             return file.entry(adult ? "UNKNOWN" : "RETAIN", null, null, "字幕无法唯一对应正片，保留原字幕");
+        return matchedSubtitle(file, video);
+    }
+
+    private Entry matchedSubtitle(File file, RenameResult video) {
+        String name = file.name();
         var normalized = SubtitleFilenamePlanner.automaticName(video.baseName(), name);
         String destination = normalized.orElse(name);
         String reason = normalized.isPresent() ? "与对应正片同名，保留字幕语言" : "保留原字幕名称和版本标记";
@@ -653,6 +687,8 @@ final class ManualReleaseFiles {
     }
 
     Result finish() {
+        if (absoluteAnime && (!recognized() || !completeSeason()))
+            invalidTable("未确认作品身份或连续编号未完整覆盖目标季");
         if (!joinedEpisodes.isEmpty() && (joinedEpisodes.size() != 1 || !videos.keySet().equals(joinedEpisodes)))
             conflict("连写别名声明的单集与视频集号不一致");
         if (catalogEpisode && conflictingYear) conflict("季集声明中的年份与目录首播年不一致");

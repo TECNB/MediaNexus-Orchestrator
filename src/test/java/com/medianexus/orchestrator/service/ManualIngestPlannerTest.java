@@ -137,6 +137,53 @@ class ManualIngestPlannerTest {
         assertThat(plan(other, "original.mp4").plan().expectedTargetNames()).containsExactly("original.mp4");
     }
 
+    @Test void continuousAnimePackUsesVerifiedFilesAndRechecksCatalog() {
+        var requested = ReleaseTarget.of("间谍过家家", null, null, null, 3, null);
+        var target = new ReleaseTarget(List.of("间谍过家家", "SPY x FAMILY"), null, 3, null, 13, false, 37);
+        when(aliases.enrich(18, requested)).thenReturn(target);
+        var safety = new ReleaseSubmissionSafety(mock(ReleaseFileTables.class),
+                new ReleaseFileAssessment(new MovieSeriesFileRenameService(), new ReleaseTitleTagParser()));
+        org.springframework.test.util.ReflectionTestUtils.setField(safety, "seriesAliases", aliases);
+        var id = new com.medianexus.orchestrator.integration.pansou.PanSouMagnetIdentity("a".repeat(40));
+        String magnet = "magnet:?xt=urn:btih:" + id.btih();
+        for (boolean green : List.of(true, false)) {
+            String template = green ? "[Studio GreenTea] Spy x Family [%s][WebRip][HEVC-10bit 1080p AAC ASSx2]"
+                    : "[云光字幕组] 间谍过家家第三季Spy x Family Season 3 [%s][简体双语][1080p]招募翻译";
+            var names = new java.util.ArrayList<String>();
+            for (int i = 38; i <= 50; i++) names.add(template.formatted(i) + (green ? ".mkv" : ".mp4"));
+            if (green) {
+                names.add("[Studio GreenTea] Spy x Family Season 3 [Fonts].zip");
+                names.add("[Studio GreenTea] Spy x Family Season 3 [Subtitles].zip");
+                names.add(template.formatted(38) + ".chs.ass");
+            }
+            var table = new com.medianexus.orchestrator.integration.guangya.TorrentFileTable(id,
+                    template.formatted(green ? "38-50" : "合集"), names.stream().map(name ->
+                    new com.medianexus.orchestrator.integration.guangya.TorrentFileTable.Entry(name, BYTES)).toList(), names.size() * BYTES);
+            var pack = AnimeSeasonPack.verify(table, "ref", 18, 3, 13, 37, 0, "1080p");
+            assertThat(pack.firstEpisode()).isEqualTo(38);
+            var verified = new AnimeSeasonPack.Verified(pack, table, "间谍过家家");
+            var evidence = safety.checkAnimePack(18, magnet, requested, verified);
+            var input = new Input("ANIME", 18, "间谍过家家", null, null, 3, null, evidence);
+            var result = plan(input, names.toArray(String[]::new));
+            assertThat(result.verdict()).as(result.checks().toString()).isEqualTo("PASS");
+            var suffix = green ? " 1080p WEBRip HEVC.mkv" : " 1080p.mp4";
+            assertThat(result.plan().expectedTargetNames()).contains("间谍过家家 - S03E01" + suffix, "间谍过家家 - S03E13" + suffix);
+            if (green) assertThat(result.plan().expectedTargetNames()).contains("间谍过家家 - S03E01 1080p WEBRip HEVC.zh-CN.ass").hasSize(14);
+            assertThat(plan(input, names.subList(1, names.size()).toArray(String[]::new)).verdict()).isEqualTo("STOP");
+            var duplicate = new java.util.ArrayList<>(names);
+            duplicate.add("duplicate/" + names.get(0));
+            assertThat(plan(input, duplicate.toArray(String[]::new)).verdict()).isEqualTo("STOP");
+            when(aliases.enrich(18, requested)).thenReturn(new ReleaseTarget(target.titles(), null, 3, null, 13, false, 36));
+            assertThat(plan(input, names.toArray(String[]::new)).verdict()).isEqualTo("STOP");
+            when(aliases.enrich(18, requested)).thenReturn(target);
+            var changed = new Input("ANIME", 18, "间谍过家家", null, null, 3, null,
+                    evidence.replaceFirst("bytes=" + BYTES, "bytes=1"));
+            assertThat(plan(changed, names.toArray(String[]::new)).verdict()).isEqualTo("STOP");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> safety.checkAnimePack(18, magnet + "b", requested, verified))
+                    .hasMessageContaining("无法核实");
+        }
+    }
+
     private Decision plan(Input input, String... names) {
         var files = java.util.Arrays.stream(names).map(path -> {
             int slash = path.lastIndexOf('/');

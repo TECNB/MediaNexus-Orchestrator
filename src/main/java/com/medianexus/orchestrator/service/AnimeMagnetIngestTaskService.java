@@ -267,6 +267,12 @@ public class AnimeMagnetIngestTaskService {
         String magnet = request.magnet().trim();
         String magnetHash = extractMagnetHash(magnet);
 
+        AnimeSeasonPack.Verified pack = null;
+        if (request.packRef() != null) {
+            if (!manualEnabled() || !magnet.equalsIgnoreCase("magnet:?xt=urn:btih:" + magnetHash))
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "自动换算需要独立暂存区和原合集磁力");
+            pack = animeFollow.requirePack(request.packRef(), magnetHash, tmdbId, season);
+        }
         String title = preferredTitle(request);
         String folderTitle = animeFolderTitle(request, title);
         String savePath = renderAnimePath(folderTitle, season);
@@ -311,7 +317,7 @@ public class AnimeMagnetIngestTaskService {
                         savePath
                 ),
                 ReleaseIngestMetadata.manual().withUnverifiedRisk(request.acceptUnverifiedRisk()),
-                null
+                null, pack
         );
         return response;
     }
@@ -368,7 +374,7 @@ public class AnimeMagnetIngestTaskService {
                         originalTask.getSavePath()
                 ),
                 releaseMetadata,
-                retryReference
+                retryReference, null
         );
     }
 
@@ -604,19 +610,28 @@ public class AnimeMagnetIngestTaskService {
         expected.add(name);
     }
 
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private AnimeFollowService animeFollow;
+
     private AnimeMagnetIngestTaskResponse insertTask(
             User user,
             AnimeTaskSeed seed,
             ReleaseIngestMetadata releaseMetadata,
-            TaskRetryReference retryReference
+            TaskRetryReference retryReference,
+            AnimeSeasonPack.Verified pack
     ) {
         String taskId = UUID.randomUUID().toString();
         boolean staged = manualEnabled();
         if (staged && seed.tmdbId() != null)
             mediaLibraryPresenceService.requireManualDestination("ANIME", seed.tmdbId(), seed.seasonNumber(), seed.savePath());
         String tempPath = staged ? manualPaths.media(taskId, "ANIME", seed.savePath()) : seed.savePath();
-        String evidence = staged ? submissionSafety.checkManualSeries(seed.tmdbId(), seed.magnet(),
-                ReleaseTarget.of(seed.title(), seed.name(), seed.nameCn(), null, seed.seasonNumber(), null), releaseMetadata) : null;
+        String evidence = null;
+        if (staged) {
+            var target = ReleaseTarget.of(seed.title(), seed.name(), seed.nameCn(), null, seed.seasonNumber(), null);
+            evidence = pack == null ? submissionSafety.checkManualSeries(seed.tmdbId(), seed.magnet(), target, releaseMetadata)
+                    : submissionSafety.checkAnimePack(seed.tmdbId(), seed.magnet(), target, pack);
+        }
         userActionQuotaService.consumeDailyContentCreate(user, UserActionType.MAGNET_INGEST_CREATE);
 
         AnimeMagnetIngestTask task = new AnimeMagnetIngestTask();

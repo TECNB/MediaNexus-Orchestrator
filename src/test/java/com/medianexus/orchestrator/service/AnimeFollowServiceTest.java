@@ -220,6 +220,23 @@ class AnimeFollowServiceTest {
         assertThat(AnimeFollowService.languageQuery(rule)).isEqualTo(rule.path("rss_link").asText());
     }
 
+    @Test void continuousPackIsBoundToCandidateOwnerHashAndSeason() throws Exception {
+        String ref = candidate();
+        var id = new PanSouMagnetIdentity("a".repeat(40));
+        var table = new TorrentFileTable(id, "暗部", List.of(new Entry("暗部 [38].mkv", 300),
+                new Entry("暗部 [39].mkv", 500)), 800);
+        var pack = AnimeSeasonPack.verify(table, ref, 321, 3, 2, 37, 0, "1080p");
+        @SuppressWarnings("unchecked")
+        var cache = (com.google.common.cache.Cache<String, AnimeSeasonPack.Verified>)
+                ReflectionTestUtils.getField(service, "verifiedPacks");
+        cache.put(ref + ":" + id.btih(), new AnimeSeasonPack.Verified(pack, table, "暗部"));
+        assertThat(service.requirePack(ref, id.btih(), 321, 3).table()).isSameAs(table);
+        assertThatThrownBy(() -> service.requirePack(ref, id.btih(), 321, 2)).hasMessageContaining("不符");
+        assertThatThrownBy(() -> service.requirePack(ref, "b".repeat(40), 321, 3)).hasMessageContaining("不符");
+        var other = new User(); other.setId(2L); when(auth.requireAdminUser()).thenReturn(other);
+        assertThatThrownBy(() -> service.requirePack(ref, id.btih(), 321, 3)).hasMessageContaining("不符");
+    }
+
     @Test void packRequiresUniqueCompleteSeasonAndChecksResolution() {
         var id = new PanSouMagnetIdentity("a".repeat(40));
         var files = List.of(new Entry("Spy x Family S3 - 01 [2160p AV1].mkv", 300L),
@@ -227,6 +244,8 @@ class AnimeFollowServiceTest {
         var table = new TorrentFileTable(id, "Spy", files, 820);
         var pack = AnimeSeasonPack.verify(table,"ref",1,3,2,37,0,"2160p");
         assertThat(pack.median()).isEqualTo(400L);
+        assertThat(pack.firstEpisode()).isOne();
+        assertThat(pack.continuous()).isFalse();
         assertThat(AnimeSeasonPack.verify(table,"ref",1,3,3,37,0,"2160p")).isNull();
         assertThat(AnimeSeasonPack.verify(table,"ref",1,2,2,37,0,"2160p")).isNull();
         assertThat(AnimeSeasonPack.verify(table,"ref",1,3,2,37,0,"1080p")).isNull();

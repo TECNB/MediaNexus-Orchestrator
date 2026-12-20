@@ -37,8 +37,14 @@ public record AnimeMagnetIngestTaskCreateRequest(
         Integer tmdbId,
         @Schema(description = "显式接受未取得文件表的风险；默认 false，不能绕过已知冲突或整理不安全")
         @JsonProperty("accept_unverified_risk")
-        boolean acceptUnverifiedRisk
+        boolean acceptUnverifiedRisk,
+        @JsonProperty("pack_ref") String packRef
 ) {
+    public AnimeMagnetIngestTaskCreateRequest(String magnet, String bgmId, String bgmUrl, String title,
+            String nameCn, String name, Integer seasonNumber, String themoviedbName, Integer tmdbId, boolean risk) {
+        this(magnet, bgmId, bgmUrl, title, nameCn, name, seasonNumber, themoviedbName, tmdbId, risk, null);
+    }
+
 
     public AnimeMagnetIngestTaskCreateRequest(String magnet, String bgmId, String bgmUrl, String title,
             String nameCn, String name, Integer seasonNumber, String themoviedbName, Integer tmdbId) {

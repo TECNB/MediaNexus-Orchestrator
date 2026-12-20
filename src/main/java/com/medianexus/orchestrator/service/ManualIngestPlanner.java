@@ -89,6 +89,9 @@ public class ManualIngestPlanner {
                     || input.submissionEvidence().startsWith("WHOLE_SERIES;")
                     || input.submissionEvidence().startsWith("SELECTED_ADMIN;"))) {
             inventory.receiveSelection(ReleaseSubmissionSafety.requiresIsolation(input.submissionEvidence()));
+            if ("ANIME".equals(input.category()) && input.submissionEvidence().startsWith("WHOLE_SERIES;")
+                    && input.submissionEvidence().lines().findFirst().orElse("").endsWith("; file_table_source=MIKAN_ABSOLUTE"))
+                inventory.absoluteAnime();
         }
         inventory.declaration(input.releaseTitle(), "发布标题");
         if (input.submissionEvidence() != null) readSubmission(inventory, input.submissionEvidence());

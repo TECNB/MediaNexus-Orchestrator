@@ -29,6 +29,18 @@ public class ReleaseFileAssessment {
         return review(target, sourceTitles, table, Map.of()).evidence();
     }
 
+    ReleaseFileEvidence absoluteAnime(ReleaseTarget target, List<String> titles, TorrentFileTable table,
+                                      Map<String, Integer> matches) {
+        var files = new ManualReleaseFiles(rename, tags, target, "ANIME", target.titles().get(0));
+        files.receiveSelection(true);
+        files.absoluteAnime();
+        for (var file : table.files()) {
+            var local = matches.get(ManualReleaseFiles.fileKey(file.path(), file.sizeBytes()));
+            files.expect(file.path(), Long.toString(file.sizeBytes()), local == null ? null : local.toString());
+        }
+        return inspect(target, titles, table, Map.of(), files).evidence();
+    }
+
     private record Review(ReleaseFileEvidence evidence, ManualReleaseFiles inventory, ManualReleaseFiles.Result result) {}
 
     private Review review(ReleaseTarget target, List<String> sourceTitles, TorrentFileTable table, Map<String, Integer> matches) {
