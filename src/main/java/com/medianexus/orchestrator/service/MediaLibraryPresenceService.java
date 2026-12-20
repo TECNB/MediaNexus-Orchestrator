@@ -60,14 +60,17 @@ public class MediaLibraryPresenceService {
         try {
             if ("ADMIN".equalsIgnoreCase(user.getRole())) {
                 var stock = replacement.inventory(category, id, season, null);
-                if (stock == null) return new MediaLibraryPresenceResponse(true, false, id, null, season);
+                if (stock == null) return new MediaLibraryPresenceResponse(true, false, id, null, season,
+                        false, null, null, java.util.List.of(), activeTask(category, id, season), null);
                 return new MediaLibraryPresenceResponse(true, true, id, null, season, true,
                         null, stock.revision(), stock.versions().stream().map(v -> new MediaLibraryPresenceResponse.Version(
                         v.id(), v.label(), v.parts().stream().map(p -> p.path()).filter(stock.migrations()::containsKey)
-                        .map(name -> name + " → " + stock.migrations().get(name)).toList())).toList(), null, null);
+                        .map(name -> name + " → " + stock.migrations().get(name)).toList())).toList(),
+                        activeTask(category, id, season), null);
             }
             String version = replacement.previewVersion(category, id, season);
-            return new MediaLibraryPresenceResponse(true, version != null, id, null, season, !movie || version == null, null, null);
+            return new MediaLibraryPresenceResponse(true, version != null, id, null, season, !movie || version == null,
+                    null, null, java.util.List.of(), activeTask(category, id, season), null);
         } catch (ManualReplacement.Conflict conflict) {
             return new MediaLibraryPresenceResponse(false, false, id, null, season, false, conflict.getMessage());
         } catch (EmbyClientException | IllegalStateException unavailable) {
@@ -245,6 +248,10 @@ public class MediaLibraryPresenceService {
             log.debug("active movie task lookup unavailable tmdbId={}", tmdbId, unavailable);
             return null;
         }
+    }
+
+    private String activeTask(String category, Integer tmdbId, Integer season) {
+        return "MOVIE".equals(category) ? activeMovieTask(tmdbId) : activeSeriesTask(tmdbId, season);
     }
 
     private String activeSeriesTask(Integer tmdbId, Integer season) {
