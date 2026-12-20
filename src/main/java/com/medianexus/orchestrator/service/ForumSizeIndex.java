@@ -29,6 +29,7 @@ final class ForumSizeIndex {
     private final AtomicInteger checked = new AtomicInteger();
     private volatile int total;
     private volatile long completed;
+    private boolean retrying;
     private CompletableFuture<Map<Long,List<String>>> current;
 
     ForumSizeIndex(LocalStrmDeletion pointers, CloudDrive2Properties cloud) {
@@ -39,7 +40,7 @@ final class ForumSizeIndex {
     @PreDestroy void stop() { workers.shutdownNow(); }
 
     String progress() {
-        return total == 0 ? "读取媒体库目录" : "已核对 " + checked.get() + " / " + total + " 个入口";
+        return retrying && total == 0 ? "重新读取媒体库目录" : total == 0 ? "读取媒体库目录" : "已核对 " + checked.get() + " / " + total + " 个入口";
     }
 
     synchronized Optional<Map<Long,List<String>>> snapshot() {
@@ -53,9 +54,19 @@ final class ForumSizeIndex {
         }
         if (!current.isDone()) return Optional.empty();
         try {
-            return Optional.of(current.join());
+            var snapshot = current.join();
+            retrying = false;
+            return Optional.of(snapshot);
         } catch (RuntimeException failed) {
             current = null;
+            total = 0;
+            if (!retrying && failed instanceof java.util.concurrent.CompletionException) {
+                retrying = true;
+                org.slf4j.LoggerFactory.getLogger(getClass()).warn("跨库查重索引读取异常，下一轮重建 type={}",
+                        failed.getCause() == null ? "unknown" : failed.getCause().getClass().getSimpleName());
+                return Optional.empty();
+            }
+            retrying = false;
             throw failed;
         }
     }

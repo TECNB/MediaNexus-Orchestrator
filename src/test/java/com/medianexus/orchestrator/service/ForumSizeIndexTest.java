@@ -50,4 +50,19 @@ class ForumSizeIndexTest {
             });
         } finally {index.stop();}
     }
+    @Test void retriesOneFailedScanBeforePublishing(@TempDir Path dir) throws Exception {
+        var cloud = new CloudDrive2Properties();
+        cloud.setMediaSourcePathPrefix(dir.toString());
+        var file = Files.createDirectories(dir.resolve("Media/Adult/JAV")).resolve("test.mp4");
+        Files.write(file, new byte[12]);
+        var pointers = mock(LocalStrmDeletion.class);
+        when(pointers.strmFiles(any())).thenThrow(new IllegalStateException()).thenReturn(List.of("entry"));
+        when(pointers.resolveMediaSourcePath("entry")).thenReturn(file.toString());
+        var index = new ForumSizeIndex(pointers,cloud);
+        try {
+            for (int i=0;i<150 && index.snapshot().isEmpty();i++) Thread.sleep(10);
+            assertEquals(1,index.snapshot().orElseThrow().size());
+            verify(pointers,times(2)).strmFiles(any());
+        } finally {index.stop();}
+    }
 }

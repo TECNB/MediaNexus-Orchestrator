@@ -25,4 +25,15 @@ class ForumRankingTest {
         for(String spec:List.of("1V 99MB","1V 11GB","1V 10P 1GB","11V 1GB","1V"))
             assertFalse(ForumRanking.reason(spec,100,10000).isEmpty());
     }
+    @Test void removesOnlyRecognizedSourceTagsBeforeTruncation(){
+        String work="【系列 115】第 2 集 自转与公转";
+        for(String prefix:List.of("【自转】【夸克+115+eD2k链接】","[115自转]【ED2K】",
+                "【自抓】【ED2K】","【自转】【115 】","【自转】 【夸克 115 】","【１１５网盘】")){
+            assertEquals(work,ForumDelivery.clean(prefix+work+" [1V 100MB]"));
+        }
+        assertEquals("115号作品",ForumDelivery.clean("115号作品"));
+        assertEquals("【自转的地球】",ForumDelivery.clean("【自转的地球】"));
+        assertEquals("片".repeat(48),ForumDelivery.clean("【自转】【115 ED2K】"+"片".repeat(52)));
+        assertThrows(IllegalArgumentException.class,()->ForumDelivery.clean("【自转】【115 ED2K】"));
+    }
 }

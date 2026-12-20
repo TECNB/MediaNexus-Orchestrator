@@ -57,13 +57,7 @@ class ForumDelivery {
         return name.matches("(?is).+\\.(mp4|mov|mkv|m4v|avi|ts|m2ts|wmv|webm|flv|mpg|mpeg)");
     }
     static String clean(String title){
-        String value=java.text.Normalizer.normalize(title,java.text.Normalizer.Form.NFKC)
-                .replaceAll("(?i)ed2k://\\S+|(?i)ed2k|电驴|色花堂|\\b20\\d{2}[-./]\\d{1,2}[-./]\\d{1,2}\\b"," ")
-                .replaceAll("(?i)\\d+(?:\\.\\d+)?\\s*(?:[gmt](?:i?b)?|[vp])(?![a-z])"," ")
-                .replaceAll("[\\p{Cntrl}/\\\\:*?\"<>|]+"," ").replaceAll("[【\\[(（][\\s,+._-]*[]】)）]"," ")
-                .replaceAll("\\s+"," ").replaceAll("^[\\s+_.-]+|[\\s+_.-]+$","");
-        if(value.isBlank())throw new IllegalArgumentException();
-        return value.substring(0,value.offsetByCodePoints(0,Math.min(48,value.codePointCount(0,value.length())))).strip();
+        return ForumTitle.clean(title);
     }
     private String remote(String path){return cloud.getIngestPathPrefix()+path;}
     private String mounted(String path){return cloud.getMediaSourcePathPrefix()+path;}
@@ -103,15 +97,19 @@ class ForumDelivery {
         }catch(Exception failure){
             // Discard partial in-memory changes when a database transaction has rolled back.
             String stage=j.plan.stage;
+            Throwable cause=failure;
+            while(cause.getCause()!=null && cause.getCause()!=cause)cause=cause.getCause();
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("论坛交付阶段异常 stage={} type={} line={}",stage,
-                    failure.getClass().getSimpleName(),Arrays.stream(failure.getStackTrace())
-                    .filter(frame->frame.getClassName().equals(ForumDelivery.class.getName()))
+                    cause.getClass().getSimpleName(),Arrays.stream(cause.getStackTrace())
+                    .filter(frame->frame.getClassName().startsWith(ForumDelivery.class.getPackageName()+".Forum"))
                     .map(StackTraceElement::getLineNumber).findFirst().orElse(-1));
             var persisted=store.decode(store.db.queryForObject("SELECT payload FROM forum_jobs WHERE tid=?",String.class,j.tid),Plan.class);
             j=new Job(j.tid,j.manual,j.title,j.day,j.rating,j.badge,persisted);
             j.plan.stage=stage;
             j.plan.polls=0;
-            save(j,art?"ART_FAILED":"FAILED","阶段未通过，请核对后重试",0);
+            String reason=failure instanceof java.util.concurrent.CompletionException && "跨库查重".equals(stage)
+                    ? "媒体库索引读取失败，未完成查重，请稍后重试" : "阶段未通过，请核对后重试";
+            save(j,art?"ART_FAILED":"FAILED",reason,0);
         }
     }
     private boolean claim(long tid,String key){
