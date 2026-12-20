@@ -1,0 +1,20 @@
+[Unit]
+Description=MediaNexus read-only PikPak %i
+After=docker.service network-online.target srv-media.mount
+Requires=docker.service srv-media.mount
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStartPre=/usr/local/sbin/require-media-volume
+ExecStart=/usr/bin/python3 /opt/medianexus-split-read/mount.py %i
+ExecStop=/usr/bin/fusermount3 -u /mnt/medianexus-read-%i
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=50
+UMask=0077
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

@@ -117,13 +117,17 @@ final class CloudDrive2PublicationTiming {
         verification.add(System.nanoTime() - start);
     }
 
+    private int publishedReads;
+
+    void publishedRead() { publishedReads++; }
+
     void report() {
         end();
         log.info("CD2_STAGED taskId={} phase={} elapsedMs={} ordinaryCount={} ordinaryMs={} forcedCount={} forcedMs={} "
-                        + "verifyCount={} verifyMs={} writeCount={} writeMs={} readsByReason={} writesByOperation={}",
+                        + "verifyCount={} verifyMs={} writeCount={} writeMs={} readsByReason={} writesByOperation={} rcloneReads={}",
                 task, phase, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
                 ordinary.count, ordinary.ms(), forced.count, forced.ms(), verification.count, verification.ms(),
-                writes.count, writes.ms(), readsByReason, writesByOperation);
+                writes.count, writes.ms(), readsByReason, writesByOperation, publishedReads);
     }
 
     private static final class Cost {

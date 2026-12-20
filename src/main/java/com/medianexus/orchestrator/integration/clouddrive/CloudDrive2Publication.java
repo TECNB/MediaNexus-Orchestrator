@@ -46,6 +46,7 @@ final class CloudDrive2Publication implements AutoCloseable {
     private static final int MAX_TREE_DEPTH = 64;
     static final long DIRECTORY = -1;
     private String lastDifference;
+    private final PublishedDirectory published;
     private final CloudDrive2FileOperations files;
     private final CloudDrive2Properties properties;
     private final IngestTargetRegistry registry;
@@ -61,6 +62,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         this.registry = registry;
         this.accounts = accounts;
         this.paths = paths;
+        this.published = PublishedDirectory.forAccount(paths);
     }
 
     @Override public void close() {
@@ -802,7 +804,8 @@ final class CloudDrive2Publication implements AutoCloseable {
 
         private FileCheck ordinary() {
             try {
-                return inspect(path -> read(path, false, step.operation() + "Check"));
+                var view = new View();
+                return inspect(hashes.isEmpty() ? view::observed : view::entries);
             } catch (CloudDrive2ClientException unavailable) {
                 return null;
             }
@@ -828,7 +831,7 @@ final class CloudDrive2Publication implements AutoCloseable {
         }
 
         private FileCheck proof(String attempt, Set<String> roots, View view) {
-            var result = inspect(view::entries);
+            var result = inspect(hashes.isEmpty() ? view::observed : view::entries);
             if (!roots.isEmpty() && (result.complete() || result.canRepair())) {
                 var current = new LinkedHashMap<>(after);
                 result.remaining().forEach(i -> current.put(step.sources().get(i), current.remove(step.targets().get(i))));
@@ -1133,8 +1136,21 @@ final class CloudDrive2Publication implements AutoCloseable {
             return present(entries(parent), parent, name);
         }
 
+        List<CloudDrive2FileEntry> observed(String path) {
+            // 来源身份、破坏性操作以及补移复核仍由 CD2 提供。
+            if (published != null && (forceReason == null || !Set.of("before_removeOld", "before_cleanup",
+                    "before_cleanupEmpty", "before_discard", "repairGate", "repairObservation").contains(forceReason))) {
+                var listed = published.list(path);
+                if (listed != null) {
+                    timing.publishedRead();
+                    return listed;
+                }
+            }
+            return entries(path);
+        }
+
         String check(String path, Function<List<CloudDrive2FileEntry>, String> compare) {
-            return compare.apply(entries(path));
+            return compare.apply(observed(path));
         }
     }
 

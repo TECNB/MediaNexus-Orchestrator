@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+case "$1" in
+TV) base=/srv/media/CloudNAS/PikPak-Media-B-Play ;;
+Adult) base=/srv/media/CloudNAS/PikPak ;;
+*) exit 2 ;;
+esac
+src=/mnt/medianexus-read-$1
+dest=$base/Media/$1
+case "$2" in
+start)
+  test "$(findmnt -rn -M "$src" -o FSTYPE,SOURCE | sort -u)" = "fuse.rclone medianexus-read-$1"
+  test -d "$dest" && test ! -L "$dest" || exit 3
+  test "$(findmnt -rn -T "$dest" -o TARGET | sort -u)" = "$base"
+  test "$(findmnt -rn -T "$dest" -o FSTYPE | sort -u)" = fuse
+  python3 - "$src" "$dest" <<'PY'
+import os,sys
+left,right = map(lambda d:set(os.listdir(d)),sys.argv[1:])
+if not left or left != right: raise SystemExit("root contents differ")
+PY
+  mount --bind "$src" "$dest" ;;
+stop)
+  test "$(findmnt -rn -T "$dest" -o SOURCE | sort -u)" = "medianexus-read-$1"
+  umount "$dest" ;;
+esac

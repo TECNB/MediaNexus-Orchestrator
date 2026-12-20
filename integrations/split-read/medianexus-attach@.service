@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish %i read mount under existing media paths
+BindsTo=medianexus-read@%i.service
+After=medianexus-read@%i.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /opt/medianexus-split-read/attach %i start
+ExecStop=/bin/bash /opt/medianexus-split-read/attach %i stop
+Restart=on-failure
+RestartSec=45
+
+[Install]
+WantedBy=multi-user.target
