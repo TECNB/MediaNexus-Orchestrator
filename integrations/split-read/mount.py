@@ -23,8 +23,7 @@ os.lseek(fd,0,0)
 exe='/opt/medianexus-rclone-pilot/rclone'
 os.execv(exe,[exe,'mount','media:Media/'+folder,'/mnt/medianexus-read-'+scope,'--config','/proc/self/fd/'+str(fd),
               '--devname','medianexus-read-'+scope,'--allow-other','--read-only','--dir-cache-time','1s',
-              '--attr-timeout','1s','--poll-interval','0','--vfs-cache-mode','full','--vfs-cache-max-size','512M',
-              '--cache-dir','/srv/media/replicas/runtime/rclone-read-'+scope,'--vfs-read-chunk-size','4M',
-              '--vfs-read-chunk-size-limit','64M','--vfs-read-chunk-streams','0','--buffer-size','2M',
-              '--vfs-read-ahead','8M','--contimeout','8s','--timeout','20s','--retries','1',
+              '--attr-timeout','1s','--poll-interval','0','--vfs-cache-mode','off',
+              '--vfs-read-chunk-size','64M','--vfs-read-chunk-size-limit','512M','--vfs-read-chunk-streams','0',
+              '--buffer-size','64M','--contimeout','8s','--timeout','12s','--retries','1',
               '--low-level-retries','2','--log-level','ERROR'])
