@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
 import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClientException;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -40,12 +41,22 @@ public class AnimeBackfillPreview {
         var stock = inventory.check(id, season);
         boolean verified = "VERIFIED".equals(stock.status());
         List<Integer> owned = verified ? stock.episodes() : List.of();
-        var schedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
+        JsonNode details;
+        try {
+            details = tmdb.getTvSeasonDetails(id, season, "zh-CN");
+        } catch (TmdbClientException unavailable) {
+            if (unavailable.getReason() != TmdbClientException.Reason.UPSTREAM || Thread.currentThread().isInterrupted())
+                throw unavailable;
+            // 作品和季度已由换源绑定校验。缺排期时仍核对 RSS，但不授权任何补集。
+            details = null;
+        }
+        var schedule = AnimeSeasonSchedule.from(details, null, season,
                 LocalDate.now(ZoneId.of("Asia/Shanghai")));
         var expected = payload.path("expected");
         boolean enabled = expected.path("rss").path("enabled").asBoolean()
                 && !expected.path("rule").path("archived").asBoolean() && !expected.path("rule").path("deleted").asBoolean();
-        String notice = !verified ? "库存待核实，仅可保存 RSS" : !enabled ? "订阅暂停中，仅可保存 RSS" : "";
+        String notice = !verified ? "库存待核实，仅可保存 RSS" : !enabled ? "订阅暂停中，仅可保存 RSS"
+                : schedule.expectedEpisodes().isEmpty() ? "季度排期待核实，仅可保存 RSS" : "";
         var wanted = schedule.airedEpisodes().stream().filter(n -> !owned.contains(n)).toList();
         var skipped = new HashMap<Integer,String>();
         var parents = new HashMap<Integer,String>();

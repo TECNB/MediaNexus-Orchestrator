@@ -174,6 +174,27 @@ class AnimeFollowBackfillTest {
         verify(releases,never()).acceptBackfill(any(),any(),any(),any());
     }
 
+    @Test void missingScheduleAllowsRssOnlyWithoutAuthorizingEpisodes() throws Exception {
+        var inspect = new AnimeBackfillPreview(ab, tmdb, inventory, batches, releases);
+        var intent = new AutoBangumiBindingRegistry.Intent("origin","url","raw","A",2,2,"",0,0,"ab","FX","FX",4059,7);
+        when(inventory.check(4059,2)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(1),"now"));
+        when(tmdb.getTvSeasonDetails(4059,2,"zh-CN")).thenThrow(new com.medianexus.orchestrator.integration.tmdb.TmdbClientException(
+                com.medianexus.orchestrator.integration.tmdb.TmdbClientException.Reason.UPSTREAM, "season unavailable"));
+        var payload = json.createObjectNode();
+        payload.putObject("expected").putObject("rss").put("enabled",true);
+        payload.putObject("replacement");
+        var response = json.readTree("""
+            {"rule_id":65,"season":2,"episode_offset":0,"resources":[{"episode":2,"eligible":true}],
+             "choices":[{"episode":2,"status":"FOUND","title":"A - 02"}]}
+            """);
+        when(ab.previewResources(65,payload.path("replacement"),List.of())).thenReturn(response);
+        var plan = inspect.inspect(65,intent,payload);
+        assertThat(plan.notice()).contains("仅可保存 RSS");
+        assertThat(plan.resources().get(0).selected()).isFalse();
+        assertThat(payload.path("approved").size()).isZero();
+        verifyNoInteractions(batches, releases);
+    }
+
     @Test void previewIncludesFallbackAndStopsWhenSourceChanged() throws Exception {
         aired();
         var inspect = new AnimeBackfillPreview(ab, tmdb, inventory, batches, releases);
