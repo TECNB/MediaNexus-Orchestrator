@@ -1,0 +1,36 @@
+package com.medianexus.orchestrator.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+class AnimeRuleReviewTest {
+    private final LocalDate start=LocalDate.of(2026,10,1);
+    private final AnimeSeasonSchedule season=new AnimeSeasonSchedule(List.of(1,2,3),List.of(1,2,3),List.of(),
+            Map.of(1,"2026-10-01",2,"2026-10-08",3,"2026-10-15"),null,true,true,false);
+
+    @Test void requiresDatedFirstEpisodeAndConsistentMapping() {
+        assertThat(AnimeRuleReview.inferOffset(season,Map.of(13,start,14,start.plusDays(8),15,start.plusDays(15)),12)).isEqualTo(-12);
+        assertThat(AnimeRuleReview.inferOffset(season,Map.of(1,start,2,start.plusDays(7),3,start.plusDays(14)),0)).isZero();
+        assertThat(AnimeRuleReview.inferOffset(season,Map.of(8,start,9,start.plusDays(7),10,start.plusDays(14)),0)).isNull();
+        assertThat(AnimeRuleReview.inferOffset(season,Map.of(13,start,14,start.plusDays(6),15,start.plusDays(15)),12)).isNull();
+    }
+
+    @Test void unrelatedReviewsCannotBeCleared() {
+        var rule=new ObjectMapper().createObjectNode().put("suggested_season_offset",-1)
+                .put("suggested_episode_offset",12).put("needs_review_reason","RSS显示S2，但TMDB只有1季（检测到第2部分从第13集开始，建议集数偏移+12）");
+        assertThat(AnimeRuleReview.seasonWarning(rule,2,12)).isTrue();
+        assertThat(AnimeRuleReview.seasonWarning(rule,2,10)).isFalse();
+        rule.put("needs_review_reason","Imported disabled");
+        assertThat(AnimeRuleReview.seasonWarning(rule,2,12)).isFalse();
+    }
+
+    @Test void dateOnlyWaitsTwoFullDaysAndSkipsUndatedEpisodes() {
+        assertThat(AnimeFollowBackfill.crossGroupReady("2026-10-01",start.plusDays(2))).isFalse();
+        assertThat(AnimeFollowBackfill.crossGroupReady("2026-10-01",start.plusDays(3))).isTrue();
+        assertThat(AnimeFollowBackfill.crossGroupReady(null,start.plusDays(10))).isFalse();
+    }
+}

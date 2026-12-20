@@ -63,6 +63,13 @@ class RssChange(BaseModel):
     replacement: Replacement
 
 
+class MappingReview(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    operation_id: UUID
+    expected: Snapshot
+    reviewed_offset: int = Field(le=0, ge=-99999)
+
+
 def snapshot(row):
     return row.model_dump(mode='json')
 
@@ -162,7 +169,8 @@ async def apply_rss(rule_id, body):
         rss = matching[0]
         if snapshot(rule) != body.expected.rule or snapshot(rss) != body.expected.rss:
             raise HTTPException(409, 'expected snapshot conflict')
-        new_url = body.replacement.rss_url
+        reviewing = isinstance(body, MappingReview)
+        new_url = old_url if reviewing else body.replacement.rss_url
         rules = (await session.execute(select(Bangumi))).scalars().all()
         if any(other.id != rule.id and {old_url, new_url}.intersection(urls(other.rss_link))
                for other in rules):
@@ -179,16 +187,31 @@ async def apply_rss(rule_id, body):
                         'rss_link', 'title_raw', 'group_name', 'season', 'season_offset', 'episode_offset',
                         'downloader_id', 'filter', 'title_aliases'))):
                 raise HTTPException(409, 'migration policy snapshot conflict')
-        for name in RULE_FIELDS:
-            setattr(rule, name, getattr(body.replacement, name))
-        rule.rss_link = new_url
-        rss.url = new_url
-        rss.parser = body.replacement.parser if body.replacement.parser in ('mikan', 'tmdb', 'parser') else 'parser'
+        if reviewing:
+            if rule.episode_type != 'episode' or rss.aggregate or rule.deleted != rule.archived:
+                raise HTTPException(409, 'not a regular subscription')
+            if policy_row is not None and policy.get('blocked_reason'):
+                raise HTTPException(409, 'migration blocked')
+            if rule.needs_review:
+                if (not re.fullmatch(r'RSS显示S[0-9]+，但TMDB只有[0-9]+季（检测到第[0-9]+部分从第[0-9]+集开始，建议集数偏移[+][0-9]+）',
+                                     rule.needs_review_reason or '') or body.reviewed_offset != rule.episode_offset):
+                    raise HTTPException(409, 'unresolved review')
+                rule.needs_review = False
+                rule.needs_review_reason = None
+                rule.suggested_season_offset = None
+                rule.suggested_episode_offset = None
+            rule.episode_offset = body.reviewed_offset
+        else:
+            for name in RULE_FIELDS:
+                setattr(rule, name, getattr(body.replacement, name))
+            rule.rss_link = new_url
+            rss.url = new_url
+            rss.parser = body.replacement.parser if body.replacement.parser in ('mikan', 'tmdb', 'parser') else 'parser'
         session.add(rule)
         session.add(rss)
         if policy_row is not None:
             policy = decode_value(policy_row.value)
-            for field in ('rss_link', 'title_raw', 'group_name'):
+            for field in ('rss_link', 'title_raw', 'group_name', 'episode_offset'):
                 policy['rule'][field] = getattr(rule, field)
             policy_row.value = json.dumps(policy, ensure_ascii=False, separators=(',', ':'))
             session.add(policy_row)
@@ -245,6 +268,17 @@ def create_router(plugin):
         except (SQLAlchemyError, ValueError, TypeError, KeyError):
             raise HTTPException(409, 'rule state could not be committed') from None
 
+    @router.post('/rules/{rule_id}/review')
+    async def review_mapping(rule_id: int, request: Request):
+        try:
+            body = MappingReview.model_validate_json(await request.body())
+        except ValueError:
+            raise HTTPException(422, 'invalid review') from None
+        try:
+            return await apply_rss(rule_id, body)
+        except (SQLAlchemyError, ValueError, TypeError, KeyError):
+            raise HTTPException(409, 'mapping review conflict') from None
+
     @router.post('/rules/{rule_id}/rss')
     async def replace_rss(rule_id: int, request: Request):
         try:
@@ -289,8 +323,8 @@ def create_router(plugin):
             raise HTTPException(503, 'legacy metadata unavailable') from None
 
     @router.get('/rules/{rule_id}/backfill')
-    async def backfill(rule_id: int, episodes: str):
-        return await discover(rule_id, episodes, None)
+    async def backfill(rule_id: int, episodes: str, allow_other: bool = True):
+        return await discover(rule_id, episodes, None, allow_other)
 
     @router.post('/rules/{rule_id}/resources')
     async def resources(rule_id: int, request: Request, episodes: str = ''):
@@ -298,9 +332,9 @@ def create_router(plugin):
             replacement = Replacement.model_validate_json(await request.body())
         except ValueError:
             raise HTTPException(422, 'invalid candidate') from None
-        return await discover(rule_id, episodes, replacement)
+        return await discover(rule_id, episodes, replacement, True)
 
-    async def discover(rule_id, episodes, replacement):
+    async def discover(rule_id, episodes, replacement, allow_other=True):
         from types import SimpleNamespace
         from module.models import Torrent
         if not episodes and replacement is not None:
@@ -338,7 +372,7 @@ def create_router(plugin):
             snapshot_rule.rss_link = replacement.rss_url
             for field in RULE_FIELDS:
                 setattr(snapshot_rule, field, getattr(replacement, field))
-        choices = await backfill_choices(snapshot_rule, rows, wanted, catalog if replacement else None)
+        choices = await backfill_choices(snapshot_rule, rows, wanted, catalog if replacement else None, allow_other)
         for item in choices:
             if item['status'] == 'FOUND':
                 torrent = SimpleNamespace(rss_id=rss_id, name=item['title'])
@@ -383,7 +417,7 @@ def fetch_feed_bytes(url):
     return data
 
 
-def read_releases(url):
+def read_releases(url, sizes=None):
     from xml.etree import ElementTree
     data = fetch_feed_bytes(url)
     if b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():
@@ -394,8 +428,18 @@ def read_releases(url):
         raise ValueError('invalid RSS') from None
     if channel is None:
         raise ValueError('missing RSS channel')
-    return [(item.findtext('title'), item.find('enclosure').get('url') if item.find('enclosure') is not None
-             else item.findtext('link')) for item in channel.findall('item')]
+    rows = []
+    for item in channel.findall('item'):
+        enclosure = item.find('enclosure')
+        reference = enclosure.get('url') if enclosure is not None else item.findtext('link')
+        rows.append((item.findtext('title'), reference))
+        if sizes is not None and reference:
+            length = enclosure.get('length') if enclosure is not None else None
+            if not length or length == '0':
+                length = item.findtext('.//{*}contentLength')
+            if length and re.fullmatch('[0-9]{1,12}', length):
+                sizes[reference] = int(length)
+    return rows
 
 
 def mikan_groups(url):
@@ -469,11 +513,11 @@ def parse_releases(rule, rows, source):
         if not group or len(group) > 128 or re.search(r'(?i)https?://|magnet:', group):
             continue
         # RSS changes retain the same local feed ID, so historical items require fresh title and group evidence.
-        if (source == 'HISTORY' or not scoped) and not matches_work(rule, parsed):
+        if (source in ('HISTORY', 'OTHER') or not scoped) and not matches_work(rule, parsed):
             continue
         if source == 'HISTORY' and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
             continue
-        if source == 'CURRENT' and not single_group and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
+        if source == 'CURRENT' and (not single_group or rule.group_name) and (not rule.group_name or group.casefold() != rule.group_name.casefold()):
             continue
         height, languages = resolution(parsed.resolution), subtitle_languages(parsed.subtitle)
         if not height or height < 720 or not languages:
@@ -509,14 +553,16 @@ def resource_details(rule, title, reference):
     return row
 
 
-async def backfill_choices(rule, history, episodes, catalog=None):
+async def backfill_choices(rule, history, episodes, catalog=None, allow_other=True):
     import asyncio
     origin = urlsplit(rule.rss_link)
     limited = asyncio.Semaphore(5)
 
+    sizes = {}
+
     async def read(url):
         async with limited:
-            return await asyncio.to_thread(read_releases, url)
+            return await asyncio.to_thread(read_releases, url, sizes)
 
     async def choose(episode, releases, source):
         options = [r for r in releases if r[0] == episode]
@@ -527,6 +573,11 @@ async def backfill_choices(rule, history, episodes, catalog=None):
         languages = subtitle_languages(rule.subtitle) or inferred[1]
 
         def rank(row):
+            if source == 'OTHER':
+                simplified = isinstance(row[5], tuple) and row[5][0]
+                recent = {r[0] for r in releases if r[3] == row[3] and episode - 3 <= r[0] < episode}
+                return (not simplified, height is not None and row[4] < height,
+                        -row[4], row[5] != languages, -len(recent), -sizes.get(row[2], 0))
             if row[4] != height:
                 return 2
             return 0 if row[5] == languages else 1
@@ -560,7 +611,7 @@ async def backfill_choices(rule, history, episodes, catalog=None):
     if len(found) < len(episodes):
         archived = parse_releases(rule, history, 'HISTORY')
         await asyncio.gather(*(choose(e, archived, 'HISTORY') for e in episodes if e not in found))
-    if len(found) < len(episodes):
+    if allow_other and len(found) < len(episodes):
         other = []
         try:
             groups = await asyncio.to_thread(mikan_groups, rule.rss_link)

@@ -39,14 +39,20 @@ public class AutoBangumiReleaseService {
         this.users = users; this.ingest = ingest; this.transaction = new TransactionTemplate(transactions); this.episodes = episodes;
     }
 
-    private record Backfill(Binding verified, String group, String operationId, String parent) {}
+    private record Backfill(Binding verified, String group, String operationId, String parent, Integer pausedRule) {}
 
     public Result acceptBackfill(Request request, Binding verified, String group, String operationId) {
-        return reserve(request, new Backfill(verified, group, operationId, null));
+        return reserve(request, new Backfill(verified, group, operationId, null, null));
     }
 
     Result retryBackfill(Request request, Binding verified, String group, String operationId, String parent) {
-        return reserve(request, new Backfill(verified, group, operationId, parent));
+        return reserve(request, new Backfill(verified, group, operationId, parent, null));
+    }
+
+    Result pausedBackfill(Request request, Binding verified, String group, String operationId, String parent) {
+        if (!verified.ruleId().equals(request.ruleId()) || !verified.instanceId().equals(request.instanceId()))
+            throw error(HttpStatus.CONFLICT, "暂停规则不匹配");
+        return reserve(request, new Backfill(verified, group, operationId, parent, Integer.valueOf(request.ruleId())));
     }
 
     public Result accept(Request request) {
@@ -61,7 +67,8 @@ public class AutoBangumiReleaseService {
         int parsed = episodes.regularEpisode(request.releaseTitle())
                 .orElseThrow(() -> error(HttpStatus.BAD_REQUEST, "Exactly one regular integer release episode required"));
         if (parsed != request.episode()) throw error(HttpStatus.BAD_REQUEST, "Release episode does not match payload");
-        var binding = bindings.resolve(request.instanceId(), request.ruleId());
+        var binding = backfill != null && backfill.pausedRule() != null
+                ? bindings.resolvePaused(backfill.pausedRule()) : bindings.resolve(request.instanceId(), request.ruleId());
         if (backfill != null && !binding.equals(backfill.verified()))
             throw error(HttpStatus.CONFLICT, "订阅绑定已变化，请重新核查库存");
         int expected;

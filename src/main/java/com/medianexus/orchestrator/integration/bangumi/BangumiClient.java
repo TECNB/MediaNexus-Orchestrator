@@ -112,6 +112,16 @@ public class BangumiClient {
         }
     }
 
+    /** Only a complete regular episode page can supplement a missing broadcast date. */
+    public JsonNode regularEpisodes(int subjectId) {
+        if (subjectId<=0) throw incomplete();
+        var page=get("/v0/episodes?subject_id="+subjectId+"&type=0&offset=0&limit=100");
+        var rows=page.path("data");
+        if (!rows.isArray() || page.path("offset").asInt(-1)!=0 || page.path("total").asInt(-1)!=rows.size())
+            throw incomplete();
+        return rows;
+    }
+
     private JsonNode get(String path) {
         HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getBaseUrl().replaceAll("/+$", "") + path))
                 .timeout(properties.getTimeout()).header("Accept", "application/json")

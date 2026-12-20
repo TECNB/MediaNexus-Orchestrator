@@ -72,6 +72,19 @@ public interface AutoBangumiReceiptMapper {
     int markBackfill(@Param("id") String id, @Param("group") String group, @Param("operationId") String operationId);
 
     @Select("""
+        SELECT COUNT(*) FROM anime_magnet_ingest_tasks t
+        JOIN (
+          SELECT task_id FROM autobangumi_release_receipts
+          WHERE tmdb_id=#{tmdbId} AND season_number=#{season} AND expected_episode=#{episode}
+          UNION ALL
+          SELECT task_id FROM autobangumi_episode_attempts
+          WHERE tmdb_id=#{tmdbId} AND season_number=#{season} AND expected_episode=#{episode}
+        ) r ON r.task_id=t.id
+        WHERE t.status='FAILED'
+        """)
+    int failedAttempts(@Param("tmdbId") int tmdbId, @Param("season") int season, @Param("episode") int episode);
+
+    @Select("""
         SELECT task_id FROM autobangumi_release_receipts
         WHERE tmdb_id=#{tmdbId} AND season_number=#{season} AND expected_episode=#{episode}
         """)

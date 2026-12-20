@@ -139,9 +139,17 @@ async def check_backfill(routes):
         assert fetch.call_count == 4
         assert results[0]['group'] == 'LoliHouse' and results[0]['btih'] == 'f' * 40, results
         assert results[1] == {'episode': 12, 'status': 'NOT_FOUND'}
+    with patch.object(routes, 'fetch_feed_bytes', side_effect=responses.__getitem__) as fetch:
+        waiting = await routes.backfill_choices(rule, [], [10], allow_other=False)
+        assert waiting[0]['status'] == 'NOT_FOUND' and fetch.call_count == 1
+    responses[rule.rss_link[:-1] + '3'] = best.replace(b'url="magnet:?xt=urn:btih:aaaa', b'length="800000000" url="magnet:?xt=urn:btih:aaaa')
+    with patch.object(routes, 'fetch_feed_bytes', side_effect=responses.__getitem__):
+        assert (await routes.backfill_choices(rule, [], [10]))[0]['group'] == 'Other'
     wrong = [('[Nix-Raws] 其他作品 - 10 [1080p][简繁内封]', 'magnet:?xt=urn:btih:' + 'b'*40),
              ('[Old] FX战士久留美 - 10 [1080p][简繁内封]', 'magnet:?xt=urn:btih:' + 'c'*40)]
     assert not routes.parse_releases(rule, wrong, 'HISTORY')
+    assert not routes.parse_releases(rule, wrong[:1], 'OTHER')
+    assert not routes.parse_releases(rule, wrong[1:], 'CURRENT')
     history = [('[Nix-Raws] FX战士久留美 - 10 [720p][简体]', 'magnet:?xt=urn:btih:' + 'b'*40)]
     with patch.object(routes, 'fetch_feed_bytes', side_effect=OSError):
         results = await routes.backfill_choices(rule, history, [10, 12])
@@ -372,6 +380,30 @@ async def check():
                 assert not restored['archived'] and not restored['deleted']
                 assert await rows(RSSItem) == feeds_before
                 assert next(r for r in await rows(Bangumi) if r['id'] == 832) == other_before
+                # A season warning may be cleared without resuming the rule or changing RSS or history.
+                async with Database() as db:
+                    await db.begin_write()
+                    db.session.add(Bangumi(id=835, official_title='Review', season=2, episode_offset=0,
+                        archived=True, deleted=True, needs_review=True, episode_type='episode',
+                        needs_review_reason='RSS显示S2，但TMDB只有1季（检测到第2部分从第13集开始，建议集数偏移+12）',
+                        suggested_episode_offset=12, suggested_season_offset=-1, rss_link='https://review.invalid/feed',
+                        downloader_id='medianexus-handoff'))
+                    db.session.add(RSSItem(id=945, name='Review', url='https://review.invalid/feed',
+                                           parser='tmdb', enabled=True, aggregate=False))
+                    await db.session.commit()
+                review = {'operation_id': str(uuid4()), 'reviewed_offset': 0, 'expected': {
+                    'rule': next(r for r in await rows(Bangumi) if r['id'] == 835),
+                    'rss': next(r for r in await rows(RSSItem) if r['id'] == 945)}}
+                review_path = PREFIX + '/rules/835/review'
+                denied = await client.post(review_path, json={**review, 'reviewed_offset': -12})
+                assert denied.status_code == 409
+                receipt = await client.post(review_path, json=review)
+                assert receipt.status_code == 200, receipt.status_code
+                assert (await client.post(review_path, json=review)).json() == receipt.json()
+                current = receipt.json()['rule']
+                assert current['deleted'] and current['archived'] and not current['needs_review']
+                assert receipt.json()['rss'] == review['expected']['rss']
+                assert (await client.post(review_path, json={**review, 'operation_id': str(uuid4())})).status_code == 409
         await check_migration_guard()
         print(json.dumps({'actualSdkHostLoaded': True, 'apiRouterFactory': True,
                           'atomicCas': True, 'flagsOffsetsAndHistoryPreserved': True,

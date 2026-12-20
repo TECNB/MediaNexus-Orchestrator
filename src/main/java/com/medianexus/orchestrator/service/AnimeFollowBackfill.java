@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import com.medianexus.orchestrator.config.AutoBangumiBridgeConfig.Binding;
 import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
 import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -23,12 +24,14 @@ public class AnimeFollowBackfill {
     private final AutoBangumiClient ab;
     private final AutoBangumiReleaseService releases;
     private final AnimeBackfillBatches batches;
+    private final AutoBangumiReceiptMapper receipts;
     @org.springframework.beans.factory.annotation.Autowired
     private SeasonDelivery delivery;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public AnimeFollowBackfill(AuthService auth, AutoBangumiBindingRegistry bindings, AnimeSeasonInventory inventory,
                                TmdbClient tmdb, AutoBangumiClient ab, AutoBangumiReleaseService releases,
-                               AnimeBackfillBatches batches) {
+                               AnimeBackfillBatches batches, AutoBangumiReceiptMapper receipts) {
         this.auth = auth;
         this.bindings = bindings;
         this.inventory = inventory;
@@ -36,6 +39,7 @@ public class AnimeFollowBackfill {
         this.ab = ab;
         this.releases = releases;
         this.batches = batches;
+        this.receipts = receipts;
     }
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
@@ -70,16 +74,33 @@ public class AnimeFollowBackfill {
     }
 
     Batch submit(int ruleId, UUID operation, boolean includeExceptions, JsonNode approved) {
-        return runBatch(ruleId, operation, includeExceptions, approved, null);
+        return runBatch(ruleId, operation, includeExceptions, approved, null, null);
+    }
+
+    record Maintenance(Binding binding, boolean paused, AnimeSeasonSchedule base, AnimeSeasonSchedule verified) {}
+
+    Batch automatic(Maintenance job, Set<Integer> selected) {
+        var binding=job.binding();
+        var eligible=new ArrayList<>(selected.stream().sorted()
+                .filter(n -> receipts.failedAttempts(binding.tmdbId(),binding.season(),n)<3).toList());
+        if (eligible.size()>6) Collections.rotate(eligible,(int)(java.time.Instant.now().getEpochSecond()/1800 % eligible.size()));
+        var safe=eligible.stream().limit(6).collect(Collectors.toSet());
+        if (safe.isEmpty()) return new Batch(UUID.randomUUID(),true,"已达自动重试上限",List.of());
+        return runBatch(Integer.parseInt(binding.ruleId()),UUID.randomUUID(),true,null,safe,job);
     }
 
     private Batch runBatch(int ruleId, UUID operation, boolean includeExceptions, JsonNode approved, Set<Integer> selected) {
-        long owner = auth.requireAdminUser().getId();
+        return runBatch(ruleId, operation, includeExceptions, approved, selected, null);
+    }
+
+    private Batch runBatch(int ruleId, UUID operation, boolean includeExceptions, JsonNode approved,
+                           Set<Integer> selected, Maintenance job) {
+        long owner = job == null ? auth.requireAdminUser().getId() : job.binding().userId();
         if (!batches.begin(operation, ruleId, owner)) return batches.read(operation, ruleId, owner);
         var results = new TreeMap<Integer, Item>();
         String message;
         try {
-            message = fill(ruleId, operation, results, includeExceptions, approved, selected);
+            message = fill(ruleId, operation, results, includeExceptions, approved, selected, job);
         } catch (RuntimeException unavailable) {
             message = "绑定、排期或任务状态待核实，请先刷新追更记录。";
         }
@@ -88,11 +109,15 @@ public class AnimeFollowBackfill {
         return response;
     }
 
-    private String fill(int ruleId, UUID operation, Map<Integer, Item> results, boolean includeExceptions, JsonNode approved, Set<Integer> selected) {
-        var binding = bindings.resolve("oracle-ab", Integer.toString(ruleId));
+    private String fill(int ruleId, UUID operation, Map<Integer, Item> results, boolean includeExceptions, JsonNode approved, Set<Integer> selected, Maintenance job) {
+        var binding = job!=null && job.paused() ? bindings.resolvePaused(ruleId) : bindings.resolve("oracle-ab", Integer.toString(ruleId));
+        if (job!=null && !binding.equals(job.binding())) return "订阅已变化，跳过本轮";
         int id = binding.tmdbId(), season = binding.season();
-        var schedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
+        var currentSchedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
                 LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        if (job!=null && (!currentSchedule.expectedEpisodes().equals(job.base().expectedEpisodes())
+                || !currentSchedule.dates().equals(job.base().dates()))) return "排期发生变化，等待重新核实";
+        var schedule=job==null ? currentSchedule : job.verified();
         if (schedule.airedEpisodes().isEmpty()) return "未找到可核实的已播正片，未提交。";
         var stock = inventory.check(id, season);
         if (!"VERIFIED".equals(stock.status())) return "暂时无法确认库存，未提交补集。";
@@ -129,7 +154,12 @@ public class AnimeFollowBackfill {
         }
         if (!candidates.isEmpty()) {
             batches.save(new Batch(operation, false, "正在匹配 RSS", List.copyOf(results.values())));
-            var choices = choices(binding, candidates);
+            var choices = new HashMap<Integer,JsonNode>();
+            var groups = candidates.stream().collect(Collectors.partitioningBy(n ->
+                    job == null || crossGroupReady(schedule.dates().get(n), LocalDate.now(ZoneId.of("Asia/Shanghai")))));
+            groups.forEach((allow, numbers) -> {
+                if (!numbers.isEmpty()) choices.putAll(choices(binding,numbers,allow));
+            });
             var fresh = inventory.check(id, season);
             var blocked = batches.otherTasks(id, season, candidates);
             var current = delivery.check(target);
@@ -143,7 +173,7 @@ public class AnimeFollowBackfill {
                 else if (approved != null && !matches(approved.path(String.valueOf(episode)), choices.get(episode),
                         parents.getOrDefault(episode, "")))
                     outcome = new Item(episode, "SKIPPED", "资源或任务已变化，请重新核对", null, null, null);
-                else outcome = submitChoice(binding, operation, episode, choices.get(episode), parents.get(episode));
+                else outcome = submitChoice(binding, operation, episode, choices.get(episode), parents.get(episode), job);
                 results.put(episode, outcome);
                 batches.save(new Batch(operation, false, "正在提交补集任务", List.copyOf(results.values())));
             }
@@ -151,16 +181,23 @@ public class AnimeFollowBackfill {
         return "本次补集核查完成。";
     }
 
-    private Map<Integer, JsonNode> choices(Binding binding, List<Integer> candidates) {
+    // Only dates are known. Count two full days after the end of the broadcast day.
+    static boolean crossGroupReady(String date, LocalDate today) {
+        return date!=null && LocalDate.parse(date).plusDays(2).isBefore(today);
+    }
+
+    private Map<Integer, JsonNode> choices(Binding binding, List<Integer> candidates, boolean allowOtherGroups) {
         String list = candidates.stream().map(String::valueOf).collect(Collectors.joining(","));
         try {
-            JsonNode payload = ab.read("plugins/medianexus-bridge/rules/" + binding.ruleId() + "/backfill?episodes=" + list);
+            JsonNode payload = ab.read("plugins/medianexus-bridge/rules/" + binding.ruleId() + "/backfill?episodes=" + list
+                    + (allowOtherGroups ? "" : "&allow_other=false"));
             if (!binding.ruleId().equals(payload.path("rule_id").asText()) || !payload.path("choices").isArray()
                     || payload.path("season").asInt() != binding.season() || !payload.path("episode_offset").isIntegralNumber()
                     || payload.path("episode_offset").asInt() != binding.episodeOffset()) return Map.of();
             var choices = new HashMap<Integer, JsonNode>();
             for (JsonNode row : payload.path("choices")) {
-                if (!row.path("episode").isIntegralNumber() || choices.put(row.path("episode").asInt(), row) != null) return Map.of();
+                if (!candidates.contains(row.path("episode").asInt()) || !allowOtherGroups && "OTHER".equals(row.path("source").asText())
+                        || !row.path("episode").isIntegralNumber() || choices.put(row.path("episode").asInt(), row) != null) return Map.of();
             }
             return choices;
         } catch (AutoBangumiClient.ApiFailure unavailable) {
@@ -174,7 +211,7 @@ public class AnimeFollowBackfill {
                 && approval.path("source").equals(row.path("source"));
     }
 
-    private Item submitChoice(Binding binding, UUID operation, int episode, JsonNode choice, String parent) {
+    private Item submitChoice(Binding binding, UUID operation, int episode, JsonNode choice, String parent, Maintenance job) {
         String status = choice == null ? "" : choice.path("status").asText();
         if ("PROTECTED".equals(status)) return new Item(episode, "VERIFY", "已有文件或命中排除规则，暂未补集", null, null, null);
         if ("NOT_FOUND".equals(status)) return new Item(episode, status, "当前没有匹配的中文单集", null, null, null);
@@ -186,7 +223,8 @@ public class AnimeFollowBackfill {
         try {
             var request = new AutoBangumiReleaseService.Request(binding.instanceId(), binding.ruleId(), "magnet:?xt=urn:btih:" + hash,
                     choice.path("title").asText(""), Math.subtractExact(episode, binding.episodeOffset()));
-            var result = parent == null ? releases.acceptBackfill(request, binding, group, operation.toString())
+            var result = job!=null && job.paused() ? releases.pausedBackfill(request,binding,group,operation.toString(),parent)
+                    : parent == null ? releases.acceptBackfill(request, binding, group, operation.toString())
                     : releases.retryBackfill(request, binding, group, operation.toString(), parent);
             if ("DUPLICATE".equals(result.disposition())) return new Item(episode, "SKIPPED", "此集正在处理，已跳过", null, null, result.taskId());
             return new Item(episode, "SUBMITTED", "已接单，等待调度", group, source, result.taskId());

@@ -48,6 +48,16 @@ public class AnimeFollowRssChanges implements ApplicationRunner {
     }
     public record Change(String operationId,int ruleId,long ownerId,JsonNode payload,
                          AutoBangumiBindingRegistry.Intent oldIntent,AutoBangumiBindingRegistry.Intent newIntent,String status) {}
+    java.util.Set<Integer> automaticPauses() {
+        return java.util.Set.copyOf(jdbc.queryForList("""
+            SELECT c.rule_id FROM anime_follow_rss_changes c
+            WHERE c.status='CONFIRMED' AND JSON_EXTRACT(c.payload,'$.automatic')=true
+            AND NOT EXISTS (SELECT 1 FROM anime_follow_rss_changes later
+              WHERE later.rule_id=c.rule_id AND later.status='CONFIRMED' AND later.operation_id<>c.operation_id
+                AND later.created_at>=c.created_at)
+            """,Integer.class));
+    }
+
     public Change pending(int ruleId) {
         return rows("SELECT * FROM anime_follow_rss_changes WHERE rule_id=? AND status='SENDING' ORDER BY created_at",ruleId)
                 .stream().findFirst().orElse(null);

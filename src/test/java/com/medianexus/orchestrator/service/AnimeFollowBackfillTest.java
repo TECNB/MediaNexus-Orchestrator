@@ -20,7 +20,9 @@ class AnimeFollowBackfillTest {
     private final AnimeSeasonInventory inventory = mock(AnimeSeasonInventory.class);
     private final AutoBangumiReleaseService releases = mock(AutoBangumiReleaseService.class);
     private final AnimeBackfillBatches batches = mock(AnimeBackfillBatches.class);
-    private final AnimeFollowBackfill backfill = new AnimeFollowBackfill(auth, bindings, inventory, tmdb, ab, releases, batches);
+    private final com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper receipts =
+            mock(com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper.class);
+    private final AnimeFollowBackfill backfill = new AnimeFollowBackfill(auth, bindings, inventory, tmdb, ab, releases, batches,receipts);
     private final SeasonDelivery delivery = mock(SeasonDelivery.class);
     @org.junit.jupiter.api.BeforeEach void stock() {
         org.springframework.test.util.ReflectionTestUtils.setField(backfill, "delivery", delivery);
@@ -70,6 +72,34 @@ class AnimeFollowBackfillTest {
         assertThat(owned).hasSize(10);
         verify(ab, never()).subscribe(any(), any());
         verify(ab, never()).applyRssChange(anyInt(), any());
+    }
+
+    @Test void automaticSplitsWaitWindowsAndDoesNotTrustAnEarlyFallback() throws Exception {
+        var today=java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"));
+        var details=json.readTree("""
+            {"season_number":1,"episodes":[{"episode_number":1,"air_date":"2020-01-01"},
+             {"episode_number":2,"air_date":"%s"},{"episode_number":3,"air_date":"2020-01-02"}]}
+            """.formatted(today.minusDays(1)));
+        var schedule=AnimeSeasonSchedule.from(details,null,1,today);
+        when(bindings.resolve("oracle-ab","65")).thenReturn(binding);
+        when(batches.begin(any(),eq(65),eq(7L))).thenReturn(true);
+        when(inventory.check(4059,1)).thenReturn(new AnimeSeasonInventory.Snapshot("VERIFIED",List.of(),"now"));
+        when(tmdb.getTvSeasonDetails(4059,1,"zh-CN")).thenReturn(details);
+        when(receipts.failedAttempts(4059,1,3)).thenReturn(3);
+        String route="plugins/medianexus-bridge/rules/65/backfill?episodes=";
+        when(ab.read(route+"1")).thenReturn(json.readTree("""
+            {"rule_id":65,"season":1,"episode_offset":0,"choices":[{"status":"NOT_FOUND","episode":1}]}
+            """));
+        when(ab.read(route+"2&allow_other=false")).thenReturn(json.readTree("""
+            {"rule_id":65,"season":1,"episode_offset":0,"choices":[{"episode":2,"status":"FOUND","source":"OTHER",
+             "title":"FX - 02","group":"Other","btih":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            """));
+        var result=backfill.automatic(new AnimeFollowBackfill.Maintenance(binding,false,schedule,schedule),java.util.Set.of(1,2,3));
+        assertThat(result.results()).extracting(AnimeFollowBackfill.Item::episode).containsExactly(1,2);
+        verify(ab).read(route+"1");
+        verify(ab).read(route+"2&allow_other=false");
+        verify(releases,never()).acceptBackfill(any(),any(),any(),any());
+        verifyNoInteractions(auth);
     }
 
     private void admin() {

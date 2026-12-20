@@ -87,6 +87,37 @@ public class AnimeFollowRuleState {
         }
     }
 
+    State automaticPause(int id, AutoBangumiBindingRegistry.Intent intent, JsonNode snapshot) {
+        synchronized (follow) {
+            if (changes.pending(id)!=null) return unknown(id);
+            var rule=bindings.inspectRule(id);
+            if (!snapshot.equals(rule) || !bindings.matches(intent,rule) || rule.path("deleted").asBoolean(true)
+                    || rule.path("archived").asBoolean(true) || rule.path("needs_review").asBoolean(true))
+                return cancelled(id);
+            var rss=feed(rule);
+            if (!rss.path("enabled").asBoolean()) return cancelled(id);
+            String operation=UUID.randomUUID().toString();
+            var payload=json.createObjectNode().put("operation_id",operation).put("enabled",false);
+            var expected=payload.putObject("expected");
+            expected.set("rule",rule);
+            expected.set("rss",rss);
+            var change=new Change(operation,id,intent.owner(),payload.deepCopy().put("automatic",true),intent,intent,"SENDING");
+            changes.beginState(change,follow.seasonKey(intent));
+            try { return verify(change,ab.applyRuleState(id,payload)); }
+            catch (AutoBangumiClient.ApiFailure failure) {
+                if ("AutoBangumi HTTP_409".equals(failure.getMessage())) {
+                    changes.cancelled(operation);
+                    return cancelled(id);
+                }
+                return unknown(id);
+            }
+        }
+    }
+
+    void recoverPause(Change pending) {
+        synchronized (follow) { reconcile(pending,pending.ownerId()); }
+    }
+
     public State inspect(UUID operation) {
         long owner = auth.requireAdminUser().getId();
         synchronized (follow) {

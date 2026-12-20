@@ -481,8 +481,14 @@ public class AnimeFollowService {
         return rows;
     }
 
+    Map<Integer,LocalDate> episodeEvidence(JsonNode rule) {
+        var result = new HashMap<Integer,LocalDate>();
+        matchingEpisodes(rule, fetchFeed(rule.path("rss_link").asText())).forEach((n,item) -> result.put(n,item.published()));
+        return result;
+    }
+
     // 前序正片季必须齐全，季 0 为特别篇，不计入连续编号。
-    private static int priorEpisodes(JsonNode details, int season) {
+    static int priorEpisodes(JsonNode details, int season) {
         if (season <= 1 || details == null || !details.path("seasons").isArray()) return 0;
         Set<Integer> seen = new HashSet<>();
         long count = 0;

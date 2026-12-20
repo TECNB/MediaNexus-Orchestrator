@@ -56,6 +56,8 @@ medianexus:
       strict-host-key-checking: ${MEDIANEXUS_DB_SSH_STRICT_HOST_KEY_CHECKING:false}
       connect-timeout: ${MEDIANEXUS_DB_SSH_CONNECT_TIMEOUT:15s}
   auto-bangumi:
+    maintenance-initial: PT2M
+    maintenance-interval: PT30M
     base-url: ${MEDIANEXUS_AUTO_BANGUMI_BASE_URL:}
     api-token: ${MEDIANEXUS_AUTO_BANGUMI_API_TOKEN:}
     downloader-id: ${MEDIANEXUS_AUTO_BANGUMI_DOWNLOADER_ID:}

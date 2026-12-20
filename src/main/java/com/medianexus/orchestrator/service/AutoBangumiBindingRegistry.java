@@ -136,6 +136,24 @@ public class AutoBangumiBindingRegistry implements ApplicationRunner {
         return new Binding(instance, ruleId, intent.title(), intent.originalTitle(), intent.tmdbId(), intent.season(), intent.episodeOffset(), intent.owner());
     }
 
+    Intent registered(int id,JsonNode rule) {
+        var known=load(key(origin(),rule.path("rss_link").asText()));
+        if (known==null || !Objects.equals(known.ruleId(),id) || !matches(known.intent(),rule)
+                || known.intent().owner()<=0 || !Objects.equals(config.getDownloaderId(),known.intent().downloaderId())
+                || config.getDownloaderId()==null || config.getDownloaderId().isBlank()
+                || "migration-disabled".equals(config.getDownloaderId())) return null;
+        return known.intent();
+    }
+
+    /** Only the maintenance path may submit against a paused rule. Never registers a new binding. */
+    Binding resolvePaused(int id) {
+        var rule = inspectRule(id);
+        var i=registered(id,rule);
+        if (i==null || !rule.path("deleted").asBoolean() || !rule.path("archived").asBoolean()
+                || rule.path("needs_review").asBoolean(true)) throw bad("暂停规则的身份或下载配置待核实");
+        return new Binding("oracle-ab",String.valueOf(id),i.title(),i.originalTitle(),i.tmdbId(),i.season(),i.episodeOffset(),i.owner());
+    }
+
     /** Existing rule binding never edits AB, starts downloads or adopts an arbitrary destination. */
     public Binding bindExisting(int id, long owner) {
         JsonNode rule = inspectRule(id);
