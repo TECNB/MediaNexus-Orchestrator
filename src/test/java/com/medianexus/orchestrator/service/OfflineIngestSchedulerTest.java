@@ -706,6 +706,30 @@ class OfflineIngestSchedulerTest {
     }
 
     @Test
+    void missingAnimeEpisodeTransfersOnlyItsOwnClaimForRepeatedChecks() throws Exception {
+        var client = mappedClient();
+        var id = java.util.UUID.randomUUID().toString();
+        var upstream = "pat:media:original";
+        var path = "/season/autobangumi-" + id;
+        when(client.offlineTaskInfo(upstream)).thenReturn(new OpenListOfflineTaskInfo(upstream, 4, "missing", 0, null, ""));
+        try (var scheduler = new OfflineIngestScheduler(client);
+             var context = IngestStageTiming.task("anime", id)) {
+            var future = scheduler.enqueue(path, "resource", Duration.ofMillis(30), Duration.ofMillis(10),
+                    submission(upstream, new CountDownLatch(1)));
+            assertThatThrownBy(() -> future.get(2, TimeUnit.SECONDS)).hasMessageContaining("OFFLINE_UNRESOLVED");
+            verify(client, never()).cancelOfflineTask(anyString());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (scheduler.occupant(client.offlineDirectoryForPath(path)) != null && System.nanoTime() < deadline)
+                TimeUnit.MILLISECONDS.sleep(5);
+            assertThat(scheduler.alternativeReleaseAvailable(path, "other")).isFalse();
+            scheduler.completeRestartClaim("anime:unrelated", "resource");
+            assertThat(scheduler.alternativeReleaseAvailable("/alias", "resource")).isFalse();
+            scheduler.completeRestartClaim("anime:" + id, "resource");
+            assertThat(scheduler.alternativeReleaseAvailable(path, "resource")).isTrue();
+        }
+    }
+
+    @Test
     void immediateCancelCompletionRetainsClaimsWithoutBlockingOtherDownloads() throws Exception {
         var client = mappedClient();
         var canceled = new java.util.concurrent.atomic.AtomicBoolean();

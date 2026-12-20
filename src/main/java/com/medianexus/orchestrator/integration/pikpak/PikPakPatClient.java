@@ -632,6 +632,22 @@ public class PikPakPatClient {
         return mapTask(taskId, taskBody(result.body));
     }
 
+    /** 单次只读观测，404 仅在原账号活动队列确实为空且原暂存目录可读、为空时才提供复核依据。 */
+    public String missingEpisodeDirectory(String taskId, String path) {
+        Parsed parsed = parse(taskId);
+        if (!parsed.account.equals(requiredAccount(path)) || usesAdultAccount(path)) return null;
+        if (!"missing".equals(task(taskId).status())) return null;
+        var active = send("GET", tasksQuery(""), parsed.account.token, null);
+        if (active.status != 200 || active.body == null || !active.body.path("tasks").isArray()
+                || !active.body.path("tasks").isEmpty()
+                || active.body.hasNonNull("next_page_token") && !"".equals(active.body.path("next_page_token").asText())) return null;
+        try (var round = readRound()) {
+            String directory = directoryId(path);
+            if (directory == null || directory.isBlank() || !children(parsed.account, directory).isEmpty()) return null;
+            return directory;
+        }
+    }
+
     public void cancelActiveDownload(String taskId) {
         Parsed parsed = parse(taskId);
         HttpResult current = send("GET", "/drive/v1/tasks/" + enc(parsed.rawId), parsed.account.token, null);

@@ -711,6 +711,16 @@ public class OfflineIngestScheduler implements AutoCloseable {
             cancelTimedOut(job);
             return;
         }
+        if (isMissingEpisode(job, snapshot)) {
+            if (System.nanoTime() - job.startedAt < job.timeout.toNanos()) {
+                scheduleQuery(job);
+                return;
+            }
+            hold(job, "原下载记录缺失，保留认领等待复核", null);
+            stopTrackingUnknownDownload(job);
+            deferEpisode(job);
+            return;
+        }
         Integer state = snapshot.state();
         if (Integer.valueOf(2).equals(state) && Integer.valueOf(100).equals(snapshot.progress())) {
             job.downloadCompletedAt = System.nanoTime();
@@ -811,9 +821,27 @@ public class OfflineIngestScheduler implements AutoCloseable {
         scheduleHeldRecheck(job);
     }
 
+    private boolean isMissingEpisode(Job job, OpenListOfflineTaskInfo snapshot) {
+        return "missing".equals(snapshot.status()) && job.upstreamId.startsWith("pat:")
+                && job.timingContext != null && "anime".equals(job.timingContext.taskType())
+                && job.path.endsWith("/autobangumi-" + job.timingContext.taskId());
+    }
+
+    /** 将未决单集移交给同一任务的持久化复核，始终保持目录及 hash 的排他认领。 */
+    private synchronized void deferEpisode(Job job) {
+        if (job.failureCheckpointPending || !job.unresolved) return;
+        retainRestartClaim(jobOwner(job), job.path, job.hash, job.directory);
+        job.unresolved = false;
+        release(job);
+    }
+
     private void settleCancellation(Job job, OpenListOfflineTaskInfo snapshot) {
         if (job.failureCheckpointPending) {
             scheduleHeldRecheck(job);
+            return;
+        }
+        if (isMissingEpisode(job, snapshot)) {
+            deferEpisode(job);
             return;
         }
         if (Integer.valueOf(2).equals(snapshot.state()) && Integer.valueOf(100).equals(snapshot.progress())) {

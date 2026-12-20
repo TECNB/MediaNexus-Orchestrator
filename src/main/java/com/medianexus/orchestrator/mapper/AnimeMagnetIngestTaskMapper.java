@@ -9,6 +9,31 @@ import org.apache.ibatis.annotations.Update;
 @Mapper
 public interface AnimeMagnetIngestTaskMapper extends BaseMapper<AnimeMagnetIngestTask> {
 
+    String EXPIRED_EPISODE = """
+            source_type='AUTOBANGUMI' AND status='FAILED' AND stage='failed'
+            AND openlist_task_id LIKE 'pat:%' AND organized_count=0
+            AND (LOCATE('[OFFLINE_UNRESOLVED] 离线下载超时',error_message)=1
+                 OR LOCATE('[OFFLINE_UNRESOLVED] 原下载记录缺失',error_message)=1)
+            AND NOT EXISTS (SELECT 1 FROM library_organization_journal j
+                             WHERE j.task_type='anime' AND j.task_id=anime_magnet_ingest_tasks.id)
+            AND NOT EXISTS (SELECT 1 FROM autobangumi_episode_attempts a
+                             WHERE a.parent_id=anime_magnet_ingest_tasks.id)
+            """;
+
+    @Select("SELECT id,tmdb_id,season_number,title,name,save_path,temp_path,magnet_hash,openlist_task_id,error_message "
+            + "FROM anime_magnet_ingest_tasks WHERE " + EXPIRED_EPISODE)
+    java.util.List<AnimeMagnetIngestTask> expiredEpisodes();
+
+    @Update("""
+            UPDATE anime_magnet_ingest_tasks
+            SET error_message=CONCAT('[OFFLINE_EXPIRED] 已两次核实原任务缺失且无活动下载和暂存文件，原故障为 ',
+                                     SUBSTRING(error_message,CHAR_LENGTH('[OFFLINE_UNRESOLVED] ')+1)), updated_at=NOW()
+            WHERE id=#{id} AND BINARY openlist_task_id=#{openlistTaskId} AND magnet_hash=#{magnetHash}
+              AND BINARY temp_path=#{tempPath} AND BINARY save_path=#{savePath}
+              AND tmdb_id=#{tmdbId} AND season_number=#{seasonNumber} AND BINARY error_message=#{errorMessage} AND
+            """ + EXPIRED_EPISODE)
+    int confirmExpiredEpisode(AnimeMagnetIngestTask task);
+
     @Select("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
             + "AND TABLE_NAME = 'anime_magnet_ingest_tasks' AND COLUMN_NAME = 'tmdb_seconds'")
     int countTmdbSecondsColumn();
