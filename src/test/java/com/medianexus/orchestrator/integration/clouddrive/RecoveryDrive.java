@@ -22,6 +22,7 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
     public boolean loseMove;
     public boolean loseReceipt;
     public boolean partial;
+    public int zeroProgressInternalCount;
     public boolean disconnect;
     public boolean staleFormal;
     public String sourceHash;
@@ -65,6 +66,11 @@ public final class RecoveryDrive implements CloudDrive2FileOperations {
         if (delayedMove) return;
         if (loseMove) throw new CloudDrive2ClientException("lost", Status.Code.INTERNAL, null);
         assertThat(sources).hasSizeLessThanOrEqualTo(10);
+        if (moves.size() <= zeroProgressInternalCount) {
+            var failure = CloudDrive2MoveFailure.recordFailure(Status.INTERNAL.asRuntimeException(), "", sources.size(), System.nanoTime());
+            if (!disconnect) failure.serverResponded();
+            throw failure;
+        }
         boolean firstPartial = partial && moves.size() == 1;
         for (String source : sources.stream().limit(firstPartial ? 6 : 10).toList()) {
             String dest = join(directory, fileName(source));

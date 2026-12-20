@@ -126,6 +126,7 @@ class ManualOrganization {
         }
         public Snapshot snapshot;
         public int retryCount;
+        public int zeroProgressRepairs;
         public String returnedMoveError;
         public long uncertainSince;
         public long formalProbeAt;
@@ -507,6 +508,7 @@ class ManualOrganization {
         private Map<Integer, String> priorSources;
         private long priorUncertainSince;
         private long priorFormalProbeAt;
+        private int priorZeroProgressRepairs;
 
         MediaSession(Row row) { super(row); }
 
@@ -534,6 +536,7 @@ class ManualOrganization {
             s.sentSources = priorSources;
             s.uncertainSince = priorUncertainSince;
             s.formalProbeAt = priorFormalProbeAt;
+            s.zeroProgressRepairs = priorZeroProgressRepairs;
             save(nextCheck(s.retryCount));
         }
 
@@ -582,12 +585,15 @@ class ManualOrganization {
                     || batch.blocked() || batch.confirmed() != null || !sources.equals(batch.sources()) || !targets.equals(batch.targets())
                     || remaining.isEmpty() || !s.sentSources.entrySet().containsAll(remaining.entrySet())
                     || sources.stream().anyMatch(path -> !path.startsWith(s.temp + "/"))) return false;
-            if (remaining.size() >= s.sentSources.size()) return false;
             boolean skipMove = Set.of("publishFiles", "supplement", "gather").contains(operation);
             if (!skipMove && batch.returned() == null) return false;
             // 只有新快照的单次 Skip 返回可免除旧预算。失联、旧波次和改名不享受此优化。
             boolean returnedMove = skipMove && s.snapshot.serialFileMoves()
                     && (batch.returned() != null || key.equals(s.returnedMoveError));
+            boolean returnedMoveError = skipMove && s.snapshot.serialFileMoves() && key.equals(s.returnedMoveError);
+            boolean zeroProgress = remaining.size() == s.sentSources.size();
+            if (remaining.size() > s.sentSources.size() || zeroProgress && (!returnedMoveError || s.zeroProgressRepairs >= 2))
+                return false;
             long now = System.currentTimeMillis();
             if (!remaining.equals(s.observedSources)) {
                 if (skipMove) verifyObservation.run();
@@ -605,9 +611,15 @@ class ManualOrganization {
             priorSources = s.sentSources;
             priorUncertainSince = s.uncertainSince;
             priorFormalProbeAt = s.formalProbeAt;
+            priorZeroProgressRepairs = s.zeroProgressRepairs;
             s.formalProbeAt = 0;
             s.uncertainSince = 0;
-            if (remaining.size() < priorSources.size()) s.retryCount = 0;
+            if (remaining.size() < priorSources.size()) {
+                s.retryCount = 0;
+                s.zeroProgressRepairs = 0;
+            } else {
+                s.zeroProgressRepairs++;
+            }
             freezeSources(remaining);
             s.batches.put(key, new PublicationBatch(key, operation, sources, targets, now, null, null, false));
             save(nextCheck(s.retryCount));
@@ -1090,6 +1102,7 @@ class ManualOrganization {
                     prior.observed(prior.returned(), System.currentTimeMillis(), prior.blocked()));
             if (state == ActionState.DONE) {
                 s.retryCount = 0;
+                s.zeroProgressRepairs = 0;
                 s.uncertainSince = 0;
                 s.formalProbeAt = 0;
                 s.returnedMoveError = null;

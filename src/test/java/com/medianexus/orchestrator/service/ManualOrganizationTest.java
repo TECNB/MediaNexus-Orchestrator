@@ -693,6 +693,33 @@ class ManualOrganizationTest {
         assertThat(row.status()).isEqualTo("COMPLETE");
     }
 
+    @Test void zeroProgressReturnedInternalRepairsAutomaticallyAndCompletes() throws Exception {
+        var drive = new RecoveryDrive();
+        drive.zeroProgressInternalCount = 1;
+        publishEpisodes(10, "series", "TV", drive);
+        restart(drive).run(row);
+        var state = manual.read(row);
+        state.observedAt -= 16_000;
+        row = new Row("series", "task", json.writeValueAsString(state), "MANUAL", "RUNNING", row.version(), "owner", 0, 0, null);
+        restart(drive).run(row);
+        assertThat(drive.moves).extracting(List::size).containsExactly(10, 10);
+        assertThat(row.status()).isEqualTo("COMPLETE");
+    }
+
+    @Test void zeroProgressReturnedInternalStopsAfterTwoRepairs() throws Exception {
+        var drive = new RecoveryDrive();
+        drive.zeroProgressInternalCount = 10;
+        publishEpisodes(10, "series", "TV", drive);
+        for (int i = 0; i < 4; i++) {
+            restart(drive).run(row);
+            elapseRecoveryWindow();
+            restart(drive).run(row);
+        }
+        assertThat(drive.moves).hasSize(3);
+        assertThat(row.status()).isEqualTo("RUNNING");
+        verifyNoInteractions(delivery);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void disconnectedPartialWaitsForBudgetThenOnlyRepairsOutstandingFiles(boolean late) throws Exception {
