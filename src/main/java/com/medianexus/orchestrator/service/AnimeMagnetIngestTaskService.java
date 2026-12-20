@@ -89,6 +89,9 @@ public class AnimeMagnetIngestTaskService {
     );
     private static final int DEFAULT_OFFSET = 0;
     private static final String ADMIN_ROLE = "ADMIN";
+    private static final long[] DEFAULT_STAGING_VISIBILITY_DELAYS_MS = {1000L, 2000L, 4000L, 8000L};
+
+    long[] stagingVisibilityDelaysMs = DEFAULT_STAGING_VISIBILITY_DELAYS_MS;
 
     private final IngestTargetRegistry targetRegistry;
     private final AnimeMagnetIngestTaskMapper taskMapper;
@@ -559,9 +562,8 @@ public class AnimeMagnetIngestTaskService {
         String temp = openListClient.normalizePath(task.getTempPath());
         if (!temp.equals(openListClient.joinPath(save, "autobangumi-" + UUID.fromString(task.getId()))))
             throw new IllegalStateException("Bridge task isolation mismatch; files retained");
-        // PAT 创建的单集目录可能尚未进入 CD2 父目录缓存。
-        openListClient.listFiles(save, true);
-        List<OpenListFileInfo> files = openListClient.findFiles(temp, true);
+        // PAT 创建的单集目录可能尚未同步到 CD2/WebDAV 缓存，有界退避等待目录与文件可见。
+        List<OpenListFileInfo> files = awaitStagedFiles(save, temp);
         for (var file : files) {
             String path = openListClient.normalizePath(file.path());
             if (!(path.equals(temp) || path.startsWith(temp + "/")) || path.contains("/../") || path.endsWith("/..")
@@ -1115,9 +1117,49 @@ public class AnimeMagnetIngestTaskService {
         return new OrganizeResult(organized, skipped, List.copyOf(videos));
     }
 
+    private List<OpenListFileInfo> awaitStagedFiles(String save, String temp) {
+        return awaitStaged(save, () -> openListClient.findFiles(temp, true));
+    }
+
+    private List<OpenListFileInfo> awaitStagedChildren(String save, String rootPath) {
+        return awaitStaged(save, () -> openListClient.listFiles(rootPath, true));
+    }
+
+    private List<OpenListFileInfo> awaitStaged(String save, java.util.function.Supplier<List<OpenListFileInfo>> loader) {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                openListClient.listFiles(save, true);
+                List<OpenListFileInfo> files = loader.get();
+                if (!files.isEmpty() || attempt >= stagingVisibilityDelaysMs.length) {
+                    return files;
+                }
+            } catch (com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException missing) {
+                if (missing.getStatusCode() != io.grpc.Status.Code.NOT_FOUND
+                        || attempt >= stagingVisibilityDelaysMs.length) {
+                    throw missing;
+                }
+            }
+            sleepStagingVisibility(stagingVisibilityDelaysMs[attempt]);
+        }
+    }
+
+    private void sleepStagingVisibility(long delayMs) {
+        if (delayMs <= 0L) {
+            return;
+        }
+        try {
+            Thread.sleep(delayMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for staged files", interrupted);
+        }
+    }
+
     private AnimeOrganizeSelection selectAnimeOrganizeFiles(AnimeMagnetIngestTask task) {
         String rootPath = openListClient.normalizePath(task.getTempPath());
-        List<OpenListFileInfo> rootChildren = openListClient.listFiles(rootPath);
+        List<OpenListFileInfo> rootChildren = openListClient.usesPat(task.getSavePath())
+                ? awaitStagedChildren(openListClient.normalizePath(task.getSavePath()), rootPath)
+                : openListClient.listFiles(rootPath);
         List<OpenListFileInfo> rootFiles = directFiles(rootChildren);
         List<OpenListFileInfo> rootDirectories = directDirectories(rootChildren);
         Map<String, List<String>> contentToDeleteByDir = new LinkedHashMap<>();

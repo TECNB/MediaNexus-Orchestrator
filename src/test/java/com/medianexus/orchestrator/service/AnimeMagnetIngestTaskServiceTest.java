@@ -832,6 +832,41 @@ class AnimeMagnetIngestTaskServiceTest {
             OrganizationRecoveryJournal journal, com.medianexus.orchestrator.mapper.AutoBangumiReceiptMapper receipts) {}
 
     @Test
+    void organizeEpisodeFilesRetriesTransientNotFoundAndEmptyStagingUntilVisible() {
+        var setup = episodePlanner(List.of("[Group] Show - 02.mkv"));
+        setup.worker().stagingVisibilityDelaysMs = new long[]{0L, 0L, 0L};
+        var notFound = new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException(
+                "not found", io.grpc.Status.Code.NOT_FOUND, null);
+        var file = new OpenListFileInfo("[Group] Show - 02.mkv", 1024L, false, setup.task().getTempPath());
+        when(setup.client().findFiles(setup.task().getTempPath(), true))
+                .thenThrow(notFound)
+                .thenReturn(List.of())
+                .thenReturn(List.of(file));
+
+        Object result = ReflectionTestUtils.invokeMethod(setup.worker(), "organizeEpisodeFiles", setup.task());
+
+        assertThat(result).isNotNull();
+        verify(setup.client(), times(3)).listFiles(setup.task().getSavePath(), true);
+        verify(setup.client(), times(3)).findFiles(setup.task().getTempPath(), true);
+        verify(setup.journal()).refreshAfterOrganization("anime", setup.task().getId());
+    }
+
+    @Test
+    void organizeEpisodeFilesFailsCleanlyAfterBoundedNotFoundRetries() {
+        var setup = episodePlanner(List.of("[Group] Show - 02.mkv"));
+        setup.worker().stagingVisibilityDelaysMs = new long[]{0L, 0L};
+        var notFound = new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException(
+                "not found", io.grpc.Status.Code.NOT_FOUND, null);
+        when(setup.client().findFiles(setup.task().getTempPath(), true)).thenThrow(notFound);
+
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(setup.worker(), "organizeEpisodeFiles", setup.task()))
+                .isSameAs(notFound);
+        verify(setup.client(), times(3)).listFiles(setup.task().getSavePath(), true);
+        verify(setup.client(), times(3)).findFiles(setup.task().getTempPath(), true);
+        org.mockito.Mockito.verifyNoInteractions(setup.journal());
+    }
+
+    @Test
     void notifiesNewTaskOnceAfterQueueAcceptanceButNotForAnExistingTask() {
         AnimeMagnetIngestTaskService worker = serviceWithAnimePathTemplate();
         AnimeMagnetIngestTaskCreateRequest request = new AnimeMagnetIngestTaskCreateRequest(

@@ -49,8 +49,33 @@ public class MediaInventory {
         return entries;
     }
 
+    /** 强刷本级仍报旧路径时，只沿已登记挂载根修复祖先视图，不创建目录也不吞真实缺失。 */
+    private List<CloudDrive2FileEntry> refreshedRead(String ingestPath, String mapped) {
+        try {
+            return read(mapped, true);
+        } catch (CloudDrive2ClientException stale) {
+            String root = targets.organizationPaths(ingestPath, properties).root();
+            if (stale.getStatusCode() != io.grpc.Status.Code.NOT_FOUND || !mapped.startsWith(root + "/")) {
+                throw stale;
+            }
+            String parent = root;
+            for (String segment : mapped.substring(root.length() + 1).split("/")) {
+                String expected = parent + "/" + segment;
+                boolean found = read(parent, true).stream()
+                        .anyMatch(entry -> entry.directory() && expected.equals(entry.fullPath()));
+                if (!found) {
+                    throw stale;
+                }
+                parent = expected;
+            }
+            return read(mapped, true);
+        }
+    }
+
     public List<OpenListFileInfo> list(String path, boolean refresh) {
-        return read(mapped(path), refresh).stream().map(f -> new OpenListFileInfo(f.name(), f.size(), f.directory(),
+        String mapped = mapped(path);
+        var entries = refresh ? refreshedRead(path, mapped) : read(mapped, false);
+        return entries.stream().map(f -> new OpenListFileInfo(f.name(), f.size(), f.directory(),
                 path, f.stamp(), null, null, null, f.hash())).sorted(Comparator.comparingLong(OpenListFileInfo::size).reversed()).toList();
     }
 
