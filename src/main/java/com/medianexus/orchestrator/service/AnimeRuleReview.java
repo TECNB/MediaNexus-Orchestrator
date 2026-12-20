@@ -62,6 +62,11 @@ public class AnimeRuleReview {
             return "IDENTITY_CONFLICT";
         boolean warning=rule.path("needs_review").asBoolean();
         int prior=AnimeFollowService.priorEpisodes(series,i.season());
+        if (combinedCatalog(series,i.season())) {
+            if (!warning && i.episodeOffset()<0 && historyConfirmsOffset(id,i)) return "UNCHANGED";
+            if (warning && i.season()==2 && seasonWarning(rule,2,rule.path("suggested_episode_offset").asInt()))
+                prior=rule.path("suggested_episode_offset").asInt();
+        }
         if (!warning && i.episodeOffset()!=0 && prior>0 && i.episodeOffset()==-prior
                 && historyConfirmsOffset(id,i)) return "UNCHANGED";
         if (!warning && i.episodeOffset()==0 && prior==0) return "UNCHANGED";
@@ -81,8 +86,9 @@ public class AnimeRuleReview {
         if (warning) return continuity(id,i,rule,evidence,stock.episodes(),target,series);
         var schedule=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(i.tmdbId(),i.season(),"zh-CN"),series,i.season(),today());
         var offset=inferOffset(schedule,evidence,prior);
+        int previousCount=prior;
         if (offset==null) return i.episodeOffset()==0 && evidence.keySet().stream().allMatch(schedule.expectedEpisodes()::contains)
-                || i.episodeOffset()==-prior && prior>0 && evidence.keySet().stream().allMatch(e -> schedule.expectedEpisodes().contains(e-prior))
+                || i.episodeOffset()==-prior && prior>0 && evidence.keySet().stream().allMatch(e -> schedule.expectedEpisodes().contains(e-previousCount))
                 ? "UNCHANGED" : "AMBIGUOUS_OFFSET";
         if (offset==i.episodeOffset()) return "UNCHANGED";
         // An existing file without an original receipt cannot prove its raw episode.
@@ -113,13 +119,54 @@ public class AnimeRuleReview {
         return valid.size()==1 ? valid.get(0) : null;
     }
 
+    static boolean combinedCatalog(JsonNode series,int season) {
+        if (season<=1 || !series.path("seasons").isArray()) return false;
+        int count=0;
+        for (var entry:series.path("seasons")) {
+            int number=entry.path("season_number").asInt(-1);
+            if (number==0) continue;
+            if (number!=1 || entry.path("episode_count").asInt()<1) return false;
+            count++;
+        }
+        return count==1;
+    }
+
+    AnimeSeasonSchedule migratedSchedule(int id,Intent i,JsonNode series) {
+        if (!combinedCatalog(series,i.season()) || i.episodeOffset()>=0 || !historyConfirmsOffset(id,i)) return null;
+        int length=0;
+        for (var row:ab.read("plugins/medianexus-bridge/legacy")) {
+            if (row.path("rule_id").asInt()!=id) continue;
+            if (length!=0 || row.path("tmdb_id").asInt()!=i.tmdbId()
+                    || row.path("season").asInt()!=i.season()) return null;
+            length=row.path("total_episodes").asInt();
+        }
+        if (length<1 || length>500) return null;
+        var combined=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(i.tmdbId(),1,"zh-CN"),series,1,today());
+        return project(combined,-i.episodeOffset(),length,today());
+    }
+
+    static AnimeSeasonSchedule project(AnimeSeasonSchedule combined,int offset,int length,LocalDate today) {
+        if (offset<1 || length<1 || !combined.fullCatalog() || combined.onBreak()
+                || (long)offset+length>combined.expectedEpisodes().size()) return null;
+        var expected=IntStream.rangeClosed(1,length).boxed().toList();
+        var dates=new HashMap<Integer,String>();
+        for (int n:expected) {
+            String date=combined.dates().get(n+offset);
+            if (date==null) return null;
+            dates.put(n,date);
+        }
+        var aired=expected.stream().filter(n -> LocalDate.parse(dates.get(n)).isBefore(today)).toList();
+        var upcoming=expected.stream().filter(n -> !aired.contains(n)).toList();
+        return new AnimeSeasonSchedule(expected,aired,upcoming,Map.copyOf(dates),null,false,true,false);
+    }
+
     private boolean historyConfirmsOffset(int id,Intent i) {
         Integer count=jdbc.queryForObject("""
             SELECT COUNT(*) FROM autobangumi_release_receipts r JOIN anime_magnet_ingest_tasks t ON r.task_id=t.id
             WHERE r.rule_id=? AND r.tmdb_id=? AND r.season_number=? AND r.instance_id='oracle-ab'
               AND r.episode_offset=? AND r.raw_episode+r.episode_offset=r.expected_episode AND t.status='SUCCEEDED'
             """,Integer.class,String.valueOf(id),i.tmdbId(),i.season(),i.episodeOffset());
-        return count!=null && count>=3;
+        return count!=null && count>=2;
     }
 
     private boolean historyMatches(int id,Intent i,int offset,List<Integer> stock) {
@@ -142,6 +189,11 @@ public class AnimeRuleReview {
                 || !historyMatches(id,i,0,stock) || !feed.keySet().containsAll(stock)
                 || !feed.containsKey(next) || feed.get(next)==null || feed.get(next).isAfter(today()))
             return "INCOMPLETE_CONTINUITY";
+        if (combinedCatalog(series,i.season())) {
+            var full=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(i.tmdbId(),1,"zh-CN"),series,1,today());
+            var local=project(full,rule.path("suggested_episode_offset").asInt(),next,today());
+            if (local==null || !local.airedEpisodes().contains(next) || !corroborated(local,feed)) return "CATALOG_CONFLICT";
+        }
         for (var season:series.path("seasons")) {
             if (season.path("season_number").asInt()!=i.season()) continue;
             if (season.path("episode_count").asInt()<next) return "CATALOG_CONFLICT";
@@ -175,6 +227,21 @@ public class AnimeRuleReview {
         var result=paused ? releases.pausedBackfill(request,binding,i.groupName(),operation,null)
                 : releases.acceptBackfill(request,binding,i.groupName(),operation);
         return result.disposition();
+    }
+
+    static boolean corroborated(AnimeSeasonSchedule local,Map<Integer,LocalDate> feed) {
+        int timely=0, advance=0;
+        for (int n:local.airedEpisodes()) {
+            var date=feed.get(n);
+            if (date==null) continue;
+            long days=date.toEpochDay()-LocalDate.parse(local.dates().get(n)).toEpochDay();
+            if (days< -8) return false;
+            if (days>=-1 && days<=6) timely++;
+            if (days>=-8 && days<=-6) advance++;
+        }
+        // Only explicit season tags and an uninterrupted receipt chain reach this check.
+        // Streaming can precede TV by one week. Require a consistent majority, never infer an offset from it.
+        return timely>=3 && advance==0 || advance>=4 && advance*3>=local.airedEpisodes().size()*2;
     }
 
     private JsonNode nextRelease(int id,Intent i,int next) {

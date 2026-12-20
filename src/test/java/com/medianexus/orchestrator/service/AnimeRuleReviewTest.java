@@ -19,6 +19,20 @@ class AnimeRuleReviewTest {
         assertThat(AnimeRuleReview.inferOffset(season,Map.of(13,start,14,start.plusDays(6),15,start.plusDays(15)),12)).isNull();
     }
 
+    @Test void combinedCatalogProjectsOnlyTheConfirmedWindowWithoutDeclaringCompletion() {
+        var all=java.util.stream.IntStream.rangeClosed(1,72).boxed().toList();
+        var dates=new java.util.HashMap<Integer,String>();
+        all.forEach(n -> dates.put(n,start.plusWeeks(n-49).toString()));
+        var full=new AnimeSeasonSchedule(all,all,List.of(),dates,null,true,true,false);
+        var local=AnimeRuleReview.project(full,48,12,start.plusWeeks(12));
+        assertThat(local.airedEpisodes()).containsExactlyElementsOf(all.subList(0,12));
+        assertThat(local.dates().get(12)).isEqualTo(dates.get(60));
+        assertThat(local.ended()).isFalse();
+        assertThat(AnimeRuleReview.corroborated(local,Map.of(1,start,2,start.plusWeeks(1),3,start.plusWeeks(2)))).isTrue();
+        assertThat(AnimeRuleReview.corroborated(local,Map.of(1,start,2,start,3,start))).isFalse();
+        assertThat(AnimeRuleReview.project(full,62,12,start)).isNull();
+    }
+
     @Test void unrelatedReviewsCannotBeCleared() {
         var rule=new ObjectMapper().createObjectNode().put("suggested_season_offset",-1)
                 .put("suggested_episode_offset",12).put("needs_review_reason","RSS显示S2，但TMDB只有1季（检测到第2部分从第13集开始，建议集数偏移+12）");

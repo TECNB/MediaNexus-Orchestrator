@@ -402,7 +402,7 @@ public class AnimeFollowService {
     private Feed fetchFeed(String url) {
         if (!validAnalysisUrl(url)) throw new IllegalArgumentException("invalid feed");
         try {
-            HttpResponse<byte[]> response = feedHttp.send(HttpRequest.newBuilder(URI.create(url))
+            HttpResponse<byte[]> response = feedHttp.send(HttpRequest.newBuilder(URI.create(URI.create(url).toASCIIString()))
                     .timeout(Duration.ofSeconds(7)).header("Accept", "application/rss+xml, application/xml, text/xml")
                     .header("User-Agent", "MediaNexus-Analysis/1").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
             if (response.statusCode() < 200 || response.statusCode() >= 300 || response.body().length > 2 * 1024 * 1024)

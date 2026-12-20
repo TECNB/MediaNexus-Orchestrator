@@ -94,7 +94,7 @@ class AnimeFollowBackfillTest {
             {"rule_id":65,"season":1,"episode_offset":0,"choices":[{"episode":2,"status":"FOUND","source":"OTHER",
              "title":"FX - 02","group":"Other","btih":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
             """));
-        var result=backfill.automatic(new AnimeFollowBackfill.Maintenance(binding,false,schedule,schedule),java.util.Set.of(1,2,3));
+        var result=backfill.automatic(new AnimeFollowBackfill.Maintenance(binding,false,schedule,schedule,false),java.util.Set.of(1,2,3));
         assertThat(result.results()).extracting(AnimeFollowBackfill.Item::episode).containsExactly(1,2);
         verify(ab).read(route+"1");
         verify(ab).read(route+"2&allow_other=false");

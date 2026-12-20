@@ -27,6 +27,24 @@ class AnimeFollowServiceTest {
     private final AutoBangumiBindingRegistry bindings = mock(AutoBangumiBindingRegistry.class);
     private final AnimeFollowService service = new AnimeFollowService(ab, config, auth, store, bindings);
 
+    @Test void reviewUsesExplicitSeasonGroupAndFeedDate() throws Exception {
+        var rule=json.createObjectNode().put("season",2).put("official_title","野生的大魔王出现了！")
+                .put("title_raw","Yasei no Last Boss ga Arawareta").put("group_name","Nix-Raws")
+                .put("source","CR").put("dpi","1080p").put("subtitle","简繁内封")
+                .put("rss_link","https://mikanani.me/RSS/Search?searchstr=野生");
+        var client=mock(HttpClient.class);
+        var response=mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn("""
+            <rss><channel><item><title>[Nix-Raws] 野生的大魔王出现了！ / Yasei no Last Boss ga Arawareta S02E12 [CR WEB-DL 1080p AVC AAC][简繁内封]</title>
+            <torrent><pubDate>2026-12-12T21:33:26.365582</pubDate></torrent></item></channel></rss>
+            """.getBytes(StandardCharsets.UTF_8));
+        when(client.send(any(),any())).thenReturn(response);
+        ReflectionTestUtils.setField(service,"feedHttp",client);
+        assertThat(service.episodeEvidence(rule)).containsEntry(12,java.time.LocalDate.of(2026,12,12));
+        assertThat(service.episodeEvidence(rule.put("season",1))).isEmpty();
+    }
+
     private String candidate() throws Exception {
         var user = new User(); user.setId(1L); when(auth.requireAdminUser()).thenReturn(user);
         config.setBaseUrl("http://ab"); config.setDownloaderId("media");

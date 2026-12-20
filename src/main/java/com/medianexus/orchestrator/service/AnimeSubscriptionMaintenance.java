@@ -108,9 +108,12 @@ public class AnimeSubscriptionMaintenance implements AutoCloseable {
         int season = intent.season(), tmdbId = intent.tmdbId();
         if (season <= 0 || tmdbId <= 0) return;
         JsonNode series = tmdb.getTvDetails(tmdbId, "zh-CN");
-        JsonNode details = tmdb.getTvSeasonDetails(tmdbId, season, "zh-CN");
-        var base=AnimeSeasonSchedule.from(details,series,season,LocalDate.now(ZONE));
-        var schedule=dates.supplement(intent.originalTitle(),season,details,series,LocalDate.now(ZONE));
+        boolean combined=AnimeRuleReview.combinedCatalog(series,season);
+        JsonNode details=combined ? null : tmdb.getTvSeasonDetails(tmdbId,season,"zh-CN");
+        var base=combined ? review.migratedSchedule(ruleId,intent,series)
+                : AnimeSeasonSchedule.from(details,series,season,LocalDate.now(ZONE));
+        if (base==null) return;
+        var schedule=combined ? base : dates.supplement(intent.originalTitle(),season,details,series,LocalDate.now(ZONE));
         if (series.path("id").asInt()!=tmdbId || !intent.originalTitle().equals(series.path("original_name").asText())
                 || schedule.onBreak() || !schedule.fullCatalog() || archived && !schedule.ended()) return;
         var stock = inventory.check(tmdbId, season);
@@ -130,7 +133,7 @@ public class AnimeSubscriptionMaintenance implements AutoCloseable {
             var binding=archived ? bindings.resolvePaused(ruleId) : bindings.resolve("oracle-ab",String.valueOf(ruleId));
             if (binding.tmdbId()!=tmdbId || binding.season()!=season || binding.userId()!=intent.owner()
                     || binding.episodeOffset()!=intent.episodeOffset()) return;
-            var result=backfill.automatic(new AnimeFollowBackfill.Maintenance(binding,archived,base,schedule),Set.copyOf(wanted));
+            var result=backfill.automatic(new AnimeFollowBackfill.Maintenance(binding,archived,base,schedule,combined),Set.copyOf(wanted));
             log.info("动漫补集巡检 rule={} checked={} submitted={}",ruleId,result.results().size(),
                     result.results().stream().filter(r -> "SUBMITTED".equals(r.status())).count());
             return;

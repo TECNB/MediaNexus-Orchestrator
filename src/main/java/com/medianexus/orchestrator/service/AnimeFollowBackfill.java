@@ -77,7 +77,7 @@ public class AnimeFollowBackfill {
         return runBatch(ruleId, operation, includeExceptions, approved, null, null);
     }
 
-    record Maintenance(Binding binding, boolean paused, AnimeSeasonSchedule base, AnimeSeasonSchedule verified) {}
+    record Maintenance(Binding binding, boolean paused, AnimeSeasonSchedule base, AnimeSeasonSchedule verified, boolean combined) {}
 
     Batch automatic(Maintenance job, Set<Integer> selected) {
         var binding=job.binding();
@@ -113,8 +113,15 @@ public class AnimeFollowBackfill {
         var binding = job!=null && job.paused() ? bindings.resolvePaused(ruleId) : bindings.resolve("oracle-ab", Integer.toString(ruleId));
         if (job!=null && !binding.equals(job.binding())) return "订阅已变化，跳过本轮";
         int id = binding.tmdbId(), season = binding.season();
-        var currentSchedule = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, season, "zh-CN"), null, season,
-                LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        var today=LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        AnimeSeasonSchedule currentSchedule;
+        if (job!=null && job.combined()) {
+            var series=tmdb.getTvDetails(id,"zh-CN");
+            if (!AnimeRuleReview.combinedCatalog(series,season) || series.path("id").asInt()!=id) return "季度目录已变化";
+            var full=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id,1,"zh-CN"),series,1,today);
+            currentSchedule=AnimeRuleReview.project(full,-binding.episodeOffset(),job.base().expectedEpisodes().size(),today);
+            if (currentSchedule==null) return "连续集号排期已变化";
+        } else currentSchedule=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id,season,"zh-CN"),null,season,today);
         if (job!=null && (!currentSchedule.expectedEpisodes().equals(job.base().expectedEpisodes())
                 || !currentSchedule.dates().equals(job.base().dates()))) return "排期发生变化，等待重新核实";
         var schedule=job==null ? currentSchedule : job.verified();
