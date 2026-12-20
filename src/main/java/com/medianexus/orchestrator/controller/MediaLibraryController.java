@@ -45,6 +45,6 @@ public class MediaLibraryController {
         var check = presenceService.check(mediaType, tmdbId, bgmId, seasonNumber);
         return ApiResponse.success(new MediaLibraryPresenceResponse(check.checkAvailable(), check.exists(),
                 check.tmdbId(), check.matchedTitle(), check.seasonNumber(), paths.enabled() && check.tmdbId() != null,
-                null, null, java.util.List.of(), check.activeTaskId(), check.embyUrl()));
+                null, null, java.util.List.of(), check.activeTask(), check.embyUrl()));
     }
 }

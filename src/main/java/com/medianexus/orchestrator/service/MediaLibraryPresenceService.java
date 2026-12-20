@@ -8,6 +8,8 @@ import com.medianexus.orchestrator.integration.emby.EmbyClient;
 import com.medianexus.orchestrator.integration.emby.EmbyClientException;
 import com.medianexus.orchestrator.config.EmbyProperties;
 import com.medianexus.orchestrator.mapper.MediaLibraryPresenceTaskMapper;
+import com.medianexus.orchestrator.dto.resources.response.MediaLibraryPresenceResponse.ActiveTask;
+import com.medianexus.orchestrator.model.User;
 import java.util.List;
 import java.util.Locale;
 import org.slf4j.Logger;
@@ -26,7 +28,7 @@ public class MediaLibraryPresenceService {
     private final AuthService authService;
     private final MediaLibraryDeletionWorkflow deletionWorkflow;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.beans.factory.annotation.Autowired
     private MediaLibraryPresenceTaskMapper taskMapper;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -61,16 +63,16 @@ public class MediaLibraryPresenceService {
             if ("ADMIN".equalsIgnoreCase(user.getRole())) {
                 var stock = replacement.inventory(category, id, season, null);
                 if (stock == null) return new MediaLibraryPresenceResponse(true, false, id, null, season,
-                        false, null, null, java.util.List.of(), activeTask(category, id, season), null);
+                        false, null, null, java.util.List.of(), activeTask(user, id, season), null);
                 return new MediaLibraryPresenceResponse(true, true, id, null, season, true,
                         null, stock.revision(), stock.versions().stream().map(v -> new MediaLibraryPresenceResponse.Version(
                         v.id(), v.label(), v.parts().stream().map(p -> p.path()).filter(stock.migrations()::containsKey)
                         .map(name -> name + " → " + stock.migrations().get(name)).toList())).toList(),
-                        activeTask(category, id, season), null);
+                        activeTask(user, id, season), null);
             }
             String version = replacement.previewVersion(category, id, season);
             return new MediaLibraryPresenceResponse(true, version != null, id, null, season, !movie || version == null,
-                    null, null, java.util.List.of(), activeTask(category, id, season), null);
+                    null, null, java.util.List.of(), activeTask(user, id, season), null);
         } catch (ManualReplacement.Conflict conflict) {
             return new MediaLibraryPresenceResponse(false, false, id, null, season, false, conflict.getMessage());
         } catch (EmbyClientException | IllegalStateException unavailable) {
@@ -105,7 +107,7 @@ public class MediaLibraryPresenceService {
             String bgmId,
             Integer seasonNumber
     ) {
-        authService.requireCurrentUser();
+        var user = authService.requireCurrentUser();
         String normalizedMediaType = normalizeMediaType(mediaType);
         Integer resolvedTmdbId = resolveTmdbId(tmdbId, bgmId);
         if (resolvedTmdbId == null) {
@@ -129,7 +131,7 @@ public class MediaLibraryPresenceService {
                         null,
                         null,
                         java.util.List.of(),
-                        activeMovieTask(resolvedTmdbId),
+                        activeTask(user, resolvedTmdbId, null),
                         match == null ? null : embyUrl(match.id())
                 );
             }
@@ -154,13 +156,13 @@ public class MediaLibraryPresenceService {
                             null,
                             null,
                             java.util.List.of(),
-                            activeSeriesTask(resolvedTmdbId, selectedSeason),
+                            activeTask(user, resolvedTmdbId, selectedSeason),
                             embyUrl(matchedSeason.id())
                     );
                 }
             }
             return new MediaLibraryPresenceResponse(true, false, resolvedTmdbId, null, selectedSeason,
-                    false, null, null, java.util.List.of(), activeSeriesTask(resolvedTmdbId, selectedSeason), null);
+                    false, null, null, java.util.List.of(), activeTask(user, resolvedTmdbId, selectedSeason), null);
         } catch (EmbyClientException exception) {
             log.warn(
                     "Emby media presence check unavailable mediaType={} tmdbId={} seasonNumber={} reason={}",
@@ -241,24 +243,15 @@ public class MediaLibraryPresenceService {
                 : null;
     }
 
-    private String activeMovieTask(Integer tmdbId) {
+    private ActiveTask activeTask(User user, Integer tmdbId, Integer season) {
+        boolean admin = "ADMIN".equalsIgnoreCase(user.getRole());
+        if (taskMapper == null || (!admin && user.getId() == null)) return null;
+        Long owner = admin ? null : user.getId();
         try {
-            return taskMapper == null ? null : taskMapper.findActiveMovieTask(tmdbId);
-        } catch (RuntimeException unavailable) {
-            log.debug("active movie task lookup unavailable tmdbId={}", tmdbId, unavailable);
-            return null;
-        }
-    }
-
-    private String activeTask(String category, Integer tmdbId, Integer season) {
-        return "MOVIE".equals(category) ? activeMovieTask(tmdbId) : activeSeriesTask(tmdbId, season);
-    }
-
-    private String activeSeriesTask(Integer tmdbId, Integer season) {
-        try {
-            return taskMapper == null ? null : taskMapper.findActiveSeriesTask(tmdbId, season);
-        } catch (RuntimeException unavailable) {
-            log.debug("active series task lookup unavailable tmdbId={} season={}", tmdbId, season, unavailable);
+            return season == null ? taskMapper.findActiveMovieTask(tmdbId, owner)
+                    : taskMapper.findActiveSeriesTask(tmdbId, season, owner);
+        } catch (org.springframework.dao.DataAccessException unavailable) {
+            log.warn("活动任务查询不可用 tmdbId={} season={}", tmdbId, season);
             return null;
         }
     }

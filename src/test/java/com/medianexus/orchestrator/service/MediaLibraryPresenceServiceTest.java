@@ -34,6 +34,23 @@ class MediaLibraryPresenceServiceTest {
         when(authService.requireCurrentUser()).thenReturn(new User());
     }
 
+    @Test void visibleTaskUsesOwnerAndActualType() throws Exception {
+        var user = new User();
+        user.setId(73L);
+        when(authService.requireCurrentUser()).thenReturn(user);
+        var tasks = mock(com.medianexus.orchestrator.mapper.MediaLibraryPresenceTaskMapper.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "taskMapper", tasks);
+        when(tasks.findActiveSeriesTask(42, 3, null))
+                .thenReturn(new MediaLibraryPresenceResponse.ActiveTask("abc", "anime"));
+        assertThat(service.check("series", 42, null, 3).activeTaskId()).isNull();
+        org.mockito.Mockito.verify(tasks).findActiveSeriesTask(42, 3, 73L);
+        user.setRole("ADMIN");
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(service.check("series", 42, null, 3));
+        assertThat(json.path("active_task_type").asText()).isEqualTo("anime");
+        assertThat(json.path("active_task_id").asText()).isEqualTo("abc");
+        assertThat(json.has("activeTask")).isFalse();
+    }
+
     @Test void administratorUsesVersionInventoryWithoutLegacyFallback() {
         var admin = new User();
         admin.setRole("ADMIN");

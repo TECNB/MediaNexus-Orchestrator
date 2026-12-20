@@ -19,9 +19,17 @@ public record MediaLibraryPresenceResponse(
         @JsonProperty("replacement_conflict") String replacementConflict,
         @JsonProperty("replacement_version") String replacementVersion,
         java.util.List<Version> versions,
-        @JsonProperty("active_task_id") String activeTaskId,
+        @com.fasterxml.jackson.annotation.JsonIgnore ActiveTask activeTask,
         @JsonProperty("emby_url") String embyUrl
 ) {
+    public record ActiveTask(String taskId, String taskType) {}
+
+    @JsonProperty("active_task_id")
+    public String activeTaskId() { return activeTask == null ? null : activeTask.taskId(); }
+
+    @JsonProperty("active_task_type")
+    public String activeTaskType() { return activeTask == null ? null : activeTask.taskType(); }
+
     public record Version(String id, String label, java.util.List<String> migrations) {}
     public MediaLibraryPresenceResponse(boolean available, boolean exists, Integer tmdbId, String title,
                                         Integer season, boolean enabled, String conflict, String revision) {
