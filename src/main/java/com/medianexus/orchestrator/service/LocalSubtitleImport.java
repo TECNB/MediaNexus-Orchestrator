@@ -154,10 +154,15 @@ public class LocalSubtitleImport {
                 }
                 if (pending.size() >= 32 || size + pending.values().stream().mapToLong(Pending::bytes).sum() > 1L << 30)
                     throw conflict("字幕预览暂存空间不足，请稍后重试");
+                var numbered = NumberedSubtitlePack.episodes(extracted.entries().stream()
+                        .map(ExtractedSubtitleEntry::originalName).toList());
+                if (!numbered.isEmpty() && !new HashSet<>(numbered.values()).equals(scope.stream()
+                        .map(t -> t.video().episode()).collect(java.util.stream.Collectors.toSet()))) numbered = Map.of();
                 for (var entry : extracted.entries()) {
                     List<Target> hits = scope;
                     if (old == null && !"movies".equals(type)) {
-                        int episode = episode(entry.originalName(), selected.video().season());
+                        int episode = numbered.isEmpty() ? episode(entry.originalName(), selected.video().season())
+                                : numbered.get(entry.originalName());
                         hits = scope.stream().filter(t -> t.video().episode() == episode).toList();
                     }
                     if (hits.isEmpty()) {

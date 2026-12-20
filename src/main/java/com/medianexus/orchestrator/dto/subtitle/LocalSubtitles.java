@@ -10,7 +10,12 @@ public final class LocalSubtitles {
     public record Page(List<Work> items, int total, boolean canEdit) {}
     @Schema(description = "媒体库作品，library 为 movies、tv 或 anime")
     public record Work(String id, String library, String title, String original, String year, String poster,
-                       @Schema(description = "同名同年作品的库目录标记，唯一作品为空串") String source) {}
+                       @Schema(description = "同名同年作品的库目录标记，唯一作品为空串") String source,
+                       @com.fasterxml.jackson.annotation.JsonIgnore Integer tmdbId) {
+        public Work(String id, String library, String title, String original, String year, String poster, String source) {
+            this(id, library, title, original, year, poster, source, null);
+        }
+    }
     @Schema(description = "电影版本或剧集视频，剧集按季分组；电影季集为 0")
     public record Video(String id, String name, int season, int episode, List<Sidecar> files,
                         List<String> internal, List<String> other, List<Event> history) {}

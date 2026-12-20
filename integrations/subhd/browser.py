@@ -1,6 +1,7 @@
 """SubHD 的可见浏览器，只接受后端传入的作品和字幕条目。"""
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import re
 from urllib.parse import quote
@@ -31,7 +32,7 @@ def rank(query, card):
     title, release, info = card['name'], card['title'], card['summary']
     if not re.search('简体|繁体|中文|简中|繁中', info) or not title.strip():
         return None
-    names = {normalized(s) for s in (query['title'], query['original']) if s}
+    names = {normalized(s) for s in (query['title'], query['original'], query.get('keyword'), *query.get('aliases', [])) if s}
     base = re.sub(r'\s*第[一二三四五六七八九十零\d]+季$', '', title)
     if not normalized(base) or normalized(base) not in names:
         return None
@@ -97,21 +98,35 @@ def search(page, query):
     title = query['title'].strip()
     if not title or title in ('.', '..'):
         return []
-    terms = [title]
-    if query['season'] >= 0:
+    terms = list(query.get('terms') or [title, query['original']])
+    if query['season'] > 1 and not query.get('keyword'):
         terms.insert(0, title + ' ' + season_label(query['season']))
-    for term in terms:
-        text = visit(page, '/search/' + quote(term, safe=''))
-        count = re.search(r'搜索结果\s*共\s*(\d+)\s*条', text)
-        if not count:
-            raise Unavailable('SITE')
-        cards = page.evaluate(CARDS)
-        if int(count[1]) and not cards:
-            raise Unavailable('SITE')
-        matches = [(score, c) for c in cards if (score := rank(query, c)) is not None]
-        if matches:
-            return [c for _, c in sorted(matches, key=lambda pair: (-pair[0], pair[1]['id']))[:12]]
-    return []
+    elif query['season'] >= 0 and not query.get('keyword'):
+        terms.append(title + ' ' + season_label(query['season']))
+    matches = {}
+    deadline = time.monotonic() + 32
+    for term in dict.fromkeys(terms):
+        if not normalized(term) or time.monotonic() >= deadline:
+            continue
+        try:
+            text = visit(page, '/search/' + quote(term, safe=''))
+            count = re.search(r'搜索结果\s*共\s*(\d+)\s*条', text)
+            if not count:
+                raise Unavailable('SITE')
+            cards = page.evaluate(CARDS)
+            if int(count[1]) and not cards:
+                raise Unavailable('SITE')
+        except Unavailable:
+            if matches:
+                break
+            raise
+        for card in cards:
+            score = rank(query, card)
+            if score is not None:
+                matches.setdefault(card['id'], (score, card))
+        if len(matches) >= 3 or (matches and query['season'] < 0):
+            break
+    return [c for _, c in sorted(matches.values(), key=lambda pair: (-pair[0], pair[1]['id']))[:12]]
 
 
 def download(page, query):

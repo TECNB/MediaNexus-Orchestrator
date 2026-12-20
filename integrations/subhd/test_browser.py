@@ -1,9 +1,26 @@
 import unittest
 from unittest.mock import MagicMock, patch
-from browser import rank, download, Unavailable
+from browser import search, rank, download, Unavailable
 
 
 class Match(unittest.TestCase):
+    def test_alias_search(self):
+        query = dict(title='我的出走日记', original='나의 해방일지', year='2022', season=1, version='1080p',
+                     aliases=['我的解放日志'], terms=['我的出走日记','我的解放日志'])
+        card = dict(name='我的解放日志', title='My.Liberation.Notes.S01.1080p', summary='简体 SRT', id='123abc')
+        page = MagicMock()
+        page.evaluate.side_effect = [[card], [card, dict(card, id='456abc'), dict(card, id='789abc')]]
+        with patch('browser.visit', return_value='搜索结果 共 3 条') as visit:
+            self.assertEqual(3, len(search(page, query)))
+            self.assertEqual(2, visit.call_count)
+        self.assertIsNone(rank(query, dict(card, name='我的解放日志外传')))
+        self.assertIsNone(rank(query, dict(card, title='My.Liberation.Notes.S02')))
+        manual = dict(query, keyword='其他译名', terms=['其他译名'])
+        page.evaluate.side_effect = [[dict(card, name='其他译名')]]
+        with patch('browser.visit', return_value='搜索结果 共 1 条') as visit:
+            self.assertEqual(1, len(search(page, manual)))
+            self.assertEqual(1, visit.call_count)
+
     def test_daily_limit(self):
         page = MagicMock()
         popup = page.expect_popup.return_value.__enter__.return_value.value

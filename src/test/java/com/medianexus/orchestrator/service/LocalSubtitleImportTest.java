@@ -51,7 +51,7 @@ class LocalSubtitleImportTest {
                 .thenReturn(List.of(episodes.get(0),episodes.get(1)));
         var props = new CloudDrive2Properties();
         props.setStrmPathPrefix(dir.toString());
-        library = new SubtitleLibrary(auth, emby, props);
+        library = new SubtitleLibrary(auth, emby, props, mock(SeriesReleaseAliases.class), mock(MovieReleaseAliases.class));
         var limits = new SubtitleUploadProperties();
         imports = new LocalSubtitleImport(auth, library, new LocalSubtitleFiles(emby),
                 new SubtitleArchiveExtractor(limits), limits, new MovieSeriesFileRenameService(),
@@ -347,6 +347,63 @@ class LocalSubtitleImportTest {
             assertEquals(SRT, Files.readString(second));
             assertEquals("existing", Files.readString(dir.resolve("Show.S01E01.chs.ass")));
         } finally { server.stop(0); }
+    }
+
+    @Test void numberedPack() throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+            for (String name : List.of("WD02.srt","WD01.srt")) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(name));
+                zip.write(SRT.getBytes());
+                zip.closeEntry();
+            }
+        }
+        var preview = imports.preview("tv","2",video,"","zh-TW",
+                List.of(new SubhdSubtitles.Download("Liberation.zip",bytes.toByteArray())));
+        assertEquals(2,preview.files().size());
+        for (var row : preview.files()) {
+            assertEquals("Show.S01E" + row.original().substring(2,4) + ".zh-TW.srt",row.target());
+        }
+        for (var names : List.of(List.of("WD01.srt"),List.of("WD01.srt","WD03.srt"),
+                List.of("WD01.srt","WD01.srt"),List.of("WD01.srt","XX02.srt"),List.of("SP01.srt","SP02.srt")))
+            assertTrue(NumberedSubtitlePack.episodes(names).isEmpty());
+        var rows = new ObjectMapper().readTree("""
+                [{"id":5,"native_name":"我的出走日记 2022 全2集","filename":"Liberation.rar","lang":{"desc":"繁"},
+                  "filelist":[{"f":"WD02.srt"},{"f":"WD01.srt"}]}]
+                """);
+        var query = new SubhdSubtitles.Query("我的出走日记","나의 해방일지","2022",1,"1080p",false);
+        var hit = AssrtSubtitles.rank(query,rows).get(0);
+        assertEquals(2,hit.episodeCount());
+        assertFalse(AssrtSubtitles.automaticMatch(query,hit));
+    }
+
+    @Test void trustedAliases() throws Exception {
+        var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        var json = new ObjectMapper();
+        var details = json.readTree("""
+                {"id":154887,"name":"我的解放日志","original_name":"나의 해방일지","first_air_date":"2022-04-09",
+                 "seasons":[{"season_number":1,"episode_count":16}]}
+                """);
+        when(tmdb.getTvDetails(154887,"zh-CN")).thenReturn(details);
+        when(tmdb.getTvDetails(154887,"en-US")).thenReturn(((com.fasterxml.jackson.databind.node.ObjectNode)details).deepCopy().put("name","My Liberation Notes"));
+        when(tmdb.getTvAlternativeTitles(154887)).thenReturn(json.readTree("{\"id\":154887}"));
+        var catalog = new SubtitleLibrary(auth,emby,new CloudDrive2Properties(),new SeriesReleaseAliases(tmdb),mock(MovieReleaseAliases.class));
+        var work = new Work("2","tv","我的出走日记","나의 해방일지","2022","","",154887);
+        var aliases = catalog.aliases(work,1);
+        var query = new SubhdSubtitles.Query(work.title(),work.original(),work.year(),1,"1080p",false,aliases,"");
+        assertEquals(List.of("我的出走日记","我的解放日志","나의 해방일지","My Liberation Notes"),query.terms());
+        assertEquals("我的解放日志",json.valueToTree(query).path("terms").path(1).asText());
+        assertTrue(catalog.aliases(work,2).isEmpty());
+        var rows = json.readTree("""
+                [{"id":1,"native_name":"我的解放日志 S01 2022","lang":{"desc":"简"}},
+                 {"id":2,"native_name":"我的解放日志 S02","lang":{"desc":"简"}},
+                 {"id":3,"native_name":"我的解放日志 S01 1980","lang":{"desc":"简"}}]
+                """);
+        var hits = AssrtSubtitles.rank(query,rows);
+        assertEquals(1,hits.size());
+        assertTrue(AssrtSubtitles.automaticMatch(query,hits.get(0)));
+        assertNotEquals(AssrtSubtitles.searchKey(query), AssrtSubtitles.searchKey(
+                new SubhdSubtitles.Query(work.title(),work.original(),work.year(),1,"1080p",false,aliases,"其他片名")));
     }
 
     @Test void assrtSeasonAndQuota() throws Exception {

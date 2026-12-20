@@ -144,8 +144,10 @@ public class SubtitleFollowup {
             }
             if (jobs.transition(job, "RUNNING", "正在搜寻 " + missing.size() + " 个视频的中文字幕", workId) != 1) return;
             issue = "字幕来源暂不可用，请手动补充";
-            var query = new Query(work.title(), work.original(), work.year(), "movies".equals(type) ? -1 :
-                    targets.get(0).video().season(), targets.get(0).video().path().getFileName().toString(), "anime".equals(type));
+            int season = "movies".equals(type) ? -1 : targets.get(0).video().season();
+            var query = new Query(work.title(), work.original(), work.year(), season,
+                    targets.get(0).video().path().getFileName().toString(), "anime".equals(type),
+                    library.aliases(work, season), "");
             var cards = sources.primaryCards(job.owner(), query);
             if (cards.isEmpty()) {
                 jobs.transition(job, "MANUAL", "没有匹配的中文字幕，请手动补充", workId);

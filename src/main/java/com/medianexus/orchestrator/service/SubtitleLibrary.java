@@ -21,7 +21,9 @@ import org.springframework.stereotype.Service;
 public class SubtitleLibrary {
     private static final List<AdminMediaLibraryScope> TYPES = List.of(AdminMediaLibraryScope.MOVIES,
             AdminMediaLibraryScope.TV, AdminMediaLibraryScope.ANIME);
-    private static final String FIELDS = "OriginalTitle,ProductionYear,DateCreated,ImageTags,Path";
+    private static final String FIELDS = "OriginalTitle,ProductionYear,DateCreated,ImageTags,Path,ProviderIds";
+    private final SeriesReleaseAliases series;
+    private final MovieReleaseAliases movies;
     private final AuthService auth;
     private final EmbyClient emby;
     private final CloudDrive2Properties paths;
@@ -29,7 +31,10 @@ public class SubtitleLibrary {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) { return size() > 2048; }
     });
 
-    public SubtitleLibrary(AuthService auth, EmbyClient emby, CloudDrive2Properties paths) {
+    public SubtitleLibrary(AuthService auth, EmbyClient emby, CloudDrive2Properties paths,
+                           SeriesReleaseAliases series, MovieReleaseAliases movies) {
+        this.series = series;
+        this.movies = movies;
         this.auth = auth;
         this.emby = emby;
         this.paths = paths;
@@ -44,7 +49,7 @@ public class SubtitleLibrary {
             String root = library.locations().stream().filter(dir -> path.startsWith(dir + "/"))
                     .map(dir -> Path.of(dir).getFileName().toString()).findFirst().orElse("媒体库");
             return new Work(work.id(), work.library(), work.title(), work.original(), work.year(), work.poster(),
-                    root + " · #" + work.id());
+                    root + " · #" + work.id(), work.tmdbId());
         }
     }
 
@@ -71,9 +76,10 @@ public class SubtitleLibrary {
                 if (!scope.embyName().equalsIgnoreCase(library.name())) continue;
                 for (var item : emby.subtitleItems(viewer, library.id(), scope.itemType(), FIELDS)) {
                     if (!scope.itemType().equals(item.path("Type").asText())) continue;
+                    int tmdb = item.path("ProviderIds").path("Tmdb").asInt(0);
                     Work work = new Work(item.path("Id").asText(), scope.requestValue(), item.path("Name").asText(),
                             item.path("OriginalTitle").asText(""), item.path("ProductionYear").asText(""),
-                            item.path("ImageTags").path("Primary").asText(""), "");
+                            item.path("ImageTags").path("Primary").asText(""), "", tmdb > 0 ? tmdb : null);
                     rows.add(new Entry(work, item.path("DateCreated").asText(""), library, item.path("Path").asText("")));
                 }
             }
@@ -126,6 +132,16 @@ public class SubtitleLibrary {
         if (posters.getOrDefault(viewer + ":" + id, 0L) < System.currentTimeMillis())
             throw new BusinessException(ErrorCode.NOT_FOUND, "请重新加载媒体列表", HttpStatus.NOT_FOUND);
         return emby.subtitlePoster(id);
+    }
+
+    List<String> aliases(Work work, int season) {
+        if (work.tmdbId() == null) return List.of();
+        Integer year = work.year().matches("[0-9]{4}") ? Integer.valueOf(work.year()) : null;
+        var names = List.of(work.title(), work.original());
+        var base = new ReleaseTarget(names, year, season < 0 ? null : season, "");
+        var verified = season < 0 ? movies.enrich(work.tmdbId(), base) : series.enrich(work.tmdbId(), base);
+        if (year != null && verified.firstAirYear() != null && !year.equals(verified.firstAirYear())) return List.of();
+        return verified.titles().stream().filter(n -> !names.contains(n) && !n.isBlank()).distinct().toList();
     }
 
     Work work(String type, String id) {

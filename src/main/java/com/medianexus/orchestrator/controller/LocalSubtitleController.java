@@ -37,8 +37,9 @@ public class LocalSubtitleController {
     @PostMapping("/{type}/{work}/{video}/{provider:assrt|subhd}/search")
     @Operation(summary = "按来源搜索所选电影版本或整季的中文字幕")
     public ApiResponse<List<SubhdSubtitles.Source>> search(@PathVariable String type, @PathVariable String work,
-            @PathVariable String video, @PathVariable String provider) throws IOException {
-        return ApiResponse.success(subhd.search(type, work, video, provider.equals("assrt")));
+            @PathVariable String video, @PathVariable String provider,
+            @RequestParam(defaultValue = "") @jakarta.validation.constraints.Size(max = 120) String keyword) throws IOException {
+        return ApiResponse.success(subhd.search(type, work, video, provider.equals("assrt"), keyword));
     }
 
     @PostMapping("/{type}/{work}/{video}/{provider:assrt|subhd}/{id}/preview")

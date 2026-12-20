@@ -34,7 +34,7 @@ final class AssrtSubtitles {
         String version = query.version().toLowerCase(Locale.ROOT);
         var tags = VERSION_TAGS.stream().filter(version::contains).toList();
         return new Query(query.title(), query.original(), query.year(), query.season(),
-                String.join(" ", tags), query.anime());
+                String.join(" ", tags), query.anime(), query.aliases(), query.keyword());
     }
 
     private final String encrypted;
@@ -53,18 +53,27 @@ final class AssrtSubtitles {
     }
 
     List<Card> search(Query q) {
-        String text = q.title();
-        if (q.season() < 0) text += " " + q.year();
-        else if (q.season() > 0 && !q.anime()) text += " S%02d".formatted(q.season());
-        if (text.strip().length() < 3) text += " " + q.year();
-        var hits = lookup(q, text.strip());
-        // 有些整季包只标了年份和全 N 集，带 S01 搜索会漏掉。
-        if (hits.isEmpty() && q.title().length() >= 3 && !text.strip().equals(q.title()))
-            hits = lookup(q, q.title());
-        if (hits.isEmpty() && q.original() != null && q.original().length() >= 3
-                && !normalized(q.original()).equals(normalized(q.title())))
-            hits = lookup(q, q.original());
-        return hits;
+        if (!q.keyword().isEmpty()) return lookup(q, q.keyword());
+        var terms = new LinkedHashSet<String>();
+        if (q.season() < 0 || q.title().length() < 3) terms.add((q.title() + " " + q.year()).strip());
+        else if (q.season() > 1 && !q.anime()) terms.add(q.title() + " S%02d".formatted(q.season()));
+        for (var title : q.terms()) terms.add(title.length() < 3 ? (title + " " + q.year()).strip() : title);
+        if (q.season() == 1 && !q.anime()) terms.add(q.title() + " S01");
+        var hits = new LinkedHashMap<String, Card>();
+        // 给取包详情保留一次 API 额度，优先查原始片名，再扩展目录别名。
+        var deadline = Instant.now().plusSeconds(30);
+        for (var term : terms.stream().limit(4).toList()) {
+            if (Instant.now().isAfter(deadline)) break;
+            try {
+                for (var card : lookup(q, term)) hits.putIfAbsent(card.id(), card);
+            } catch (BusinessException failure) {
+                if (hits.isEmpty() || Thread.currentThread().isInterrupted()) throw failure;
+                break;
+            }
+            if (hits.size() >= 3 || !hits.isEmpty() && (q.season() < 0 || hits.values().stream()
+                    .anyMatch(c -> c.episodeCount() > 1))) break;
+        }
+        return hits.values().stream().limit(12).toList();
     }
 
     private List<Card> lookup(Query q, String text) {
@@ -110,7 +119,7 @@ final class AssrtSubtitles {
             var files = row.path("filelist");
             for (var f : files) all.append(' ').append(f.path("f").asText());
             String normalized = normalized(all.toString());
-            if (java.util.stream.Stream.of(q.title(), q.original()).filter(Objects::nonNull)
+            if (q.titles().stream()
                     .map(AssrtSubtitles::normalized).noneMatch(t -> !t.isEmpty() && normalized.contains(t))) continue;
             if (names.matches("(?is).*(幕后花絮|制作纪录片|making[ ._-]+of).*")) continue;
             var seasons = SEASON.matcher(all);
@@ -122,12 +131,16 @@ final class AssrtSubtitles {
             }
             if (wrong || (!marked && q.season() >= 0 && q.season() != 1)) continue;
             if (q.season() < 0 && EPISODE.matcher(all).find()) continue;
-            if (q.season() == 1 && !marked && !q.anime() && !EPISODE.matcher(all).find()) continue;
-            if (q.season() < 0 && !q.year().isBlank() && YEAR.matcher(names).find() && !names.contains(q.year())) continue;
+            var fileNames = new ArrayList<String>();
+            for (var f : files) fileNames.add(f.path("f").asText());
+            var numbered = NumberedSubtitlePack.episodes(fileNames);
+            if (q.season() == 1 && !marked && !q.anime() && !EPISODE.matcher(all).find()
+                    && (numbered.isEmpty() || !names.contains("全" + numbered.size() + "集"))) continue;
+            if (q.season() <= 1 && !q.year().isBlank() && YEAR.matcher(names).find() && !names.contains(q.year())) continue;
             if (names.matches("(?is).*S\\d{1,2}\\s*[-~至]\\s*S?\\d{1,2}.*")) continue;
             int score = lang.contains("简") ? 5 : 0;
             if (!q.year().isBlank() && names.contains(q.year())) score += 5;
-            Set<Integer> episodes = new HashSet<>();
+            Set<Integer> episodes = new HashSet<>(numbered.values());
             if (q.season() >= 0) {
                 for (var f : files) {
                     String name = f.path("f").asText().replace('\\', '/');
@@ -156,7 +169,7 @@ final class AssrtSubtitles {
                     + (episodes.isEmpty() ? "" : " · 预计 " + episodes.size() + " 集")
                     + (tags.isEmpty() ? "" : " · " + String.join(" / ", tags));
             String revision = row.path("revision").asText("0");
-            matches.add(new Match(new Card(id, row.path("webPath").asText(""), title, summary, revision, file, row.path("size").asLong()), score));
+            matches.add(new Match(new Card(id, row.path("webPath").asText(""), title, summary, revision, file, row.path("size").asLong(), episodes.size()), score));
         }
         return matches.stream().sorted(Comparator.comparingInt(Match::score).reversed()).limit(12).map(Match::card).toList();
     }
@@ -165,7 +178,7 @@ final class AssrtSubtitles {
     static boolean automaticMatch(Query query, Card card) {
         String names = card.title() + " " + card.filename();
         String text = " " + ReleaseTarget.comparable(names) + " ";
-        boolean title = java.util.stream.Stream.of(query.title(), query.original())
+        boolean title = query.titles().stream()
                 .map(ReleaseTarget::comparable).filter(t -> t.length() >= 2)
                 .anyMatch(t -> text.contains(" " + t + " "));
         if (!title) return false;

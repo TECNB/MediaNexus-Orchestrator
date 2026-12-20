@@ -27,8 +27,41 @@ public class SubhdSubtitles {
     @Schema(description = "定向补充来源，id 仅用于当前账号和所选视频的临时预览")
     public record Source(String id, String title, String summary) {}
     private record Scope(Long owner, String type, String work, String video) {}
-    record Query(String title, String original, String year, int season, String version, boolean anime) {}
-    record Card(String id, String name, String title, String summary, String revision, String filename, long size) {
+    record Query(String title, String original, String year, int season, String version, boolean anime,
+                 List<String> aliases, String keyword) {
+        Query(String title, String original, String year, int season, String version, boolean anime) {
+            this(title, original, year, season, version, anime, List.of(), "");
+        }
+
+        @com.fasterxml.jackson.annotation.JsonProperty("terms")
+        List<String> terms() {
+            if (!keyword.isEmpty()) return List.of(keyword);
+            var terms = new LinkedHashSet<String>();
+            terms.add(title);
+            aliases.stream().filter(Query::chinese).findFirst().ifPresent(terms::add);
+            if (!original.isBlank()) terms.add(original);
+            aliases.stream().filter(n -> n.matches("[A-Za-z].*")).findFirst().ifPresent(terms::add);
+            terms.addAll(aliases);
+            return terms.stream().limit(6).toList();
+        }
+
+        private static boolean chinese(String name) {
+            return name.codePoints().anyMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HAN);
+        }
+
+        List<String> titles() {
+            var names = new LinkedHashSet<String>();
+            names.add(title);
+            for (String name : aliases) if (chinese(name))
+                names.add(name);
+            names.add(original);
+            names.addAll(aliases);
+            names.add(keyword);
+            names.removeIf(String::isBlank);
+            return List.copyOf(names);
+        }
+    }
+    record Card(String id, String name, String title, String summary, String revision, String filename, long size, int episodeCount) {
         String fallbackLanguage() {
             if (summary.matches(".*(英|日语|韩语|双语|雙語|多语).*")) return "und";
             if (summary.contains("简体") && !summary.contains("繁体")) return "zh-CN";
@@ -37,7 +70,7 @@ public class SubhdSubtitles {
         }
 
         Card(String id, String name, String title, String summary, String revision) {
-            this(id, name, title, summary, revision, "", 0);
+            this(id, name, title, summary, revision, "", 0, 0);
         }
     }
     private record Ticket(Scope scope, Query query, Card card, Instant expires, boolean assrt) {}
@@ -69,12 +102,17 @@ public class SubhdSubtitles {
     }
 
     public List<Source> search(String type, String work, String video, boolean primary) throws IOException {
+        return search(type, work, video, primary, "");
+    }
+
+    public List<Source> search(String type, String work, String video, boolean primary, String keyword) throws IOException {
         Scope scope = new Scope(auth.requireCurrentUser().getId(), type, work, video);
         var selected = subtitles.list(type, work).stream().filter(v -> v.id().equals(video)).findFirst()
                 .orElseThrow(() -> conflict("视频已变化，请刷新后重试"));
         var item = library.work(type, work);
-        Query query = new Query(item.title(), item.original(), item.year(),
-                "movies".equals(type) ? -1 : selected.season(), selected.name(), "anime".equals(type));
+        int season = "movies".equals(type) ? -1 : selected.season();
+        Query query = new Query(item.title(), item.original(), item.year(), season, selected.name(), "anime".equals(type),
+                library.aliases(item, season), keyword.strip());
         List<Card> cards;
         if (primary) {
             cards = primaryCards(scope.owner(), query);
