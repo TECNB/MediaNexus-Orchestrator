@@ -13,8 +13,9 @@ Restart=on-failure
 RestartSec=30
 TimeoutStartSec=50
 UMask=0077
-StandardOutput=null
-StandardError=null
+Environment=RCLONE_PIKPAK_ENCODING=Slash,InvalidUtf8,Dot
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
