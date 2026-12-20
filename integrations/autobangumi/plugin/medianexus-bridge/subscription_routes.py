@@ -2,7 +2,7 @@
 import hashlib
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
@@ -373,7 +373,10 @@ def fetch_feed_bytes(url):
     if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
         raise ValueError('invalid feed')
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    with opener.open(Request(url, headers={'User-Agent': 'AutoBangumi-MediaNexus-Bridge/1'}), timeout=6) as stream:
+    # 搜索订阅包含中文关键词。仅编码请求地址，保留已转义字节、查询分隔符和原订阅身份。
+    request_url = parsed._replace(path=quote(parsed.path, safe="/%:@!$&'()*+,;="),
+                                  query=quote(parsed.query, safe="/?%:@!$&'()*+,;=[]")).geturl()
+    with opener.open(Request(request_url, headers={'User-Agent': 'AutoBangumi-MediaNexus-Bridge/1'}), timeout=6) as stream:
         data = stream.read(2 * 1024 * 1024 + 1)
     if len(data) > 2 * 1024 * 1024:
         raise ValueError('oversized feed')

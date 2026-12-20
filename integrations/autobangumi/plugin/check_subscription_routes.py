@@ -105,6 +105,12 @@ async def check_migration_guard():
 
 
 async def check_backfill(routes):
+    with patch('urllib.request.build_opener') as build:
+        opened = build.return_value.open
+        opened.return_value.__enter__.return_value.read.return_value = b'<rss><channel/></rss>'
+        assert routes.read_releases('https://mikanani.me/RSS/Search?searchstr=猫+%E7%8C%AB%20A%2BB&x=1') == []
+        assert opened.call_args.args[0].full_url == 'https://mikanani.me/RSS/Search?searchstr=%E7%8C%AB+%E7%8C%AB%20A%2BB&x=1'
+
     from types import SimpleNamespace
     rule = SimpleNamespace(season=1, episode_offset=0, official_title='FX战士久留美', title_raw='FX战士久留美', title_aliases=[], dpi=None, subtitle=None, group_name='Nix-Raws',
                            rss_link='https://mikanani.me/RSS/Bangumi?bangumiId=4059&subgroupid=1')
