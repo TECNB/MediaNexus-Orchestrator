@@ -534,8 +534,20 @@ public class AnimeMagnetIngestTaskService {
                 .eq(AnimeMagnetIngestTaskLog::getTaskId, task.getId())
                 .eq(AnimeMagnetIngestTaskLog::getStage, "organizing")
                 .eq(AnimeMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
-        if (!completed)
-            throw new BusinessException(ErrorCode.CONFLICT, "缺少原任务下载完成证据，禁止续接整理", HttpStatus.CONFLICT);
+        if (completed) return;
+        String upstream = task.getOpenlistTaskId();
+        if ("INTERRUPTED".equals(task.getStatus()) && upstream != null && upstream.startsWith("pat:")
+                && task.getErrorMessage() != null && task.getErrorMessage().contains("[OFFLINE_UNRESOLVED]")
+                && task.getTempPath().equals(openListClient.joinPath(task.getSavePath(), "autobangumi-" + task.getId()))) {
+            var snapshot = openListClient.offlineTaskInfo(upstream);
+            if (snapshot != null && upstream.equals(snapshot.id()) && Integer.valueOf(2).equals(snapshot.state())
+                    && "PHASE_TYPE_COMPLETE".equals(snapshot.status()) && Integer.valueOf(100).equals(snapshot.progress())) {
+                // 只读核实原下载，落下完成凭据后仍由原任务的整理队列接管。
+                writeLog(task.getId(), "INFO", "organizing", "离线下载完成，开始整理文件", "重启后已核实原云端任务完成");
+                return;
+            }
+        }
+        throw new BusinessException(ErrorCode.CONFLICT, "缺少原任务下载完成证据，禁止续接整理", HttpStatus.CONFLICT);
     }
 
 
@@ -547,7 +559,9 @@ public class AnimeMagnetIngestTaskService {
         String temp = openListClient.normalizePath(task.getTempPath());
         if (!temp.equals(openListClient.joinPath(save, "autobangumi-" + UUID.fromString(task.getId()))))
             throw new IllegalStateException("Bridge task isolation mismatch; files retained");
-        List<OpenListFileInfo> files = openListClient.findFiles(temp);
+        // PAT 创建的单集目录可能尚未进入 CD2 父目录缓存。
+        openListClient.listFiles(save, true);
+        List<OpenListFileInfo> files = openListClient.findFiles(temp, true);
         for (var file : files) {
             String path = openListClient.normalizePath(file.path());
             if (!(path.equals(temp) || path.startsWith(temp + "/")) || path.contains("/../") || path.endsWith("/..")

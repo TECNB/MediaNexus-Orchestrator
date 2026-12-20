@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.OpenListProperties;
 import com.medianexus.orchestrator.dto.magnet.request.AnimeMagnetIngestTaskCreateRequest;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
+import com.medianexus.orchestrator.integration.openlist.OpenListOfflineTaskInfo;
 import com.medianexus.orchestrator.integration.openlist.OpenListLibraryOrganizer;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.mapper.AnimeMagnetIngestTaskLogMapper;
@@ -577,6 +578,26 @@ class AnimeMagnetIngestTaskServiceTest {
         verifyNoEpisodeRedownload(setup, scheduler);
     }
 
+    @Test void interruptedEpisodeRequiresExactCompletedCloudTaskBeforeRecovery() {
+        var setup = episodePlanner(List.of("Show - 02.mkv"));
+        var scheduler = prepareEpisodeRecovery(setup);
+        setup.task().setStatus("INTERRUPTED");
+        setup.task().setOpenlistTaskId("pat:media:test");
+        setup.task().setErrorMessage("[OFFLINE_UNRESOLVED] 服务重启");
+        when(taskLogMapper.selectCount(any())).thenReturn(0L);
+        when(setup.client().offlineTaskInfo("pat:media:test")).thenReturn(
+                new OpenListOfflineTaskInfo("pat:media:test", 4, "missing", 0, null, ""),
+                new OpenListOfflineTaskInfo("pat:media:other", 2, "PHASE_TYPE_COMPLETE", 100, null, ""),
+                new OpenListOfflineTaskInfo("pat:media:test", 1, "PHASE_TYPE_RUNNING", 99, null, ""),
+                new OpenListOfflineTaskInfo("pat:media:test", 2, "PHASE_TYPE_COMPLETE", 100, null, ""));
+        for (int i = 0; i < 3; i++)
+            assertThatThrownBy(() -> setup.worker().recoverEpisodeOrganization(setup.task().getId()))
+                    .hasMessageContaining("下载完成证据");
+        org.mockito.Mockito.verifyNoInteractions(scheduler);
+        assertThat(setup.worker().recoverEpisodeOrganization(setup.task().getId()).status()).isEqualTo("QUEUED");
+        verifyNoEpisodeRedownload(setup, scheduler);
+    }
+
     @Test void bridgeEpisodeRecoveryRequiresAdminAndCompletedDownloadEvidence() {
         var setup = episodePlanner(List.of("Show - 02.mkv"));
         var scheduler = prepareEpisodeRecovery(setup);
@@ -790,7 +811,7 @@ class AnimeMagnetIngestTaskServiceTest {
         var task = animeTask(); task.setId(java.util.UUID.randomUUID().toString()); task.setSourceType("AUTOBANGUMI"); task.setTmdbId(42);
         task.setTempPath(task.getSavePath() + "/autobangumi-" + task.getId());
         var files = names.stream().map(name -> new OpenListFileInfo(name, 1024L, false, task.getTempPath())).toList();
-        when(client.findFiles(task.getTempPath())).thenReturn(files);
+        when(client.findFiles(task.getTempPath(), true)).thenReturn(files);
         when(client.listFiles(task.getTempPath())).thenReturn(files);
         when(client.listFiles(task.getSavePath())).thenReturn(List.of());
         var organizer = mock(com.medianexus.orchestrator.service.organization.LibraryOrganizer.class);
