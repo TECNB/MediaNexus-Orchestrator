@@ -17,7 +17,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDate;
-import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -52,7 +51,7 @@ public class AnimeFollowService {
     });
     private final ConcurrentMap<String, CompletableFuture<Feed>> feedPending = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, CachedFeed> feedCache = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, Schedule> scheduleCache = new ConcurrentHashMap<>();
+    private static final ReleaseTitleTagParser TAGS = new ReleaseTitleTagParser();
 
     @Autowired
     public AnimeFollowService(AutoBangumiClient ab, AutoBangumiProperties config, AuthService auth,
@@ -206,10 +205,17 @@ public class AnimeFollowService {
                 if (selection == null || selection.owner != user.getId().longValue()
                         || selection.expiresAt.isBefore(Instant.now())) continue;
                 if (!validAnalysisUrl(selection.rule.path("rss_link").asText())) continue;
+                if (excludedRelease(selection.rule.path("title_raw").asText(""))) continue;
                 selected.add(selection);
             }
         }
-        List<AnalysisItem> result = selected.stream().map(this::analyzeSelection).filter(Objects::nonNull)
+        Map<String, CompletableFuture<Feed>> feeds = new HashMap<>();
+        for (Selection selection : selected)
+            feeds.computeIfAbsent(selection.rule.path("rss_link").asText(), this::readFeed);
+        Map<String, Schedule> schedules = new HashMap<>();
+        List<AnalysisItem> result = selected.stream()
+                .map(selection -> analyzeSelection(selection, feeds.get(selection.rule.path("rss_link").asText()), schedules))
+                .filter(Objects::nonNull)
                 .sorted(Comparator.comparing(AnalysisItem::recommended).reversed()
                         .thenComparing(AnalysisItem::estimatedMbps, Comparator.nullsLast(Comparator.reverseOrder()))
                         .thenComparing(AnalysisItem::medianDelayDays, Comparator.nullsLast(Comparator.naturalOrder()))
@@ -217,12 +223,12 @@ public class AnimeFollowService {
         return new Analysis(result);
     }
 
-    private AnalysisItem analyzeSelection(Selection selection) {
-        String ref = selection.rule.path("rss_link").asText();
+    private AnalysisItem analyzeSelection(Selection selection, CompletableFuture<Feed> pending,
+                                          Map<String, Schedule> schedules) {
         Feed feed;
-        try { feed = readFeed(ref); }
-        catch (RuntimeException unavailable) { return null; }
-        Schedule schedule = schedule(selection.rule);
+        try { feed = pending.join(); }
+        catch (CompletionException unavailable) { return null; }
+        Schedule schedule = schedule(selection.rule, schedules);
         int offset = integer(selection.rule, "episode_offset");
         Map<Integer, Release> releases = new HashMap<>();
         for (FeedItem row : feed.items()) {
@@ -232,8 +238,8 @@ public class AnimeFollowService {
             if (adjusted <= 0 || adjusted > 9999) continue;
             int episode = (int) adjusted;
             if (!matchesWork(row.title(), selection.rule) || !matchesGroup(row.title(), selection.rule)
-                    || !simplifiedChinese(row.title(), selection.rule.path("subtitle").asText(""))) continue;
-            if (schedule.expected().isEmpty() && episode > 500) continue;
+                    || !matchesVersion(row.title(), selection.rule)) continue;
+            if (schedule.valid() ? !schedule.expected().contains(episode) : episode > 500) continue;
             Release release = new Release(episode, schedule.airDates().get(episode), row.published(), row.bytes());
             releases.merge(episode, release, AnimeFollowService::earliestRelease);
         }
@@ -244,16 +250,15 @@ public class AnimeFollowService {
         Integer total = schedule.expected().isEmpty() ? null : schedule.expected().size();
         boolean complete = total != null && coverage >= total && releases.keySet().containsAll(schedule.expected());
         List<Release> samples = episodes.stream().map(releases::get)
-                .filter(item -> item.bytes() != null || item.published() != null)
                 .sorted(Comparator.comparingInt(Release::episode).reversed()).limit(3).toList();
         Long medianBytes = medianBytes(samples);
         BigDecimal estimatedMbps = medianBytes == null ? null : BigDecimal.valueOf(medianBytes)
                 .multiply(BigDecimal.valueOf(8)).divide(BigDecimal.valueOf(1_440_000_000L), 2, RoundingMode.HALF_UP);
         Long medianDelay = medianDelay(samples);
         boolean enough = schedule.valid() && coverage >= Math.min(3, total == null ? 3 : total)
-                && medianBytes != null;
+                && samples.stream().allMatch(item -> item.bytes() != null && item.published() != null);
         boolean recommended = enough && !schedule.airedEpisodes().isEmpty()
-                && (complete || schedule.ended() || noAiredGap(releases, schedule));
+                && (schedule.ended() ? complete : noAiredGap(releases, schedule));
         String reason = recommended ? (complete ? "简中已见全季单集，近期样本有大小与发布时间证据" : "简中覆盖与近期发布证据足够")
                 : enough ? "证据尚不足以确认推荐" : "证据不足，保留手选";
         List<Sample> sampleRows = samples.stream().map(item -> new Sample(item.episode(), item.airDate(), item.published(),
@@ -264,22 +269,18 @@ public class AnimeFollowService {
                 coverage, medianBytes, estimatedMbps, medianDelay, reason, sampleRows);
     }
 
-    private Feed readFeed(String url) {
+    private CompletableFuture<Feed> readFeed(String url) {
         CachedFeed cached = feedCache.get(url);
-        if (cached != null && cached.expiresAt().isAfter(Instant.now())) return cached.feed();
+        if (cached != null && cached.expiresAt().isAfter(Instant.now()))
+            return CompletableFuture.completedFuture(cached.feed());
         CompletableFuture<Feed> future = feedPending.computeIfAbsent(url,
-                key -> CompletableFuture.supplyAsync(() -> fetchFeed(key), feedReads));
-        try {
-            Feed feed = future.get(7, TimeUnit.SECONDS);
-            feedCache.put(url, new CachedFeed(feed, Instant.now().plusSeconds(1800)));
-            if (feedCache.size() > 128) feedCache.keySet().stream().findFirst().ifPresent(feedCache::remove);
-            return feed;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("feed interrupted");
-        } catch (ExecutionException | TimeoutException unavailable) {
-            throw new IllegalStateException("feed unavailable");
-        } finally { feedPending.remove(url, future); }
+                key -> CompletableFuture.supplyAsync(() -> fetchFeed(key), feedReads).thenApply(feed -> {
+                    feedCache.put(key, new CachedFeed(feed, Instant.now().plusSeconds(1800)));
+                    if (feedCache.size() > 128) feedCache.keySet().stream().findFirst().ifPresent(feedCache::remove);
+                    return feed;
+                }));
+        future.whenComplete((feed, failure) -> feedPending.remove(url, future));
+        return future;
     }
 
     private Feed fetchFeed(String url) {
@@ -324,15 +325,15 @@ public class AnimeFollowService {
         } catch (Exception failure) { throw new IllegalStateException("feed format rejected", failure); }
     }
 
-    private Schedule schedule(JsonNode candidate) {
+    private Schedule schedule(JsonNode candidate, Map<String, Schedule> schedules) {
         String title = candidate.path("official_title").asText("").strip();
         int season = Math.addExact(candidate.path("season").asInt(0), integer(candidate, "season_offset"));
         String key = normalize(title) + "\n" + season;
         if (tmdb == null || title.isBlank() || season <= 0) return Schedule.UNKNOWN;
-        return scheduleCache.computeIfAbsent(key, ignored -> findSchedule(title, season, candidate));
+        return schedules.computeIfAbsent(key, ignored -> findSchedule(title, season));
     }
 
-    private Schedule findSchedule(String title, int season, JsonNode candidate) {
+    private Schedule findSchedule(String title, int season) {
         try {
             JsonNode results = tmdb.searchTv(title, "zh-CN");
             if (results == null || !results.isArray()) return Schedule.UNKNOWN;
@@ -378,14 +379,32 @@ public class AnimeFollowService {
         return (values.get(middle - 1) + values.get(middle)) / 2;
     }
 
-    private static boolean simplifiedChinese(String title, String expected) {
-        String value = (title + " " + expected).toUpperCase(Locale.ROOT);
-        return value.matches(".*(简|簡|CHS|ZH[-_ ]?(CN|HANS)|\\bSC\\b|中文|中字|中日|双语中|雙語中).*")
-                && !value.matches(".*(繁体|繁|CHT|ZH[-_ ]?(TW|HANT)|\\bTC\\b).*");
+    private static final Pattern SIMPLIFIED = Pattern.compile("(?i)简|簡|CHS|ZH[-_ ]?(CN|HANS)|\\bSC\\b");
+    private static final Pattern TRADITIONAL = Pattern.compile("(?i)繁|CHT|ZH[-_ ]?(TW|HANT)|\\bTC\\b");
+    private static final Pattern SEASON_BEFORE_EPISODE = Pattern.compile("(?i)(S(?:eason)?\\s*\\d{1,2})\\s+-\\s+(?=\\d)");
+
+    private static boolean matchesVersion(String title, JsonNode candidate) {
+        String expected = candidate.path("subtitle").asText("");
+        if (!SIMPLIFIED.matcher(title).find() || !SIMPLIFIED.matcher(expected).find()
+                || TRADITIONAL.matcher(title).find() != TRADITIONAL.matcher(expected).find()) return false;
+        for (String format : List.of("内封", "内嵌", "外挂", "双语"))
+            if (expected.contains(format) && !title.contains(format)) return false;
+        String source = normalize(candidate.path("source").asText(""));
+        if (!source.isEmpty() && !normalize(title).contains(source)) return false;
+        var resolution = TAGS.parse(candidate.path("dpi").asText("")).resolutionTags();
+        if (resolution.isEmpty() || !resolution.equals(TAGS.parse(title).resolutionTags())) return false;
+        var seasons = TAGS.explicitSeasonTags(SEASON_BEFORE_EPISODE.matcher(title).replaceAll("$1 / "));
+        int season = candidate.path("season").asInt();
+        return seasons.isEmpty() ? season == 1 : seasons.equals(List.of(String.format(Locale.ROOT, "S%02d", season)));
     }
+
+    private static boolean excludedRelease(String title) {
+        return title.matches("(?i).*(?:合集|总集|總集|特典|特[别別]篇|(?<![a-z])(?:BATCH|COMPLETE|SP|OVA|NCOP|NCED)(?![a-z])).*")
+                || SEASON_BEFORE_EPISODE.matcher(title).replaceAll("$1 / ").matches(".*\\d\\s*[-~～]\\s*\\d.*");
+    }
+
     private static Integer releaseEpisode(String title) {
-        if (title == null || title.matches("(?i).*(?:合集|总集|總集|BATCH|COMPLETE|SP|OVA|NCOP|NCED).*")) return null;
-        if (title.matches(".*\\d\\s*[-~～]\\s*\\d.*") || title.matches(".*\\d+\\.\\d+.*")) return null;
+        if (excludedRelease(title) || title.matches(".*\\d+\\.\\d+.*")) return null;
         var match = Pattern.compile("(?i)S\\d{1,2}E(\\d{1,3})(?!\\d)").matcher(title);
         if (match.find()) return Integer.valueOf(match.group(1));
         match = Pattern.compile("(?:\\[(\\d{1,3})(?:v\\d+)?\\]|\\s-\\s(\\d{1,3})(?:\\(\\d{1,3}\\))?(?:v\\d+)?(?=\\s|\\[|\\.|$))", Pattern.CASE_INSENSITIVE).matcher(title);
@@ -410,7 +429,10 @@ public class AnimeFollowService {
     private static LocalDate parseDate(String value) {
         if (value == null || value.isBlank()) return null;
         try { return ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toLocalDate(); }
-        catch (DateTimeParseException ignored) { try { return OffsetDateTime.parse(value).toLocalDate(); } catch (DateTimeParseException invalid) { return null; } }
+        catch (DateTimeParseException ignored) {
+            try { return LocalDate.parse(value, DateTimeFormatter.ISO_DATE_TIME); }
+            catch (DateTimeParseException invalid) { return null; }
+        }
     }
     private static int integer(JsonNode node, String field) {
         JsonNode value = node.path(field); return value.isIntegralNumber() && value.canConvertToInt() ? value.asInt() : 0;
@@ -438,7 +460,7 @@ public class AnimeFollowService {
         var match = Pattern.compile("\\[([^]]{1,128})\\]").matcher(title);
         while (match.find()) {
             String actual = normalize(match.group(1));
-            if (actual.contains(expected) || expected.contains(actual)) return true;
+            if (actual.equals(expected)) return true;
         }
         return false;
     }

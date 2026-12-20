@@ -6,7 +6,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.config.AutoBangumiProperties;
 import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
 import com.medianexus.orchestrator.model.User;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import java.net.http.HttpClient;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.Test;
 
 class AnimeFollowServiceTest {
@@ -86,5 +91,80 @@ class AnimeFollowServiceTest {
         String ref = candidate(); config.setDownloaderId("migration-disabled");
         assertThatThrownBy(() -> service.subscribe(ref)).hasMessageContaining("未创建");
         verify(ab, never()).subscribe(any(), any()); verifyNoInteractions(quota, store);
+    }
+
+    @Test void analysisSeparatesSpyVersionsAndUsesLocalMikanDates() throws Exception {
+        var item = analyze("桜都字幕组", "简繁内封", 0, """
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [01-03Fin][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [01][1080p][简体内嵌]
+                [桜都字幕组] 间谍过家家 第二季 / Spy x Family [01][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family [01][2160p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family [SP][01][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [01][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [02][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [03][1080p][简繁内封]
+                [桜都字幕组] 间谍过家家 第三季 / Spy x Family (2025) [03v2][1080p][简繁内封]
+                """);
+        assertThat(item.recommended()).isTrue();
+        assertThat(item.coverageCount()).isEqualTo(3);
+        assertThat(item.samples()).extracting(AnimeFollowService.Sample::bytes)
+                .containsExactly(540000000L, 540000000L, 540000000L);
+        assertThat(item.estimatedMbps()).isEqualByComparingTo("3.00");
+        assertThat(item.medianDelayDays()).isEqualTo(2);
+    }
+
+    @Test void analysisRequiresMappedFullSeasonAndExplicitSimplifiedEvidence() throws Exception {
+        var item = analyze("绿茶字幕组", "简繁日内封", -37, """
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [38][WebRip][1080p][繁简日内封]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [39][WebRip][1080p][繁日内嵌]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [39][WebRip][1080p][中字内封]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [40][WebRip][1080p][简日繁内封]
+                [绿茶字幕组] 间谍过家家 第3期/SPY×FAMILY Season 3 [41][WebRip][1080p][简繁日内封]
+                """);
+        assertThat(item.recommended()).isFalse();
+        assertThat(item.samples()).extracting(AnimeFollowService.Sample::episode).containsExactly(3, 1);
+    }
+
+    @SuppressWarnings("unchecked")
+    private AnimeFollowService.AnalysisItem analyze(String group, String subtitle, int offset, String titles) throws Exception {
+        candidate();
+        var rule = json.createObjectNode().put("official_title", "间谍过家家").put("title_raw", "Spy x Family")
+                .put("season", 3).put("group_name", group).put("dpi", "1080p").put("subtitle", subtitle)
+                .put("episode_offset", offset).put("rss_link", "https://mikanani.me/RSS/Bangumi?bangumiId=3754");
+        var pack = rule.deepCopy().put("title_raw", "Spy x Family 01-13Fin")
+                .put("rss_link", "https://mikanani.me/RSS/Bangumi?bangumiId=3754&subgroupid=203");
+        when(ab.search("间谍过家家", "mikan")).thenReturn(List.of(rule, pack));
+        var tmdb = mock(TmdbClient.class);
+        when(tmdb.searchTv("间谍过家家", "zh-CN")).thenReturn(json.readTree("""
+                [{"id":120089,"name":"间谍过家家"}]
+                """));
+        when(tmdb.getTvSeasonDetails(120089, 3, "zh-CN")).thenReturn(json.readTree("""
+                {"season_number":3,"episodes":[{"episode_number":1,"air_date":"2025-12-13"},
+                {"episode_number":2,"air_date":"2025-12-20"},{"episode_number":3,"air_date":"2025-12-27","episode_type":"finale"}]}
+                """));
+        var follow = new AnimeFollowService(ab, config, auth, store, bindings, tmdb);
+        var http = mock(HttpClient.class);
+        ReflectionTestUtils.setField(follow, "feedHttp", http);
+        HttpResponse<byte[]> response = mock(HttpResponse.class);
+        when(http.send(any(), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any())).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        var xml = new StringBuilder("<rss><channel>");
+        for (String title : titles.lines().toList()) {
+            boolean sample = title.contains("(2025)") && title.endsWith("[1080p][简繁内封]") && !title.contains("v2");
+            String date = title.contains("v2") ? "2026-01-01" : title.contains("[03]") ? "2025-12-29"
+                    : title.contains("[02]") ? "2025-12-22" : "2025-12-15";
+            xml.append("<item><title>").append(title).append("</title><torrent><pubDate>")
+                    .append(date).append("T12:15:11.352")
+                    .append("</pubDate></torrent><enclosure length='").append(sample ? 540000000 : 200000000)
+                    .append("'/></item>");
+        }
+        when(response.body()).thenReturn(xml.append("</channel></rss>").toString().getBytes(StandardCharsets.UTF_8));
+        try {
+            var refs = follow.search("间谍过家家", "mikan").items().stream()
+                    .map(AnimeFollowService.Candidate::candidateRef).toList();
+            var items = follow.analysis(refs).items();
+            assertThat(items).extracting(AnimeFollowService.AnalysisItem::candidateRef).containsExactly(refs.get(0));
+            return items.get(0);
+        } finally { follow.closeAnalysisReads(); }
     }
 }
