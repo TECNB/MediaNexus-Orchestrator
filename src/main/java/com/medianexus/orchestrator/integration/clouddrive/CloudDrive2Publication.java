@@ -400,19 +400,21 @@ final class CloudDrive2Publication implements AutoCloseable {
         var file = movedFile(snapshot, step);
         String source = file.renamedPath();
         String target = file.finalPath();
-        var view = new View();
-        var from = adultEntry(source, view);
-        var to = adultEntry(target, view);
+        var ordinary = new View();
+        var listedSource = adultEntry(source, ordinary);
+        var listedTarget = adultEntry(target, ordinary);
         String last = actions.containsKey("duplicate:" + step.key()) ? "duplicate:" + step.key()
                 : actions.containsKey("retry:" + step.key()) ? "retry:" + step.key() : step.key();
-        if (from == null && to != null) {
-            requireAdultManifest(snapshot, layout, after, view);
+        boolean rejectedTargetOnly = listedSource == null && listedTarget != null && file.gcid() == null
+                && last.equals(step.key()) && actions.get("rejected:" + last) == ActionState.DONE;
+        if (listedSource == null && listedTarget != null && !rejectedTargetOnly) {
+            requireAdultManifest(snapshot, layout, after, ordinary);
             if (file.gcid() != null || actions.get("returned:" + last) != ActionState.DONE)
-                requireMovedIdentity(snapshot, step, view);
+                requireMovedIdentity(snapshot, step, ordinary);
             return;
         }
         // 未知回执后仍只见原文件，不能排除远端正在执行，也没有列表矛盾需要 PAT 仲裁。
-        if (from != null && to == null && actions.get("returned:" + last) != ActionState.DONE
+        if (listedSource != null && listedTarget == null && actions.get("returned:" + last) != ActionState.DONE
                 && actions.get("rejected:" + last) != ActionState.DONE)
             throw blocked("原移动回执未知，只读复核");
         // 普通列表与已发移动矛盾。PAT 只能核实身份，不能单独授权 CD2 写入。
@@ -433,17 +435,15 @@ final class CloudDrive2Publication implements AutoCloseable {
             }
         }
         if (original == null && file.gcid() != null && sameContent(file, destination, target)) {
-            // CD2 缓存仍显示旧源或缺少目标时，只定向刷新本次发生矛盾的两个父目录。
-            var confirmed = new View() {
-                @Override List<CloudDrive2FileEntry> load(String path) {
-                    if (path.equals(paths.fromIngest(parentPath(source))) || path.equals(paths.fromIngest(parentPath(target))))
-                        return read(path, true, "adultConflict");
-                    return super.load(path);
-                }
-            };
-            requireAdultManifest(snapshot, layout, after, confirmed);
+            requireAdultManifest(snapshot, layout, after, refreshedMoveParents(source, target));
             return;
         }
+        // 明确拒绝后缓存可能仍显示已落位。只有原暂存根下的源和空目标均获确认才刷新。
+        if (rejectedTargetOnly && (!sameContent(file, original, source) || destination != null))
+            throw blocked("无法核实移动文件身份");
+        var view = rejectedTargetOnly ? refreshedMoveParents(source, target) : ordinary;
+        var from = adultEntry(source, view);
+        var to = adultEntry(target, view);
         if (!sameContent(file, original, source) || from == null
                 || file.gcid() != null && !file.gcid().equals(from.hash()) || from.stamp() == null || from.stamp().isBlank()
                 || actions.get("source:" + step.key() + ":" + from.stamp()) != ActionState.DONE)
@@ -478,6 +478,16 @@ final class CloudDrive2Publication implements AutoCloseable {
             requireAdultManifest(snapshot, layout, after, observed);
             if (failure != null) requireMovedIdentity(snapshot, step, observed);
         });
+    }
+
+    private View refreshedMoveParents(String source, String target) {
+        return new View() {
+            @Override List<CloudDrive2FileEntry> load(String path) {
+                if (path.equals(paths.fromIngest(parentPath(source))) || path.equals(paths.fromIngest(parentPath(target))))
+                    return read(path, true, "adultConflict");
+                return super.load(path);
+            }
+        };
     }
 
     private static boolean sameContent(FileEvidence file, OpenListClient.FileIdentity identity, String path) {

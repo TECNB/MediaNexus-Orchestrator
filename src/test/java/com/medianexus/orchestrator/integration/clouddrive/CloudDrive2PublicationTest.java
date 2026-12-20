@@ -907,6 +907,69 @@ class CloudDrive2PublicationTest {
         assertThat(drive.deleted).isEmpty();
     }
 
+    @Test void adultHashlessRejectionCorrectsFalseSuccessOnlyAfterPatAndBothParentChecks() {
+        var snapshot = adultWebDav();
+        drive.reject = true;
+        drive.falseSuccess = true;
+        pendingAdultMove(snapshot);
+        drive.reject = false;
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        when(accounts.readAdultChild(TARGET + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("occupied", null, 12, TARGET + "/main.mkv"), null);
+        assertThatThrownBy(() -> organizer.resume(snapshot, Map.copyOf(states), states::put)).hasMessageContaining("无法核实");
+        assertThat(drive.reads).noneMatch(line -> line.startsWith("F "));
+        organizer.resume(snapshot, Map.copyOf(states), states::put);
+        organizer.resume(snapshot, Map.copyOf(states), states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.reads).filteredOn(line -> line.startsWith("F ")).containsExactly("F " + CLOUD, "F " + FINAL);
+        assertThat(drive.moves).containsExactly(List.of(CLOUD + "/main.mkv"), List.of(CLOUD + "/main.mkv"));
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultHashlessFalseSuccessRejectsChangedStampAndUnexpectedSibling() {
+        var snapshot = adultWebDav();
+        drive.reject = true;
+        drive.falseSuccess = true;
+        pendingAdultMove(snapshot);
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        drive.changed = CLOUD + "/main.mkv";
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("待复核");
+        drive.falseSuccess = true;
+        drive.changed = null;
+        drive.put(CLOUD + "/unexpected.mkv", 12);
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("双端清单");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(states.keySet()).noneMatch(key -> key.startsWith("retry:"));
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultHashlessRejectedRetryNeverAcceptsTargetBySizeOrRetriesAgain() {
+        var snapshot = adultWebDav();
+        drive.reject = true;
+        drive.falseSuccess = true;
+        pendingAdultMove(snapshot);
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        for (int i = 0; i < 2; i++)
+            assertThatThrownBy(() -> organizer.resume(snapshot, Map.copyOf(states), states::put)).hasMessageContaining("无法核实移动文件身份");
+        assertThat(states.keySet()).anyMatch(key -> key.startsWith("rejected:retry:"));
+        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultHashlessUnknownReceiptWithFalseSuccessNeverRetries() {
+        var snapshot = adultWebDav();
+        drive.loseReceipt = true;
+        drive.falseSuccess = true;
+        pendingAdultMove(snapshot);
+        assertThatThrownBy(() -> organizer.resume(snapshot, Map.copyOf(states), states::put)).hasMessageContaining("无法核实移动文件身份");
+        assertThat(drive.moves).hasSize(1);
+        assertThat(drive.reads).noneMatch(line -> line.startsWith("F "));
+        org.mockito.Mockito.verify(accounts, org.mockito.Mockito.never()).identityRound();
+    }
+
     @Test void adultHashlessRetryLostReceiptCannotInheritOriginalSuccess() {
         var snapshot = adultWebDav();
         pendingAdultMove(snapshot);
@@ -1108,6 +1171,7 @@ class CloudDrive2PublicationTest {
         boolean skip;
         String changed;
         boolean internal;
+        boolean falseSuccess;
         boolean reject;
         boolean loseReceipt;
 
@@ -1128,6 +1192,13 @@ class CloudDrive2PublicationTest {
                 return List.of();
             }
             reads.add((forceRefresh ? "F " : "N ") + path);
+            if (falseSuccess && !moves.isEmpty()) {
+                if (forceRefresh && path.equals(FINAL)) falseSuccess = false;
+                if (!forceRefresh && path.equals(CLOUD))
+                    return List.of(new CloudDrive2FileEntry("extra.mkv", CLOUD + "/extra.mkv", 15, false, "extra"));
+                if (!forceRefresh && path.equals(FINAL))
+                    return List.of(new CloudDrive2FileEntry("main.mkv", FINAL + "/main.mkv", 12, false, "stale"));
+            }
             if (forceRefresh && path.equals(CLOUD) && staleRenameRefreshes > 0) {
                 staleRenameRefreshes--;
                 return List.of();
