@@ -7,17 +7,32 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.config.AutoBangumiProperties;
 import com.medianexus.orchestrator.integration.autobangumi.AutoBangumiClient;
+import com.medianexus.orchestrator.integration.tmdb.TmdbClient;
+import jakarta.annotation.PreDestroy;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.concurrent.*;
+import java.util.regex.Pattern;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 
 /** Owns expiring server-selected candidates and native AB rule submission semantics. */
 @Service
@@ -27,10 +42,34 @@ public class AnimeFollowService {
     private final AuthService auth;
     private final AnimeFollowSubmissionStore submissions;
     private final AutoBangumiBindingRegistry bindings;
+    private final TmdbClient tmdb;
+    private final HttpClient feedHttp = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4))
+            .followRedirects(HttpClient.Redirect.NEVER).build();
+    private final ExecutorService feedReads = Executors.newFixedThreadPool(4, runnable -> {
+        Thread thread = new Thread(runnable, "anime-follow-analysis");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ConcurrentMap<String, CompletableFuture<Feed>> feedPending = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, CachedFeed> feedCache = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Schedule> scheduleCache = new ConcurrentHashMap<>();
+
+    @Autowired
+    public AnimeFollowService(AutoBangumiClient ab, AutoBangumiProperties config, AuthService auth,
+                              AnimeFollowSubmissionStore submissions, AutoBangumiBindingRegistry bindings,
+                              TmdbClient tmdb) {
+        this.ab = ab; this.config = config; this.auth = auth; this.submissions = submissions; this.bindings = bindings;
+        this.tmdb = tmdb;
+    }
+
+    /** Compatibility constructor used by focused unit tests that do not exercise analysis. */
     public AnimeFollowService(AutoBangumiClient ab, AutoBangumiProperties config, AuthService auth,
                               AnimeFollowSubmissionStore submissions, AutoBangumiBindingRegistry bindings) {
-        this.ab = ab; this.config = config; this.auth = auth; this.submissions = submissions; this.bindings = bindings;
+        this(ab, config, auth, submissions, bindings, null);
     }
+
+    @PreDestroy
+    void closeAnalysisReads() { feedReads.shutdownNow(); }
     private final LinkedHashMap<String, Selection> selections = new LinkedHashMap<>();
 
     public List<String> providers() { auth.requireAdminUser(); return ab.providers(); }
@@ -52,7 +91,7 @@ public class AnimeFollowService {
             if (!Set.of("http", "https").contains(url.getScheme()) || url.getHost() == null || url.getUserInfo() != null
                     || url.getFragment() != null || rss.length() > 4096 || !seen.add(rss)) continue;
             String ref = UUID.randomUUID().toString();
-            selections.put(ref, new Selection(owner.getId(), site, (ObjectNode) raw.deepCopy(), Instant.now().plusSeconds(1800)));
+            selections.put(ref, new Selection(ref, owner.getId(), site, (ObjectNode) raw.deepCopy(), Instant.now().plusSeconds(1800)));
             while (selections.size() > 1000) selections.remove(selections.keySet().iterator().next());
             JsonNode existing = findRule(rules, raw);
             items.add(new Candidate(ref, ref, title, original, text(raw, "poster_link"), raw.path("season").asInt(),
@@ -148,6 +187,265 @@ public class AnimeFollowService {
         return new Subscription("bound", ruleId, "已绑定服务器验证的作品身份；未修改规则或启动下载");
     }
 
+    /**
+     * Reads release metadata for selected candidates only. The candidate reference is the
+     * authorization boundary, so callers cannot turn this endpoint into an arbitrary URL reader.
+     */
+    public Analysis analysis(List<String> candidateRefs) {
+        var user = auth.requireAdminUser();
+        if (candidateRefs == null || candidateRefs.isEmpty() || candidateRefs.size() > 100
+                || candidateRefs.stream().anyMatch(ref -> ref == null || ref.isBlank())) {
+            throw bad("候选引用必须为 1 至 100 个非空值");
+        }
+        List<Selection> selected = new ArrayList<>();
+        synchronized (this) {
+            Set<String> refs = new HashSet<>();
+            for (String ref : candidateRefs) {
+                if (!refs.add(ref)) continue;
+                Selection selection = selections.get(ref);
+                if (selection == null || selection.owner != user.getId().longValue()
+                        || selection.expiresAt.isBefore(Instant.now())) continue;
+                if (!validAnalysisUrl(selection.rule.path("rss_link").asText())) continue;
+                selected.add(selection);
+            }
+        }
+        List<AnalysisItem> result = selected.stream().map(this::analyzeSelection).filter(Objects::nonNull)
+                .sorted(Comparator.comparing(AnalysisItem::recommended).reversed()
+                        .thenComparing(AnalysisItem::estimatedMbps, Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(AnalysisItem::medianDelayDays, Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(AnalysisItem::candidateRef)).toList();
+        return new Analysis(result);
+    }
+
+    private AnalysisItem analyzeSelection(Selection selection) {
+        String ref = selection.rule.path("rss_link").asText();
+        Feed feed;
+        try { feed = readFeed(ref); }
+        catch (RuntimeException unavailable) { return null; }
+        Schedule schedule = schedule(selection.rule);
+        int offset = integer(selection.rule, "episode_offset");
+        Map<Integer, Release> releases = new HashMap<>();
+        for (FeedItem row : feed.items()) {
+            Integer rawEpisode = releaseEpisode(row.title());
+            if (rawEpisode == null) continue;
+            long adjusted = (long) rawEpisode + offset;
+            if (adjusted <= 0 || adjusted > 9999) continue;
+            int episode = (int) adjusted;
+            if (!matchesWork(row.title(), selection.rule) || !matchesGroup(row.title(), selection.rule)
+                    || !simplifiedChinese(row.title(), selection.rule.path("subtitle").asText(""))) continue;
+            if (schedule.expected().isEmpty() && episode > 500) continue;
+            Release release = new Release(episode, schedule.airDates().get(episode), row.published(), row.bytes());
+            releases.merge(episode, release, AnimeFollowService::earliestRelease);
+        }
+        if (releases.isEmpty()) return null;
+        List<Integer> episodes = releases.keySet().stream().sorted().toList();
+        int coverage = episodes.size();
+        Integer aired = schedule.airedEpisodes().stream().max(Integer::compareTo).orElse(null);
+        Integer total = schedule.expected().isEmpty() ? null : schedule.expected().size();
+        boolean complete = total != null && coverage >= total && releases.keySet().containsAll(schedule.expected());
+        List<Release> samples = episodes.stream().map(releases::get)
+                .filter(item -> item.bytes() != null || item.published() != null)
+                .sorted(Comparator.comparingInt(Release::episode).reversed()).limit(3).toList();
+        Long medianBytes = medianBytes(samples);
+        BigDecimal estimatedMbps = medianBytes == null ? null : BigDecimal.valueOf(medianBytes)
+                .multiply(BigDecimal.valueOf(8)).divide(BigDecimal.valueOf(1_440_000_000L), 2, RoundingMode.HALF_UP);
+        Long medianDelay = medianDelay(samples);
+        boolean enough = schedule.valid() && coverage >= Math.min(3, total == null ? 3 : total)
+                && medianBytes != null;
+        boolean recommended = enough && !schedule.airedEpisodes().isEmpty()
+                && (complete || schedule.ended() || noAiredGap(releases, schedule));
+        String reason = recommended ? (complete ? "简中已见全季单集，近期样本有大小与发布时间证据" : "简中覆盖与近期发布证据足够")
+                : enough ? "证据尚不足以确认推荐" : "证据不足，保留手选";
+        List<Sample> sampleRows = samples.stream().map(item -> new Sample(item.episode(), item.airDate(), item.published(),
+                item.bytes(), item.airDate() == null || item.published() == null ? null
+                        : java.time.temporal.ChronoUnit.DAYS.between(item.airDate(), item.published()))).toList();
+        return new AnalysisItem(selection.candidateRef,
+                recommended, aired, total, schedule.ended(), episodes.stream().max(Integer::compareTo).orElse(null),
+                coverage, medianBytes, estimatedMbps, medianDelay, reason, sampleRows);
+    }
+
+    private Feed readFeed(String url) {
+        CachedFeed cached = feedCache.get(url);
+        if (cached != null && cached.expiresAt().isAfter(Instant.now())) return cached.feed();
+        CompletableFuture<Feed> future = feedPending.computeIfAbsent(url,
+                key -> CompletableFuture.supplyAsync(() -> fetchFeed(key), feedReads));
+        try {
+            Feed feed = future.get(7, TimeUnit.SECONDS);
+            feedCache.put(url, new CachedFeed(feed, Instant.now().plusSeconds(1800)));
+            if (feedCache.size() > 128) feedCache.keySet().stream().findFirst().ifPresent(feedCache::remove);
+            return feed;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("feed interrupted");
+        } catch (ExecutionException | TimeoutException unavailable) {
+            throw new IllegalStateException("feed unavailable");
+        } finally { feedPending.remove(url, future); }
+    }
+
+    private Feed fetchFeed(String url) {
+        if (!validAnalysisUrl(url)) throw new IllegalArgumentException("invalid feed");
+        try {
+            HttpResponse<byte[]> response = feedHttp.send(HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(7)).header("Accept", "application/rss+xml, application/xml, text/xml")
+                    .header("User-Agent", "MediaNexus-Analysis/1").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() < 200 || response.statusCode() >= 300 || response.body().length > 2 * 1024 * 1024)
+                throw new IllegalArgumentException("feed response rejected");
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setXIncludeAware(false); factory.setExpandEntityReferences(false);
+            var document = factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(response.body()));
+            NodeList rows = document.getElementsByTagName("item");
+            List<FeedItem> items = new ArrayList<>();
+            for (int i = 0; i < rows.getLength() && i < 2000; i++) {
+                Element item = (Element) rows.item(i);
+                String title = childText(item, "title");
+                if (title == null || title.length() > 1024) continue;
+                String dateText = childText(item, "pubDate");
+                if (dateText == null) dateText = descendantText(item, "pubDate");
+                LocalDate published = parseDate(dateText);
+                Long bytes = null;
+                NodeList enclosures = item.getElementsByTagName("enclosure");
+                if (enclosures.getLength() > 0) {
+                    String value = ((Element) enclosures.item(0)).getAttribute("length");
+                    try { if (!value.isBlank() && Long.parseLong(value) > 0) bytes = Long.parseLong(value); }
+                    catch (NumberFormatException ignored) { }
+                }
+                if (bytes == null) {
+                    String value = descendantText(item, "contentLength");
+                    try { if (value != null && Long.parseLong(value) > 0) bytes = Long.parseLong(value); }
+                    catch (NumberFormatException ignored) { }
+                }
+                items.add(new FeedItem(title, published, bytes));
+            }
+            return new Feed(List.copyOf(items));
+        } catch (Exception failure) { throw new IllegalStateException("feed format rejected", failure); }
+    }
+
+    private Schedule schedule(JsonNode candidate) {
+        String title = candidate.path("official_title").asText("").strip();
+        int season = Math.addExact(candidate.path("season").asInt(0), integer(candidate, "season_offset"));
+        String key = normalize(title) + "\n" + season;
+        if (tmdb == null || title.isBlank() || season <= 0) return Schedule.UNKNOWN;
+        return scheduleCache.computeIfAbsent(key, ignored -> findSchedule(title, season, candidate));
+    }
+
+    private Schedule findSchedule(String title, int season, JsonNode candidate) {
+        try {
+            JsonNode results = tmdb.searchTv(title, "zh-CN");
+            if (results == null || !results.isArray()) return Schedule.UNKNOWN;
+            List<JsonNode> matches = new ArrayList<>();
+            for (JsonNode result : results) if (exactTitle(title, result.path("name").asText(""))
+                    || exactTitle(title, result.path("original_name").asText(""))) matches.add(result);
+            if (matches.size() != 1 || !matches.get(0).path("id").canConvertToInt()) return Schedule.UNKNOWN;
+            int id = matches.get(0).path("id").asInt();
+            JsonNode details = tmdb.getTvDetails(id, "zh-CN");
+            JsonNode episodes = tmdb.getTvSeasonDetails(id, season, "zh-CN");
+            AnimeSeasonSchedule parsed = AnimeSeasonSchedule.from(episodes, details, season,
+                    LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")));
+            Map<Integer, LocalDate> dates = new HashMap<>();
+            parsed.dates().forEach((episode, date) -> dates.put(episode, LocalDate.parse(date)));
+            return new Schedule(parsed.expectedEpisodes(), parsed.airedEpisodes(), dates, parsed.ended(), parsed.fullCatalog());
+        } catch (RuntimeException unavailable) { return Schedule.UNKNOWN; }
+    }
+
+    private static Release earliestRelease(Release first, Release second) {
+        if (first.published() == null) return second.published() == null ? first : second;
+        if (second.published() == null) return first;
+        return second.published().isBefore(first.published()) ? second : first;
+    }
+
+    private static boolean noAiredGap(Map<Integer, Release> releases, Schedule schedule) {
+        return schedule.airedEpisodes().stream().allMatch(releases::containsKey);
+    }
+
+    private static Long medianBytes(List<Release> rows) {
+        List<Long> values = rows.stream().map(Release::bytes).filter(Objects::nonNull).sorted().toList();
+        if (values.isEmpty()) return null;
+        int middle = values.size() / 2;
+        if (values.size() % 2 == 1) return values.get(middle);
+        long lower = values.get(middle - 1), upper = values.get(middle);
+        return lower / 2 + upper / 2 + (lower % 2 + upper % 2) / 2;
+    }
+    private static Long medianDelay(List<Release> rows) {
+        List<Long> values = rows.stream().filter(row -> row.airDate() != null && row.published() != null)
+                .map(row -> java.time.temporal.ChronoUnit.DAYS.between(row.airDate(), row.published())).sorted().toList();
+        if (values.isEmpty()) return null;
+        int middle = values.size() / 2;
+        if (values.size() % 2 == 1) return values.get(middle);
+        return (values.get(middle - 1) + values.get(middle)) / 2;
+    }
+
+    private static boolean simplifiedChinese(String title, String expected) {
+        String value = (title + " " + expected).toUpperCase(Locale.ROOT);
+        return value.matches(".*(简|簡|CHS|ZH[-_ ]?(CN|HANS)|\\bSC\\b|中文|中字|中日|双语中|雙語中).*")
+                && !value.matches(".*(繁体|繁|CHT|ZH[-_ ]?(TW|HANT)|\\bTC\\b).*");
+    }
+    private static Integer releaseEpisode(String title) {
+        if (title == null || title.matches("(?i).*(?:合集|总集|總集|BATCH|COMPLETE|SP|OVA|NCOP|NCED).*")) return null;
+        if (title.matches(".*\\d\\s*[-~～]\\s*\\d.*") || title.matches(".*\\d+\\.\\d+.*")) return null;
+        var match = Pattern.compile("(?i)S\\d{1,2}E(\\d{1,3})(?!\\d)").matcher(title);
+        if (match.find()) return Integer.valueOf(match.group(1));
+        match = Pattern.compile("(?:\\[(\\d{1,3})(?:v\\d+)?\\]|\\s-\\s(\\d{1,3})(?:\\(\\d{1,3}\\))?(?:v\\d+)?(?=\\s|\\[|\\.|$))", Pattern.CASE_INSENSITIVE).matcher(title);
+        if (!match.find()) return null;
+        return Integer.valueOf(match.group(1) == null ? match.group(2) : match.group(1));
+    }
+    private static String childText(Element element, String name) {
+        for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling())
+            if (child.getNodeType() == Node.ELEMENT_NODE && name.equalsIgnoreCase(child.getNodeName())) return child.getTextContent().strip();
+        return null;
+    }
+    private static String descendantText(Element element, String name) {
+        NodeList nodes = element.getElementsByTagName("*");
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Node node = nodes.item(i);
+            String local = node.getLocalName();
+            String nodeName = local == null ? node.getNodeName() : local;
+            if (name.equalsIgnoreCase(nodeName) || nodeName.endsWith(":" + name)) return node.getTextContent().strip();
+        }
+        return null;
+    }
+    private static LocalDate parseDate(String value) {
+        if (value == null || value.isBlank()) return null;
+        try { return ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toLocalDate(); }
+        catch (DateTimeParseException ignored) { try { return OffsetDateTime.parse(value).toLocalDate(); } catch (DateTimeParseException invalid) { return null; } }
+    }
+    private static int integer(JsonNode node, String field) {
+        JsonNode value = node.path(field); return value.isIntegralNumber() && value.canConvertToInt() ? value.asInt() : 0;
+    }
+    private static boolean validAnalysisUrl(String value) {
+        try { URI uri = URI.create(value); return ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                && uri.getUserInfo() == null && uri.getFragment() == null && uri.getQuery() != null
+                && Set.of("mikanani.me", "mikanime.tv").contains(uri.getHost().toLowerCase(Locale.ROOT)); }
+        catch (RuntimeException invalid) { return false; }
+    }
+    private static boolean exactTitle(String expected, String actual) {
+        return expected.replaceAll("[\\p{P}\\p{Z}\\s]", "").equalsIgnoreCase(actual.replaceAll("[\\p{P}\\p{Z}\\s]", ""));
+    }
+    private static boolean matchesWork(String title, JsonNode candidate) {
+        String actual = normalize(title);
+        for (String expected : List.of(candidate.path("official_title").asText(""), candidate.path("title_raw").asText(""))) {
+            String value = normalize(expected);
+            if (value.length() >= 2 && (actual.contains(value) || value.contains(actual))) return true;
+        }
+        return false;
+    }
+    private static boolean matchesGroup(String title, JsonNode candidate) {
+        String expected = normalize(candidate.path("group_name").asText(""));
+        if (expected.isBlank()) return true;
+        var match = Pattern.compile("\\[([^]]{1,128})\\]").matcher(title);
+        while (match.find()) {
+            String actual = normalize(match.group(1));
+            if (actual.contains(expected) || expected.contains(actual)) return true;
+        }
+        return false;
+    }
+    private static String normalize(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\p{Z}\\s]", "");
+    }
+
     public synchronized ObjectNode replacementCandidate(String reference,long owner) {
         Selection selection=selections.get(reference);
         if (selection==null || selection.owner!=owner || selection.expiresAt.isBefore(Instant.now()))
@@ -182,8 +480,8 @@ public class AnimeFollowService {
     private String text(JsonNode node, String name) { String v = node.path(name).asText("").trim(); return v.isEmpty() ? null : v; }
     private BusinessException bad(String message) { return new BusinessException(ErrorCode.BAD_REQUEST, message); }
     private static final class Selection {
-        final long owner; final String site; final ObjectNode rule; final Instant expiresAt; boolean submitted;
-        Selection(long owner, String site, ObjectNode rule, Instant expiresAt) { this.owner = owner; this.site = site; this.rule = rule; this.expiresAt = expiresAt; }
+        final String candidateRef; final long owner; final String site; final ObjectNode rule; final Instant expiresAt; boolean submitted;
+        Selection(String candidateRef, long owner, String site, ObjectNode rule, Instant expiresAt) { this.candidateRef = candidateRef; this.owner = owner; this.site = site; this.rule = rule; this.expiresAt = expiresAt; }
     }
     public record Search(List<Candidate> items, int total) {}
     public record Candidate(String id, @JsonProperty("candidate_ref") String candidateRef, String title,
@@ -193,4 +491,24 @@ public class AnimeFollowService {
     public record SubscribeRequest(@JsonProperty("candidate_ref") @jakarta.validation.constraints.NotBlank String candidateRef) {}
     public record BindExistingRequest(@JsonProperty("rule_id") @jakarta.validation.constraints.Positive int ruleId) {}
     public record Subscription(String status, @JsonProperty("rule_id") Integer ruleId, String message) {}
+
+    public record Analysis(List<AnalysisItem> items) {}
+    public record AnalysisRequest(@JsonProperty("candidate_refs") List<String> candidateRefs) {}
+    public record AnalysisItem(@JsonProperty("candidate_ref") String candidateRef, boolean recommended,
+            @JsonProperty("aired_episode") Integer airedEpisode, @JsonProperty("total_episodes") Integer totalEpisodes,
+            Boolean ended, @JsonProperty("published_episode") Integer publishedEpisode,
+            @JsonProperty("coverage_count") Integer coverageCount, @JsonProperty("median_bytes") Long medianBytes,
+            @JsonProperty("estimated_mbps") BigDecimal estimatedMbps,
+            @JsonProperty("median_delay_days") Long medianDelayDays, String reason, List<Sample> samples) {}
+    public record Sample(int episode, @JsonProperty("air_date") LocalDate airDate,
+                         @JsonProperty("published_date") LocalDate publishedDate, Long bytes,
+                         @JsonProperty("delay_days") Long delayDays) {}
+    private record Feed(List<FeedItem> items) {}
+    private record FeedItem(String title, LocalDate published, Long bytes) {}
+    private record CachedFeed(Feed feed, Instant expiresAt) {}
+    private record Release(int episode, LocalDate airDate, LocalDate published, Long bytes) {}
+    private record Schedule(List<Integer> expected, List<Integer> airedEpisodes, Map<Integer, LocalDate> airDates,
+                            boolean ended, boolean valid) {
+        static final Schedule UNKNOWN = new Schedule(List.of(), List.of(), Map.of(), false, false);
+    }
 }

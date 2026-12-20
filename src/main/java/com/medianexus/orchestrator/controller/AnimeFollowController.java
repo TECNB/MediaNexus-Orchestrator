@@ -27,6 +27,11 @@ public class AnimeFollowController {
     public ApiResponse<AnimeFollowService.Subscription> subscribe(@Valid @RequestBody AnimeFollowService.SubscribeRequest request) {
         return ApiResponse.success(follow.subscribe(request.candidateRef()));
     }
+    @PostMapping("/analysis")
+    @Operation(summary = "补充追更候选证据", description = "只读核验候选引用对应的公开发布信息；失败候选会被省略，不影响手动选择")
+    public ApiResponse<AnimeFollowService.Analysis> analysis(@Valid @RequestBody AnimeFollowService.AnalysisRequest request) {
+        return ApiResponse.success(follow.analysis(request.candidateRefs()));
+    }
     @PostMapping("/bind-existing")
     @Operation(summary = "绑定已有规则", description = "管理员核实 TMDB 身份并保存追更绑定，不修改 AutoBangumi 规则或启动下载。")
     public ApiResponse<AnimeFollowService.Subscription> bindExisting(@Valid @RequestBody AnimeFollowService.BindExistingRequest request) {

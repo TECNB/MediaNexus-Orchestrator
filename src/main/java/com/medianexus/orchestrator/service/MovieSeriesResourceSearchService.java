@@ -13,8 +13,11 @@ import com.medianexus.orchestrator.service.catalog.MovieCatalogItem;
 import com.medianexus.orchestrator.service.catalog.SeriesCatalogItem;
 import com.medianexus.orchestrator.service.catalog.SeriesCatalogSeasons;
 import com.medianexus.orchestrator.service.catalog.TmdbMovieCatalogSearch;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -24,6 +27,7 @@ import org.springframework.util.StringUtils;
 @Service
 public class MovieSeriesResourceSearchService {
 
+    private static final Pattern TRAILING_YEAR = Pattern.compile("^(.+?)\\s+(19\\d{2}|20\\d{2})$");
     private static final Logger log = LoggerFactory.getLogger(MovieSeriesResourceSearchService.class);
     private final TmdbMovieCatalogSearch tmdbMovieCatalogSearch;
     private final MediaCatalogSearch mediaCatalogSearch;
@@ -43,10 +47,17 @@ public class MovieSeriesResourceSearchService {
         authService.requireCurrentUser();
         String normalizedTerm = normalizeSearchTerm(term);
         try {
-            List<MovieSearchItem> items = new ArrayList<>();
-            for (MovieCatalogItem movie : tmdbMovieCatalogSearch.searchMovies(normalizedTerm)) {
-                items.add(toMovieSearchItem(movie));
+            YearQuery query = YearQuery.parse(normalizedTerm);
+            Map<Integer, MovieCatalogItem> catalog = new LinkedHashMap<>();
+            for (String candidate : query.terms()) {
+                for (MovieCatalogItem movie : tmdbMovieCatalogSearch.searchMovies(candidate)) {
+                    catalog.putIfAbsent(movie.tmdbId(), movie);
+                }
             }
+            List<MovieSearchItem> items = catalog.values().stream()
+                    .sorted((left, right) -> compareYear(left.year(), right.year(), query.year()))
+                    .map(this::toMovieSearchItem)
+                    .toList();
             return new MovieSearchResponse(items);
         } catch (MediaCatalogSearchException exception) {
             if (exception.getReason() == MediaCatalogSearchException.Reason.CONFIGURATION) {
@@ -61,10 +72,17 @@ public class MovieSeriesResourceSearchService {
         authService.requireCurrentUser();
         String normalizedTerm = normalizeSearchTerm(term);
         try {
-            List<SeriesSearchItem> items = new ArrayList<>();
-            for (SeriesCatalogItem series : mediaCatalogSearch.searchSeries(normalizedTerm)) {
-                items.add(toSeriesSearchItem(series));
+            YearQuery query = YearQuery.parse(normalizedTerm);
+            Map<Integer, SeriesCatalogItem> catalog = new LinkedHashMap<>();
+            for (String candidate : query.terms()) {
+                for (SeriesCatalogItem series : mediaCatalogSearch.searchSeries(candidate)) {
+                    catalog.putIfAbsent(series.tmdbId(), series);
+                }
             }
+            List<SeriesSearchItem> items = catalog.values().stream()
+                    .sorted((left, right) -> compareYear(left.year(), right.year(), query.year()))
+                    .map(this::toSeriesSearchItem)
+                    .toList();
             return new SeriesSearchResponse(items);
         } catch (MediaCatalogSearchException exception) {
             if (exception.getReason() == MediaCatalogSearchException.Reason.CONFIGURATION) {
@@ -163,4 +181,29 @@ public class MovieSeriesResourceSearchService {
     private BusinessException internalError(String message) {
         return new BusinessException(ErrorCode.INTERNAL_ERROR, message, HttpStatus.INTERNAL_SERVER_ERROR);
     }
+
+    private static int compareYear(Integer left, Integer right, Integer target) {
+        if (target != null) {
+            int leftHit = target.equals(left) ? 1 : 0;
+            int rightHit = target.equals(right) ? 1 : 0;
+            if (leftHit != rightHit) return rightHit - leftHit;
+        }
+        return Integer.compare(right == null ? 0 : right, left == null ? 0 : left);
+    }
+
+    private record YearQuery(String original, String title, Integer year) {
+        static YearQuery parse(String value) {
+            Matcher matcher = TRAILING_YEAR.matcher(value);
+            if (matcher.matches()) {
+                int year = Integer.parseInt(matcher.group(2));
+                return new YearQuery(value, matcher.group(1).trim(), year);
+            }
+            return new YearQuery(value, value, null);
+        }
+        List<String> terms() {
+            if (year == null || title.isBlank()) return List.of(original);
+            return List.of(title, original);
+        }
+    }
+
 }
