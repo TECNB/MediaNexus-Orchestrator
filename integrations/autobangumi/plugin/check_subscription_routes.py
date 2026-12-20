@@ -383,18 +383,18 @@ async def check():
                 # A season warning may be cleared without resuming the rule or changing RSS or history.
                 async with Database() as db:
                     await db.begin_write()
-                    db.session.add(Bangumi(id=835, official_title='Review', season=2, episode_offset=0,
+                    db.session.add(Bangumi(id=839, official_title='Review', season=2, episode_offset=0,
                         archived=True, deleted=True, needs_review=True, episode_type='episode',
                         needs_review_reason='RSS显示S2，但TMDB只有1季（检测到第2部分从第13集开始，建议集数偏移+12）',
                         suggested_episode_offset=12, suggested_season_offset=-1, rss_link='https://review.invalid/feed',
                         downloader_id='medianexus-handoff'))
-                    db.session.add(RSSItem(id=945, name='Review', url='https://review.invalid/feed',
+                    db.session.add(RSSItem(id=949, name='Review', url='https://review.invalid/feed',
                                            parser='tmdb', enabled=True, aggregate=False))
                     await db.session.commit()
                 review = {'operation_id': str(uuid4()), 'reviewed_offset': 0, 'expected': {
-                    'rule': next(r for r in await rows(Bangumi) if r['id'] == 835),
-                    'rss': next(r for r in await rows(RSSItem) if r['id'] == 945)}}
-                review_path = PREFIX + '/rules/835/review'
+                    'rule': next(r for r in await rows(Bangumi) if r['id'] == 839),
+                    'rss': next(r for r in await rows(RSSItem) if r['id'] == 949)}}
+                review_path = PREFIX + '/rules/839/review'
                 denied = await client.post(review_path, json={**review, 'reviewed_offset': -12})
                 assert denied.status_code == 409
                 receipt = await client.post(review_path, json=review)
