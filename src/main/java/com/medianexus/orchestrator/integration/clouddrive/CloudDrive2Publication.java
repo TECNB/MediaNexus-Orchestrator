@@ -338,11 +338,7 @@ final class CloudDrive2Publication implements AutoCloseable {
                         }
                     }
                     var failure = submit(step.operation(), step.write());
-                    if (step.publishesFiles()) {
-                        if (failure == null) checkpoint.save("returned:" + step.key(), ActionState.DONE);
-                        else if (failure instanceof CloudDrive2MoveFailure move && move.returnedError())
-                            checkpoint.save("rejected:" + step.key(), ActionState.DONE);
-                    }
+                    if (step.publishesFiles()) saveReceipt(checkpoint, step.key(), failure);
                     var view = new View();
                     requireAdultManifest(snapshot, layout, after, view);
                     if (failure != null && step.publishesFiles()) requireMovedIdentity(snapshot, step, view);
@@ -350,7 +346,7 @@ final class CloudDrive2Publication implements AutoCloseable {
             } else {
                 recorded.confirm(step.key(), () -> {
                     if (step.publishesFiles())
-                        reconcileAdultMove(snapshot, layout, step, before, after, actions, recorded);
+                        reconcileAdultMove(snapshot, layout, step, before, after, actions, recorded, checkpoint);
                     else requireAdultManifest(snapshot, layout, after, new View());
                 });
             }
@@ -392,24 +388,32 @@ final class CloudDrive2Publication implements AutoCloseable {
             throw blocked("无法核实移动文件身份");
     }
 
+    private void saveReceipt(Checkpoint checkpoint, String key, CloudDrive2ClientException failure) {
+        if (failure == null) checkpoint.save("returned:" + key, ActionState.DONE);
+        else if (failure instanceof CloudDrive2MoveFailure move && move.returnedError())
+            checkpoint.save("rejected:" + key, ActionState.DONE);
+    }
+
     private void reconcileAdultMove(Snapshot snapshot, CloudDrive2PublicationSteps layout,
             CloudDrive2PublicationSteps.Step step, Map<String, Long> before, Map<String, Long> after,
-            Map<String, ActionState> actions, RecordedFileActions recorded) {
+            Map<String, ActionState> actions, RecordedFileActions recorded, Checkpoint checkpoint) {
         var file = movedFile(snapshot, step);
         String source = file.renamedPath();
         String target = file.finalPath();
         var view = new View();
         var from = adultEntry(source, view);
         var to = adultEntry(target, view);
+        String last = actions.containsKey("duplicate:" + step.key()) ? "duplicate:" + step.key()
+                : actions.containsKey("retry:" + step.key()) ? "retry:" + step.key() : step.key();
         if (from == null && to != null) {
             requireAdultManifest(snapshot, layout, after, view);
-            if (file.gcid() != null || actions.get("returned:" + step.key()) != ActionState.DONE)
+            if (file.gcid() != null || actions.get("returned:" + last) != ActionState.DONE)
                 requireMovedIdentity(snapshot, step, view);
             return;
         }
         // 未知回执后仍只见原文件，不能排除远端正在执行，也没有列表矛盾需要 PAT 仲裁。
-        if (from != null && to == null && actions.get("returned:" + step.key()) != ActionState.DONE
-                && actions.get("rejected:" + step.key()) != ActionState.DONE)
+        if (from != null && to == null && actions.get("returned:" + last) != ActionState.DONE
+                && actions.get("rejected:" + last) != ActionState.DONE)
             throw blocked("原移动回执未知，只读复核");
         // 普通列表与已发移动矛盾。PAT 只能核实身份，不能单独授权 CD2 写入。
 
@@ -468,8 +472,11 @@ final class CloudDrive2Publication implements AutoCloseable {
             requireAdultManifest(snapshot, layout, gate, latest);
             if (!from.equals(adultEntry(source, latest)) || !java.util.Objects.equals(to, adultEntry(target, latest)))
                 throw blocked("补偿前文件身份变化");
-            submit(step.operation(), write);
-            requireAdultManifest(snapshot, layout, after, new View());
+            var failure = submit(destination == null ? step.operation() : "discard", write);
+            saveReceipt(checkpoint, key, failure);
+            var observed = new View();
+            requireAdultManifest(snapshot, layout, after, observed);
+            if (failure != null) requireMovedIdentity(snapshot, step, observed);
         });
     }
 

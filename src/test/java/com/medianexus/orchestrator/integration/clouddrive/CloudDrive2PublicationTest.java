@@ -907,6 +907,34 @@ class CloudDrive2PublicationTest {
         assertThat(drive.deleted).isEmpty();
     }
 
+    @Test void adultHashlessRetryLostReceiptCannotInheritOriginalSuccess() {
+        var snapshot = adultWebDav();
+        pendingAdultMove(snapshot);
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        drive.loseReceipt = true;
+        for (int i = 0; i < 2; i++)
+            assertThatThrownBy(() -> organizer.resume(snapshot, Map.copyOf(states), states::put)).hasMessageContaining("无法核实移动文件身份");
+        assertThat(drive.moves).hasSize(2);
+        assertThat(drive.deleted).isEmpty();
+    }
+
+    @Test void adultHashlessSuccessfulRetryAcceptsLateTargetAfterOriginalRejection() {
+        var snapshot = adultWebDav();
+        drive.reject = true;
+        pendingAdultMove(snapshot);
+        drive.reject = false;
+        drive.omitMoves = 1;
+        when(accounts.readAdultChild(STAGE + "/main.mkv")).thenReturn(
+                new OpenListClient.FileIdentity("pat-source", null, 12, STAGE + "/main.mkv"));
+        assertThatThrownBy(() -> organizer.resume(snapshot, states, states::put)).hasMessageContaining("双端清单");
+        assertThat(states.keySet()).anyMatch(key -> key.startsWith("returned:retry:"));
+        drive.relocate(CLOUD + "/main.mkv", FINAL + "/main.mkv");
+        organizer.resume(snapshot, Map.copyOf(states), states::put);
+        organizer.verifyFiles(snapshot);
+        assertThat(drive.moves).hasSize(2);
+    }
+
     @Test void adultHashlessDuplicateRequiresIndependentIdsAndMatchingPatDigest() {
         var snapshot = adultWebDav();
         drive.skip = true;
@@ -1080,6 +1108,7 @@ class CloudDrive2PublicationTest {
         boolean skip;
         String changed;
         boolean internal;
+        boolean reject;
         boolean loseReceipt;
 
         void put(String path, long size) {
@@ -1159,6 +1188,7 @@ class CloudDrive2PublicationTest {
                 if (skip) put(FINAL + "/main.mkv", 12);
                 else relocate(source, join(targetDirectory, fileName(source)));
             }
+            if (reject) throw CloudDrive2MoveFailure.recordFailure(null, "rejected", 1, System.nanoTime());
             if (internal) throw new CloudDrive2ClientException("internal", Status.Code.INTERNAL, null);
             if (loseReceipt) throw new CloudDrive2ClientException("timeout", Status.Code.DEADLINE_EXCEEDED, null);
         }
