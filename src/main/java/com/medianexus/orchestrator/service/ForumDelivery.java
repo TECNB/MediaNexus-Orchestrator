@@ -307,8 +307,17 @@ class ForumDelivery {
                 if(hit==null){
                     stage(j,"CD2 整理 "+(paths.size()+1)+"/"+p.videos.size());
                     String renamed=v.path.substring(0,v.path.lastIndexOf('/')+1)+v.name;
-                    if(matches(v,pat.fileAtPath(remote(renamed))))mover.advance(renamed,dest,v.bytes);
-                    else if(matches(v,pat.fileAtPath(remote(v.path))))mover.advance(v.path,dest,v.bytes);
+                    try {
+                        if(matches(v,pat.fileAtPath(remote(renamed))))mover.advance(renamed,dest,v.bytes);
+                        else if(matches(v,pat.fileAtPath(remote(v.path))))mover.advance(v.path,dest,v.bytes);
+                    } catch (RuntimeException failure) {
+                        var code = transientCd2Status(failure);
+                        if (code == null || j.plan.polls >= 10) throw failure;
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} polls={} status={}", j.tid, j.plan.polls + 1, code);
+                        again(j, 15);
+                        return;
+                    }
                     again(j,3);return;
                 }
                 if(!matches(v,hit))throw new IllegalStateException();
@@ -372,5 +381,21 @@ class ForumDelivery {
         if(results.size()==j.plan.ids.size() && results.stream().allMatch(r->Set.of("OK","FIXED").contains(r.status())))
             save(j,"DONE","已核对 "+results.size()+" 个视频",0);
         else again(j,60);
+    }
+
+    static io.grpc.Status.Code transientCd2Status(Throwable failure) {
+        for (Throwable current = failure; current != null; current = current.getCause()) {
+            io.grpc.Status.Code code = null;
+            if (current instanceof com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException cd2) {
+                code = cd2.getStatusCode();
+            } else if (current instanceof io.grpc.StatusRuntimeException grpc) {
+                code = grpc.getStatus().getCode();
+            }
+            if (code == io.grpc.Status.Code.INTERNAL || code == io.grpc.Status.Code.UNKNOWN
+                    || code == io.grpc.Status.Code.UNAVAILABLE || code == io.grpc.Status.Code.DEADLINE_EXCEEDED) {
+                return code;
+            }
+        }
+        return null;
     }
 }

@@ -80,7 +80,7 @@ public class AnimeSubscriptionMaintenance implements AutoCloseable {
             if (Thread.currentThread().isInterrupted()) return;
             try { inspect(rule,rules,feeds,paused); }
             catch (RuntimeException failure) {
-                log.warn("动漫订阅维护跳过规则 {}", rule.path("id").asText("?"));
+                log.warn("动漫订阅维护跳过规则 {} ({})", rule.path("id").asText("?"), failure.getClass().getSimpleName());
             }
         }
     }

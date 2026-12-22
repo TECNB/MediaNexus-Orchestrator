@@ -482,8 +482,10 @@ public class AnimeFollowService {
     }
 
     Map<Integer,LocalDate> episodeEvidence(JsonNode rule) {
+        String url = rule.path("rss_link").asText();
+        if (!validAnalysisUrl(url)) return Map.of();
         var result = new HashMap<Integer,LocalDate>();
-        matchingEpisodes(rule, fetchFeed(rule.path("rss_link").asText())).forEach((n,item) -> result.put(n,item.published()));
+        matchingEpisodes(rule, fetchFeed(url)).forEach((n,item) -> result.put(n,item.published()));
         return result;
     }
 

@@ -617,7 +617,11 @@ public class LtxReplacementService {
     private void awaitMovedFile(String directory, String name, long expectedBytes) throws IOException {
         long deadline = System.nanoTime() + cloudDrive.getVisibilityTimeout().toNanos();
         while (true) {
-            if (matchesFile(directory, name, expectedBytes)) return;
+            try {
+                if (matchesFile(directory, name, expectedBytes)) return;
+            } catch (com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException failure) {
+                if (!transientDavList(failure) || System.nanoTime() >= deadline) throw failure;
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) break;
             try { java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(remaining, cloudDrive.getVisibilityPollInterval().toNanos())); }
@@ -627,6 +631,12 @@ public class LtxReplacementService {
             }
         }
         throw new IOException("移动目标尚未以预期名称和大小可见，未发送重命名请求");
+    }
+
+    private static boolean transientDavList(com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException failure) {
+        return (failure.getStatusCode() == io.grpc.Status.Code.INTERNAL
+                || failure.getStatusCode() == io.grpc.Status.Code.UNKNOWN)
+                && failure.getMessage() != null && failure.getMessage().contains("list response code not 207");
     }
 
     private static String safeFailure(Exception failure) {

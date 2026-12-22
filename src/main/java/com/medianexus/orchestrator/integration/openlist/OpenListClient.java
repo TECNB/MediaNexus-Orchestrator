@@ -379,6 +379,17 @@ public class OpenListClient {
         post("task/offline_download/delete_some", List.of(taskId));
     }
 
+    public boolean supportsOfflineTask(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return false;
+        }
+        if (taskId.startsWith("pat:")) {
+            return pikpakPat != null;
+        }
+        return StringUtils.hasText(cleanConfigValue(properties.getBaseUrl()))
+                && StringUtils.hasText(cleanConfigValue(properties.getAuthorization()));
+    }
+
     private boolean patTask(String taskId) {
         if (taskId == null || !taskId.startsWith("pat:")) {
             return false;

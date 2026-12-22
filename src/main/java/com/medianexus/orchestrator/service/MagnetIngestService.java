@@ -592,7 +592,8 @@ public class MagnetIngestService {
     private boolean alternativeStopped(String type, String id, String status, String error, String upstream, String path, String hash) {
         if (!"FAILED".equals(status) || error == null || !StringUtils.hasText(upstream) || !StringUtils.hasText(hash)
                 || !error.startsWith("已核实取消后上游停止；")
-                || organizationJournal.status(type, id) != null || !offlineScheduler.alternativeReleaseAvailable(path, hash)) return false;
+                || organizationJournal.status(type, id) != null || !offlineScheduler.alternativeReleaseAvailable(path, hash)
+                || !openListClient.supportsOfflineTask(upstream)) return false;
         var snapshot = openListClient.offlineTaskInfo(upstream);
         // Tache cancellation can finish as canceled (4) or done (2) before 100%.
         // Only the durable cancellation checkpoint for this exact observation permits an alternative.

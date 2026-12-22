@@ -17,7 +17,7 @@ class CloudDrive2ListRetryTest {
         var properties = new CloudDrive2Properties();
         properties.setOrganizationEnabled(true); properties.setHost("127.0.0.1");
         properties.setPort(server.getPort()); properties.setApiToken("test");
-        properties.setOperationTimeout(Duration.ofSeconds(5));
+        properties.setOperationTimeout(Duration.ofSeconds(12));
         return new CloudDrive2GrpcClient(properties);
     }
 
@@ -40,11 +40,15 @@ class CloudDrive2ListRetryTest {
         } finally { client.close(); server.shutdownNow(); }
     }
 
-    @Test void boundsRepeatedDavFailuresAndNeverRetriesPermissionErrors() throws Exception {
+    @Test void boundsRepeatedDavFailuresAndNeverRetriesPermissionOrNonDavInternalErrors() throws Exception {
         var calls = new AtomicInteger();
         var server = ServerBuilder.forPort(0).addService(new CloudDriveFileSrvGrpc.CloudDriveFileSrvImplBase() {
             @Override public void getSubFiles(ListSubFileRequest request, StreamObserver<SubFilesReply> response) {
                 calls.incrementAndGet();
+                if (request.getPath().equals("/non-dav-internal")) {
+                    response.onError(Status.INTERNAL.withDescription("unexpected backend error").asRuntimeException());
+                    return;
+                }
                 response.onError((request.getPath().equals("/denied") ? Status.PERMISSION_DENIED : Status.INTERNAL)
                         .withDescription("decode error: list response code not 207").asRuntimeException());
             }
@@ -52,9 +56,12 @@ class CloudDrive2ListRetryTest {
         var client = client(server);
         try {
             assertThatThrownBy(() -> client.list("/transient", true)).isInstanceOf(CloudDrive2ClientException.class);
-            assertThat(calls.get()).isEqualTo(3);
+            assertThat(calls.get()).isEqualTo(5);
             calls.set(0);
             assertThatThrownBy(() -> client.list("/denied", true)).isInstanceOf(CloudDrive2ClientException.class);
+            assertThat(calls.get()).isEqualTo(1);
+            calls.set(0);
+            assertThatThrownBy(() -> client.list("/non-dav-internal", true)).isInstanceOf(CloudDrive2ClientException.class);
             assertThat(calls.get()).isEqualTo(1);
         } finally { client.close(); server.shutdownNow(); }
     }

@@ -23,4 +23,13 @@ class ForumRetryTest {
         verify(db).update(argThat((String sql)->sql.startsWith("UPDATE forum_jobs SET state=") && !sql.contains("manual")),
                 argThat((String payload)->payload.contains("receipt") && payload.contains("\"polls\":0")),eq(42L));
     }
+
+    @Test void recognizesTransientCd2StatusAndRejectsPermissionDenied() {
+        var wrapped = new RuntimeException("wrap",
+                io.grpc.Status.INTERNAL.withDescription("decode error: list response code not 207").asRuntimeException());
+        org.assertj.core.api.Assertions.assertThat(ForumDelivery.transientCd2Status(wrapped))
+                .isEqualTo(io.grpc.Status.Code.INTERNAL);
+        var denied = io.grpc.Status.PERMISSION_DENIED.withDescription("denied").asRuntimeException();
+        org.assertj.core.api.Assertions.assertThat(ForumDelivery.transientCd2Status(denied)).isNull();
+    }
 }

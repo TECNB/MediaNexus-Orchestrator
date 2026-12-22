@@ -232,7 +232,8 @@ public class SmartStrmGeneration {
                 task.set("plugins", runtimePlugins(uuid, form));
                 start(uuid, form, task);
             } catch (RuntimeException unavailable) {
-                log.warn("SmartStrm scheduled synchronization unavailable; no write replayed");
+                log.warn("SmartStrm scheduled synchronization unavailable task={} reason={}; no write replayed",
+                        uuid, unavailable.getMessage());
             }
         }
     }

@@ -43,6 +43,8 @@ class AnimeFollowServiceTest {
         ReflectionTestUtils.setField(service,"feedHttp",client);
         assertThat(service.episodeEvidence(rule)).containsEntry(12,java.time.LocalDate.of(2026,12,12));
         assertThat(service.episodeEvidence(rule.put("season",1))).isEmpty();
+        var nyaaRule = rule.deepCopy().put("rss_link", "https://nyaa.si/?page=rss&q=Gecko+Da+Wang+Rao+Ming");
+        assertThat(service.episodeEvidence(nyaaRule)).isEmpty();
     }
 
     private String candidate() throws Exception {
