@@ -35,23 +35,23 @@ public class ForumMover {
         String parent=base+root.toString();
         for (Path segment:root.relativize(to.getParent())) {
             String name=segment.toString();
-            var hit=files.list(parent,false).stream().filter(e->e.name().equals(name)).findFirst();
+            var hit=listWithAncestorRepair(parent,false,base.toString()).stream().filter(e->e.name().equals(name)).findFirst();
             if (hit.isEmpty()) {
                 refreshed = true;
-                hit=files.list(parent,true).stream().filter(e->e.name().equals(name)).findFirst();
+                hit=listWithAncestorRepair(parent,true,base.toString()).stream().filter(e->e.name().equals(name)).findFirst();
             }
             if (hit.isEmpty()) { pace(refreshed); files.createFolder(parent,name); return; }
             if (!hit.get().directory()) throw new IllegalStateException();
             parent+="/"+name;
         }
         String name=to.getFileName().toString();
-        if (files.list(parent,false).stream().anyMatch(e->e.name().equalsIgnoreCase(name))) return;
+        if (listWithAncestorRepair(parent,false,base.toString()).stream().anyMatch(e->e.name().equalsIgnoreCase(name))) return;
         String dir=base+from.getParent().toString();
         String original=from.getFileName().toString();
-        var listing=files.list(dir,false);
+        var listing=listWithAncestorRepair(dir,false,base.toString());
         if (listing.stream().noneMatch(e->e.name().equals(original) && e.size()==bytes && !e.directory())) {
             refreshed = true;
-            listing=files.list(dir,true);
+            listing=listWithAncestorRepair(dir,true,base.toString());
             if (listing.stream().noneMatch(e->e.name().equals(original) && e.size()==bytes && !e.directory())) return;
         }
         pace(refreshed);
@@ -60,6 +60,30 @@ public class ForumMover {
             if (listing.stream().anyMatch(e->e.name().equalsIgnoreCase(name))) throw new IllegalStateException();
             files.rename(List.of(new CloudDrive2RenameOperation(dir+"/"+original,name)));
         }
+    }
+
+    /** Matches CloudDrive2Publication.refreshedList: repairs stale CD2 ancestor dir_cache from mount root down. */
+    private List<CloudDrive2FileEntry> listWithAncestorRepair(String mapped, boolean force, String root) {
+        try {
+            return files.list(mapped, force);
+        } catch (CloudDrive2ClientException stale) {
+            if (!isStalePath(stale) || !mapped.startsWith(root + "/")) throw stale;
+            String current = root;
+            for (String part : mapped.substring(root.length() + 1).split("/")) {
+                var children = files.list(current, true);
+                boolean found = children.stream().anyMatch(e -> e.directory() && e.name().equals(part));
+                if (!found) throw stale;
+                current = current + "/" + part;
+            }
+            return files.list(mapped, true);
+        }
+    }
+
+    private static boolean isStalePath(CloudDrive2ClientException failure) {
+        var code = failure.getStatusCode();
+        return code == io.grpc.Status.Code.INTERNAL
+                || code == io.grpc.Status.Code.NOT_FOUND
+                || code == io.grpc.Status.Code.UNKNOWN;
     }
 
     private static void pace(boolean refreshed) {

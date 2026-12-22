@@ -111,8 +111,10 @@ class ForumDelivery {
             String stage=j.plan.stage;
             Throwable cause=failure;
             while(cause.getCause()!=null && cause.getCause()!=cause)cause=cause.getCause();
-            org.slf4j.LoggerFactory.getLogger(getClass()).warn("论坛交付阶段异常 stage={} type={} line={}",stage,
-                    cause.getClass().getSimpleName(),Arrays.stream(cause.getStackTrace())
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("论坛交付阶段异常 stage={} type={} code={} line={}",stage,
+                    cause.getClass().getSimpleName(),
+                    cause instanceof io.grpc.StatusRuntimeException grpc ? grpc.getStatus().getCode() : "NONE",
+                    Arrays.stream(cause.getStackTrace())
                     .filter(frame->frame.getClassName().startsWith(ForumDelivery.class.getPackageName()+".Forum"))
                     .map(StackTraceElement::getLineNumber).findFirst().orElse(-1));
             var persisted=store.decode(store.db.queryForObject("SELECT payload FROM forum_jobs WHERE tid=?",String.class,j.tid),Plan.class);
@@ -311,6 +313,27 @@ class ForumDelivery {
         Map<String,Long> expected=new LinkedHashMap<>();
         List<String> paths=new ArrayList<>();
         try(var round=pat.readRound()){
+            // Phase 1: Rename all unrenamed temp videos first (matching unified organizer wave order)
+            // so rename and move never interleave on the same CD2 directory.
+            int pendingRename = 0;
+            for (var v : p.videos) {
+                String dest = p.directory + "/" + v.name;
+                if (pat.fileAtPath(remote(dest)) != null) continue;
+                String renamed = v.path.substring(0, v.path.lastIndexOf('/') + 1) + v.name;
+                if (matches(v, pat.fileAtPath(remote(renamed)))) continue;
+                if (matches(v, pat.fileAtPath(remote(v.path)))) {
+                    stage(j, "CD2 整理 " + (paths.size() + 1) + "/" + p.videos.size());
+                    try {
+                        mover.advance(v.path, dest, v.bytes);
+                    } catch (RuntimeException failure) {
+                        handleTransientCd2(j, failure);
+                        return;
+                    }
+                    again(j, 3);
+                    return;
+                }
+                pendingRename++;
+            }
             for(var v:p.videos){
                 String dest=p.directory+"/"+v.name;
                 var hit=pat.fileAtPath(remote(dest));
@@ -321,20 +344,10 @@ class ForumDelivery {
                         if(matches(v,pat.fileAtPath(remote(renamed))))mover.advance(renamed,dest,v.bytes);
                         else if(matches(v,pat.fileAtPath(remote(v.path))))mover.advance(v.path,dest,v.bytes);
                     } catch (RuntimeException failure) {
-                        var code = transientCd2Status(failure);
-                        if (code == null || j.plan.polls >= 10) throw failure;
-                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
-                                "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} polls={} status={}", j.tid, j.plan.polls + 1, code);
-                        if (taskLedger != null) {
-                            try {
-                                taskLedger.appendWarn(j.tid, j.plan.stage,
-                                        "CD2 整理遇到瞬时异常 (" + code + ")，15 秒后自动复核 (第 " + (j.plan.polls + 1) + " 次)");
-                            } catch (RuntimeException ignored) { }
-                        }
-                        again(j, 15);
+                        handleTransientCd2(j, failure);
                         return;
                     }
-                    again(j,3);return;
+                    again(j,5);return;
                 }
                 if(!matches(v,hit))throw new IllegalStateException();
                 expected.put(mounted(dest),v.bytes);paths.add(pointer(dest));
@@ -399,6 +412,21 @@ class ForumDelivery {
         else again(j,60);
     }
 
+    private void handleTransientCd2(Job j, RuntimeException failure) {
+        var code = transientCd2Status(failure);
+        if (code == null || j.plan.polls >= 20) throw failure;
+        int delay = j.plan.polls < 4 ? 15 : 30;
+        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} polls={} status={} delay={}s", j.tid, j.plan.polls + 1, code, delay);
+        if (taskLedger != null) {
+            try {
+                taskLedger.appendWarn(j.tid, j.plan.stage,
+                        "CD2 整理遇到瞬时异常 (" + code + ")，" + delay + " 秒后自动复核 (第 " + (j.plan.polls + 1) + " 次)");
+            } catch (RuntimeException ignored) { }
+        }
+        again(j, delay);
+    }
+
     static io.grpc.Status.Code transientCd2Status(Throwable failure) {
         for (Throwable current = failure; current != null; current = current.getCause()) {
             io.grpc.Status.Code code = null;
@@ -408,7 +436,8 @@ class ForumDelivery {
                 code = grpc.getStatus().getCode();
             }
             if (code == io.grpc.Status.Code.INTERNAL || code == io.grpc.Status.Code.UNKNOWN
-                    || code == io.grpc.Status.Code.UNAVAILABLE || code == io.grpc.Status.Code.DEADLINE_EXCEEDED) {
+                    || code == io.grpc.Status.Code.UNAVAILABLE || code == io.grpc.Status.Code.DEADLINE_EXCEEDED
+                    || code == io.grpc.Status.Code.NOT_FOUND) {
                 return code;
             }
         }
