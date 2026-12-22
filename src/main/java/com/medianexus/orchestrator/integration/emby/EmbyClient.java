@@ -692,6 +692,51 @@ public class EmbyClient {
         ));
     }
 
+    /** Batch-reads indexed file sizes under a STRM root (e.g. /srv/media/STRM/Adult) without touching FUSE mounts. */
+    public Map<String, Long> listMediaSizesUnderRoot(String strmRoot) {
+        if (!StringUtils.hasText(strmRoot)) return Map.of();
+        String normalizedRoot = strmRoot.endsWith("/") ? strmRoot.substring(0, strmRoot.length() - 1) : strmRoot;
+        JsonNode folders = get("/Library/VirtualFolders", Map.of());
+        if (!folders.isArray()) return Map.of();
+        Map<String, Long> sizes = new HashMap<>();
+        for (JsonNode folder : folders) {
+            String libraryId = folder.path("ItemId").asText("");
+            if (libraryId.isBlank()) continue;
+            boolean matches = false;
+            for (JsonNode loc : folder.path("Locations")) {
+                String path = loc.asText("");
+                if (path.equals(normalizedRoot) || path.startsWith(normalizedRoot + "/")) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (!matches) continue;
+            JsonNode items = get("/Items", Map.of(
+                    "ParentId", libraryId,
+                    "Recursive", "true",
+                    "IncludeItemTypes", "Movie,Video,Episode",
+                    "Fields", "Path,MediaSources",
+                    "GroupItemsIntoCollections", "false",
+                    "Limit", "10000"
+            )).path("Items");
+            if (!items.isArray()) continue;
+            for (JsonNode item : items) {
+                String itemPath = item.path("Path").asText("");
+                if (itemPath.isBlank()) continue;
+                long size = 0;
+                for (JsonNode source : item.path("MediaSources")) {
+                    long candidate = source.path("Size").asLong(0);
+                    if (candidate > 0) {
+                        size = candidate;
+                        if (itemPath.equals(source.path("Path").asText(""))) break;
+                    }
+                }
+                if (size > 0) sizes.put(itemPath, size);
+            }
+        }
+        return sizes;
+    }
+
     /** Existing path occupants must agree before adopting a historical organization plan. Absence is not proof of completion. */
     public void requireOrganizationPathUnconflicted(String libraryId, String path, int tmdbId, Integer season) {
         for (var item : catalogItems(Map.of("ParentId", libraryId, "Recursive", "true", "Path", path,

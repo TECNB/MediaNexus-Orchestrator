@@ -298,6 +298,7 @@ class ForumDelivery {
             if(group)for(Video v:named)store.db.update("INSERT INTO sehuatang_members VALUES(?,?,?)",j.tid,
                     base+"/"+v.name,v.name.substring(0,v.name.lastIndexOf('.')));
             p.directory=directory;p.videos=named;p.registered=true;
+            for (Video v : named) index.record(v.bytes, remote(directory + "/" + v.name));
             again(j,0);
         });
     }

@@ -65,4 +65,24 @@ class ForumSizeIndexTest {
             verify(pointers,times(2)).strmFiles(any());
         } finally {index.stop();}
     }
+
+    @Test void usesEmbyIndexedSizeWithoutTouchingMissingMountAndRecordsIncrementally(@TempDir Path dir) throws Exception {
+        var cloud = new CloudDrive2Properties();
+        cloud.setMediaSourcePathPrefix(dir.toString());
+        cloud.setStrmPathPrefix(dir.resolve("STRM").toString());
+        var pointers = mock(LocalStrmDeletion.class);
+        var emby = mock(com.medianexus.orchestrator.integration.emby.EmbyClient.class);
+        String strmFile = dir.resolve("STRM/Adult/JAV/hit.strm").toString();
+        String missingSource = dir.resolve("Media/Adult/JAV/hit.mp4").toString();
+        when(emby.listMediaSizesUnderRoot(anyString())).thenReturn(java.util.Map.of(strmFile, 4096L));
+        when(pointers.strmFiles(any())).thenReturn(List.of(strmFile));
+        when(pointers.resolveMediaSourcePath(strmFile)).thenReturn(missingSource);
+        var index = new ForumSizeIndex(pointers, cloud, emby);
+        try {
+            for (int i = 0; i < 150 && index.snapshot().isEmpty(); i++) Thread.sleep(10);
+            assertEquals(List.of("/pikpak/Media/Adult/JAV/hit.mp4"), index.snapshot().orElseThrow().get(4096L));
+            index.record(8192L, "/pikpak/Media/Adult/Other/色花堂/2026-12-22/new.mp4");
+            assertEquals(List.of("/pikpak/Media/Adult/Other/色花堂/2026-12-22/new.mp4"), index.snapshot().orElseThrow().get(8192L));
+        } finally { index.stop(); }
+    }
 }
