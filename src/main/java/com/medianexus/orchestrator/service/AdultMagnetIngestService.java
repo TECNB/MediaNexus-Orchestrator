@@ -235,11 +235,12 @@ public class AdultMagnetIngestService {
         ensureTablesReady();
         for (var task : taskMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTask>()
                 .notInSql(AdultMagnetIngestTask::getId, AdultPublicationMapper.TASK_IDS)
-                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE)
+                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE, ForumTaskLedger.SOURCE)
                 .ne(AdultMagnetIngestTask::getStage, "strm_delivery")
                 .and(query -> query.in(AdultMagnetIngestTask::getStatus, List.of("SUBMITTED", "DOWNLOADING", "ORGANIZING"))
                         .or().like(AdultMagnetIngestTask::getErrorMessage, "OFFLINE_UNRESOLVED")))) {
             if ("LTX".equals(task.getSourceType()) || AdultRclonePilot.SOURCE.equals(task.getSourceType())
+                    || ForumTaskLedger.SOURCE.equals(task.getSourceType())
                     || "strm_delivery".equals(task.getStage())) continue;
             if (!OfflineIngestScheduler.uncertainRestartWrite(task.getStatus(), task.getErrorMessage())) continue;
             String hashes = task.getMagnetHashes();
@@ -249,7 +250,7 @@ public class AdultMagnetIngestService {
         }
         int interruptedCount = taskMapper.update(new LambdaUpdateWrapper<AdultMagnetIngestTask>()
                 .notInSql(AdultMagnetIngestTask::getId, AdultPublicationMapper.TASK_IDS)
-                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE)
+                .notIn(AdultMagnetIngestTask::getSourceType, "LTX", AdultRclonePilot.SOURCE, ForumTaskLedger.SOURCE)
                 .in(AdultMagnetIngestTask::getStatus, UNFINISHED_STATUSES)
                 .ne(AdultMagnetIngestTask::getStage, "strm_delivery")
                 .setSql(OfflineIngestScheduler.RESTART_INTERRUPTION_ERROR)

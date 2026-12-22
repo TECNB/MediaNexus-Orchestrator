@@ -17,6 +17,8 @@ import java.util.*;
 class ForumDelivery {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private AdultPlaybackMount adultPlayback;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ForumTaskLedger taskLedger;
 
     static final String ROOT="/Media/Adult/Other/色花堂/";
     static final String TEMP="/MediaNexus-Forum95/";
@@ -40,7 +42,7 @@ class ForumDelivery {
         this.metadata=metadata;this.artwork=artwork;
     }
 
-    record Job(long tid, boolean manual, String title,String day,double rating,String badge,Plan plan){}
+    record Job(long tid, String batch, boolean manual, String title,String day,double rating,String badge,Plan plan){}
     static class Plan {
         public List<Source> sources=new ArrayList<>();
         public List<Video> videos=new ArrayList<>();
@@ -70,6 +72,11 @@ class ForumDelivery {
     private void save(Job j,String state,String reason,int delay){
         store.db.update("UPDATE forum_jobs SET state=?,stage=?,detail=?,payload=?,due=TIMESTAMPADD(SECOND,?,NOW()) WHERE tid=?",
                 state,j.plan.stage,reason,store.write(j.plan),delay,j.tid);
+        if (taskLedger != null) {
+            try {
+                taskLedger.sync(j.tid, j.batch, j.manual, j.day, j.title, state, j.plan.stage, reason, j.plan);
+            } catch (RuntimeException ignored) { /* projection never blocks delivery state machine */ }
+        }
     }
     private void stage(Job j,String stage){
         if(!stage.equals(j.plan.stage)){j.plan.stage=stage;j.plan.polls=0;}
@@ -81,11 +88,11 @@ class ForumDelivery {
     }
     void tick(boolean art){
         var jobs=store.db.query("""
-          SELECT j.tid,j.is_manual AS `manual`,r.title,r.post_day,r.rating,r.badge,j.payload FROM forum_jobs j
+          SELECT j.tid,j.batch,j.is_manual AS `manual`,r.title,r.post_day,r.rating,r.badge,j.payload FROM forum_jobs j
           JOIN forum_ranks r ON j.batch=r.batch AND j.tid=r.tid
           WHERE j.due<=NOW() AND j.state IN ("""+(art?"'ART'":"'QUEUED','WORK'")+") ORDER BY j.due,r.position_no LIMIT 1",
-          (r,i)->new Job(r.getLong(1),r.getBoolean(2),r.getString(3),r.getString(4),r.getDouble(5),r.getString(6),
-                  store.decode(r.getString(7),Plan.class)));
+          (r,i)->new Job(r.getLong(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getString(5),r.getDouble(6),r.getString(7),
+                  store.decode(r.getString(8),Plan.class)));
         if(jobs.isEmpty())return;
         var j=jobs.get(0);
         try {
@@ -107,7 +114,7 @@ class ForumDelivery {
                     .filter(frame->frame.getClassName().startsWith(ForumDelivery.class.getPackageName()+".Forum"))
                     .map(StackTraceElement::getLineNumber).findFirst().orElse(-1));
             var persisted=store.decode(store.db.queryForObject("SELECT payload FROM forum_jobs WHERE tid=?",String.class,j.tid),Plan.class);
-            j=new Job(j.tid,j.manual,j.title,j.day,j.rating,j.badge,persisted);
+            j=new Job(j.tid,j.batch,j.manual,j.title,j.day,j.rating,j.badge,persisted);
             j.plan.stage=stage;
             j.plan.polls=0;
             String reason=failure instanceof java.util.concurrent.CompletionException && "跨库查重".equals(stage)
@@ -315,6 +322,12 @@ class ForumDelivery {
                         if (code == null || j.plan.polls >= 10) throw failure;
                         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                                 "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} polls={} status={}", j.tid, j.plan.polls + 1, code);
+                        if (taskLedger != null) {
+                            try {
+                                taskLedger.appendWarn(j.tid, j.plan.stage,
+                                        "CD2 整理遇到瞬时异常 (" + code + ")，15 秒后自动复核 (第 " + (j.plan.polls + 1) + " 次)");
+                            } catch (RuntimeException ignored) { }
+                        }
                         again(j, 15);
                         return;
                     }

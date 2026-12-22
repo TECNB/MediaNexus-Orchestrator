@@ -24,6 +24,8 @@ class ForumStore {
     final ObjectMapper json;
     final TransactionTemplate tx;
     private final SehuatangScoreMapper scores;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ForumTaskLedger taskLedger;
     ForumStore(JdbcTemplate db,ObjectMapper json,TransactionTemplate tx,SehuatangScoreMapper scores) {
         this.db=db; this.json=json; this.tx=tx; this.scores=scores;
     }
@@ -129,6 +131,7 @@ class ForumStore {
               UPDATE forum_jobs SET state=IF(state='ART_FAILED','ART','QUEUED'),due=NOW(),payload=?,detail=''
               WHERE tid=?""",write(plan),tid);
         });
+        syncTaskCenter(tid);
     }
     void manual(String batch,long tid) {
         int n=db.update("""
@@ -139,5 +142,20 @@ class ForumStore {
           UPDATE forum_jobs SET is_manual=1,state='QUEUED',stage='手动排队',due=NOW()
           WHERE tid=? AND state='MANUAL' AND EXISTS(SELECT 1 FROM forum_ranks r WHERE r.tid=forum_jobs.tid AND r.batch=? AND r.position_no>0)""",tid,batch);
         if(n==0)throw invalid("已处理、正在入库或不属于本次榜单");
+        syncTaskCenter(tid);
+    }
+    private void syncTaskCenter(long tid) {
+        if (taskLedger == null) return;
+        try {
+            var rows = db.query("""
+              SELECT j.tid,j.batch,j.is_manual,CAST(r.post_day AS CHAR),r.title,j.state,j.stage,j.detail,j.payload
+              FROM forum_jobs j JOIN forum_ranks r ON j.batch=r.batch AND j.tid=r.tid WHERE j.tid=? LIMIT 1""",
+              (r, i) -> {
+                  taskLedger.sync(r.getLong(1), r.getString(2), r.getBoolean(3), r.getString(4), r.getString(5),
+                          r.getString(6), r.getString(7), r.getString(8), decode(r.getString(9), ForumDelivery.Plan.class));
+                  return Boolean.TRUE;
+              }, tid);
+            rows.isEmpty();
+        } catch (RuntimeException ignored) { }
     }
 }

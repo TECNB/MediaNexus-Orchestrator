@@ -540,6 +540,9 @@ public class OpenListIngestTaskCenterService {
         if ("LTX".equals(originalTask.getSourceType())) {
             throw badRequest("LTX 任务仅支持从原位替换页核实续接，不支持普通 Adult 重试");
         }
+        if (ForumTaskLedger.SOURCE.equals(originalTask.getSourceType())) {
+            throw badRequest("色花堂任务请在色花堂自动化页点击重试");
+        }
         ensureRecoverableStatus(new Task(originalTask));
         if (JAVDB_AUTOMATION_SOURCE.equals(sourceType(originalTask.getSourceType()))) {
             throw badRequest("JAVDB 自动化任务不支持手动更换磁力");
@@ -854,6 +857,7 @@ public class OpenListIngestTaskCenterService {
     private List<String> retryActions(Task task, String source, Map<String, Long> times) {
         if (!NEEDS_ATTENTION_STATUSES.contains(task.status()) || blocksRedownload(task, () -> times)) return List.of();
         if (task.adult()) return "LTX".equals(source) || JAVDB_AUTOMATION_SOURCE.equals(source)
+                || ForumTaskLedger.SOURCE.equals(source)
                 ? List.of() : List.of("ADULT_BATCH");
         return MANUAL_MAGNET_SOURCE.equals(source) || PROWLARR_RELEASE_SOURCE.equals(source) || PANSOU_SOURCE.equals(source)
                 ? List.of("MAGNET", "RELEASE") : List.of();
@@ -1038,7 +1042,8 @@ public class OpenListIngestTaskCenterService {
                 logs.hasNewer(),
                 isActive(task.getStatus()),
                 pendingExplanation(task.getStatus()),
-                "LTX".equals(task.getSourceType()) ? null : adultDownloadLinks(task.getDownloadLinksJson()),
+                "LTX".equals(task.getSourceType()) || ForumTaskLedger.SOURCE.equals(task.getSourceType())
+                        ? null : adultDownloadLinks(task.getDownloadLinksJson()),
                 failedAdultMagnets(task.getFailedMagnetsJson()),
                 attemptChain(adultSnapshot(task, creatorsById), user, creatorsById),
                 task.getCreatedAt(),
@@ -2492,6 +2497,13 @@ public class OpenListIngestTaskCenterService {
     }
 
     private String adultTitle(AdultMagnetIngestTask task) {
+        if (ForumTaskLedger.SOURCE.equals(task.getSourceType())) {
+            String target = task.getTargetPath();
+            int slash = target == null ? -1 : target.lastIndexOf('/');
+            String leaf = slash < 0 ? target : target.substring(slash + 1);
+            if (leaf != null) leaf = leaf.replaceFirst("(?i)\\.(mp4|mkv|mov|avi|ts|m2ts|wmv|webm|flv|mpg|mpeg)$", "");
+            return "色花堂 · " + (StringUtils.hasText(leaf) ? leaf : safe(task.getDateFolder()));
+        }
         if ("LTX".equals(task.getSourceType())) {
             String target = task.getTargetPath();
             int slash = target == null ? -1 : target.lastIndexOf('/');
@@ -2597,7 +2609,8 @@ public class OpenListIngestTaskCenterService {
         // Preserve historical manual Adult filtering while exposing explicit automation and LTX sources.
         if (ADULT_PRODUCT_TYPE.equals(item.response().productType())) {
             return ALL_FILTER.equals(sourceType)
-                    || ((JAVDB_AUTOMATION_SOURCE.equals(sourceType) || "LTX".equals(sourceType))
+                    || ((JAVDB_AUTOMATION_SOURCE.equals(sourceType) || "LTX".equals(sourceType)
+                    || ForumTaskLedger.SOURCE.equals(sourceType))
                     && sourceType.equals(item.originSourceType()));
         }
         if (!item.response().packages().isEmpty())
