@@ -47,7 +47,7 @@ class ForumDelivery {
         public List<Source> sources=new ArrayList<>();
         public List<Video> videos=new ArrayList<>();
         public String directory,title,stage="";
-        public int polls;
+        public int polls, cd2Errors;
         public boolean registered,published,notified;
         public Set<String> ids=new LinkedHashSet<>();
     }
@@ -325,6 +325,7 @@ class ForumDelivery {
                     stage(j, "CD2 整理 " + (paths.size() + 1) + "/" + p.videos.size());
                     try {
                         mover.advance(v.path, dest, v.bytes);
+                        j.plan.cd2Errors = 0;
                     } catch (RuntimeException failure) {
                         handleTransientCd2(j, failure);
                         return;
@@ -343,6 +344,7 @@ class ForumDelivery {
                     try {
                         if(matches(v,pat.fileAtPath(remote(renamed))))mover.advance(renamed,dest,v.bytes);
                         else if(matches(v,pat.fileAtPath(remote(v.path))))mover.advance(v.path,dest,v.bytes);
+                        j.plan.cd2Errors = 0;
                     } catch (RuntimeException failure) {
                         handleTransientCd2(j, failure);
                         return;
@@ -414,14 +416,15 @@ class ForumDelivery {
 
     private void handleTransientCd2(Job j, RuntimeException failure) {
         var code = transientCd2Status(failure);
-        if (code == null || j.plan.polls >= 20) throw failure;
-        int delay = j.plan.polls < 4 ? 15 : 30;
+        if (code == null || j.plan.cd2Errors >= 20) throw failure;
+        j.plan.cd2Errors++;
+        int delay = j.plan.cd2Errors <= 4 ? 15 : 30;
         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
-                "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} polls={} status={} delay={}s", j.tid, j.plan.polls + 1, code, delay);
+                "论坛交付 CD2 整理瞬时异常，延迟复核 tid={} cd2Errors={} status={} delay={}s", j.tid, j.plan.cd2Errors, code, delay);
         if (taskLedger != null) {
             try {
                 taskLedger.appendWarn(j.tid, j.plan.stage,
-                        "CD2 整理遇到瞬时异常 (" + code + ")，" + delay + " 秒后自动复核 (第 " + (j.plan.polls + 1) + " 次)");
+                        "CD2 整理遇到瞬时异常 (" + code + ")，" + delay + " 秒后自动复核（第 " + j.plan.cd2Errors + " 次）");
             } catch (RuntimeException ignored) { }
         }
         again(j, delay);

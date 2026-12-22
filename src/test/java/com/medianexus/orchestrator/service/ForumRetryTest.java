@@ -18,10 +18,10 @@ class ForumRetryTest {
         };
         var store=new ForumStore(db,new ObjectMapper(),tx,null);
         when(db.queryForList(anyString(),eq(String.class),eq(42L))).thenReturn(List.of(
-            "{\"polls\":12,\"sources\":[{\"task\":\"receipt\"}]}"));
+            "{\"polls\":12,\"cd2Errors\":5,\"sources\":[{\"task\":\"receipt\"}]}"));
         store.retry(42);
         verify(db).update(argThat((String sql)->sql.startsWith("UPDATE forum_jobs SET state=") && !sql.contains("manual")),
-                argThat((String payload)->payload.contains("receipt") && payload.contains("\"polls\":0")),eq(42L));
+                argThat((String payload)->payload.contains("receipt") && payload.contains("\"polls\":0") && payload.contains("\"cd2Errors\":0")),eq(42L));
     }
 
     @Test void recognizesTransientCd2StatusAndRejectsPermissionDenied() {

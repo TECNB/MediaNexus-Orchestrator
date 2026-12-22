@@ -135,6 +135,7 @@ class ForumStore {
             if(payloads.isEmpty())throw invalid("没有可重试的失败任务");
             var plan=decode(payloads.get(0),ForumDelivery.Plan.class);
             plan.polls=0;
+            plan.cd2Errors=0;
             db.update("""
               UPDATE forum_jobs SET state=IF(state='ART_FAILED','ART','QUEUED'),due=NOW(),payload=?,detail=''
               WHERE tid=?""",write(plan),tid);
