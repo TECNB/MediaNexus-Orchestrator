@@ -75,7 +75,9 @@ class ForumDelivery {
         if (taskLedger != null) {
             try {
                 taskLedger.sync(j.tid, j.batch, j.manual, j.day, j.title, state, j.plan.stage, reason, j.plan);
-            } catch (RuntimeException ignored) { /* projection never blocks delivery state machine */ }
+            } catch (RuntimeException failure) {
+                org.slf4j.LoggerFactory.getLogger(getClass()).warn("色花堂任务同步任务中心失败 tid={}", j.tid, failure);
+            }
         }
     }
     private void stage(Job j,String stage){

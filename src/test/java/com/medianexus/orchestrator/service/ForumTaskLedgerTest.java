@@ -42,6 +42,7 @@ class ForumTaskLedgerTest {
         var inserted = ArgumentCaptor.forClass(AdultMagnetIngestTask.class);
         verify(taskMapper).insert(inserted.capture());
         assertThat(inserted.getValue().getSourceType()).isEqualTo("SEHUATANG");
+        assertThat(inserted.getValue().getMagnetHashes()).isNotBlank();
         assertThat(inserted.getValue().getStatus()).isEqualTo("DOWNLOADING");
         assertThat(inserted.getValue().getStage()).isEqualTo("FORUM_DOWNLOADING");
         assertThat(inserted.getValue().getSubmittedCount()).isEqualTo(1);

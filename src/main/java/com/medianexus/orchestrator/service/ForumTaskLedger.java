@@ -48,6 +48,10 @@ public class ForumTaskLedger {
                 : plan.sources.stream().map(s -> s.task).filter(t -> t != null && !t.isBlank())
                         .collect(Collectors.joining("\n"));
         if (upstreamIds != null && upstreamIds.isBlank()) upstreamIds = null;
+        String magnetHashes = plan == null || plan.sources == null ? ""
+                : plan.sources.stream().map(s -> s.key).filter(k -> k != null && !k.isBlank())
+                        .collect(Collectors.joining("\n"));
+        if (magnetHashes.isBlank()) magnetHashes = "forum:" + tid;
         String error = ("FAILED".equals(state) || "ART_FAILED".equals(state) || "MANUAL".equals(state))
                 ? formatMessage(rawStage, detail, manual) : null;
         LocalDateTime now = LocalDateTime.now();
@@ -63,8 +67,9 @@ public class ForumTaskLedger {
             task.setAttemptGroupId(id);
             task.setStatus(status);
             task.setStage(stage);
-            task.setDateFolder(day);
+            task.setDateFolder(day == null || day.isBlank() ? "unknown" : day);
             task.setTargetPath(targetPath);
+            task.setMagnetHashes(magnetHashes);
             task.setOpenlistTaskIds(upstreamIds);
             task.setMagnetCount(Math.max(1, totalSources));
             task.setSubmittedCount(submitted);
@@ -87,6 +92,7 @@ public class ForumTaskLedger {
                     .set(AdultMagnetIngestTask::getStage, stage)
                     .set(AdultMagnetIngestTask::getDateFolder, day)
                     .set(AdultMagnetIngestTask::getTargetPath, targetPath)
+                    .set(AdultMagnetIngestTask::getMagnetHashes, magnetHashes)
                     .set(AdultMagnetIngestTask::getOpenlistTaskIds, upstreamIds)
                     .set(AdultMagnetIngestTask::getMagnetCount, Math.max(1, totalSources))
                     .set(AdultMagnetIngestTask::getSubmittedCount, submitted)

@@ -85,11 +85,19 @@ class ForumStore {
         var rows=db.queryForList("""
           SELECT r.tid,r.position_no AS pos,r.title,r.views,r.replies,r.heat,r.rating,r.badge,r.reason,
           CAST(r.post_day AS CHAR) AS day,COALESCE(j.state,IF(s.tid IS NULL,'','DONE')) AS state,
-          j.stage,j.detail,j.batch AS origin FROM forum_ranks r LEFT JOIN forum_jobs j ON j.tid=r.tid
+          j.stage,j.detail,j.batch AS origin,j.tid AS job_tid FROM forum_ranks r LEFT JOIN forum_jobs j ON j.tid=r.tid
           LEFT JOIN sehuatang_scores s ON s.tid=r.tid WHERE r.batch=? ORDER BY r.position_no=0,r.position_no,r.tid""",selected);
+        rows.forEach(row -> {
+            Object jobTid = row.remove("job_tid");
+            if (jobTid instanceof Number n) row.put("task_id", ForumTaskLedger.taskId(n.longValue()));
+        });
         var jobs=db.queryForList("""
           SELECT j.tid,j.batch,j.state,j.stage,j.detail,j.is_manual AS `manual`,r.title,CAST(j.updated AS CHAR) AS updated
           FROM forum_jobs j JOIN forum_ranks r ON r.batch=j.batch AND r.tid=j.tid ORDER BY j.updated DESC LIMIT 300""");
+        jobs.forEach(row -> {
+            Object tidVal = row.get("tid");
+            if (tidVal instanceof Number n) row.put("task_id", ForumTaskLedger.taskId(n.longValue()));
+        });
         return new View(settings(),paused(),all,selected,rows,jobs);
     }
     void snapshot(Window window,List<ForumRanking.Row> rows){
@@ -156,6 +164,8 @@ class ForumStore {
                   return Boolean.TRUE;
               }, tid);
             rows.isEmpty();
-        } catch (RuntimeException ignored) { }
+        } catch (RuntimeException failure) {
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("色花堂任务入队同步任务中心失败 tid={}", tid, failure);
+        }
     }
 }
