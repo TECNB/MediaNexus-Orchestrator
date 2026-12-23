@@ -161,6 +161,22 @@ async def check_backfill(routes):
     rule.rss_link = 'https://synthetic.invalid/feed'
     assert not routes.parse_releases(rule, wrong, 'CURRENT')
 
+    # Negative-offset continuous numbering allows S01E{raw} when raw > -episode_offset
+    cont_rule = SimpleNamespace(
+        season=3, episode_offset=-48, official_title='药屋少女的呢喃 第三季',
+        title_raw='药屋少女的呢喃 第三季', title_aliases=['药师少女的独语'], dpi=None, subtitle=None,
+        group_name='喵萌奶茶屋', rss_link='https://mikanani.me/RSS/Bangumi?bangumiId=4106&subgroupid=382'
+    )
+    cont_rows = [('[Nix-Raws] 药屋少女的呢喃 第三季 / Kusuriya no Hitorigoto S01E60 [CR WEB-DL 1080p AVC AAC][简繁内封]',
+                  'magnet:?xt=urn:btih:' + 'e' * 40)]
+    parsed_cont = routes.parse_releases(cont_rule, cont_rows, 'OTHER')
+    assert len(parsed_cont) == 1 and parsed_cont[0][0] == 12, parsed_cont
+
+    # Mikan /RSS/Search rules discover other subgroups via title search RSS
+    search_groups = routes.mikan_groups(
+        'https://mikanani.me/RSS/Search?searchstr=Nix+Raws+Black+Clover', '黑色五叶草')
+    assert search_groups == ['https://mikanani.me/RSS/Search?searchstr=%E9%BB%91%E8%89%B2%E4%BA%94%E5%8F%B6%E8%8D%89'], search_groups
+
 
 async def check():
     settings.plugins = Plugins.model_validate({'allow_unsigned': True,

@@ -442,11 +442,16 @@ def read_releases(url, sizes=None):
     return rows
 
 
-def mikan_groups(url):
+def mikan_groups(url, title=None):
     from html import unescape
-    from urllib.parse import parse_qs, urljoin
+    from urllib.parse import parse_qs, quote_plus, urljoin
     parsed = urlsplit(url)
-    if parsed.hostname not in ('mikanani.me', 'mikanime.tv') or parsed.path.lower() != '/rss/bangumi':
+    if parsed.hostname not in ('mikanani.me', 'mikanime.tv'):
+        return []
+    if parsed.path.lower() == '/rss/search':
+        term = (title or '').strip()
+        return [urljoin(url, '/RSS/Search?searchstr=' + quote_plus(term))] if term else []
+    if parsed.path.lower() != '/rss/bangumi':
         return []
     query = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
     show, group = query.get('bangumiid', []), query.get('subgroupid', [])
@@ -505,7 +510,9 @@ def parse_releases(rule, rows, source):
             raw = release_episode(title)
         except ValueError:
             continue
-        if not identity or identity[1:] != (rule.season, raw):
+        continuous = (rule.episode_offset < 0 and raw > -rule.episode_offset
+                      and identity and identity[1:] == (1, raw))
+        if not identity or (identity[1:] != (rule.season, raw) and not continuous):
             continue
         subgroup = query.get('subgroupid', [])
         single_group = scoped and len(subgroup) == 1 and subgroup[0].isdigit()
@@ -614,7 +621,7 @@ async def backfill_choices(rule, history, episodes, catalog=None, allow_other=Tr
     if allow_other and len(found) < len(episodes):
         other = []
         try:
-            groups = await asyncio.to_thread(mikan_groups, rule.rss_link)
+            groups = await asyncio.to_thread(mikan_groups, rule.rss_link, rule.official_title)
             feeds = await asyncio.gather(*(read(url) for url in groups), return_exceptions=True)
             for feed in feeds:
                 if isinstance(feed, Exception):
