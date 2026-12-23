@@ -21,6 +21,13 @@ public class MovieSeriesFileRenameService {
     private static final String SMALL_PROMOTIONAL_NAME = "更多(?:(?:无水印)?(?:高清|高品质)资源|(?:电视|高清)?剧集(?:打包)?下载)请访问\\s*www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+";
     private static final Pattern SMALL_STANDALONE_PROMOTION = Pattern.compile(
             "(?i)(?:\\s*(?:【" + SMALL_PROMOTIONAL_NAME + "】|\\[" + SMALL_PROMOTIONAL_NAME + "\\]|" + SMALL_PROMOTIONAL_NAME + "))+\\s*");
+    private static final Pattern JAV_CODE_MARKER = Pattern.compile(
+            "(?i)(?<![a-z0-9])(?:fc2[-_ ]?ppv[-_ ]?\\d{5,8}|[a-z]{2,6}-\\d{2,5})(?![0-9])");
+    private static final Pattern STANDALONE_AD_PROMOTION = Pattern.compile(
+            "(?i)(?:^\\s*社\\s*[區区]\\s*最\\s*新\\s*情\\s*[報报]\\s*$"
+                    + "|(?:点击观看|點擊觀看).{0,20}(?:房间火爆|房間火爆|[a-z0-9-]+\\.(?:com|net|tv|me|cc|xyz))"
+                    + "|(?:美少女|美女|真人|午夜|激情|福利).{0,6}直播.{0,20}(?:信誉保证|信譽保證|服务全球|服務全球|房间火爆|房間火爆|免费观看|免費觀看|[a-z0-9-]+\\.(?:com|net|tv|me|cc|xyz))"
+                    + "|(?:澳门|澳門|威尼斯人|葡京|开元棋牌|開元棋牌).{0,12}(?:赌场|賭場|线上|線上|娱乐|娛樂|官网|官網))");
 
     private static final String MOVIE_STANDARD_FILE_FORMAT = "{Movie Title} ({Release Year}) {Quality Full}";
     private static final String MOVIE_FOLDER_FORMAT = "{Movie Title} ({Release Year})";
@@ -161,12 +168,15 @@ public class MovieSeriesFileRenameService {
         return isVideo(sourceName) && NON_FEATURE_EPISODE.matcher(mainName(sourceName)).find();
     }
 
-    /** 只识别名称完全由明确推广文案组成的附件；填充体积不能变成正片，夹带片名的文件不自动删除。 */
+    /** 只识别名称完全由明确推广文案组成的附件；填充体积不能变成正片，夹带片名或番号的文件不自动删除。 */
     public boolean isPromotionalVideo(String name, long sizeBytes) {
         if (!isVideo(name) || sizeBytes <= 0) return false;
         String basename = mainName(name);
-        return STANDALONE_PROMOTION.matcher(basename).matches()
-                || sizeBytes <= MAX_PROMOTIONAL_ATTACHMENT_BYTES && SMALL_STANDALONE_PROMOTION.matcher(basename).matches();
+        if (STANDALONE_PROMOTION.matcher(basename).matches()
+                || sizeBytes <= MAX_PROMOTIONAL_ATTACHMENT_BYTES && SMALL_STANDALONE_PROMOTION.matcher(basename).matches()) {
+            return true;
+        }
+        return !JAV_CODE_MARKER.matcher(basename).find() && STANDALONE_AD_PROMOTION.matcher(basename).find();
     }
 
     private static final Pattern SITE_ATTACHMENT = Pattern.compile(

@@ -96,7 +96,8 @@ public class JavLibraryInspection {
         boolean images = item.path("ImageTags").hasNonNull("Primary") && item.path("ImageTags").hasNonNull("Thumb")
                 && !item.path("BackdropImageTags").isEmpty();
         String provider = item.path("ProviderIds").path("JavDB").asText("");
-        boolean complete = images && !provider.isBlank() && item.hasNonNull("CommunityRating");
+        boolean placeholderName = EmbyJavMetadataWriter.isPlaceholderTitle(item.path("Name").asText(""), path, null);
+        boolean complete = images && !provider.isBlank() && item.hasNonNull("CommunityRating") && !placeholderName;
         if (complete && (target == null || "COMPLETE".equals(target.state()))) {
             var outcome = result(item, "OK", "三图、来源及评分已存在", null);
             if (target == null) return outcome;

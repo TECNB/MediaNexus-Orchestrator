@@ -222,6 +222,40 @@ class EmbyJavMetadataWriterTest {
     }
 
     @Test
+    void fillMissingReplacesPlaceholderNameAndSortNameWithoutOverwritingRealTitles() throws Exception {
+        item = (ObjectNode) mapper.readTree("""
+                {"Id":"42","Path":"/adult/12.22/START-648-LTX/avfan10.com@START-648-LTX.strm",
+                 "Name":"START-648-LTX","SortName":"START-648-LTX","ProviderIds":{},"People":[],"Tags":[]}
+                """);
+        var javSource = new JavdbMetadataSnapshot("START-648", "start648",
+                "https://javdb.example/v/start648", "START-648 利尿剤入りのお水で尿意限界",
+                "https://covers.example/a.jpg", "2026-12-22", List.of("唯井まひろ"), List.of(), List.of("単体作品"), List.of("SOD"), 4.6);
+
+        assertThat(writer.fillMissing("42", "/adult/12.22/START-648-LTX/avfan10.com@START-648-LTX.strm",
+                javSource, true, false, null)).isTrue();
+        assertThat(item.path("Name").asText()).isEqualTo("START-648 利尿剤入りのお水で尿意限界");
+        assertThat(item.path("OriginalTitle").asText()).isEqualTo("利尿剤入りのお水で尿意限界");
+        assertThat(item.path("SortName").asText()).isEqualTo("START-648");
+        assertThat(item.path("ForcedSortName").asText()).isEqualTo("START-648");
+        assertThat(item.path("LockData").asBoolean()).isTrue();
+        assertThat(writer.fillMissing("42", "/adult/12.22/START-648-LTX/avfan10.com@START-648-LTX.strm",
+                javSource, true, false, null)).isFalse();
+
+        // Already-bound locked item with date-folder placeholder still gets repaired
+        item.put("Name", "12.22");
+        item.put("SortName", "12.22");
+        assertThat(writer.fillMissing("42", "/adult/12.22/START-648-LTX/avfan10.com@START-648-LTX.strm",
+                javSource, true, false, null)).isTrue();
+        assertThat(item.path("Name").asText()).isEqualTo("START-648 利尿剤入りのお水で尿意限界");
+        assertThat(item.path("SortName").asText()).isEqualTo("START-648");
+
+        // VR multi-part title is never treated as placeholder
+        assertThat(EmbyJavMetadataWriter.isPlaceholderTitle("SIVR-412 · 第 1 段", "/adult/SIVR-412/SIVR-412-1.strm", "SIVR-412")).isFalse();
+        assertThat(EmbyJavMetadataWriter.isPlaceholderTitle("avfan10.com@START-398_restored_wm", "/adult/12.22/avfan10.com@START-398_restored_wm.strm", "START-398")).isTrue();
+        assertThat(EmbyJavMetadataWriter.isPlaceholderTitle("adult-task-a195e988-05-ed2ke190", "/adult/12.22/adult-task-a195e988-05-ed2ke190/MIDV-640.strm", "MIDV-640")).isTrue();
+    }
+
+    @Test
     void pathIsRecheckedBeforeImages() {
         var artwork = writer.prepareImages(source, false);
         moveAfterMetadata = true;

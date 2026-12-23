@@ -82,6 +82,54 @@ public class EmbyJavMetadataWriter {
     }
 
 
+    private static final java.util.regex.Pattern CJK_CHAR = java.util.regex.Pattern.compile("[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff]");
+    private static final java.util.regex.Pattern DATE_FOLDER_TITLE = java.util.regex.Pattern.compile("^\\d{1,2}\\.\\d{1,2}$");
+    private static final java.util.regex.Pattern CODE_ONLY_TITLE = java.util.regex.Pattern.compile(
+            "(?i)^(?:[a-z0-9.-]+\\.(?:com|net|org|tv|me|cc|xyz)@)?(?:fc2[-_ ]?ppv[-_ ]?\\d{5,8}|[a-z]{2,6}[-_ ]?\\d{2,5})(?:[-_ .]+(?:ltx|uc|u|c|ch|hd|fhd|4k|8k|restored|wm|gg5|uncensored|leaked|sub|vr))*$");
+
+    public static boolean isPlaceholderTitle(String name, String strmPath, String code) {
+        if (name == null || name.isBlank()) return true;
+        String trimmed = name.trim();
+        if (trimmed.contains("· 第")) return false;
+        if (DATE_FOLDER_TITLE.matcher(trimmed).matches()) return true;
+        if (trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("adult-task-")) return true;
+        if (strmPath != null && !strmPath.isBlank()) {
+            try {
+                java.nio.file.Path p = java.nio.file.Path.of(strmPath);
+                java.nio.file.Path fn = p.getFileName();
+                if (fn != null) {
+                    String fileName = fn.toString();
+                    String stem = fileName.endsWith(".strm") ? fileName.substring(0, fileName.length() - 5) : fileName;
+                    if (trimmed.equalsIgnoreCase(stem) || trimmed.equalsIgnoreCase(fileName)) return true;
+                }
+                java.nio.file.Path parent = p.getParent();
+                if (parent != null && parent.getFileName() != null
+                        && trimmed.equalsIgnoreCase(parent.getFileName().toString())) return true;
+            } catch (RuntimeException ignored) {
+                // ignore malformed path
+            }
+        }
+        if (!CJK_CHAR.matcher(trimmed).find()) {
+            if (CODE_ONLY_TITLE.matcher(trimmed).matches()) return true;
+            if (code != null && !code.isBlank() && trimmed.equalsIgnoreCase(code.trim())) return true;
+        }
+        return false;
+    }
+
+    private static String cleanTitle(JavdbMetadataSnapshot source) {
+        String title = source.title() == null ? "" : source.title().trim();
+        String code = source.code() == null ? "" : source.code().trim();
+        if (!code.isEmpty() && !title.isEmpty()) {
+            title = title.replaceFirst("(?i)^" + java.util.regex.Pattern.quote(code) + "[\\s\\-_:：]+", "").trim();
+        }
+        return title;
+    }
+
+    private static String canonicalName(JavdbMetadataSnapshot source) {
+        String title = cleanTitle(source);
+        return title.isEmpty() ? source.code() : source.code() + " " + title;
+    }
+
     /** The automatic path fills gaps only. Never replace a poster or remove existing backdrops. */
     public synchronized boolean fillMissing(String id, String path, JavdbMetadataSnapshot source,
                                              boolean subtitles, boolean cracked, Artwork artwork) {
@@ -90,26 +138,52 @@ public class EmbyJavMetadataWriter {
         if (!provider.isBlank() && !provider.equals(source.sourceId())) throw failure("JAVDB identity conflict");
         if (provider.isBlank() && item.path("LockData").asBoolean()) throw failure("Locked item");
         ObjectNode patch = item.deepCopy();
+        boolean placeholderName = isPlaceholderTitle(item.path("Name").asText(""), path, source.code());
+        String currentSort = item.path("SortName").asText("");
+        boolean placeholderSort = !source.code().equalsIgnoreCase(currentSort)
+                && isPlaceholderTitle(currentSort, path, source.code());
         if (provider.isBlank()) {
             if (!patch.path("ProviderIds").isObject()) patch.putObject("ProviderIds");
             ((ObjectNode) patch.path("ProviderIds")).put("JavDB", source.sourceId());
             ObjectNode defaults = metadata(item.deepCopy(), source, subtitles, cracked);
-            for (String key : List.of("Name", "OriginalTitle", "People", "Genres", "GenreItems", "Studios",
+            if (placeholderName) {
+                patch.set("Name", defaults.get("Name"));
+                patch.set("SortName", defaults.get("SortName"));
+                patch.set("ForcedSortName", defaults.get("ForcedSortName"));
+            } else if (placeholderSort) {
+                patch.set("SortName", defaults.get("SortName"));
+                patch.set("ForcedSortName", defaults.get("ForcedSortName"));
+            }
+            for (String key : List.of("OriginalTitle", "People", "Genres", "GenreItems", "Studios",
                     "PremiereDate", "ProductionYear", "Tags", "TagItems")) {
                 JsonNode original = item.path(key);
                 if (original.isMissingNode() || original.isNull() || original.isEmpty() && original.isArray()
                         || original.isTextual() && original.asText().isBlank()) patch.set(key, defaults.get(key));
             }
             patch.put("LockData", true);
+        } else if (placeholderName || placeholderSort) {
+            ObjectNode defaults = metadata(item.deepCopy(), source, subtitles, cracked);
+            if (placeholderName) {
+                patch.set("Name", defaults.get("Name"));
+                JsonNode originalTitle = item.path("OriginalTitle");
+                if (originalTitle.isMissingNode() || originalTitle.isNull()
+                        || originalTitle.isTextual() && originalTitle.asText().isBlank()) {
+                    patch.set("OriginalTitle", defaults.get("OriginalTitle"));
+                }
+            }
+            patch.set("SortName", defaults.get("SortName"));
+            patch.set("ForcedSortName", defaults.get("ForcedSortName"));
+            patch.put("LockData", true);
         }
         if (!item.hasNonNull("CommunityRating") && source.communityRating() != null)
             patch.put("CommunityRating", source.communityRating());
         boolean changed = !patch.equals(item);
         if (changed) {
-            patch.remove("UserData");
+            patch.remove(List.of("UserData", "TrailerUrl", "TrailerUrls"));
             embyRequest("POST", "/Items/" + encode(id), json(patch), "application/json");
             ObjectNode actual = checkedItem(id, path);
             if (!source.sourceId().equals(actual.path("ProviderIds").path("JavDB").asText())
+                    || !patch.path("Name").asText("").equals(actual.path("Name").asText(""))
                     || (patch.hasNonNull("CommunityRating") && (!actual.hasNonNull("CommunityRating")
                     || Math.abs(actual.path("CommunityRating").asDouble() - patch.path("CommunityRating").asDouble()) > 0.001)))
                 throw failure("Metadata readback mismatch");
@@ -203,8 +277,9 @@ public class EmbyJavMetadataWriter {
 
     private ObjectNode metadata(ObjectNode item, JavdbMetadataSnapshot source, boolean subtitles, boolean cracked) {
         item.remove(List.of("UserData", "TrailerUrl", "TrailerUrls"));
-        String name = source.code() + " " + source.title();
-        item.put("Name", name).put("OriginalTitle", source.title()).put("SortName", source.code()).put("ForcedSortName", source.code());
+        String clean = cleanTitle(source);
+        String name = canonicalName(source);
+        item.put("Name", name).put("OriginalTitle", clean).put("SortName", source.code()).put("ForcedSortName", source.code());
         item.put("Overview", "").put("OfficialRating", "").putNull("CriticRating");
         item.set("ProviderIds", mapper.createObjectNode().put("JavDB", source.sourceId()));
         ArrayNode people = item.putArray("People");

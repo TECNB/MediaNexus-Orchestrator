@@ -207,4 +207,14 @@ class MovieSeriesFileRenameServiceTest {
         }
         assertThat(renameService.qualityFull("Show EP01 FOO1080P.mp4")).isEmpty();
     }
+
+    @Test
+    void rejectsStandaloneAdultTorrentPromotionalVideosEvenWhenPaddedAbove100MiB() {
+        long padded = 110L * 1024L * 1024L;
+        assertThat(renameService.isMovieFeatureVideo("点击观看 房间火爆 uuw62.com.mp4", padded)).isFalse();
+        assertThat(renameService.isMovieFeatureVideo("台湾uu美少女直播 20年信誉保证服务全球.mp4", padded)).isFalse();
+        assertThat(renameService.isMovieFeatureVideo("社 區 最 新 情 報.mp4", padded)).isFalse();
+        assertThat(renameService.isMovieFeatureVideo("489155.com@OAE-320.mp4", padded)).isTrue();
+        assertThat(renameService.isMovieFeatureVideo("avfan10.com@START-398_restored_wm.mp4", padded)).isTrue();
+    }
 }
