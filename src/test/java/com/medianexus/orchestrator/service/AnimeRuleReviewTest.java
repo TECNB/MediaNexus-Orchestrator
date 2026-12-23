@@ -47,4 +47,19 @@ class AnimeRuleReviewTest {
         assertThat(AnimeFollowBackfill.crossGroupReady("2026-10-01",start.plusDays(3))).isTrue();
         assertThat(AnimeFollowBackfill.crossGroupReady(null,start.plusDays(10))).isFalse();
     }
+
+    @Test void projectFromCombinedMapsContinuousSeasonEpisodesForDashboardAndManualBackfill() {
+        var all=java.util.stream.IntStream.rangeClosed(1,61).boxed().toList();
+        var dates=new java.util.HashMap<Integer,String>();
+        for (int n=49; n<=61; n++) dates.put(n,start.plusWeeks(n-49).toString());
+        var full=new AnimeSeasonSchedule(all,List.of(),List.of(),dates,null,false,true,false);
+        // Episode 60 airs at start + 11 weeks; today = start + 11 weeks + 1 day => 1..12 aired, 13 upcoming
+        var projected=AnimeRuleReview.projectFromCombined(full,48,null,start.plusWeeks(11).plusDays(1));
+        assertThat(projected).isNotNull();
+        assertThat(projected.expectedEpisodes()).containsExactly(1,2,3,4,5,6,7,8,9,10,11,12,13);
+        assertThat(projected.airedEpisodes()).containsExactly(1,2,3,4,5,6,7,8,9,10,11,12);
+        assertThat(projected.upcomingEpisodes()).containsExactly(13);
+        assertThat(projected.dates().get(12)).isEqualTo(dates.get(60));
+        assertThat(projected.nextAirDate()).isEqualTo(start.plusWeeks(12));
+    }
 }

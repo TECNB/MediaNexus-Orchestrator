@@ -50,8 +50,21 @@ public class AnimeBackfillPreview {
             // 作品和季度已由换源绑定校验。缺排期时仍核对 RSS，但不授权任何补集。
             details = null;
         }
-        var schedule = AnimeSeasonSchedule.from(details, null, season,
-                LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        var schedule = AnimeSeasonSchedule.from(details, null, season, today);
+        if (schedule.expectedEpisodes().isEmpty() && intent.episodeOffset() < 0) {
+            try {
+                JsonNode series = tmdb.getTvDetails(id, "zh-CN");
+                if (AnimeRuleReview.combinedCatalog(series, season) && series.path("id").asInt() == id) {
+                    var full = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, 1, "zh-CN"), series, 1, today);
+                    var projected = AnimeRuleReview.projectFromCombined(full, -intent.episodeOffset(), null, today);
+                    if (projected != null) schedule = projected;
+                }
+            } catch (TmdbClientException unavailable) {
+                if (unavailable.getReason() != TmdbClientException.Reason.UPSTREAM || Thread.currentThread().isInterrupted())
+                    throw unavailable;
+            }
+        }
         var expected = payload.path("expected");
         boolean enabled = expected.path("rss").path("enabled").asBoolean()
                 && !expected.path("rule").path("archived").asBoolean() && !expected.path("rule").path("deleted").asBoolean();

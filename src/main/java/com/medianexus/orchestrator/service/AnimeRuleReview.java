@@ -160,6 +160,43 @@ public class AnimeRuleReview {
         return new AnimeSeasonSchedule(expected,aired,upcoming,Map.copyOf(dates),null,false,true,false);
     }
 
+    static AnimeSeasonSchedule projectFromCombined(AnimeSeasonSchedule combined,int offset,Integer knownLength,LocalDate today) {
+        if (combined==null || offset<1 || combined.expectedEpisodes().isEmpty()) return null;
+        int maxSeasonEpisode=knownLength!=null && knownLength>0
+                ? knownLength
+                : combined.expectedEpisodes().stream().mapToInt(Integer::intValue).max().orElse(0)-offset;
+        if (maxSeasonEpisode<1) return null;
+        List<Integer> expected=new ArrayList<>();
+        List<Integer> aired=new ArrayList<>();
+        List<Integer> upcoming=new ArrayList<>();
+        Map<Integer,String> dates=new LinkedHashMap<>();
+        LocalDate nextAir=null;
+        for (int n=1; n<=maxSeasonEpisode; n++) {
+            int combinedNumber=n+offset;
+            if (!combined.expectedEpisodes().contains(combinedNumber)) continue;
+            expected.add(n);
+            String date=combined.dates().get(combinedNumber);
+            if (date!=null) {
+                dates.put(n,date);
+                LocalDate air=LocalDate.parse(date);
+                if (air.isBefore(today)) {
+                    aired.add(n);
+                } else {
+                    upcoming.add(n);
+                    if (nextAir==null || air.isBefore(nextAir)) nextAir=air;
+                }
+            }
+        }
+        if (expected.isEmpty()) return null;
+        boolean fullCatalog=knownLength!=null && knownLength>0
+                ? expected.size()==knownLength
+                : combined.fullCatalog();
+        boolean ended=combined.ended() && upcoming.isEmpty() && !aired.isEmpty()
+                && (knownLength==null || knownLength<=0 || aired.size()==knownLength);
+        return new AnimeSeasonSchedule(List.copyOf(expected),List.copyOf(aired),List.copyOf(upcoming),
+                Map.copyOf(dates),nextAir,ended,fullCatalog,combined.onBreak());
+    }
+
     private boolean historyConfirmsOffset(int id,Intent i) {
         Integer count=jdbc.queryForObject("""
             SELECT COUNT(*) FROM autobangumi_release_receipts r JOIN anime_magnet_ingest_tasks t ON r.task_id=t.id

@@ -121,7 +121,26 @@ public class AnimeFollowBackfill {
             var full=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id,1,"zh-CN"),series,1,today);
             currentSchedule=AnimeRuleReview.project(full,-binding.episodeOffset(),job.base().expectedEpisodes().size(),today);
             if (currentSchedule==null) return "连续集号排期已变化";
-        } else currentSchedule=AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id,season,"zh-CN"),null,season,today);
+        } else {
+            JsonNode details = null;
+            try {
+                details = tmdb.getTvSeasonDetails(id, season, "zh-CN");
+            } catch (RuntimeException unavailable) {
+                if (binding.episodeOffset() >= 0) throw unavailable;
+            }
+            if (details == null && binding.episodeOffset() < 0) {
+                var series = tmdb.getTvDetails(id, "zh-CN");
+                if (AnimeRuleReview.combinedCatalog(series, season) && series.path("id").asInt() == id) {
+                    var full = AnimeSeasonSchedule.from(tmdb.getTvSeasonDetails(id, 1, "zh-CN"), series, 1, today);
+                    var projected = AnimeRuleReview.projectFromCombined(full, -binding.episodeOffset(), null, today);
+                    currentSchedule = projected != null ? projected : AnimeSeasonSchedule.from(null, series, season, today);
+                } else {
+                    currentSchedule = AnimeSeasonSchedule.from(null, series, season, today);
+                }
+            } else {
+                currentSchedule = AnimeSeasonSchedule.from(details, null, season, today);
+            }
+        }
         if (job!=null && (!currentSchedule.expectedEpisodes().equals(job.base().expectedEpisodes())
                 || !currentSchedule.dates().equals(job.base().dates()))) return "排期发生变化，等待重新核实";
         var schedule=job==null ? currentSchedule : job.verified();

@@ -163,11 +163,19 @@ public class AnimeFollowDashboardService {
         String coverFallback = tmdbCover(metadata);
         if (coverFallback == null) coverFallback = tmdbCover(series);
         LocalDate today = now.atZone(clock.getZone()).withZoneSameInstant(ZoneId.of("Asia/Shanghai")).toLocalDate();
-        var schedule = AnimeSeasonSchedule.from(metadata, series, season, today);
-        Map<Integer, String> dates = schedule.dates();
-        Integer airedEpisode = schedule.airedEpisodes().stream().max(Integer::compareTo).orElse(null);
         Integer migrationTotal = migration.path("season").asInt(-1) == season
                 ? validCount(migration.path("total_episodes")) : null;
+        var schedule = AnimeSeasonSchedule.from(metadata, series, season, today);
+        int episodeOffset = rule.path("episode_offset").asInt(0);
+        if (schedule.expectedEpisodes().isEmpty() && series != null && episodeOffset < 0
+                && AnimeRuleReview.combinedCatalog(series, season)) {
+            JsonNode seasonOne = query(() -> tmdb.getTvSeasonDetails(primary.tmdbId, 1, "zh-CN"), null).join();
+            var combined = AnimeSeasonSchedule.from(seasonOne, series, 1, today);
+            var projected = AnimeRuleReview.projectFromCombined(combined, -episodeOffset, migrationTotal, today);
+            if (projected != null) schedule = projected;
+        }
+        Map<Integer, String> dates = schedule.dates();
+        Integer airedEpisode = schedule.airedEpisodes().stream().max(Integer::compareTo).orElse(null);
         Integer total = schedule.fullCatalog() ? Integer.valueOf(schedule.expectedEpisodes().size()) : migrationTotal;
         String totalBasis = schedule.fullCatalog() ? (schedule.ended() ? "CONFIRMED" : "CATALOG")
                 : migrationTotal != null ? "MIGRATION" : "UNKNOWN";
