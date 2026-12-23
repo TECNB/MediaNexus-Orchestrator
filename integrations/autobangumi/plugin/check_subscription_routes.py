@@ -167,7 +167,7 @@ async def check_backfill(routes):
         title_raw='药屋少女的呢喃 第三季', title_aliases=['药师少女的独语'], dpi=None, subtitle=None,
         group_name='喵萌奶茶屋', rss_link='https://mikanani.me/RSS/Bangumi?bangumiId=4106&subgroupid=382'
     )
-    cont_rows = [('[Nix-Raws] 药屋少女的呢喃 第三季 / Kusuriya no Hitorigoto S01E60 [CR WEB-DL 1080p AVC AAC][简繁内封]',
+    cont_rows = [('[Nix-Raws] 药屋少女的呢喃 第三季 / 药师少女的独语 第三季 / 薬屋のひとりごと 第3期 / Kusuriya no Hitorigoto S01E60 [CR WEB-DL 1080p AVC AAC][简繁内封]',
                   'magnet:?xt=urn:btih:' + 'e' * 40)]
     parsed_cont = routes.parse_releases(cont_rule, cont_rows, 'OTHER')
     assert len(parsed_cont) == 1 and parsed_cont[0][0] == 12, parsed_cont

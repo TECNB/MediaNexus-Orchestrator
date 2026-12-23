@@ -478,12 +478,17 @@ def matches_work(rule, parsed):
     def normalized(value):
         return re.sub(r'[\W_]+', '', unicodedata.normalize('NFKC', value or '').casefold())
 
+    def strip_season(value):
+        return re.sub(r'(?i)(?:\s*(?:第\s*[一二三四五六七八九十\d]+\s*[季期]|season\s*\d+|s\d+|\d+(?:st|nd|rd|th)\s*season))+\s*$', '', value or '').strip()
+
     aliases = rule.title_aliases if isinstance(rule.title_aliases, list) else []
-    expected = {normalized(v) for v in (rule.official_title, rule.title_raw, *aliases) if isinstance(v, str)}
+    raw_expected = [v for v in (rule.official_title, rule.title_raw, *aliases) if isinstance(v, str)]
+    expected = {normalized(v) for v in raw_expected} | {normalized(strip_season(v)) for v in raw_expected}
     expected.discard('')
     # AB splits bilingual names and mixed-script titles like “FX战士久留美” into separate parts.
     parts = [normalized(v) for v in (parsed.title_en, parsed.title_zh, parsed.title_jp) if v]
-    return bool(expected.intersection(parts + [''.join(parts), ''.join(reversed(parts))]))
+    split_parts = [normalized(tok) for v in (parsed.title_zh, parsed.title_jp) if v for tok in v.split() if len(normalized(tok)) >= 3]
+    return bool(expected.intersection(parts + split_parts + [''.join(parts), ''.join(reversed(parts))]))
 
 
 def parse_releases(rule, rows, source):
