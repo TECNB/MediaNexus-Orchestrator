@@ -1078,9 +1078,7 @@ public class MagnetIngestService {
             boolean completed = seriesTaskLogMapper.selectCount(new LambdaQueryWrapper<SeriesMagnetIngestTaskLog>()
                     .eq(SeriesMagnetIngestTaskLog::getTaskId, id)
                     .eq(SeriesMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
-            if (!completed && !hasCompleteSeriesFiles(task)) {
-                requireCompletedDownload(false, task.getOpenlistTaskId());
-            }
+            requireCompletedDownload(completed, task.getOpenlistTaskId());
             path = task.getSavePath(); hash = task.getMagnetHash();
             adoption = () -> {
                 validateLegacySeries(task);
@@ -1126,17 +1124,6 @@ public class MagnetIngestService {
 
     private void requireCompletedDownload(boolean logged, String upstreamId) {
         if (!logged) throw new IllegalStateException("缺少原下载完成记录，保留现场");
-    }
-
-    /** 上游回执丢失时，只允许接管可逐项扫描且可识别的完整视频现场。 */
-    private boolean hasCompleteSeriesFiles(SeriesMagnetIngestTask task) {
-        try {
-            var files = openListClient.findFiles(task.getTempPath());
-            var videos = files.stream().filter(file -> renameService.isVideo(file.name())).toList();
-            return videos.size() >= 1 && videos.stream().allMatch(file -> file.size() != null && file.size() > 0);
-        } catch (RuntimeException unavailable) {
-            return false;
-        }
     }
 
     private void validateLegacyMovie(MovieMagnetIngestTask task) {
