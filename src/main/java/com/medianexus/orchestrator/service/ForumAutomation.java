@@ -36,12 +36,12 @@ class ForumAutomation {
         var time=now.toLocalDate().atTime(LocalTime.parse(cfg.time()));
         if(cfg.enabled() && previous.isBefore(time) && !now.isBefore(time)){
             var day=now.toLocalDate().minusDays(1);
-            store.create(day,day,cfg.quota(),false);
+            store.createDaily(day);
         }
         previous=now;
         if(store.paused())return;
         var windows=store.windows();
-        for(var w:windows)if("READY".equals(w.state()) && w.quota()>0)store.fill(w);
+        for(var w:windows)if("READY".equals(w.state()))store.fill(w);
         var queued=windows.stream().filter(w->w.state().equals("QUEUED")).reduce((a,b)->b);
         if(queued.isEmpty())return;
         var w=queued.get();

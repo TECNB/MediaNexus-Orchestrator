@@ -28,7 +28,7 @@ public class ForumController {
     @PostMapping("/collect") @Operation(summary="生成历史区间榜单或为预览榜单指定入库数量")
     public ApiResponse<String> collect(@RequestBody Range range){
         auth.requireAdminUser();
-        String id=store.create(range.first,range.last,range.quota,true);
+        String id=store.createHistory(range.first,range.last,range.quota);
         if(range.quota>0)store.db.update("UPDATE forum_windows SET quota=? WHERE id=? AND quota=0",range.quota,id);
         return ApiResponse.success(id);
     }

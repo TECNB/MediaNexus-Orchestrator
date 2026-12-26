@@ -1,5 +1,6 @@
 package com.medianexus.orchestrator.service;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
@@ -14,8 +15,13 @@ import java.util.*;
 
 @Component
 class ForumStore {
+    // 0 保留给仅排名的旧窗口，正数是历史回溯指定的数量。
+    static final int DAILY_BY_SCORE = -1;
+    static final int DAILY_THRESHOLD = 7;
+
+    @JsonIgnoreProperties("quota")
     record Settings(boolean enabled, @NotNull @Pattern(regexp="(?:[01][0-9]|2[0-3]):[0-5]\\d") String time,
-                    @Min(1) @Max(100) int quota, @Min(1) int minimum, @Max(1000000) int maximum) {}
+                    @Min(1) int minimum, @Max(1000000) int maximum) {}
     record Window(String id, String first, String last, boolean history, int quota, String state, String detail) {}
     record View(Settings settings, boolean paused, List<Window> windows, String selected,
                 List<Map<String,Object>> rows,List<Map<String,Object>> jobs) {}
@@ -34,7 +40,7 @@ class ForumStore {
         db.execute("""
           CREATE TABLE IF NOT EXISTS forum_settings(id INT PRIMARY KEY,config TEXT NOT NULL,paused BOOLEAN NOT NULL DEFAULT false)
           ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
-        db.update("INSERT IGNORE INTO forum_settings(id,config) VALUES(1,?)",write(new Settings(true,"03:00",5,100,10000)));
+        db.update("INSERT IGNORE INTO forum_settings(id,config) VALUES(1,?)",write(new Settings(true,"03:00",100,10000)));
         db.execute("""
           CREATE TABLE IF NOT EXISTS forum_windows(id VARCHAR(40) PRIMARY KEY,day_from DATE NOT NULL,day_to DATE NOT NULL,
           history BOOLEAN NOT NULL,quota INT NOT NULL,state VARCHAR(20) NOT NULL,detail VARCHAR(255) NOT NULL DEFAULT '',
@@ -66,10 +72,19 @@ class ForumStore {
         if (s.minimum()>s.maximum()) throw invalid("最小容量不能大于最大容量");
         db.update("UPDATE forum_settings SET config=? WHERE id=1",write(s));
     }
-    synchronized String create(LocalDate first, LocalDate last, int quota, boolean history) {
+    void createDaily(LocalDate day) {
+        create(day, day, DAILY_BY_SCORE, false);
+    }
+
+    String createHistory(LocalDate first, LocalDate last, int quota) {
+        if (quota < 0 || quota > 100) throw invalid("数量为 0 到 100");
+        return create(first, last, quota, true);
+    }
+
+    private synchronized String create(LocalDate first, LocalDate last, int quota, boolean history) {
         if (first==null || last==null || first.isAfter(last) || !last.isBefore(LocalDate.now(ZONE))
-                || first.plusDays(30).compareTo(last)<=0 || quota<0 || quota>100)
-            throw invalid("请选择截至昨天、最多 30 天的区间，数量为 0 到 100");
+                || first.plusDays(30).compareTo(last)<=0)
+            throw invalid("请选择截至昨天、最多 30 天的区间");
         String id=(history?"H":"D")+first+"_"+last;
         db.update("INSERT IGNORE INTO forum_windows(id,day_from,day_to,history,quota,state) VALUES(?,?,?,?,?,'QUEUED')",
                 id,first,last,history,quota);
@@ -106,29 +121,52 @@ class ForumStore {
               rows,200,(s,r)->{
                 s.setString(1,window.id());s.setLong(2,r.post().tid());s.setInt(3,r.position());s.setString(4,r.post().day());
                 s.setString(5,r.post().title());s.setLong(6,r.post().views());s.setLong(7,r.post().replies());
-                s.setDouble(8,r.heat());s.setDouble(9,r.rating());s.setString(10,r.badge());s.setString(11,r.reason());
+                s.setDouble(8,r.heat());s.setDouble(9,r.rating());s.setString(10,r.badge());s.setString(11,eligibilityReason(window,r));
               });
+            if (window.quota()==DAILY_BY_SCORE) {
+                // 与榜单快照一同提交。后续失败不改变候选集，也不再向低分递补。
+                db.update(ENQUEUE_ELIGIBLE + " ORDER BY r.position_no",window.id());
+            }
             db.update("UPDATE forum_windows SET state='READY',detail=? WHERE id=?",rows.size()+" 条",window.id());
         });
     }
-    void fill(Window w) {
-        Integer count=db.queryForObject("""
-          SELECT COUNT(*) FROM forum_jobs WHERE batch=? AND is_manual=0
-          AND state IN ('QUEUED','WORK','ART','DONE','ART_FAILED','UNCERTAIN')""",Integer.class,w.id());
-        if (count>=w.quota()) {
-            db.update("""
-              UPDATE forum_windows SET state='FINISHED',detail='自动目标已达成' WHERE id=?
-              AND NOT EXISTS(SELECT 1 FROM forum_jobs WHERE batch=? AND is_manual=0 AND state IN ('QUEUED','WORK'))""",w.id(),w.id());
-            return;
-        }
-        int inserted=db.update("""
+    static String eligibilityReason(Window window, ForumRanking.Row row) {
+        if (window.quota()==DAILY_BY_SCORE && row.reason().isEmpty() && row.rating()<=DAILY_THRESHOLD)
+            return "榜单评分未超过 " + DAILY_THRESHOLD + " 分";
+        return row.reason();
+    }
+
+    private static final String ENQUEUE_ELIGIBLE = """
           INSERT IGNORE INTO forum_jobs(tid,batch,is_manual,state,stage,payload)
           SELECT r.tid,r.batch,0,'QUEUED','排队','{}' FROM forum_ranks r
           LEFT JOIN forum_jobs j ON j.tid=r.tid LEFT JOIN sehuatang_scores s ON s.tid=r.tid
           WHERE r.batch=? AND j.tid IS NULL AND s.tid IS NULL AND r.reason='' AND r.position_no>0
-          ORDER BY r.position_no LIMIT ?""",w.id(),w.quota()-count);
+          """;
+
+    void fill(Window w) {
+        if (w.quota()==0) return;
+        if (w.quota()==DAILY_BY_SCORE) {
+            finishWhenSettled(w, "高分候选已处理");
+            return;
+        }
+        Integer count=db.queryForObject("""
+          SELECT COUNT(*) FROM forum_jobs WHERE batch=? AND is_manual=0
+          AND state IN ('QUEUED','WORK','ART','DONE','ART_FAILED','UNCERTAIN')""",Integer.class,w.id());
+        if (count>=w.quota()) {
+            finishWhenSettled(w, "自动目标已达成");
+            return;
+        }
+        int inserted=db.update(ENQUEUE_ELIGIBLE + " ORDER BY r.position_no LIMIT ?",w.id(),w.quota()-count);
         if (inserted==0) db.update("UPDATE forum_windows SET state='FINISHED',detail='候选已用完' WHERE id=?",w.id());
     }
+
+    private void finishWhenSettled(Window w, String detail) {
+        db.update("""
+          UPDATE forum_windows SET state='FINISHED',detail=? WHERE id=?
+          AND NOT EXISTS(SELECT 1 FROM forum_jobs WHERE batch=? AND is_manual=0 AND state IN ('QUEUED','WORK'))""",
+          detail,w.id(),w.id());
+    }
+
     void retry(long tid) {
         tx.executeWithoutResult(status->{
             var payloads=db.queryForList("SELECT payload FROM forum_jobs WHERE tid=? AND state IN ('FAILED','ART_FAILED') FOR UPDATE",String.class,tid);
