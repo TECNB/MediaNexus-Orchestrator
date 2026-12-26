@@ -50,6 +50,14 @@ public final class IngestTargetFixtures {
                 .thenReturn(MountOption.newBuilder().setMountPoint("/mount/new").setSourceDir(source).build());
     }
 
+    public void useMigratedTv() {
+        var old = new IngestTargetState.Target("old", "原盘", "/pikpak", "/OldCloud", "/mount/old", false,
+                List.of(new IngestTargetState.Binding("TV", "/pikpak/Media/TV", null, "old-tv", binding("old", "TV", "Media/TV").asRequestBodyJson(), "/strm/TV", "tv")));
+        var current = new IngestTargetState.Target("new", "新盘", "/pikpak-new", "/NewCloud", "/mount/new", true,
+                List.of(new IngestTargetState.Binding("TV", "/pikpak-new/Media/TV", null, "new-tv", binding("new", "TV", "Media/TV").asRequestBodyJson(), "/strm/accounts/new/TV", "tv")));
+        store(new IngestTargetState(1, 1, true, List.of(old, current), Map.of("TV", "new")));
+    }
+
     public void stopOriginal() {
         List<IngestTargetState.Target> targets = state.targets().stream().map(target ->
                 target.id().equals("old") ? new IngestTargetState.Target(target.id(), target.displayName(),

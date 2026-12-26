@@ -34,6 +34,39 @@ class MediaCloudDeletionTest {
         when(cloud.children(directory)).thenReturn(List.of(video));
     }
 
+    @Test void migratedSeasonChecksEveryPointerAndRetainsSubs() {
+        targets.useMigratedTv();
+        String root = "/pikpak-new/Media/From-Original/TV";
+        String dir = root + "/Show/Season 1";
+        String source = "/mount/new/Media/From-Original/TV/Show/Season 1/S01E01.mkv";
+        var links = List.of("/strm/TV/Show/Season 1/S01E01.strm");
+        var scope = AdminMediaLibraryScope.TV;
+        assertThatThrownBy(() -> deletion.resolve(scope, List.of(source), links)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> deletion.resolve(scope, List.of(source.replace("/new/", "/old/")), links, l -> source))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> deletion.resolve(scope, List.of(source), links, l -> source.replace("E01", "E02")))
+                .hasMessageContaining("入口不匹配");
+        var files = deletion.resolve(scope, List.of(source), links, l -> source);
+        var subs = new FileEntry("subs", "Subs", "season", 0, true, "");
+        when(cloud.directoryId(root)).thenReturn("root");
+        when(cloud.directoryId(dir)).thenReturn("season");
+        when(cloud.offlineDirectory(dir)).thenReturn(new OfflineDirectory("new", "/", dir));
+        when(cloud.children(dir)).thenReturn(List.of(subs));
+        assertThatThrownBy(() -> deletion.manifest(files)).hasMessageContaining("不完整");
+        when(cloud.children(dir)).thenReturn(List.of(video, subs, new FileEntry("extra","extra.mp4","season",10,false,"")));
+        assertThatThrownBy(() -> deletion.manifest(files)).hasMessageContaining("清单外");
+        verify(cloud, never()).delete(anyList());
+        when(cloud.children(dir)).thenReturn(List.of(video, subs));
+        var manifest = deletion.manifest(files);
+        assertThat(manifest.retained()).containsExactly(subs);
+        doAnswer(call -> {
+            when(cloud.children(dir)).thenReturn(List.of(subs));
+            return null;
+        }).when(cloud).delete(List.of(dir + "/S01E01.mkv"));
+        deletion.remove(files, manifest, checkpoint);
+        verify(cloud).delete(List.of(dir + "/S01E01.mkv"));
+    }
+
     private List<MediaFile> files() {
         return deletion.resolve(AdminMediaLibraryScope.TV, List.of("/mount" + path),
                 List.of("/strm" + directory + "/S01E01.strm"));

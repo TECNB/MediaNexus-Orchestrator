@@ -34,6 +34,11 @@ class MediaCloudDeletion {
     }
 
     List<MediaFile> resolve(AdminMediaLibraryScope scope, List<String> sources, List<String> links) {
+        return resolve(scope, sources, links, null);
+    }
+
+    List<MediaFile> resolve(AdminMediaLibraryScope scope, List<String> sources, List<String> links,
+                            java.util.function.Function<String, String> seasonPointer) {
         String category = switch (scope) {
             case TV, VARIETY -> "TV";
             case ANIME -> "ANIME";
@@ -41,16 +46,20 @@ class MediaCloudDeletion {
             default -> throw new IllegalArgumentException("不支持的媒体库");
         };
         if (sources.isEmpty()) throw new IllegalStateException("没有可核实的媒体源，已保留播放入口");
-        var files = sources.stream().map(source -> registry.mediaFile(category, source)).toList();
+        var files = sources.stream().map(source -> registry.mediaFile(category, source, scope == AdminMediaLibraryScope.TV && seasonPointer != null)).toList();
         Set<String> expectedLinks = new HashSet<>();
-        for (var file : files) {
+        for (int i = 0; i < files.size(); i++) {
+            var file = files.get(i);
             Path root = Path.of(file.strmRoot());
             Path relative = Path.of(file.root()).relativize(Path.of(file.path()));
             String name = relative.getFileName().toString();
             if (relative.getNameCount() < 2 || !names.isVideo(name)
                     || !file.root().equals(files.get(0).root())
-                    || !expectedLinks.add(root.resolve(relative.getParent()).resolve(name.substring(0, name.lastIndexOf('.'))
-                            + ".strm").toString()))
+                    || name.lastIndexOf('.') <= 0)
+                throw new IllegalStateException("正片路径不匹配");
+            String link = root.resolve(relative.getParent()).resolve(name.substring(0, name.lastIndexOf('.')) + ".strm").toString();
+            if (!expectedLinks.add(link) || file.migratedTv() && (seasonPointer == null || !links.contains(link)
+                    || !sources.get(i).equals(seasonPointer.apply(link))))
                 throw new IllegalStateException("正片与媒体库入口不匹配，未执行删除");
         }
         if (!expectedLinks.equals(new HashSet<>(links.stream().filter(link -> link.endsWith(".strm")).toList())))
@@ -60,6 +69,16 @@ class MediaCloudDeletion {
 
     List<Target> inspect(List<MediaFile> files) {
         return inspect(files, null);
+    }
+
+    Manifest manifest(List<MediaFile> files) {
+        if (!files.get(0).migratedTv()) return new Manifest(inspect(files), false);
+        String parent = Path.of(files.get(0).path()).getParent().toString();
+        var retained = cloud.children(parent).stream().filter(f -> f.directory() && "Subs".equals(f.name())).toList();
+        var targets = inspect(files, retained);
+        if (targets.stream().anyMatch(t -> t.entry() == null))
+            throw new IllegalStateException("迁移盘正片不完整，未执行删除");
+        return new Manifest(targets, false, retained);
     }
 
     Manifest versionManifest(List<MediaFile> files, java.util.Map<String, String> expected) {

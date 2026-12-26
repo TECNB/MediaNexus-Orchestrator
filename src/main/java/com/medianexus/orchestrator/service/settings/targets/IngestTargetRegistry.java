@@ -138,10 +138,16 @@ public class IngestTargetRegistry {
         return targetForPath(state, path, IngestTargetState.Target::ingestPrefix).cloudDrivePrefix();
     }
 
-    public record MediaFile(String category, String root, String path, String strmRoot) {}
+    public record MediaFile(String category, String root, String path, String strmRoot) {
+        public boolean migratedTv() { return "TV".equals(category) && root.endsWith("/Media/From-Original/TV"); }
+    }
 
     /** 由播放路径反查原账号的入库目录，不跟随当前默认盘，也不使用 CD2 展示别名。 */
     public MediaFile mediaFile(String category, String source) {
+        return mediaFile(category, source, false);
+    }
+
+    public MediaFile mediaFile(String category, String source, boolean explicitTvSeason) {
         requireCategory(category);
         if (!normalizePath(source).equals(source) || !source.equals(source.strip()) || source.contains("\\")
                 || source.chars().anyMatch(Character::isISOControl)) throw conflict("媒体文件路径不规范");
@@ -150,6 +156,21 @@ public class IngestTargetRegistry {
         var target = targetForPath(state, source, IngestTargetState.Target::mediaSourcePrefix);
         var binding = categoryBinding(target, category);
         String path = mappedPath(source, target.mediaSourcePrefix(), target.ingestPrefix());
+        // 迁盘只移动了正片，原 STRM 仍归原账号。只认登记的账号布局，不猜测任意同名目录。
+        String migrated = target.ingestPrefix() + "/Media/From-Original/TV";
+        if (explicitTvSeason && "TV".equals(category) && path.startsWith(migrated + "/")
+                && target.ingestPrefix().equals("/pikpak-" + target.id())
+                && binding.rootPath().equals(target.ingestPrefix() + "/Media/TV")) {
+            var origins = state.targets().stream().filter(t -> t.ingestPrefix().equals("/pikpak")
+                    && !t.id().equals(target.id())).toList();
+            if (origins.size() != 1) throw conflict("原媒体盘登记不唯一");
+            var original = categoryBinding(origins.get(0), "TV");
+            String root = original.strmRootPath();
+            if (!original.rootPath().equals("/pikpak/Media/TV") || !root.endsWith("/TV")
+                    || !binding.strmRootPath().equals(root.substring(0, root.length() - 3) + "/accounts/" + target.id() + "/TV"))
+                throw conflict("迁移盘与原库入口不匹配");
+            return new MediaFile(category, migrated, path, root);
+        }
         requireWithin(path, binding.rootPath());
         if (path.equals(binding.rootPath())) throw conflict("不能删除媒体库根目录");
         return new MediaFile(category, binding.rootPath(), path, binding.strmRootPath());

@@ -240,9 +240,10 @@ public class MediaLibraryDeletionWorkflow {
             if (requiresCloudManifest(scope, plan.sourcePaths())) {
                 try {
                     localStrmDeletion.requireNoReplacementBackups(plan.strmPaths());
-                    var files = cloudDeletion.resolve(scope, plan.sourcePaths(), plan.strmPaths());
+                    var files = cloudDeletion.resolve(scope, plan.sourcePaths(), plan.strmPaths(),
+                            removal == null && plan.seasonId() != null ? localStrmDeletion::resolveOwnedMediaSourcePath : null);
                     task.setCloudManifest(json(removal == null
-                            ? new MediaCloudDeletion.Manifest(cloudDeletion.inspect(files), false)
+                            ? cloudDeletion.manifest(files)
                             : cloudDeletion.versionManifest(files, removal.identities())));
                 } catch (IllegalStateException refusal) {
                     throw conflict(refusal.getMessage());
@@ -395,7 +396,9 @@ public class MediaLibraryDeletionWorkflow {
         if (task.getCloudManifest() == null) throw new IllegalStateException("旧任务缺少云端文件清单，请重新确认删除");
         try {
             var manifest = objectMapper.readValue(task.getCloudManifest(), MediaCloudDeletion.Manifest.class);
-            var files = cloudDeletion.resolve(scope, sources, links);
+            var files = cloudDeletion.resolve(scope, sources, links,
+                    task.getSeasonId() != null && !task.getEmbyItemIds().stripLeading().startsWith("{")
+                            ? localStrmDeletion::resolveOwnedMediaSourcePath : null);
             requireUnchangedPointers(sources, links);
             cloudDeletion.remove(files, manifest, () -> {
                 task.setCloudManifest(json(new MediaCloudDeletion.Manifest(manifest.targets(), true, manifest.retained())));
