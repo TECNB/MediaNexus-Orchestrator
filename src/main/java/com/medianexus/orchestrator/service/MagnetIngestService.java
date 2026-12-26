@@ -1062,9 +1062,7 @@ public class MagnetIngestService {
             boolean completed = movieTaskLogMapper.selectCount(new LambdaQueryWrapper<MovieMagnetIngestTaskLog>()
                     .eq(MovieMagnetIngestTaskLog::getTaskId, id)
                     .eq(MovieMagnetIngestTaskLog::getMessage, "离线下载完成，开始整理文件")) > 0;
-            if (!completed && !hasCompleteSeriesFiles(task)) {
-                requireCompletedDownload(false, task.getOpenlistTaskId());
-            }
+            requireCompletedDownload(completed, task.getOpenlistTaskId());
             path = task.getSavePath(); hash = task.getMagnetHash();
             adoption = () -> {
                 validateLegacyMovie(task);
