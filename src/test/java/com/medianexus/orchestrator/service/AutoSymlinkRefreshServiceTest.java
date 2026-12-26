@@ -197,6 +197,22 @@ class AutoSymlinkRefreshServiceTest {
         assertThat(legacy.calls().get(0).requestBody().path("media_dir").asText()).isEqualTo("/mount/old/Movies");
     }
 
+    @Test void telegramRefreshRestrictsSmartStrmToBoundVideoDirectory() {
+        var client = org.mockito.Mockito.mock(AutoSymlinkClient.class);
+        org.mockito.Mockito.when(client.isSmartStrmEnabled()).thenReturn(true);
+        var targets = new IngestTargetFixtures();
+        targets.useDefault("new");
+        var service = new AutoSymlinkRefreshService(completeProperties(), client, objectMapper, targets.registry);
+        var body = org.mockito.ArgumentCaptor.forClass(JsonNode.class);
+        assertThat(service.refreshTelegramDirectory("/OldCloud/Adult/Other/电报/本日").status())
+                .isEqualTo(AutoSymlinkRefreshService.Status.SUBMITTED);
+        assertThat(service.refreshTelegramDirectory("/OldCloud/Adult").status()).isEqualTo(AutoSymlinkRefreshService.Status.SKIPPED);
+        assertThat(service.refreshTelegramDirectory("/OldCloud/Adult/Other/电报外").status())
+                .isEqualTo(AutoSymlinkRefreshService.Status.SKIPPED);
+        org.mockito.Mockito.verify(client).submitSyncTask(org.mockito.ArgumentMatchers.eq("old-ADULT"), body.capture());
+        assertThat(body.getValue().path("media_dir").asText()).isEqualTo("/mount/old/Adult/Other/电报/本日");
+    }
+
     @Test void adultRefreshSkipsTelegramSubmissionWhenPlaybackMountIsMissing() {
         var properties = completeProperties();
         properties.getAdult().setUuid("adult-task");

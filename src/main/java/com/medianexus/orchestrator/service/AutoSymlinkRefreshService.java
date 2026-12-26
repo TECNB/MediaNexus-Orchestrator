@@ -102,6 +102,40 @@ public class AutoSymlinkRefreshService {
         return refresh("adult", properties.getAdult());
     }
 
+    /** Telegram 只允许对已绑定的电报目录发起增量扫描。 */
+    public RefreshOutcome refreshTelegramDirectory(String directory) {
+        if (!autoSymlinkClient.isSmartStrmEnabled())
+            return RefreshOutcome.skipped("电报目录未启用 SmartStrm，未提交刷新");
+        var path = java.nio.file.Path.of(directory);
+        if (!path.normalize().toString().equals(directory))
+            return RefreshOutcome.skipped("电报目录无效，未提交刷新");
+        // 搬运回执使用 CloudDrive 路径，绑定查询使用入库路径，两者的前缀可能不同。
+        for (String root : targetRegistry.rootsForExistingMedia("ADULT", null)) {
+            String cloudRoot = targetRegistry.toCloudDrivePath(root, null, null);
+            if (!path.startsWith(java.nio.file.Path.of(cloudRoot, "Other", "电报"))) continue;
+            var binding = targetRegistry.bindingForPath("ADULT", root).orElseThrow();
+            com.fasterxml.jackson.databind.node.ObjectNode body;
+            try {
+                body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(binding.asRequestBodyJson());
+                String media = body.path("media_dir").asText().replaceAll("/+$", "")
+                        + directory.substring(cloudRoot.length());
+                if (adultPlayback != null) adultPlayback.requireDirectory(media);
+                body.put("media_dir", media);
+            } catch (JsonProcessingException | RuntimeException unavailable) {
+                return RefreshOutcome.skipped("电报播放目录或刷新配置不可用，未提交刷新");
+            }
+            try {
+                autoSymlinkClient.submitSyncTask(binding.asUuid(), body);
+                return RefreshOutcome.submitted("电报子目录刷新已提交");
+            } catch (AutoSymlinkClientException.NotSubmitted unsent) {
+                return RefreshOutcome.skipped("SmartStrm 刷新准备失败，未提交刷新");
+            } catch (RuntimeException unknown) {
+                return RefreshOutcome.failed("电报目录刷新结果未知，请核验输出");
+            }
+        }
+        return RefreshOutcome.skipped("未匹配已登记的电报目录，未提交刷新");
+    }
+
     /** 既有媒体按稳定保存路径选绑定；只有未接管时才沿用全局任务。 */
     public RefreshOutcome refreshForPath(String category, String savePath) {
         var binding = targetRegistry.bindingForPath(category, savePath);
@@ -221,6 +255,8 @@ public class AutoSymlinkRefreshService {
                 return new RefreshOutcome(Status.SUBMITTED, "SmartStrm 刷新任务已提交", "SmartStrm 子目录刷新已提交");
             } catch (JsonProcessingException invalid) {
                 return RefreshOutcome.skipped("刷新配置无效，未提交");
+            } catch (AutoSymlinkClientException.NotSubmitted unsent) {
+                return RefreshOutcome.skipped("SmartStrm 刷新准备失败，未提交");
             } catch (AutoSymlinkClientException unknown) {
                 return RefreshOutcome.failed("SmartStrm 刷新结果未知，未重复提交");
             }

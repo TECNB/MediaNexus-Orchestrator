@@ -29,6 +29,7 @@ import com.medianexus.orchestrator.mapper.SystemSettingMapper;
 import com.medianexus.orchestrator.mapper.TelegramAutomationRunMapper;
 import com.medianexus.orchestrator.model.TelegramAutomationRun;
 import com.medianexus.orchestrator.model.User;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -409,6 +410,7 @@ public class TelegramAutomationService {
     private void initializeMediaDelivery(TelegramAutomationRun run) {
         ObjectNode report = objectMapper.createObjectNode();
         ArrayNode pending = report.putArray("pending_files");
+        ArrayNode directories = report.putArray("refresh_directories");
         // The latest persisted inbox report carries unresolved metadata across days and service restarts.
         TelegramAutomationRun previous = runMapper.selectOne(new LambdaQueryWrapper<TelegramAutomationRun>()
                 .ne(TelegramAutomationRun::getId, run.getId())
@@ -418,7 +420,16 @@ public class TelegramAutomationService {
             JsonNode previousReport = readMediaDelivery(previous.getResultJson());
             if (previousReport != null) {
                 previousReport.path("pending_files").forEach(file -> pending.add(file.deepCopy()));
-                report.put("needs_refresh", previousReport.path("needs_refresh").asBoolean(false));
+                if (previousReport.has("refresh_directories")) {
+                    previousReport.path("refresh_directories").forEach(directories::add);
+                } else if (previousReport.path("needs_refresh").asBoolean()) {
+                    // 兼容只存布尔标记的旧报告，无法定位目录时也不扩大扫描范围。
+                    for (JsonNode file : previousReport.path("files")) {
+                        if ("MOVED".equals(file.path("status").asText()))
+                            addVideoDirectory(directories, file.path("libraryPath").asText(null));
+                    }
+                }
+                report.put("needs_refresh", !directories.isEmpty());
             }
         }
         report.putArray("files");
@@ -468,7 +479,11 @@ public class TelegramAutomationService {
                 file.path("saved_name").asText(null)));
         TelegramCloudInboxMover.MoveOutcome outcome = cloudInboxMover().drainInbox(videos, delivery -> {
             files.add(objectMapper.valueToTree(delivery));
-            if ("MOVED".equals(delivery.status())) report.put("needs_refresh", true);
+            if ("MOVED".equals(delivery.status())) {
+                ArrayNode directories = (ArrayNode) report.path("refresh_directories");
+                addVideoDirectory(directories, delivery.libraryPath());
+                report.put("needs_refresh", !directories.isEmpty());
+            }
             for (int index = pending.size() - 1; index >= 0; index--) {
                 ObjectNode file = (ObjectNode) pending.get(index);
                 if (!file.path("key").asText().equals(delivery.key())) continue;
@@ -484,18 +499,41 @@ public class TelegramAutomationService {
         });
         report.put("moved_entry_count", outcome.movedEntryCount());
         report.put("moved_file_count", outcome.movedFileCount());
-        if (outcome.movedEntryCount() > 0) report.put("needs_refresh", true);
+        ArrayNode directories = (ArrayNode) report.path("refresh_directories");
         persist(run, results);
-        if (!report.path("needs_refresh").asBoolean(false)) return;
+        if (directories.isEmpty()) return;
         run.setStage("REFRESHING_ADULT_AUTOSYMLINK");
-        persist(run, results);
-        AutoSymlinkRefreshService.RefreshOutcome refresh = autoSymlinkRefreshService.refreshAdult();
-        report.put("as_status", refresh.status().name());
-        report.put("as_message", refresh.message());
-        if (refresh.status() != AutoSymlinkRefreshService.Status.SUBMITTED) {
-            throw new IllegalStateException(refresh.message());
+        while (!directories.isEmpty()) {
+            String directory = directories.remove(0).asText();
+            // 提交结果不明时只保留核对线索，不在下一轮自动重放。
+            report.put("refresh_in_flight", directory);
+            report.put("needs_refresh", !directories.isEmpty());
+            persist(run, results);
+            var refresh = autoSymlinkRefreshService.refreshTelegramDirectory(directory);
+            report.put("as_status", refresh.status().name());
+            report.put("as_message", refresh.message());
+            if (refresh.status() == AutoSymlinkRefreshService.Status.SKIPPED) {
+                directories.add(directory);
+                report.put("needs_refresh", true);
+            }
+            if (refresh.status() != AutoSymlinkRefreshService.Status.FAILED) report.remove("refresh_in_flight");
+            if (refresh.status() != AutoSymlinkRefreshService.Status.SUBMITTED)
+                throw new IllegalStateException(refresh.message());
         }
-        report.put("needs_refresh", false);
+    }
+
+    private static void addVideoDirectory(ArrayNode directories, String file) {
+        if (!VideoFileExtensions.isVideo(file)) return;
+        Path path = Path.of(file);
+        if (!path.isAbsolute() || !path.normalize().toString().equals(file)) return;
+        Path parent = path.getParent();
+        for (JsonNode node : directories) {
+            if (parent.startsWith(Path.of(node.asText()))) return;
+        }
+        for (int i = directories.size() - 1; i >= 0; i--) {
+            if (Path.of(directories.get(i).asText()).startsWith(parent)) directories.remove(i);
+        }
+        directories.add(parent.toString());
     }
 
     private void recordForwardScores(TelegramAutomationRun run, List<ChannelRunResponse> results) {

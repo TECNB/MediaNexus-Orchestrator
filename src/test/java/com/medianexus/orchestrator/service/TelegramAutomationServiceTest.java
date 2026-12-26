@@ -28,6 +28,19 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 
 class TelegramAutomationServiceTest {
+    private static final String ROOT = "/WebDAV/Media/Adult/Other/电报";
+
+    private void moved(TelegramCloudInboxMover mover, String... names) {
+        when(mover.drainInbox(any(), any())).thenAnswer(call -> {
+            java.util.function.Consumer<TelegramCloudInboxMover.FileDelivery> record = call.getArgument(1);
+            for (String name : names) {
+                record.accept(new TelegramCloudInboxMover.FileDelivery(null, name, name,
+                        "/inbox/" + name, ROOT + "/" + name, "MOVED", null));
+            }
+            return new TelegramCloudInboxMover.MoveOutcome(1, names.length);
+        });
+    }
+
 
     @Test
     void forceBackfillPassesDedupBypassToWorker() throws Exception {
@@ -70,9 +83,8 @@ class TelegramAutomationServiceTest {
                   "selectedResources": []
                 }
                 """));
-        when(inboxMover.drainInbox(any(), any()))
-                .thenReturn(new TelegramCloudInboxMover.MoveOutcome(1, 1));
-        when(refreshService.refreshAdult()).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
+        moved(inboxMover, "one.mp4");
+        when(refreshService.refreshTelegramDirectory(any())).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
                 AutoSymlinkRefreshService.Status.SUBMITTED, "已提交", "task=adult"
         ));
         TelegramAutomationService service = new TelegramAutomationService(
@@ -92,7 +104,7 @@ class TelegramAutomationServiceTest {
     }
 
     @Test
-    void formalFollowDrainsVisibleInboxWithoutExpectedCountAndRefreshesAdultAutoSymlink() throws Exception {
+    void formalFollowRefreshesOnlyDistinctMovedVideoDirectories() throws Exception {
         AuthService authService = mock(AuthService.class);
         SystemSettingMapper settingMapper = mock(SystemSettingMapper.class);
         TelegramAutomationRunMapper runMapper = mock(TelegramAutomationRunMapper.class);
@@ -133,9 +145,8 @@ class TelegramAutomationServiceTest {
                   "selectedResources": []
                 }
                 """));
-        when(inboxMover.drainInbox(any(), any()))
-                .thenReturn(new TelegramCloudInboxMover.MoveOutcome(2, 5));
-        when(refreshService.refreshAdult()).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
+        moved(inboxMover, "A/sub/one.mp4", "A/two.mp4", "A/three.mp4", "B/four.mp4", "C/poster.jpg");
+        when(refreshService.refreshTelegramDirectory(any())).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
                 AutoSymlinkRefreshService.Status.SUBMITTED,
                 "AutoSymlink 刷新任务已提交",
                 "task=adult"
@@ -162,7 +173,9 @@ class TelegramAutomationServiceTest {
 
         assertEquals("SUCCEEDED", persisted.get().getStatus());
         verify(inboxMover).drainInbox(any(), any());
-        verify(refreshService).refreshAdult();
+        verify(refreshService).refreshTelegramDirectory(ROOT + "/A");
+        verify(refreshService).refreshTelegramDirectory(ROOT + "/B");
+        org.mockito.Mockito.verifyNoMoreInteractions(refreshService);
     }
 
     @Test
@@ -283,8 +296,8 @@ class TelegramAutomationServiceTest {
         AutoSymlinkRefreshService refresh = mock(AutoSymlinkRefreshService.class);
         when(settings.selectSettingValue("telegram_automation_config"))
                 .thenReturn("{\"enabled\":true,\"target\":\"@PikPak_Bot\",\"channels\":[]}");
-        when(mover.drainInbox(any(), any())).thenReturn(new TelegramCloudInboxMover.MoveOutcome(1, 2));
-        when(refresh.refreshAdult()).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
+        moved(mover, "one.mp4");
+        when(refresh.refreshTelegramDirectory(any())).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
                 AutoSymlinkRefreshService.Status.SUBMITTED, "已提交", "adult"));
         AtomicReference<TelegramAutomationRun> persisted = new AtomicReference<>();
         when(runs.insert(any(TelegramAutomationRun.class))).thenAnswer(call -> {
@@ -293,12 +306,41 @@ class TelegramAutomationServiceTest {
         TelegramAutomationService service = new TelegramAutomationService(auth, settings, runs, worker,
                 Optional.of(mover), refresh, new ObjectMapper(), mock(TelegramForwardScoreSync.class));
         service.runDaily();
-        verify(refresh, timeout(1000)).refreshAdult();
+        verify(refresh, timeout(1000)).refreshTelegramDirectory(ROOT);
         for (int i = 0; i < 100 && !"SUCCEEDED".equals(persisted.get().getStatus()); i++) Thread.sleep(10);
         assertEquals("SUCCEEDED", persisted.get().getStatus());
         assertEquals(0, persisted.get().getChannelCount());
         verify(mover).drainInbox(any(), any());
         org.mockito.Mockito.verify(worker, org.mockito.Mockito.never()).forwardUnread(any());
+    }
+
+    @Test
+    void failedSubmissionLeavesOnlyUnsentDirectoriesForRecovery() throws Exception {
+        var settings = mock(SystemSettingMapper.class);
+        var runs = mock(TelegramAutomationRunMapper.class);
+        var mover = mock(TelegramCloudInboxMover.class);
+        var refresh = mock(AutoSymlinkRefreshService.class);
+        var json = new ObjectMapper();
+        when(settings.selectSettingValue("telegram_automation_config"))
+                .thenReturn("{\"enabled\":true,\"target\":\"@PikPak_Bot\",\"channels\":[]}");
+        moved(mover, "A/1.mp4", "B/2.mp4", "C/3.mp4");
+        when(refresh.refreshTelegramDirectory(ROOT + "/A"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.submitted("ok"));
+        when(refresh.refreshTelegramDirectory(ROOT + "/B"))
+                .thenReturn(AutoSymlinkRefreshService.RefreshOutcome.failed("unknown"));
+        var failed = new java.util.concurrent.CompletableFuture<String>();
+        when(runs.updateById(any(TelegramAutomationRun.class))).thenAnswer(call -> {
+            TelegramAutomationRun run = call.getArgument(0);
+            if ("FAILED".equals(run.getStatus())) failed.complete(run.getResultJson());
+            return 1;
+        });
+        var service = new TelegramAutomationService(mock(AuthService.class), settings, runs,
+                mock(TelegramWorkerClient.class), Optional.of(mover), refresh, json, mock(TelegramForwardScoreSync.class));
+        service.runDaily();
+        var report = json.readTree(failed.get(3, java.util.concurrent.TimeUnit.SECONDS)).path("media_delivery");
+        assertEquals(ROOT + "/B", report.path("refresh_in_flight").asText());
+        assertEquals(json.createArrayNode().add(ROOT + "/C"), report.path("refresh_directories"));
+        verify(refresh, org.mockito.Mockito.never()).refreshAdult();
     }
 
     @Test
@@ -313,7 +355,7 @@ class TelegramAutomationServiceTest {
                 .thenReturn("{\"enabled\":true,\"target\":\"@PikPak_Bot\",\"channels\":[]}");
         TelegramAutomationRun previous = new TelegramAutomationRun();
         previous.setResultJson("""
-                {"channels":[],"media_delivery":{"pending_files":[{"key":"channel:1","original_name":"late.mp4",
+                {"channels":[],"media_delivery":{"refresh_directories":["/WebDAV/Media/Adult/Other/电报/历史"],"pending_files":[{"key":"channel:1","original_name":"late.mp4",
                 "size":100,"caption":"系列标题","saved_name":"系列标题 - late.mp4","status":"PENDING_MOVE"}]}}
                 """);
         when(runs.selectOne(any())).thenReturn(null, previous);
@@ -327,15 +369,15 @@ class TelegramAutomationServiceTest {
             assertEquals("系列标题 - late.mp4", expected.get(0).savedName());
             java.util.function.Consumer<TelegramCloudInboxMover.FileDelivery> record = call.getArgument(1);
             record.accept(new TelegramCloudInboxMover.FileDelivery("channel:1", "late.mp4", "系列标题 - late.mp4",
-                    "/inbox/late.mp4", "/library/系列标题 - late.mp4", "MOVED", null));
+                    "/inbox/late.mp4", ROOT + "/系列标题 - late.mp4", "MOVED", null));
             return new TelegramCloudInboxMover.MoveOutcome(1, 1);
         });
-        when(refresh.refreshAdult()).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
+        when(refresh.refreshTelegramDirectory(any())).thenReturn(new AutoSymlinkRefreshService.RefreshOutcome(
                 AutoSymlinkRefreshService.Status.SUBMITTED, "已提交", "adult"));
         var service = new TelegramAutomationService(mock(AuthService.class), settings, runs, worker,
                 Optional.of(mover), refresh, json, mock(TelegramForwardScoreSync.class));
         service.runDaily();
-        verify(refresh, timeout(1000)).refreshAdult();
+        verify(refresh, timeout(1000)).refreshTelegramDirectory(ROOT);
         for (int i = 0; i < 100 && !"SUCCEEDED".equals(persisted.get().getStatus()); i++) Thread.sleep(10);
         assertEquals("SUCCEEDED", persisted.get().getStatus());
         assertEquals(0, json.readTree(persisted.get().getResultJson()).path("media_delivery").path("pending_files").size());
