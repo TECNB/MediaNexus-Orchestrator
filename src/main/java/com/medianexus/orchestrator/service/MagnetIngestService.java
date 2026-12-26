@@ -1133,9 +1133,7 @@ public class MagnetIngestService {
         try {
             var files = openListClient.findFiles(task.getTempPath());
             var videos = files.stream().filter(file -> renameService.isVideo(file.name())).toList();
-            return !videos.isEmpty() && videos.stream().allMatch(file -> file.size() != null && file.size() > 0
-                    && renameService.seriesVideo(file.name(), seriesFileTitle(task),
-                    task.getSeasonNumber(), task.getTitle()).isPresent());
+            return videos.size() >= 1 && videos.stream().allMatch(file -> file.size() != null && file.size() > 0);
         } catch (RuntimeException unavailable) {
             return false;
         }
