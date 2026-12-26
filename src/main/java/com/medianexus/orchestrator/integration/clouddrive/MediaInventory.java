@@ -108,6 +108,18 @@ public class MediaInventory {
         return list(path, true).stream().map(f -> new FileEntry(f.identity(), f.name(), id, f.size(), f.isDir(), f.hash())).toList();
     }
 
+    public record NativeListing(String directoryId, List<FileEntry> entries) {}
+
+    /** 每次从原账号根逐级核实，读轮缓存不跨两次回查。 */
+    public NativeListing nativeListing(String path) {
+        mapped(path);
+        try (var round = routes.readRound()) {
+            String id = routes.directoryId(path);
+            if (id == null || id.isBlank()) throw new IllegalStateException("原账号无法核实目录");
+            return new NativeListing(id, List.copyOf(routes.children(path)));
+        }
+    }
+
     public void delete(List<String> paths) {
         files.delete(paths.stream().map(this::mapped).toList());
     }

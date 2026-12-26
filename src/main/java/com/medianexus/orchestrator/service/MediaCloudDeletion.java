@@ -1,6 +1,7 @@
 package com.medianexus.orchestrator.service;
 
 import com.medianexus.orchestrator.integration.clouddrive.MediaInventory;
+import com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException;
 import com.medianexus.orchestrator.integration.pikpak.PikPakPatClient.FileEntry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry;
 import com.medianexus.orchestrator.service.settings.targets.IngestTargetRegistry.MediaFile;
@@ -134,7 +135,16 @@ class MediaCloudDeletion {
 
     void remove(List<MediaFile> files, Manifest manifest, Runnable markSent) {
         var expected = manifest.targets();
-        var current = inspect(files, manifest.retained());
+        List<Target> current;
+        try {
+            current = inspect(files, manifest.retained());
+        } catch (CloudDrive2ClientException failure) {
+            if (!manifest.sent() || !files.get(0).migratedTv() || manifest.retained() == null
+                    || failure.getStatusCode() != io.grpc.Status.Code.INTERNAL
+                    || !String.valueOf(failure.getMessage()).contains("list response code not 207")) throw failure;
+            verifyNativeAbsence(files, manifest);
+            return;
+        }
         var ids = expected.stream().map(MediaCloudDeletion::recycleId).filter(Objects::nonNull).distinct().toList();
         if (!manifest.sent()) {
             if (!expected.equals(current)) throw new IllegalStateException("云端文件已变化，请重新确认删除范围");
@@ -153,5 +163,24 @@ class MediaCloudDeletion {
         if (!absent.equals(current)) throw new IllegalStateException("云端仍有正片或目录身份已变化，未清理播放入口");
         if (!absent.equals(inspect(files, manifest.retained())))
             throw new IllegalStateException("删除结果不稳定，保留播放入口");
+    }
+
+    // 只续验已登记发送的迁移季。原生 ID 与 WebDAV 印记不能互换，必须独立查两轮。
+    private void verifyNativeAbsence(List<MediaFile> files, Manifest manifest) {
+        var targets = manifest.targets();
+        String parent = Path.of(files.get(0).path()).getParent().toString();
+        var identity = cloud.offlineDirectory(parent);
+        String rootId = cloud.directoryId(files.get(0).root());
+        if (rootId == null || !files.equals(targets.stream().map(Target::file).toList())
+                || targets.stream().anyMatch(t -> t.entry() == null || !rootId.equals(t.rootId())
+                        || !identity.account().equals(t.account()) || !Path.of(t.file().path()).getParent().toString().equals(parent))
+                || manifest.retained().size() > 1
+                || manifest.retained().stream().anyMatch(f -> !f.directory() || !"Subs".equals(f.name())))
+            throw new IllegalStateException("迁移盘回收范围变化，已保留播放入口");
+        var first = cloud.nativeListing(parent);
+        if (first.entries().size() != manifest.retained().size()
+                || first.entries().stream().anyMatch(f -> !f.completed() || !f.directory() || !"Subs".equals(f.name()))
+                || !first.equals(cloud.nativeListing(parent)) || scheduler.occupant(identity) != null)
+            throw new IllegalStateException("原账号仍有文件或两次目录核验不一致，已保留播放入口");
     }
 }

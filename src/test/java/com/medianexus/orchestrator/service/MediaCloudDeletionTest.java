@@ -67,6 +67,32 @@ class MediaCloudDeletionTest {
         verify(cloud).delete(List.of(dir + "/S01E01.mkv"));
     }
 
+    @Test void onlySentMigrationMayVerifyTwiceOnNativeAccount() {
+        targets.useMigratedTv();
+        String source = "/mount/new/Media/From-Original/TV/Show/Season 1/S01E01.mkv";
+        var files = deletion.resolve(AdminMediaLibraryScope.TV, List.of(source),
+                List.of("/strm/TV/Show/Season 1/S01E01.strm"), l -> source);
+        var file = files.get(0);
+        String dir = java.nio.file.Path.of(file.path()).getParent().toString();
+        when(cloud.directoryId(file.root())).thenReturn("root");
+        when(cloud.offlineDirectory(dir)).thenReturn(new OfflineDirectory("new", "/", dir));
+        when(cloud.directoryId(dir)).thenThrow(new com.medianexus.orchestrator.integration.clouddrive.CloudDrive2ClientException(
+                "list response code not 207", io.grpc.Status.Code.INTERNAL, null));
+        var saved = List.of(new MediaCloudDeletion.Target(file, "new", "root", null, video));
+        var sent = new MediaCloudDeletion.Manifest(saved, true, List.of());
+        assertThatThrownBy(() -> deletion.remove(files, new MediaCloudDeletion.Manifest(saved, false, List.of()), checkpoint))
+                .hasMessageContaining("not 207");
+        verify(cloud, never()).nativeListing(anyString());
+        var empty = new MediaInventory.NativeListing("folder", List.of());
+        var present = new MediaInventory.NativeListing("folder", List.of(video));
+        when(cloud.nativeListing(dir)).thenReturn(empty, present, empty, empty);
+        assertThatThrownBy(() -> deletion.remove(files, sent, checkpoint)).hasMessageContaining("不一致");
+        deletion.remove(files, sent, checkpoint);
+        verify(cloud, times(4)).nativeListing(dir);
+        verify(cloud, never()).delete(anyList());
+        verifyNoInteractions(checkpoint);
+    }
+
     private List<MediaFile> files() {
         return deletion.resolve(AdminMediaLibraryScope.TV, List.of("/mount" + path),
                 List.of("/strm" + directory + "/S01E01.strm"));
