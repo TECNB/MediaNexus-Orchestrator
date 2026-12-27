@@ -1,0 +1,7 @@
+**
+!worker.py
+!probe.py
+!quark/*.py
+!inspection/*.py
+!manga/*.py
+**/test_*.py

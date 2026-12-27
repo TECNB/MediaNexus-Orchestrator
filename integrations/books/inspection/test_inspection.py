@@ -1,0 +1,179 @@
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from . import epub, handle, shelf
+
+
+def book(file, numbers=(1, 2, 3), menu=None, packaged=True, missing=False, broken=False, image=False, stale=False,
+         cover=False, identified=True):
+    with zipfile.ZipFile(file, 'w') as archive:
+        if packaged:
+            archive.writestr('mimetype', epub.MIME)
+        archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>')
+        fields = '' if missing else '<title>合成测试书</title><language>zh</language>'
+        manifest = '<item id="nav" href="nav.xhtml" properties="nav"/>'
+        if image or cover:
+            archive.writestr('OPS/page.jpg', b'fixture')
+        if image and identified:
+            fields += '<identifier id="KSBN">2000000110010</identifier>'
+        spine, links = [], []
+        for index, value in enumerate(numbers):
+            manifest += f'<item id="doc{index}" href="{index}.xhtml"/>'
+            spine.append(f'<itemref idref="doc{index}"/>')
+            anchor = 'lost' if broken else 'here'
+            target = 'old' if stale and index == 1 else index
+            links.append(f'<a href="{target}.xhtml#{anchor}">第{(menu or numbers)[index]}章 标题{index}</a>')
+            content = '<img src="page.jpg"/>' if image else f'<p>独立正文{index}</p>'
+            if cover and index == 0:
+                content = '<img src="page.jpg"/>' + content
+            archive.writestr(f'OPS/{index}.xhtml', f'<html><body><h2 id="here">第{value}章 标题{index}</h2>{content}</body></html>')
+        archive.writestr('OPS/nav.xhtml', '<html><body><nav role="doc-toc">' + ''.join(links) + '</nav></body></html>')
+        archive.writestr('OPS/book.opf', '<package><metadata><identifier>edition</identifier>' + fields +
+                         '</metadata><manifest>' + manifest + '</manifest><spine>' + ''.join(spine) + '</spine></package>')
+
+
+class InspectionTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        keys = ('STAGING', 'MANGA', 'NOVEL', 'REFRESH', 'EVIDENCE')
+        for key in keys:
+            (self.root / key).mkdir()
+        environment = patch.dict(os.environ, {f'BOOKS_{key}_ROOT': str(self.root / key) for key in keys}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.folder = self.root / 'STAGING' / 'task'
+        self.folder.mkdir()
+        self.reference = self.root / 'EVIDENCE' / (epub.digest('edition') + '.epub')
+        self.item = 'nov_' + 'a' * 32
+        self.file = self.folder / (self.item + '.epub')
+        self.request = dict(taskId='task', source='ZLIBRARY', itemId=self.item, artifactId=self.file.name, replaceExisting=False)
+
+    def test_repack_menu_and_reverify(self):
+        book(self.file, menu=(1, 1, 3), packaged=False)
+        before = self.file.read_bytes()
+        checked = handle('inspect', self.request)
+        self.assertEqual('READY', checked['status'])
+        self.assertTrue(checked['details']['rechecked'])
+        self.assertEqual(2, len(checked['details']['changes']))
+        self.assertEqual(before, self.file.read_bytes())
+        self.assertEqual('FAILED', handle('publish', self.request)['status'])
+        with zipfile.ZipFile(self.folder / checked['artifactId']) as fixed:
+            self.assertEqual('mimetype', fixed.namelist()[0])
+            self.assertIn('第2章 标题1', fixed.read('OPS/nav.xhtml').decode())
+        self.assertEqual('PUBLISHED', handle('publish', dict(self.request, artifactId=checked['artifactId']))['status'])
+
+    def test_shared_numbering_errors_are_not_missing_text(self):
+        numbers = list(range(1, 501)) + list(range(1, 895))
+        numbers[230], numbers[506] = 230, 6
+        for path in (self.file, self.reference):
+            book(path, numbers)
+        result = handle('inspect', self.request)
+        self.assertEqual('REVIEW', result['status'])
+        self.assertEqual(1394, result['details']['documents'])
+        self.assertEqual([], result['details']['changes'])
+        self.assertIn('230 → 230', str(result['details']['issues']))
+        self.assertIn('6 → 6', str(result['details']['issues']))
+        self.assertIn('同版副本', str(result['details']['checks']))
+        self.assertEqual('FAILED', handle('publish', self.request)['status'])
+
+    def test_link_repair_requires_adjacent_evidence(self):
+        book(self.file, stale=True)
+        result = handle('inspect', self.request)
+        self.assertEqual('READY', result['status'])
+        with zipfile.ZipFile(self.folder / result['artifactId']) as fixed:
+            self.assertIn('1.xhtml#here', fixed.read('OPS/nav.xhtml').decode())
+        book(self.file, stale=True, broken=True)
+        self.assertEqual('REVIEW', handle('inspect', self.request)['status'])
+
+    def test_verified_reference_repairs_only_heading_and_toc(self):
+        book(self.file, (7, 7, 9))
+        book(self.reference, (7, 8, 9))
+        result = handle('inspect', self.request)
+        self.assertEqual('READY', result['status'])
+        self.assertEqual(2, len(result['details']['changes']))
+        with zipfile.ZipFile(self.folder / result['artifactId']) as fixed:
+            self.assertIn('第8章 标题1</h2><p>独立正文1', fixed.read('OPS/1.xhtml').decode())
+
+    def test_catalog_requires_matching_body(self):
+        book(self.file, missing=True)
+        record = self.reference.with_suffix('.json')
+        data = dict(identifier='edition', title='合成测试书', language='zh', creator='合成作者', provenance='fixture', bodyHashes=[])
+        record.write_text(json.dumps(data))
+        self.assertEqual('REVIEW', handle('inspect', self.request)['status'])
+        data['bodyHashes'] = [epub.digest(f'独立正文{index}') for index in range(3)]
+        record.write_text(json.dumps(data))
+        result = handle('inspect', self.request)
+        self.assertEqual('READY', result['status'])
+        self.assertEqual(3, len(result['details']['changes']))
+        self.assertNotIn('合成作者', json.dumps(handle('detail', {'taskId': 'task'}), ensure_ascii=False))
+
+    def test_refresh_receipt_and_recovery(self):
+        book(self.file)
+        self.assertEqual('READY', handle('inspect', self.request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
+        record, = (self.folder / '.inspection').glob('*.json')
+        state = json.loads(record.read_text())
+        record.write_text(json.dumps(dict(state, status='READY')))
+        detail = handle('detail', {'taskId': 'task'})
+        self.assertEqual('PUBLISHED', detail['items'][0]['status'])
+        self.assertNotIn(str(self.root), str(detail))
+        self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
+        request, = (self.root / 'REFRESH').glob('*.attempt.json')
+        receipt = request.with_name(request.name.replace('attempt', 'visible'))
+        data = json.loads(request.read_text())
+        receipt.write_text(json.dumps(dict(data, sha256='wrong', visible=True)))
+        with patch.object(shelf, 'publish', side_effect=AssertionError()):
+            self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
+            receipt.write_text(json.dumps(dict(data, visible=True)))
+            self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
+        self.assertEqual(1, len(list((self.root / 'NOVEL').rglob('*.epub'))))
+
+    def test_no_overwrite_or_unsafe_upgrade(self):
+        book(self.file)
+        existing = self.root / 'NOVEL' / 'existing.epub'
+        book(existing, (2, 3, 4))
+        original = existing.read_bytes()
+        for replace in (False, True):
+            item = 'other' if replace else self.item
+            request = dict(self.request, replaceExisting=replace, itemId=item, artifactId=item + '.epub')
+            book(self.folder / request['artifactId'])
+            self.assertEqual('READY', handle('inspect', request)['status'])
+            result = handle('publish', request)
+            self.assertEqual('REVIEW', result['status'])
+            self.assertIn('进度' if replace else '未覆盖', result['message'])
+        self.assertEqual(original, existing.read_bytes())
+
+    def test_reject_tampering_broken_links_and_traversal(self):
+        book(self.file, broken=True)
+        self.assertEqual('REVIEW', handle('inspect', self.request)['status'])
+        book(self.file)
+        self.assertEqual('READY', handle('inspect', self.request)['status'])
+        self.file.write_bytes(b'changed')
+        self.assertEqual('FAILED', handle('publish', self.request)['status'])
+        self.assertEqual('FAILED', handle('inspect', dict(self.request, taskId='..'))['status'])
+        self.assertEqual('FAILED', handle('inspect', dict(self.request, artifactId='../file.epub'))['status'])
+        with zipfile.ZipFile(self.file, 'w') as archive:
+            archive.writestr('../payload', b'blocked')
+        self.assertEqual('FAILED', handle('inspect', self.request)['status'])
+        self.assertRaises(ValueError, handle, 'execute', {})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(handle('status', {})['available'])
+
+    def test_manga_and_novel_are_isolated(self):
+        self.assertTrue(handle('status', {})['available'])
+        request = dict(self.request, source='KXO', itemId='KXO:1:1001', artifactId='KXO-1-1001.epub')
+        book(self.folder / request['artifactId'], image=True)
+        self.assertEqual('READY', handle('inspect', request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', request)['status'])
+        self.assertEqual([], list((self.root / 'NOVEL').rglob('*.epub')))
+        other = dict(request, itemId='KXO:1:1002', artifactId='KXO-1-1002.epub')
+        book(self.folder / other['artifactId'], image=True)
+        self.assertEqual('REVIEW', handle('inspect', other)['status'])
+        self.assertEqual('REVIEW', handle('publish', other)['status'])

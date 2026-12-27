@@ -1,0 +1,73 @@
+import re
+import unicodedata
+from decimal import Decimal
+from collections import Counter
+from urllib.parse import parse_qs, urlsplit
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('漫画来源暂不可用，请核对授权、分卷和书架')
+
+
+def book_id(value):
+    require(isinstance(value, str) and re.fullmatch('[1-9][0-9]{0,11}', value))
+    return value
+
+
+def text(value):
+    value = ' '.join(value.split())
+    require(0 < len(value) <= 180 and not re.search(r'://|[?&=]|[/\\]|@|cookie|token', value, re.I))
+    return value
+
+
+def remaining_bytes(visible):
+    compact = ''.join(unicodedata.normalize('NFKC', visible).split())
+    values = re.findall(r'VIP每月額度:(\d{1,8}\.\d)M[|,;。·、.()\[\]/-]*剩餘:(\d{1,8}\.\d)M', compact)
+    if (len(values) != 1 or compact.count('VIP每月額度:') != 1 or re.search('登入|登錄|登录', compact)
+            or not re.search('VIP開通日期.*VIP期限至.*VIP額度:每月.*VIP每月額度:', compact)):
+        return None
+    total, left = map(Decimal, values[0])
+    used = re.findall(r'本月已[|,;。·、.()\[\]/-]*用VIP額度:(\d{1,8}\.\d)M', compact)
+    if len(used) > 1 or (used and Decimal(used[0]) + left != total):
+        return None
+    return int(left * 1024**2) if left <= total else None
+
+
+def parse_rows(book, rows, stock):
+    volumes = {}
+    for row in rows:
+        link = urlsplit(row['href'])
+        if link.scheme != 'https' or link.netloc != 'kxo.moe' or link.path != '/getdownurl.php':
+            continue
+        query = parse_qs(link.query, keep_blank_values=True)
+        if query.get('b') != [book] or query.get('mobi') != ['2'] or query.get('vip') != ['0']:
+            continue
+        require(len(query.get('v', [])) == 1)
+        volume = book_id(query['v'][0])
+        label = text(row['label'])
+        normalized = unicodedata.normalize('NFKC', label)
+        if re.search('番外|特別篇|特别篇|外傳|外传', normalized):
+            group = 'EXTRA'
+        elif re.search('[話话]|章節包', normalized):
+            group = 'CHAPTER'
+        elif re.fullmatch(r'(?:第\s*\d+\s*卷|卷\s*\d+|\d+\s*卷)', normalized):
+            group = 'VOLUME'
+            require(1000 < int(volume) < 2000 and int(volume) - 1000 == int(re.search(r'\d+', normalized)[0]))
+        else:
+            raise ValueError('无法核实分卷类型')
+        sizes = re.findall(r'(?<![\d.])(\d{1,4}(?:\.\d{1,3})?)\s*M(?:B)?\b', row['description'], re.I)
+        size = int(Decimal(sizes[0]) * 1024**2) if len(sizes) == 1 else None
+        entry = dict(itemId=f'KXO:{book}:{volume}', label=label, group=group, sizeBytes=size or None,
+                     stock='UNKNOWN' if stock is None else stock.get(volume, 'MISSING'))
+        if volume in volumes and volumes[volume] != entry:
+            volumes[volume]['stock'] = 'AMBIGUOUS'
+        else:
+            volumes[volume] = entry
+    regular = [entry for entry in volumes.values() if entry['group'] == 'VOLUME']
+    numbers = Counter(int(re.search(r'\d+', entry['label'])[0]) for entry in regular)
+    for entry in regular:
+        if numbers[int(re.search(r'\d+', entry['label'])[0])] > 1:
+            entry['stock'] = 'AMBIGUOUS'
+    require(volumes)
+    return list(volumes.values())

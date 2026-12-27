@@ -33,7 +33,11 @@ public class SaTokenWebMvcConfig implements WebMvcConfigurer {
                         if (("POST".equals(request.getMethod()) && path.equals("/api/v1/integrations/autobangumi/releases"))
                                 || ("GET".equals(request.getMethod()) && (path.matches("/api/v1/integrations/autobangumi/releases/[0-9a-fA-F-]{36}")
                                 || path.matches("/api/v1/integrations/autobangumi/rules/[1-9][0-9]{0,8}")))) return true;
-                        authService.requireCurrentUser();
+                        if (path.startsWith("/api/v1/books/")) {
+                            authService.requireAdminUser();
+                        } else {
+                            authService.requireCurrentUser();
+                        }
                         return true;
                     }
                 })

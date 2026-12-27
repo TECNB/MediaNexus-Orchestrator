@@ -3,6 +3,7 @@ package com.medianexus.orchestrator;
 import com.medianexus.orchestrator.config.AdultRclonePilotProperties;
 import com.medianexus.orchestrator.config.AuthProperties;
 import com.medianexus.orchestrator.config.BangumiProperties;
+import com.medianexus.orchestrator.config.BooksProperties;
 import com.medianexus.orchestrator.config.AutoSymlinkProperties;
 import com.medianexus.orchestrator.config.AutoBangumiProperties;
 import com.medianexus.orchestrator.config.CloudDrive2Properties;
@@ -30,6 +31,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         AutoBangumiProperties.class,
         AuthProperties.class,
         BangumiProperties.class,
+        BooksProperties.class,
         AutoSymlinkProperties.class,
         CloudDrive2Properties.class,
         DatabaseSshTunnelProperties.class,

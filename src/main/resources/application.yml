@@ -23,6 +23,14 @@ spring:
       initialization-fail-timeout: ${MEDIANEXUS_DB_INITIALIZATION_FAIL_TIMEOUT:10000}
 
 medianexus:
+  books:
+    read-only: ${BOOKS_READ_ONLY:true}
+    worker-host: ${BOOKS_WORKER_HOST:books-worker}
+    worker-port: ${BOOKS_WORKER_PORT:8786}
+    worker-token: ${BOOKS_WORKER_TOKEN:}
+    query-seconds: ${BOOKS_QUERY_SECONDS:15}
+    stage-seconds: ${BOOKS_STAGE_SECONDS:180}
+    poll-ms: ${BOOKS_POLL_MS:2000}
   bangumi:
     mapping-release-base-url: ${MEDIANEXUS_BANGUMI_MAPPING_RELEASE_BASE_URL:https://github.com/open-ani/bangumi-tmdb/releases}
     mapping-cache-ttl: ${MEDIANEXUS_BANGUMI_MAPPING_CACHE_TTL:6h}
