@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..browser_runtime import checks
 from .catalog import book_id, parse_rows, remaining_bytes, require, text
 from .inventory import identifiers, inventory as read_inventory
 from .ownership import exclusive_profile
@@ -53,8 +54,8 @@ def visit(page, path):
 
 
 def check_login(page):
-    visit(page, '/')
-    require(re.search('登出|退出登录|退出登錄', page.locator('body').inner_text()))
+    checks.authenticated(page, ORIGIN, '/', 10000, lambda current: current.evaluate(
+        '() => /登出|退出登录|退出登錄/.test(document.body?.innerText || "")'))
 
 
 def search(page, query):
@@ -62,8 +63,10 @@ def search(page, query):
     check_login(page)
     field = page.locator('input[type=search]:visible, input[name=key]:visible, input[name=keyword]:visible, input[placeholder*=搜]:visible')
     field.fill(query.strip())
-    with page.expect_navigation(wait_until='domcontentloaded'):
+    with page.expect_navigation(wait_until='domcontentloaded') as navigation:
         field.press('Enter')
+    checks.response_ok(page, navigation.value, ORIGIN)
+    checks.guard(page, ORIGIN)
     require(page.url.startswith(ORIGIN + '/') and urlsplit(page.url).path != '/getdownurl.php')
     page.wait_for_function(r'''() => document.querySelector('a[href*="/c/"]') || /沒有找到|没有找到|查無結果/.test(document.body.innerText)''')
     anchors = page.locator('a[href*="/c/"]').evaluate_all('''links => links.map(link => ({
@@ -75,7 +78,9 @@ def search(page, query):
         if match and anchor.get('title'):
             book = match[1]
             books.setdefault(book, dict(bookId=book, title=text(anchor['title'])))
-    require(books or re.search('沒有找到|没有找到|查無結果', page.locator('body').inner_text()))
+    checks.guard(page, ORIGIN)
+    if not books and (anchors or not re.search('沒有找到|没有找到|查無結果', page.locator('body').inner_text())):
+        raise checks.Failure('SEARCH_PARSE')
     return {'books': list(books.values())}
 
 

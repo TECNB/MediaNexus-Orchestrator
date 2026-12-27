@@ -145,6 +145,45 @@ def common_mounts(folder):
     return args
 
 
+def existing_shelf(backend, settings):
+    broker = docker('inspect', BROKER)
+    revision = broker['Config']['Labels'].get('org.opencontainers.image.revision', '')
+    require(re.fullmatch('[a-f0-9]{40}', revision) and broker['State']['Running'], 'shelf baseline')
+    if run('git', '-C', str(ROOT / 'MediaNexus-Orchestrator'), 'diff', '--name-only', revision, backend, '--',
+           'integrations/books/Shelf.Dockerfile', 'integrations/books/inspection'):
+        return None
+    mounts = {entry['Destination']: Path(entry['Source']) for entry in broker['Mounts']}
+    folder = mounts['/run/books-shelf'].parent
+    env = dict(pair.split('=', 1) for pair in broker['Config']['Env'])
+    require(folder.parent == SITE and folder.name.startswith('books-runtime-') and folder.resolve(strict=True) == folder
+            and mounts == {'/run/books-shelf': folder / 'shelf', '/authorization': AUTH, '/refresh': folder / 'refresh',
+                           '/library/manga': LIBRARY / 'manga', '/library/novels': LIBRARY / 'novels'}
+            and all(env.get(key) == value for key, value in settings.items())
+            and all(env.get('BOOKS_' + source + '_ALLOW_SCAN') == 'false' for source in ('KOMGA', 'GRIMMORY')),
+            'shelf drift')
+    run('docker', 'exec', BROKER, 'python', '-m', 'integrations.books.inspection.broker', 'health')
+    print('BOOKS_SHELF_RETAINED', revision[:12], flush=True)
+    return folder
+
+
+def confirm_admin(folder, owners, revision):
+    receipt = folder / 'admin.release'
+    expected = revision + ' ' + ','.join(owner.source for owner in owners)
+    with receipt.open('x+') as record:
+        record.write(expected + '\n')
+        record.flush()
+        print('BOOKS_AWAIT_ADMIN_API', receipt, expected, flush=True)
+        try:
+            initial = record.tell()
+            handoff.wait_for(lambda: os.fstat(record.fileno()).st_size > initial, 'admin acceptance timeout', 240)
+            fcntl.flock(record, fcntl.LOCK_EX)
+            record.seek(0)
+            require(record.read(512) == expected + '\nVERIFIED\n', 'admin acceptance failed')
+        finally:
+            receipt.unlink()
+    print('BOOKS_ADMIN_API_CONFIRMED', flush=True)
+
+
 def start_broker(image, folder, settings):
     socket_dir = folder / 'shelf'
     socket_dir.mkdir(mode=0o700)
@@ -232,10 +271,13 @@ def install(backend, frontend):
         require(network['Internal'] and network['Labels'].get('media.books') == 'readonly' and
                 all(row['Name'] in (WORKER, 'oracle-medianexus-orchestrator') for row in network['Containers'].values()), 'network ownership')
     context = Path(__file__).resolve().parent
-    broker = build('medianexus-books-shelf', backend, context, 'Shelf.Dockerfile')
+    browsers = os.environ.get('BOOKS_HANDOFF') == 'true'
+    retained = existing_shelf(backend, {**shared, **private}) if browsers and previous_broker else None
+    broker = None if retained else build('medianexus-books-shelf', backend, context, 'Shelf.Dockerfile')
     worker = build('medianexus-books', backend, context)
     java = build('medianexus-orchestrator', backend, ROOT / 'MediaNexus-Orchestrator')
-    web = build('medianexus-web', frontend, ROOT / 'MediaNexus')
+    web = old[WEB] if live(WEB)['Config']['Labels'].get('org.opencontainers.image.revision') == frontend else build(
+        'medianexus-web', frontend, ROOT / 'MediaNexus')
     require(all((SITE / name).read_bytes() == data for name, data in before.items()) and
             all(live(service)['Image'] == image for service, image in old.items()), 'concurrent website change')
     backup = Path(tempfile.mkdtemp(prefix='before-books-', dir=SITE))
@@ -248,12 +290,13 @@ def install(backend, frontend):
     owners = []
     switched = []
     token = secrets.token_hex(32)
-    if previous_broker:
+    if previous_broker and not retained:
         run('docker', 'stop', BROKER)
         run('docker', 'rename', BROKER, saved_broker)
     try:
-        start_broker(broker, folder, {**shared, **private})
-        if os.environ.get('BOOKS_HANDOFF') == 'true':
+        if not retained:
+            start_broker(broker, folder, {**shared, **private})
+        if browsers:
             with tempfile.TemporaryDirectory(dir='/run') as assets:
                 try:
                     browser, policy = handoff.build(Path(assets), backend)
@@ -262,22 +305,27 @@ def install(backend, frontend):
                 else:
                     for source in handoff.ORIGINAL:
                         owner = handoff.Handoff(source, browser, policy, folder)
+                        started = time.monotonic()
                         try:
                             owner.launch()
                         except Exception as error:
-                            print('BROWSER_DISABLED', source, str(error) if isinstance(error, ValueError) else type(error).__name__, flush=True)
+                            code = error.code if isinstance(error, handoff.checks.Failure) else 'HANDOFF_FAILED'
+                            print('BROWSER_DISABLED', source, owner.stage, code, flush=True)
                             try:
                                 owner.restore()
                             except Exception as recovery:
                                 print('BROWSER_RECOVERY_REQUIRED', source, type(recovery).__name__, flush=True)
+                                raise
                         else:
                             owners.append(owner)
+                        finally:
+                            print('BROWSER_HANDOFF_MS', source, round((time.monotonic() - started) * 1000), flush=True)
         if not existed:
             run('docker', 'network', 'create', '--internal', '--label', 'media.books=readonly', NETWORK)
         if previous:
             run('docker', 'stop', WORKER)
             run('docker', 'rename', WORKER, saved)
-        start_worker(worker, token, folder, shared, owners)
+        start_worker(worker, token, retained or folder, shared, owners)
         sources = ','.join(owner.source for owner in owners)
         atomic(SITE / 'books.env', (f'BOOKS_WORKER_TOKEN={token}\nBOOKS_READ_ONLY=true\nBOOKS_MANGA_CRON=-\n'
                                     f'BOOKS_BROWSER_SOURCES={sources}\nBOOKS_QUERY_SECONDS=50\n').encode())
@@ -286,9 +334,13 @@ def install(backend, frontend):
         atomic(SITE / 'images.env', images)
         run(*COMPOSE, 'config', '--quiet')
         for service, image in [(JAVA, java), (WEB, web)]:
+            if old[service] == image and service == WEB:
+                continue
             switched.append(service)
             switch(service, image)
         healthy(JAVA, java)
+        if owners:
+            confirm_admin(folder, owners, backend)
     except BaseException:
         print('RESTORING_PREVIOUS_SITE', flush=True)
         for name in files:
@@ -304,11 +356,11 @@ def install(backend, frontend):
             run('docker', 'rename', saved, WORKER)
         if previous and not docker('inspect', WORKER)['State']['Running']:
             run('docker', 'start', WORKER)
-        if BROKER in current:
+        if BROKER in current and not retained:
             require(docker('inspect', BROKER)['Image'] == broker, 'broker changed')
             run('docker', 'stop', BROKER)
             run('docker', 'rm', BROKER)
-        if previous_broker:
+        if previous_broker and not retained:
             run('docker', 'rename', saved_broker, BROKER)
             run('docker', 'start', BROKER)
         for owner in reversed(owners):

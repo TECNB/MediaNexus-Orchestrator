@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -6,11 +7,16 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import assets
+from . import assets, checks
 
 
 ORIGINAL = {'KXO': 'oracle-books-browser', 'ZLIBRARY': 'oracle-zlibrary-browser'}
 OLD_IMAGE = 'sha256:4ffa679a740ba512b4066d10a9d3c870e8761a3bb2b8468ebb80a12326285d3d'
+PRESERVED = {'KXO': '9d6d7a8e377de0d27cd4e191f8e1bceb20cc29976d89699b70037cf2e4d6fe28',
+             'ZLIBRARY': 'b9ed3c9ceffb35993853bbc429a8530dc31529bc07656ca58e7771e4f7983708'}
+LAUNCHERS = {'KXO': '492763acee192f7149f7f49a6ceb1e4adb2cbe5d4d71b2993cbd8aa7e1b435d7',
+             'ZLIBRARY': 'e1d18854442f9283ef3aeda0f9d3df68dd0da7baeec988853d0a830567dea71c'}
+DISPLAY_TMP = 'rw,nosuid,nodev,noexec,mode=1777,size=256m'
 LIMITS = ['--init', '--read-only', '--user', '1001:1001', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
           '--cpus', '1', '--pids-limit', '160', '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
 CHROME = '''import os,pathlib
@@ -61,6 +67,30 @@ def require(condition, reason):
 
 def docker(*args, timeout=60):
     return subprocess.check_output(['docker', *args], timeout=timeout, text=True).strip()
+
+
+def verify_catalog(runtime, source):
+    started = time.monotonic()
+    try:
+        result = subprocess.run(['docker', 'exec', runtime, 'python3', '-m',
+                                 'integrations.books.browser_runtime.runtime', 'status'],
+                                capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        print('BROWSER_PROBE_FAILED', source, 'STATUS', 'IPC_TIMEOUT', flush=True)
+        raise checks.Failure('IPC_TIMEOUT') from None
+    finally:
+        print('BROWSER_PROBE_MS', source, round((time.monotonic() - started) * 1000), flush=True)
+    lines = result.stdout.splitlines()
+    confirmed = f'BROWSER_LOGIN_OK {source}'.encode() in lines
+    if confirmed:
+        print('BROWSER_LOGIN_OK', source, flush=True)
+    searched = f'BROWSER_SEARCH_OK {source}'.encode()
+    if result.returncode or not confirmed or searched not in lines or lines.index(searched) < lines.index(f'BROWSER_LOGIN_OK {source}'.encode()):
+        stage = 'SEARCH' if confirmed else 'LOGIN'
+        code = next((key for key in checks.REASONS if f'BROWSER_PROBE_FAILED {stage} {key}'.encode() in lines),
+                    'IPC_FAILED')
+        print('BROWSER_PROBE_FAILED', source, stage, code, flush=True)
+        raise checks.Failure(code)
 
 
 def inspect(name):
@@ -114,6 +144,9 @@ class Handoff:
         self.confirmation = folder / 'kxo.release'
         self.lease = None
         self.owner_started = False
+        self.restart = None
+        self.replace_display = False
+        self.stage = 'BASELINE'
 
     def profile_identity(self):
         require(self.profile.resolve(strict=True) == self.profile, 'profile path')
@@ -130,31 +163,66 @@ class Handoff:
         require(not os.path.lexists(self.marker), 'unexpected marker on active launcher')
         old = inspect(self.original)
         self.old_id = old['Id']
-        require(old['Image'] == OLD_IMAGE and old['Config']['User'] == 'pwuser' and old['State']['Running']
-                and old['HostConfig']['RestartPolicy']['Name'] == 'unless-stopped' and 'wait -n' in old['Args'][-1], 'old launcher')
+        self.restart = old['HostConfig']['RestartPolicy']['Name']
+        self.replace_display = self.source == 'ZLIBRARY' and self.old_id == PRESERVED[self.source]
+        self.check_launcher(old)
         mount, = old['Mounts']
         require(mount['Type'] == 'bind' and mount['Source'] == str(self.profile) and mount['Destination'] == '/profile' and mount['RW'], 'old mount')
         network = json.loads(docker('network', 'inspect', self.original))[0]
         require(network['Driver'] == 'bridge' and set(network['Containers']) == {self.old_id}, 'original network')
         self.no_other_mounts()
         docker('exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', STOP_CHROME, 'check')
-        print('BROWSER_BASELINE', self.source, self.old_id[:12], self.identity, 'unless-stopped', flush=True)
+        print('BROWSER_BASELINE', self.source, self.old_id[:12], self.identity, self.restart, flush=True)
+
+    def check_launcher(self, old):
+        host = old['HostConfig']
+        require(old['Id'] == self.old_id and old['Name'] == '/' + self.original and old['Image'] == OLD_IMAGE
+                and old['Config']['User'] == 'pwuser' and old['State']['Status'] == 'running'
+                and old['Config']['Hostname'] == self.old_id[:12] and old['Path'] == '/bin/bash'
+                and len(old['Args']) == 2 and old['Args'][0] == '-ec'
+                and hashlib.sha256(old['Args'][1].encode()).hexdigest() == LAUNCHERS[self.source]
+                and self.restart in ('no', 'unless-stopped') and host['RestartPolicy'] == {'Name': self.restart, 'MaximumRetryCount': 0}
+                and not host['Privileged'] and host['CapDrop'] == ['ALL'] and not host.get('CapAdd')
+                and host['SecurityOpt'] == ['no-new-privileges'] and host['NetworkMode'] == self.original
+                and host['PortBindings'] == {'6080/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '16086' if self.source == 'KXO' else '16087'}]},
+                'old launcher')
+        if self.replace_display:
+            require(not host.get('Tmpfs') and not old['Config']['WorkingDir'] and host['Init'] and host['IpcMode'] == 'private'
+                    and host['Memory'] == 2**31 and host['MemorySwap'] == 2**32 and host['NanoCpus'] == 1500000000
+                    and host['PidsLimit'] == 384 and host['ShmSize'] == 2**29 and not host['ReadonlyRootfs']
+                    and set(old['Config']['Env']) == set(inspect(OLD_IMAGE)['Config']['Env'] + [
+                        'DISPLAY=:91', 'TZ=Asia/Shanghai', 'LANG=C.UTF-8', 'HOME=/home/pwuser']), 'untested display')
+        else:
+            require(host.get('Tmpfs') == {'/tmp': DISPLAY_TMP}, 'unclean display')
+
+    def check_preserved(self, container):
+        expected = PRESERVED[self.source]
+        require(container['Id'] == expected and container['Name'] == '/' + self.original + '-preserved-' + expected[:12]
+                and container['Image'] == OLD_IMAGE and container['State']['Status'] == 'exited'
+                and container['State']['Pid'] == 0 and container['HostConfig']['RestartPolicy']['Name'] == 'no'
+                and len(container['Mounts']) == 1 and container['Mounts'][0]['Source'] == str(self.profile)
+                and container['Mounts'][0]['Destination'] == '/profile', 'profile shared')
 
     def no_other_mounts(self):
-        active = docker('ps', '-q').split()
-        for container in json.loads(docker('inspect', *active)):
-            if container['Id'] == self.old_id:
+        containers = docker('ps', '-aq', '--no-trunc').split()
+        rows = docker('inspect', '--format', '{{.Id}} {{json .Mounts}}', *containers)
+        for line in rows.splitlines():
+            identity, mounts = line.split(' ', 1)
+            if identity == self.old_id:
                 continue
-            for mount in container['Mounts']:
+            for mount in json.loads(mounts):
                 if mount.get('Source'):
                     root = Path(mount['Source']).resolve()
-                    require(not root.is_relative_to(self.profile) and not self.profile.is_relative_to(root), 'profile shared')
+                    if root.is_relative_to(self.profile) or self.profile.is_relative_to(root):
+                        self.check_preserved(inspect(identity))
 
     def launch(self):
         self.check()
+        self.stage = 'SANDBOX'
         args = [*LIMITS, '--memory', '1100m', '--shm-size', '192m', '--security-opt', 'seccomp=' + str(self.policy),
                 '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777', '-e', 'BOOKS_BROWSER_SOURCE=' + self.source]
         print(docker('run', '--rm', '--network', 'none', *args, self.image, 'smoke'), flush=True)
+        self.stage = 'EGRESS'
         self.directory.mkdir(mode=0o700)
         os.chown(self.directory, 1001, 1001)
         self.network_id = docker('network', 'create', '--internal', '--label', 'media.books=browser', self.network)
@@ -167,14 +235,19 @@ class Handoff:
         wait_for(lambda: docker('exec', gateway, 'python3', '-c',
                  'import socket;print(socket.socket().connect_ex((socket.gethostbyname("books-egress"),3128)))') == '0', 'egress unavailable', 8)
         self.no_other_mounts()
-        require(inspect(self.original)['Id'] == self.old_id and self.profile_identity() == self.identity
+        self.stage = 'RELEASE'
+        self.check_launcher(inspect(self.original))
+        require(self.profile_identity() == self.identity
                 and not os.path.lexists(self.marker), 'launcher changed')
-        docker('update', '--restart=no', self.old_id)
+        if self.restart != 'no':
+            docker('update', '--restart=no', self.old_id)
         self.changed = True
+        require(inspect(self.old_id)['HostConfig']['RestartPolicy']['Name'] == 'no', 'restart not disabled')
         docker('exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', STOP_CHROME, 'close')
         wait_for(lambda: not inspect(self.old_id)['State']['Running'], 'launcher did not exit')
         self.released()
         if self.source == 'KXO':
+            self.stage = 'OPERATOR'
             self.await_confirmation()
         else:
             require(not os.path.lexists(self.marker), 'unexpected marker')
@@ -185,14 +258,16 @@ class Handoff:
                          '--mount', 'type=bind,src=/srv/media/books/library/manga,dst=/library/manga,readonly'])
         else:
             args.extend(['-e', 'BOOKS_ZLIBRARY_OWNER_PROFILE=/profile', '-e', 'BOOKS_ZLIBRARY_SINGLE_OWNER=1'])
+        self.stage = 'OWNER_START'
         runtime = docker('create', '--name', self.name, '--network', self.network, *args, self.image, 'serve')
         self.created.append(runtime)
         self.owner_started = True
         docker('start', runtime)
         wait_for(lambda: (self.directory / (self.source.lower() + '.sock')).is_socket() or not inspect(runtime)['State']['Running'], 'bridge not ready')
+        self.stage = 'HEALTH'
         docker('exec', runtime, 'python3', '-m', 'integrations.books.browser_runtime.runtime', 'health')
-        subprocess.run(['docker', 'exec', runtime, 'python3', '-m', 'integrations.books.browser_runtime.runtime', 'status'],
-                       check=True, timeout=90)
+        self.stage = 'STATUS'
+        verify_catalog(runtime, self.source)
         print('BROWSER_LOGIN_SEARCH_OK', self.source, flush=True)
 
     def await_confirmation(self):
@@ -253,6 +328,28 @@ class Handoff:
         require(probe.returncode == 1 and not probe.stdout and not probe.stderr, 'profile holder or incomplete check')
         require(self.profile_identity() == self.identity, 'profile changed during check')
 
+    def clean_display(self):
+        old = inspect(self.old_id)
+        require(self.source == 'ZLIBRARY' and old['Id'] == PRESERVED[self.source]
+                and old['State']['Status'] == 'exited' and old['HostConfig']['RestartPolicy']['Name'] == 'no'
+                and hashlib.sha256(old['Args'][-1].encode()).hexdigest() == LAUNCHERS[self.source], 'display changed')
+        replacement = docker('create', '--pull=never', '--network', self.original, '--init', '--user', 'pwuser',
+                             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--restart=no', '--memory', '2g',
+                             '--memory-swap', '4g', '--cpus', '1.5', '--shm-size', '512m', '--pids-limit', '384',
+                             '--log-driver', 'local', '--log-opt', 'max-file=3', '--log-opt', 'max-size=10m',
+                             '--tmpfs', '/tmp:' + DISPLAY_TMP, '--publish', '127.0.0.1:16087:6080',
+                             '--mount', f'type=bind,src={self.profile},dst=/profile', '-e', 'HOME=/home/pwuser',
+                             '-e', 'DISPLAY=:91', '-e', 'TZ=Asia/Shanghai', '-e', 'LANG=C.UTF-8',
+                             '--entrypoint', '/bin/bash', OLD_IMAGE, *old['Args'])
+        candidate = inspect(replacement)
+        require(candidate['Image'] == old['Image'] and candidate['Args'] == old['Args']
+                and set(candidate['Config']['Env']) == set(old['Config']['Env'])
+                and candidate['HostConfig']['PortBindings'] == old['HostConfig']['PortBindings']
+                and candidate['HostConfig']['Tmpfs'] == {'/tmp': DISPLAY_TMP}, 'display mismatch')
+        docker('rename', self.old_id, self.original + '-preserved-' + self.old_id[:12])
+        docker('rename', replacement, self.original)
+        self.old_id = replacement
+        self.no_other_mounts()
     def restore(self):
         for container in reversed(self.created):
             if inspect(container)['State']['Running']:
@@ -267,12 +364,30 @@ class Handoff:
                     self.verify_marker()
                     self.marker.unlink()
                 require(not os.path.lexists(self.marker), 'unconfirmed marker; do not resume')
+                if self.replace_display:
+                    self.clean_display()
                 docker('start', self.old_id)
-            docker('update', '--restart=unless-stopped', self.old_id)
             wait_for(lambda: inspect(self.old_id)['State']['Running'] and os.path.lexists(self.profile / 'SingletonLock'), 'restore not confirmed')
             wait_for(self.original_healthy, 'original Chrome not confirmed', 20)
-            print('BROWSER_RESTORED', self.source, flush=True)
+            if self.restart != 'no':
+                docker('update', '--restart=' + self.restart, self.old_id)
+            self.check_launcher_after_restore()
+            print('BROWSER_RESTORED', self.source, self.old_id[:12], self.restart, flush=True)
+
+    def check_launcher_after_restore(self):
+        self.replace_display = self.source == 'ZLIBRARY' and self.old_id == PRESERVED[self.source]
+        self.check_launcher(inspect(self.original))
+        self.no_other_mounts()
 
     def original_healthy(self):
-        return subprocess.run(['docker', 'exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', CHROME],
+        probe = CHROME + '''
+import http.client,socket
+connection=http.client.HTTPConnection('127.0.0.1',6080,timeout=2)
+connection.request('HEAD','/vnc.html')
+if connection.getresponse().status!=200: raise SystemExit(1)
+connection.close()
+with socket.create_connection(('127.0.0.1',5901),timeout=2) as client:
+    if not client.recv(12).startswith(b'RFB '): raise SystemExit(1)
+'''
+        return subprocess.run(['docker', 'exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', probe],
                               capture_output=True, timeout=5).returncode == 0

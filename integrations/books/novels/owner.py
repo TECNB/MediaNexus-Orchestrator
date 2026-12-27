@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import browser
+from ..browser_runtime import checks
 
 
 OFFLINE = '专属浏览器未连接或会话不可用，请检查登录和本机桥接服务。'
@@ -56,6 +57,8 @@ class OwnerClient:
         with self.connect() as stream:
             send(stream, [action, value])
             reply = read(stream, 14 * 1024 * 1024)
+            if isinstance(reply, dict) and reply.get('ok') is False:
+                raise browser.Unavailable(str(checks.Failure(reply.get('code'))))
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise browser.Unavailable(OFFLINE)
             if action == 'search' and isinstance(reply.get('result'), list):
@@ -130,6 +133,16 @@ def serve(context):
     serve_socket(socket_path(), lambda stream: dispatch(context, stream))
 
 
+def respond(stream, handler):
+    try:
+        handler(stream)
+    except Exception as error:
+        if os.environ.get('BOOKS_READ_ONLY') != 'true':
+            raise
+        code = error.code if isinstance(error, checks.Failure) else 'OWNER_FAILED'
+        send(stream, {'ok': False, 'code': code})
+
+
 def serve_socket(path, handler):
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
@@ -147,9 +160,9 @@ def serve_socket(path, handler):
                     connection.settimeout(15)
                     try:
                         with connection.makefile('rwb') as stream:
-                            handler(stream)
-                    except Exception as error:
-                        print('BROWSER_REQUEST_FAILED', type(error).__name__, flush=True)
+                            respond(stream, handler)
+                    except Exception:
+                        print('BROWSER_REQUEST_FAILED IPC_FAILED', flush=True)
                         continue
         finally:
             if os.path.lexists(path) and os.path.samestat(bound, path.lstat()):

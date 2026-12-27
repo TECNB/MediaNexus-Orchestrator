@@ -22,7 +22,9 @@ class OwnerTests(unittest.TestCase):
         self.context = Mock()
         self.page = self.context.new_page.return_value
         self.page.url = browser.ORIGINS[ZLIB] + '/'
-        self.page.locator.side_effect = lambda selector: Mock(count=lambda: int('captcha' not in selector))
+        self.page.goto.return_value.request = None
+        self.page.title.return_value = '合成书目'
+        self.page.locator.side_effect = lambda selector: Mock(count=lambda: int('logout' in selector))
 
     @contextmanager
     def bridge(self):
@@ -30,7 +32,7 @@ class OwnerTests(unittest.TestCase):
             connection, _ = listener.accept()
             with connection, connection.makefile('rwb') as stream:
                 connection.settimeout(2)
-                owner.dispatch(self.context, stream)
+                owner.respond(stream, lambda channel: owner.dispatch(self.context, channel))
 
         with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
             path = owner.socket_path()
@@ -76,10 +78,11 @@ class OwnerTests(unittest.TestCase):
 
     def test_no_login_no_success_or_secret_echo(self):
         self.page.url = browser.ORIGINS[ZLIB] + '/login'
-        with self.assertRaises(browser.Unavailable), self.bridge():
+        with patch.dict(os.environ, BOOKS_READ_ONLY='true'), self.bridge():
             result = handle('search', dict(source=ZLIB, query='星河'))
             self.assertFalse(result['available'])
             self.assertEqual([], result['books'])
+            self.assertIn('登录页面', result['message'])
         self.page.close.assert_called_once()
 
     def test_only_fixed_actions_and_references(self):

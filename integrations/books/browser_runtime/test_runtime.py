@@ -12,6 +12,37 @@ from . import assets, bridge, handoff, runtime
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_preserved_requires_known_stopped_identity(self):
+        transfer = handoff.Handoff('KXO', None, None, self.directory)
+        identity = handoff.PRESERVED['KXO']
+        old = dict(Id=identity, Name='/' + transfer.original + '-preserved-' + identity[:12], Image=handoff.OLD_IMAGE,
+                   State=dict(Status='exited', Pid=0), HostConfig=dict(RestartPolicy=dict(Name='no')),
+                   Mounts=[dict(Source=str(transfer.profile), Destination='/profile')])
+        transfer.check_preserved(old)
+        for change in [dict(Id='b' * 64), dict(State=dict(Status='running', Pid=123)), dict(Name='/' + transfer.original),
+                       dict(HostConfig=dict(RestartPolicy=dict(Name='unless-stopped'))), dict(Mounts=[])]:
+            with self.assertRaises(ValueError):
+                transfer.check_preserved({**old, **change})
+
+    def test_restore_snapshot_after_health(self):
+        for source, policy in [('KXO', 'no'), ('ZLIBRARY', 'unless-stopped')]:
+            transfer = handoff.Handoff(source, None, None, self.directory)
+            transfer.profile = self.profile
+            transfer.changed = True
+            transfer.replace_display = source == 'ZLIBRARY'
+            transfer.old_id = 'a' * 64
+            transfer.restart = policy
+            events = []
+            with patch.object(handoff, 'inspect', return_value={'State': {'Running': False}}), \
+                    patch.object(transfer, 'released', side_effect=lambda returning: events.append('released')), \
+                    patch.object(transfer, 'clean_display', side_effect=lambda: events.append('clean')), \
+                    patch.object(handoff, 'wait_for', side_effect=lambda *args: events.append('health')), \
+                    patch.object(handoff, 'docker', side_effect=lambda *args: events.append(' '.join(args[:-1]))), \
+                    patch.object(transfer, 'check_launcher_after_restore'):
+                transfer.restore()
+            self.assertEqual(events, ['released', 'start', 'health', 'health'] if source == 'KXO' else
+                             ['released', 'clean', 'start', 'health', 'health', 'update --restart=unless-stopped'])
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

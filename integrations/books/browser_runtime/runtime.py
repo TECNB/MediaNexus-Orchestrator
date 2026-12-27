@@ -2,6 +2,7 @@ import fcntl
 import os
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from .. import manga
 from ..manga.ownership import exclusive_profile, mount_identity
 from ..novels import owner
 from .bridge import endpoint, kxo_query, request
+from . import checks
 
 
 def require(condition):
@@ -144,6 +146,41 @@ def stop(signum, frame):
     raise SystemExit(0)
 
 
+def probe(source):
+    require(source in ('KXO', 'ZLIBRARY'))
+    stage = 'LOGIN'
+    try:
+        result = request(source, 'status')
+        if not (result is True if source == 'ZLIBRARY' else isinstance(result, dict) and result.get('available') is True):
+            raise checks.Failure('LOGIN_UNKNOWN')
+        print('BROWSER_LOGIN_OK', source, flush=True)
+        stage = 'SEARCH'
+        catalog = request(source, 'search', '三体' if source == 'ZLIBRARY' else '柯南')
+        if source == 'KXO':
+            catalog = catalog.get('books') if isinstance(catalog, dict) else None
+        if not isinstance(catalog, list):
+            raise checks.Failure('SEARCH_PARSE')
+        if not catalog:
+            raise checks.Failure('SEARCH_EMPTY')
+        if source == 'KXO':
+            valid = all(isinstance(book, dict) and book.get('bookId') and book.get('title') for book in catalog)
+        else:
+            valid = all(isinstance(book, list) and len(book) == 3 and book[0]
+                        and isinstance(book[2], list) and book[2] for book in catalog)
+        if not valid:
+            raise checks.Failure('SEARCH_PARSE')
+        print('BROWSER_SEARCH_OK', source, flush=True)
+        return
+    except checks.Failure as error:
+        code = error.code
+    except (socket.timeout, TimeoutError):
+        code = 'IPC_TIMEOUT'
+    except Exception:
+        code = 'IPC_FAILED'
+    print('BROWSER_PROBE_FAILED', stage, code, flush=True)
+    raise SystemExit(1)
+
+
 def main():
     os.umask(0o077)
     source = os.environ['BOOKS_BROWSER_SOURCE']
@@ -152,11 +189,7 @@ def main():
         require(request(source, 'health') is True)
         return
     if command == 'status':
-        result = request(source, 'status')
-        require(result is True if source == 'ZLIBRARY' else result.get('available') is True)
-        print('BROWSER_LOGIN_OK', source, flush=True)
-        catalog = request(source, 'search', '三体' if source == 'ZLIBRARY' else '柯南')
-        require(bool(catalog) if source == 'ZLIBRARY' else bool(catalog['books']))
+        probe(source)
         return
     signal.signal(signal.SIGTERM, stop)
     Path('/tmp/home').mkdir(mode=0o700, exist_ok=True)

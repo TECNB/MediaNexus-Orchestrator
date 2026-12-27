@@ -12,4 +12,5 @@
 !novels/browser.py
 !novels/owner.py
 !browser_runtime/bridge.py
+!browser_runtime/checks.py
 **/test_*.py

@@ -1,6 +1,7 @@
 **
 !browser_runtime/requirements.txt
 !browser_runtime/bridge.py
+!browser_runtime/checks.py
 !browser_runtime/runtime.py
 !browser_runtime/egress.py
 !novels/__init__.py

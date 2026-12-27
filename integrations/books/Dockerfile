@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 BOOKS_READ_ONLY=true BOOKS_WORK
 COPY worker.py probe.py integrations/books/
 COPY novels/public_catalog.py integrations/books/novels/
 COPY novels/__init__.py novels/browser.py novels/owner.py integrations/books/novels/
-COPY browser_runtime/bridge.py integrations/books/browser_runtime/
+COPY browser_runtime/bridge.py browser_runtime/checks.py integrations/books/browser_runtime/
 COPY quark/__init__.py quark/inventory.py quark/smartstrm.py integrations/books/quark/
 COPY inspection/__init__.py inspection/epub.py inspection/refresh.py inspection/shelf.py integrations/books/inspection/
 COPY manga/__init__.py manga/inventory.py manga/ownership.py manga/catalog.py integrations/books/manga/

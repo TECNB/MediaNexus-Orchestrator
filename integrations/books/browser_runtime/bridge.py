@@ -5,6 +5,7 @@ import stat
 from pathlib import Path
 
 from ..novels import owner
+from . import checks
 
 
 def endpoint(source):
@@ -33,6 +34,8 @@ def request(source, action, value=None):
         with connection.makefile('rwb') as stream:
             owner.send(stream, [action, value])
             reply = owner.read(stream, 8 * 1024 * 1024)
+    if isinstance(reply, dict) and reply.get('ok') is False:
+        raise checks.Failure(reply.get('code'))
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         raise ValueError('browser unavailable')
     return reply['result']
@@ -58,6 +61,10 @@ def manga_request(action, payload):
         if not isinstance(result, dict):
             raise ValueError('invalid manga response')
         return result
+    except checks.Failure as error:
+        if action == 'status':
+            return dict(available=False, message=str(error))
+        raise
     except (OSError, ValueError, KeyError, owner.browser.Unavailable):
         if action == 'status':
             return dict(available=False, message='漫画专属浏览器未连接')

@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from ..browser_runtime import checks
+
 
 ZLIB = 'ZLIBRARY'
 LIGHT = 'LIGHT_NOVEL'
@@ -69,17 +71,20 @@ def check_library(page):
         return page.call('status')
     visit(page, ZLIB, '/')
     page.locator('#searchFieldx').first.wait_for(state='attached')
+    checks.guard(page, ORIGINS[ZLIB])
     return True
 
 
 def visit(page, source, path):
+    if source == ZLIB:
+        checks.authenticated(page, ORIGINS[source], path, 12000, lambda current: current.locator(
+            'a[href*="logout"], [data-action="logout"]').count())
+        return
     response = page.goto(ORIGINS[source] + path, wait_until='domcontentloaded')
     if not response or not response.ok or not page.url.startswith(ORIGINS[source] + '/'):
         raise Unavailable('来源拒绝访问或暂时不可用，请稍后重新检查。')
     if page.locator('iframe[src*="captcha"], #challenge-form').count() or '/login' in page.url:
         raise Unavailable('请在独立浏览器完成登录或验证，再重新搜索。')
-    if source == ZLIB and not page.locator('a[href*="logout"], [data-action="logout"]').count():
-        raise Unavailable('未能确认 Z-Library 登录状态，请在独立浏览器检查登录。')
 
 
 def loaded_images(page):
@@ -138,9 +143,11 @@ def z_books(page, query):
     visit(page, ZLIB, '/s/' + quote(query, safe=''))
     page.locator('#searchFieldx').first.wait_for(state='attached')
     cards = page.locator('z-bookcard')
+    checks.guard(page, ORIGINS[ZLIB])
     if not cards.count() and not page.get_by_text(re.compile('未找到|没有找到|No results', re.I)).count():
-        raise Unavailable('未能识别搜索结果，请检查登录或来源页面。')
+        raise checks.Failure('SEARCH_PARSE')
     grouped = {}
+    recognized = False
     for card in cards.all()[:30]:
         fields = card.evaluate('''card => {
             const field = key => card.getAttribute(key) || card.querySelector(`[slot="${key}"]`)?.textContent || ''
@@ -149,6 +156,7 @@ def z_books(page, query):
         title, author, extension, path, language, size = fields
         title, author = text(title), text(author)
         match = re.fullmatch(r'/book/(\d+)/([a-zA-Z0-9]+)(?:/[^?#/]*)?/?', path)
+        recognized |= bool(title and extension.strip() and match)
         if not title or extension.strip().lower() != 'epub' or not match:
             continue
         identity = '/book/' + '/'.join(match.groups())
@@ -158,6 +166,9 @@ def z_books(page, query):
         if not any(row['ref'] == identity for row in editions):
             editions.append(dict(ref=identity, label=title, language=text(language), size=text(size),
                                  cover=image(card.locator('img'), responses) if responses is not None else None))
+    checks.guard(page, ORIGINS[ZLIB])
+    if cards.count() and not recognized:
+        raise checks.Failure('SEARCH_PARSE')
     return [(name, author, rows) for (name, author, _), rows in grouped.items()]
 
 
