@@ -12,9 +12,10 @@ import tempfile
 import time
 from pathlib import Path
 
-import yaml
-
-from browser_runtime import handoff
+if __package__:
+    from .browser_runtime import handoff
+else:
+    from browser_runtime import handoff
 
 
 SITE = Path('/srv/media/replicas/runtime/website-stage1')
@@ -94,6 +95,8 @@ def switch(service, image):
 
 
 def prepare_compose(original):
+    import yaml
+
     config = yaml.safe_load(original)
     java = config['services'][JAVA]
     network = {'external': True, 'name': NETWORK}
@@ -240,7 +243,18 @@ def start_worker(image, token, folder, shared, owners):
     print('BOOKS_AUTH_DIRECTORY_QUARK_OK', flush=True)
 
 
-def install(backend, frontend):
+def browser_sources(mode):
+    if mode == 'false':
+        return ()
+    if mode == 'true':
+        return ('KXO', 'ZLIBRARY')
+    require(mode in ('KXO', 'ZLIBRARY'), 'invalid browser selection')
+    return (mode,)
+
+
+def install(backend, frontend, mode):
+    require(mode == os.environ.get('BOOKS_HANDOFF'), 'browser selection mismatch')
+    browsers = browser_sources(mode)
     for repo, revision in [('MediaNexus-Orchestrator', backend), ('MediaNexus', frontend)]:
         require(re.fullmatch('[a-f0-9]{40}', revision) and run('git', '-C', str(ROOT / repo), 'rev-parse', 'HEAD') == revision
                 and not run('git', '-C', str(ROOT / repo), 'status', '--porcelain'), 'source mismatch')
@@ -271,7 +285,6 @@ def install(backend, frontend):
         require(network['Internal'] and network['Labels'].get('media.books') == 'readonly' and
                 all(row['Name'] in (WORKER, 'oracle-medianexus-orchestrator') for row in network['Containers'].values()), 'network ownership')
     context = Path(__file__).resolve().parent
-    browsers = os.environ.get('BOOKS_HANDOFF') == 'true'
     retained = existing_shelf(backend, {**shared, **private}) if browsers and previous_broker else None
     broker = None if retained else build('medianexus-books-shelf', backend, context, 'Shelf.Dockerfile')
     worker = build('medianexus-books', backend, context)
@@ -289,6 +302,7 @@ def install(backend, frontend):
     folder = Path(tempfile.mkdtemp(prefix='books-runtime-', dir=SITE))
     owners = []
     switched = []
+    configuring = False
     token = secrets.token_hex(32)
     if previous_broker and not retained:
         run('docker', 'stop', BROKER)
@@ -302,8 +316,10 @@ def install(backend, frontend):
                     browser, policy = handoff.build(Path(assets), backend)
                 except Exception as error:
                     print('BROWSERS_DISABLED_BUILD', type(error).__name__, flush=True)
+                    if len(browsers) == 1:
+                        raise RuntimeError('single browser build failed') from None
                 else:
-                    for source in handoff.ORIGINAL:
+                    for source in browsers:
                         owner = handoff.Handoff(source, browser, policy, folder)
                         started = time.monotonic()
                         try:
@@ -316,17 +332,22 @@ def install(backend, frontend):
                             except Exception as recovery:
                                 print('BROWSER_RECOVERY_REQUIRED', source, type(recovery).__name__, flush=True)
                                 raise
+                            if len(browsers) == 1:
+                                raise RuntimeError('single browser handoff failed') from None
                         else:
                             owners.append(owner)
                         finally:
                             print('BROWSER_HANDOFF_MS', source, round((time.monotonic() - started) * 1000), flush=True)
+        sources = ','.join(owner.source for owner in owners)
+        if len(browsers) == 1:
+            require(sources == mode, 'single browser not confirmed')
         if not existed:
             run('docker', 'network', 'create', '--internal', '--label', 'media.books=readonly', NETWORK)
         if previous:
             run('docker', 'stop', WORKER)
             run('docker', 'rename', WORKER, saved)
         start_worker(worker, token, retained or folder, shared, owners)
-        sources = ','.join(owner.source for owner in owners)
+        configuring = True
         atomic(SITE / 'books.env', (f'BOOKS_WORKER_TOKEN={token}\nBOOKS_READ_ONLY=true\nBOOKS_MANGA_CRON=-\n'
                                     f'BOOKS_BROWSER_SOURCES={sources}\nBOOKS_QUERY_SECONDS=50\n').encode())
         atomic(SITE / 'compose.yaml', config)
@@ -343,11 +364,12 @@ def install(backend, frontend):
             confirm_admin(folder, owners, backend)
     except BaseException:
         print('RESTORING_PREVIOUS_SITE', flush=True)
-        for name in files:
-            if name in before:
-                atomic(SITE / name, before[name])
-            else:
-                (SITE / name).unlink(missing_ok=True)
+        if configuring:
+            for name in files:
+                if name in before:
+                    atomic(SITE / name, before[name])
+                else:
+                    (SITE / name).unlink(missing_ok=True)
         current = run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()
         if WORKER in current and (not previous or saved in current):
             require(docker('inspect', WORKER)['Image'] == worker, 'worker changed')

@@ -1,6 +1,6 @@
 # 专属浏览器交接
 
-只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books --books-browsers` 预演，通过后去掉 `--dry-run`。安装器不创建归属标记，不接管已有 owner。无交接参数不动旧启动器；已有 owner 的后续发布必须先制定保留或收回计划，不能并行挂载。
+只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books --books-browser KXO` 预演，通过后只去掉 `--dry-run`。单项只接受 `KXO` 或 `ZLIBRARY`；单项构建或交接失败立即中止并恢复本次变更，不切换站点。旧 `--books-browsers` 仍为全量逐项尝试，拒绝重复或混用。默认不交接。安装器不创建归属标记，不接管已有 owner；任意来源已有 owner 均须先制定保留或收回计划。未选来源不参与启动、交接、管理员回执或回退。选中桌面在预检和关闭前均须至少空闲 60 秒且无活动 VNC 或 Web 连接；无法核实即停止。
 
 `assets.py` 核对本机 MCR Playwright Python 1.65.3 noble ARM64 基础镜像 ID 和构建后层前缀；仅取固定 PyPI wheel（`requirements.txt` SHA-256）与 Microsoft 官方 seccomp（固定 SHA-256，漂移拒绝）。独立 wheels 上下文断网安装。策略只限该容器：保留 Chromium 沙箱与 AppArmor，允许沙箱内部 chroot、拒绝 io_uring、clone3 返回 ENOSYS；UID/GID 1001、全删能力、禁止提权、只读根、独立 tmpfs。无宿主端口、调试端口、Docker 接口和个人登录副本。每源独立内部网络，只通过无卷网关 CONNECT 对应站点 HTTPS，worker 只读挂 0700 目录内的 0600 Unix socket。
 

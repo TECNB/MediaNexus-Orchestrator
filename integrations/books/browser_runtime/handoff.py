@@ -53,6 +53,15 @@ def numbers(window,name,kind):
 windows=numbers(root,'_NET_CLIENT_LIST','WINDOW')
 if len(windows)!=1 or numbers(windows[0],'_NET_WM_PID','CARDINAL')!=targets: raise SystemExit(5)
 if atom('WM_DELETE_WINDOW') not in numbers(windows[0],'WM_PROTOCOLS','ATOM'): raise SystemExit(6)
+from ctypes import Structure
+class ScreenInfo(Structure):
+    _fields_=[('window',c_ulong),('state',c_int),('kind',c_int),('until',c_ulong),('idle',c_ulong),('mask',c_ulong)]
+info=ScreenInfo()
+if not CDLL('libXss.so.1').XScreenSaverQueryInfo(display,c_ulong(root),byref(info)) or info.idle<60000: raise SystemExit(8)
+for table in ('tcp','tcp6'):
+    for line in pathlib.Path('/proc/net',table).read_text().splitlines()[1:]:
+        fields=line.split()
+        if int(fields[1].split(':')[1],16) in (5901,6080) and fields[3] not in ('0A','06'): raise SystemExit(9)
 if sys.argv[1]=='close':
     event=(c_ulong*24)(33,0,0,display.value,windows[0],atom('WM_PROTOCOLS'),32,atom('WM_DELETE_WINDOW'),0)
     if not xlib.XSendEvent(display,c_ulong(windows[0]),0,0,byref(event)): raise SystemExit(7)
@@ -222,12 +231,19 @@ class Handoff:
 
     def no_other_mounts(self):
         containers = docker('ps', '-aq', '--no-trunc').split()
-        rows = docker('inspect', '--format', '{{.Id}} {{json .Mounts}}', *containers)
+        rows = docker('inspect', '--format', '{{.Id}} {{.State.Pid}} {{json .Mounts}}', *containers)
+        sibling = '/srv/media/books/' + ORIGINAL['ZLIBRARY' if self.source == 'KXO' else 'KXO']
         for line in rows.splitlines():
-            identity, mounts = line.split(' ', 1)
+            identity, pid, mounts = line.split(' ', 2)
             if identity == self.old_id:
                 continue
             for mount in json.loads(mounts):
+                if mount.get('Source') == sibling and mount['Destination'] == '/profile':
+                    if int(pid):
+                        records = Path('/proc', pid, 'mountinfo').read_text().splitlines()
+                        roots = [entry.split()[3] for entry in records if entry.split()[4] == '/profile']
+                        require(roots == [sibling.removeprefix('/srv/media')], 'unexpected sibling mount')
+                    continue
                 if mount.get('Source'):
                     root = Path(mount['Source']).resolve()
                     if root.is_relative_to(self.profile) or self.profile.is_relative_to(root):
