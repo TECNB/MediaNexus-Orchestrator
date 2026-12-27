@@ -78,7 +78,7 @@ def check_library(page):
 def visit(page, source, path):
     if source == ZLIB:
         checks.authenticated(page, ORIGINS[source], path, 12000, lambda current: current.locator(
-            'a[href*="logout"], [data-action="logout"]').count())
+            'a[href*="logout"], [data-action="logout"]').count(), diagnose=True)
         return
     response = page.goto(ORIGINS[source] + path, wait_until='domcontentloaded')
     if not response or not response.ok or not page.url.startswith(ORIGINS[source] + '/'):

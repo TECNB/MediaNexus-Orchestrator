@@ -139,8 +139,11 @@ def respond(stream, handler):
     except Exception as error:
         if os.environ.get('BOOKS_READ_ONLY') != 'true':
             raise
-        code = error.code if isinstance(error, checks.Failure) else 'OWNER_FAILED'
-        send(stream, {'ok': False, 'code': code})
+        failure = error if isinstance(error, checks.Failure) else checks.Failure('OWNER_FAILED')
+        reply = {'ok': False, 'code': failure.code}
+        if failure.status is not None:
+            reply['status'] = failure.status
+        send(stream, reply)
 
 
 def serve_socket(path, handler):

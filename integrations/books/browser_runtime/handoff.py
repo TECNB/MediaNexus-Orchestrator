@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -89,6 +90,14 @@ def verify_catalog(runtime, source):
         stage = 'SEARCH' if confirmed else 'LOGIN'
         code = next((key for key in checks.REASONS if f'BROWSER_PROBE_FAILED {stage} {key}'.encode() in lines),
                     'IPC_FAILED')
+        if source == 'ZLIBRARY':
+            prefix = f'BROWSER_PROBE_FAILED {stage} '.encode()
+            failures = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+            match = re.fullmatch(rb'HTTP_REJECTED ([1345][0-9]{2})', failures[0]) if len(failures) == 1 else None
+            if match:
+                status = int(match.group(1))
+                print('BROWSER_PROBE_FAILED', source, stage, 'HTTP_REJECTED', status, flush=True)
+                raise checks.Failure('HTTP_REJECTED', status)
         print('BROWSER_PROBE_FAILED', source, stage, code, flush=True)
         raise checks.Failure(code)
 

@@ -35,7 +35,7 @@ def request(source, action, value=None):
             owner.send(stream, [action, value])
             reply = owner.read(stream, 8 * 1024 * 1024)
     if isinstance(reply, dict) and reply.get('ok') is False:
-        raise checks.Failure(reply.get('code'))
+        raise checks.Failure(reply.get('code'), reply.get('status') if source == 'ZLIBRARY' else None)
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         raise ValueError('browser unavailable')
     return reply['result']

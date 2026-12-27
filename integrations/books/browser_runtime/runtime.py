@@ -149,6 +149,7 @@ def stop(signum, frame):
 def probe(source):
     require(source in ('KXO', 'ZLIBRARY'))
     stage = 'LOGIN'
+    status = None
     try:
         result = request(source, 'status')
         if not (result is True if source == 'ZLIBRARY' else isinstance(result, dict) and result.get('available') is True):
@@ -173,11 +174,13 @@ def probe(source):
         return
     except checks.Failure as error:
         code = error.code
+        if source == 'ZLIBRARY':
+            status = error.status
     except (socket.timeout, TimeoutError):
         code = 'IPC_TIMEOUT'
     except Exception:
         code = 'IPC_FAILED'
-    print('BROWSER_PROBE_FAILED', stage, code, flush=True)
+    print('BROWSER_PROBE_FAILED', stage, code, *(() if status is None else (status,)), flush=True)
     raise SystemExit(1)
 
 

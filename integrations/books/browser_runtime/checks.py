@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 REASONS = {
     'NAVIGATION': '来源页面未能打开，请检查受限出口和站点响应。',
+    'NO_RESPONSE': '页面导航未返回响应。',
     'HTTP_REJECTED': '来源未返回成功响应。',
     'ORIGIN_REJECTED': '页面离开了允许的站点，已停止。',
     'CHALLENGE': '来源要求人工验证，已停止。',
@@ -19,12 +20,14 @@ REASONS = {
 
 
 class Failure(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, status=None):
         self.code = code if isinstance(code, str) and code in REASONS else 'OWNER_FAILED'
+        self.status = status if (self.code == 'HTTP_REJECTED' and type(status) is int
+                                 and 100 <= status <= 599 and not 200 <= status < 300) else None
         super().__init__(REASONS[self.code])
 
 
-def response_ok(page, response, origin):
+def response_ok(page, response, origin, *, diagnose=False):
     if not page.url.startswith(origin + '/'):
         raise Failure('ORIGIN_REJECTED')
     request = response.request if response else None
@@ -33,7 +36,9 @@ def response_ok(page, response, origin):
             raise Failure('ORIGIN_REJECTED')
         request = request.redirected_from
     if not response or not response.ok:
-        raise Failure('HTTP_REJECTED')
+        if diagnose and response is None:
+            raise Failure('NO_RESPONSE')
+        raise Failure('HTTP_REJECTED', getattr(response, 'status', None) if diagnose else None)
 
 
 def guard(page, origin):
@@ -48,13 +53,13 @@ def guard(page, origin):
         raise Failure('LOGIN_REQUIRED')
 
 
-def authenticated(page, origin, path, budget_ms, signed_in):
+def authenticated(page, origin, path, budget_ms, signed_in, *, diagnose=False):
     deadline = time.monotonic() + budget_ms / 1000
     try:
         response = page.goto(origin + path, wait_until='domcontentloaded', timeout=budget_ms)
     except Exception:
         raise Failure('NAVIGATION') from None
-    response_ok(page, response, origin)
+    response_ok(page, response, origin, diagnose=diagnose)
     while time.monotonic() < deadline:
         guard(page, origin)
         if signed_in(page):
