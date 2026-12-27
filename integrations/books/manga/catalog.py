@@ -23,13 +23,13 @@ def text(value):
 
 def remaining_bytes(visible):
     compact = ''.join(unicodedata.normalize('NFKC', visible).split())
-    values = re.findall(r'VIP每月額度:(\d{1,8}\.\d)M[|,;。·、.()\[\]/-]*剩餘:(\d{1,8}\.\d)M', compact)
+    values = re.findall(r'VIP每月額度:([0-9]{1,8}\.[0-9])M[|,;。·、.()\[\]/-]*剩餘:([0-9]{1,8}\.[0-9])M(?![a-zA-Z0-9])', compact)
     if (len(values) != 1 or compact.count('VIP每月額度:') != 1 or re.search('登入|登錄|登录', compact)
             or not re.search('VIP開通日期.*VIP期限至.*VIP額度:每月.*VIP每月額度:', compact)):
         return None
     total, left = map(Decimal, values[0])
-    used = re.findall(r'本月已[|,;。·、.()\[\]/-]*用VIP額度:(\d{1,8}\.\d)M', compact)
-    if len(used) > 1 or (used and Decimal(used[0]) + left != total):
+    used = re.findall(r'本月已[|,;。·、.()\[\]/-]*用VIP額度:([0-9]{1,8}\.[0-9])M(?=VIP每月額度:|[^a-zA-Z0-9]|$)', compact)
+    if len(used) != compact.count('用VIP額度:') or len(used) > 1 or (used and Decimal(used[0]) + left != total):
         return None
     return int(left * 1024**2) if left <= total else None
 

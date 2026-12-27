@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import time
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -53,20 +54,92 @@ def visit(page, path):
     require(not re.search('驗證碼|验证码|人機驗證|Just a moment', page.title(), re.I))
 
 
+PAGE_STATE = r'''() => {
+    const controls = document.querySelectorAll('a,button,[role="link"],[role="button"],input[type="submit"],input[type="button"]');
+    for (const control of controls) {
+        if (!control.getClientRects().length || getComputedStyle(control).visibility === 'hidden') continue;
+        const labels = [control.innerText, control.getAttribute('aria-label'), control.getAttribute('value'), control.title];
+        if (labels.some(label => /^(登入|登錄|登录)$/.test((label || '').replace(/\s/g, '')))) return 'login';
+    }
+'''
+
+CONTROL_STATE = PAGE_STATE + 'return true; }'
+PAGE_STATE += "if (document.readyState !== 'complete' || !document.body) return false;"
+HOME_STATE = PAGE_STATE + 'return true; }'
+ACCOUNT_STATE = PAGE_STATE + r'''
+    const visible = document.body.innerText;
+    if (new TextEncoder().encode(visible).length > 256 * 1024) return 'ambiguous';
+    const body = visible.normalize('NFKC').replace(/\s/g, '');
+    const labels = ['VIP開通日期', 'VIP期限至', 'VIP額度:每月', 'VIP每月額度:'];
+    let previous = -1;
+    for (const label of labels) {
+        const position = body.indexOf(label);
+        if (position !== body.lastIndexOf(label)) return 'ambiguous';
+        if (position < 0) return false;
+        if (position <= previous) return 'ambiguous';
+        previous = position;
+    }
+    const quota = body.slice(previous).split(/免費每月額度:|額外額度剩餘:/, 1)[0];
+    if (quota.indexOf('剩餘:') !== quota.lastIndexOf('剩餘:')) return 'ambiguous';
+    const pair = /^VIP每月額度:([0-9]{1,8}\.[0-9])M[|,;。·、.()\[\]/-]*剩餘:([0-9]{1,8}\.[0-9])M(?![a-zA-Z0-9])/.exec(quota);
+    if (!pair) return /[0-9]M[a-zA-Z0-9]/.test(quota) ? 'ambiguous' : false;
+    const tenths = value => Number(value.replace('.', ''));
+    const total = tenths(pair[1]);
+    const left = tenths(pair[2]);
+    if (left > total) return 'ambiguous';
+    if (body.includes('用VIP額度:')) {
+        const used = /本月已[|,;。·、.()\[\]/-]*用VIP額度:([0-9]{1,8}\.[0-9])M(?=VIP每月額度:|[^a-zA-Z0-9]|$)/.exec(body);
+        if (!used || used.index >= previous || body.indexOf('用VIP額度:') !== body.lastIndexOf('用VIP額度:')
+            || tenths(used[1]) + left !== total) return 'ambiguous';
+    }
+    return true;
+}'''
+
+
+def page_ready(page, path, script):
+    if page.url != ORIGIN + path:
+        raise checks.Failure('LOGIN_UNKNOWN')
+    state = page.evaluate(script)
+    if state == 'login':
+        raise checks.Failure('LOGIN_REQUIRED')
+    if state == 'ambiguous' or page.url != ORIGIN + path:
+        raise checks.Failure('LOGIN_UNKNOWN')
+    return state is True
+
+
+def remaining_ms(deadline):
+    remaining = int((deadline - time.monotonic()) * 1000)
+    if remaining <= 0:
+        raise checks.Failure('LOGIN_TIMEOUT')
+    return remaining
+
+
+def guard_results(page):
+    checks.guard(page, ORIGIN)
+    if page.evaluate(CONTROL_STATE) is not True:
+        raise checks.Failure('LOGIN_REQUIRED')
+
+
 def check_login(page):
-    checks.authenticated(page, ORIGIN, '/', 10000, lambda current: current.evaluate(
-        '() => /登出|退出登录|退出登錄/.test(document.body?.innerText || "")'))
+    checks.authenticated(page, ORIGIN, '/my.php', 10000,
+                         lambda current: page_ready(current, '/my.php', ACCOUNT_STATE))
 
 
 def search(page, query):
     require(isinstance(query, str) and 0 < len(query.strip()) <= 80)
+    deadline = time.monotonic() + 10
     check_login(page)
+    checks.authenticated(page, ORIGIN, '/', remaining_ms(deadline),
+                         lambda current: page_ready(current, '/', HOME_STATE))
     field = page.locator('input[type=search]:visible, input[name=key]:visible, input[name=keyword]:visible, input[placeholder*=搜]:visible')
-    field.fill(query.strip())
-    with page.expect_navigation(wait_until='domcontentloaded') as navigation:
-        field.press('Enter')
-    checks.response_ok(page, navigation.value, ORIGIN)
+    field.fill(query.strip(), timeout=remaining_ms(deadline))
     checks.guard(page, ORIGIN)
+    if not page_ready(page, '/', HOME_STATE):
+        raise checks.Failure('LOGIN_UNKNOWN')
+    with page.expect_navigation(wait_until='domcontentloaded') as navigation:
+        field.press('Enter', timeout=remaining_ms(deadline))
+    checks.response_ok(page, navigation.value, ORIGIN)
+    guard_results(page)
     require(page.url.startswith(ORIGIN + '/') and urlsplit(page.url).path != '/getdownurl.php')
     page.wait_for_function(r'''() => document.querySelector('a[href*="/c/"]') || /沒有找到|没有找到|查無結果/.test(document.body.innerText)''')
     anchors = page.locator('a[href*="/c/"]').evaluate_all('''links => links.map(link => ({
@@ -78,7 +151,7 @@ def search(page, query):
         if match and anchor.get('title'):
             book = match[1]
             books.setdefault(book, dict(bookId=book, title=text(anchor['title'])))
-    checks.guard(page, ORIGIN)
+    guard_results(page)
     if not books and (anchors or not re.search('沒有找到|没有找到|查無結果', page.locator('body').inner_text())):
         raise checks.Failure('SEARCH_PARSE')
     return {'books': list(books.values())}
