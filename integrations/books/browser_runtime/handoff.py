@@ -13,15 +13,45 @@ ORIGINAL = {'KXO': 'oracle-books-browser', 'ZLIBRARY': 'oracle-zlibrary-browser'
 OLD_IMAGE = 'sha256:4ffa679a740ba512b4066d10a9d3c870e8761a3bb2b8468ebb80a12326285d3d'
 LIMITS = ['--init', '--read-only', '--user', '1001:1001', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
           '--cpus', '1', '--pids-limit', '160', '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
-STOP_CHROME = '''import os,signal,pathlib
+CHROME = '''import os,pathlib
 targets=[]
 for proc in pathlib.Path('/proc').glob('[0-9]*'):
     try: args=(proc/'cmdline').read_bytes().split(b'\\0')
     except (FileNotFoundError,PermissionError,ProcessLookupError): continue
     if (args[0]==b'/ms-playwright/chromium-1255/chrome-linux-arm64/chrome' and b'--user-data-dir=/profile' in args
             and not any(arg.startswith(b'--type=') for arg in args)): targets.append(int(proc.name))
-if len(targets)!=1: raise SystemExit(1)
-os.kill(targets[0],signal.SIGTERM)'''
+if len(targets)!=1 or os.readlink('/profile/SingletonLock')!=os.uname().nodename+'-'+str(targets[0]): raise SystemExit(1)
+'''
+STOP_CHROME = CHROME + '''
+from ctypes import CDLL, POINTER, byref, c_int, c_ulong, c_void_p, cast
+import sys
+xlib=CDLL('libX11.so.6')
+xlib.XOpenDisplay.restype=c_void_p
+display=c_void_p(xlib.XOpenDisplay(None))
+if not display: raise SystemExit(2)
+xlib.XDefaultRootWindow.restype=c_ulong
+root=xlib.XDefaultRootWindow(display)
+def atom(name):
+    value=xlib.XInternAtom(display,name.encode('ascii'),1)
+    if not value: raise SystemExit(3)
+    return value
+def numbers(window,name,kind):
+    actual,width,count,remaining,data=c_ulong(),c_int(),c_ulong(),c_ulong(),c_void_p()
+    code=xlib.XGetWindowProperty(display,c_ulong(window),atom(name),0,64,0,atom(kind),
+                                 byref(actual),byref(width),byref(count),byref(remaining),byref(data))
+    if code or actual.value!=atom(kind) or width.value!=32 or remaining.value or not data: raise SystemExit(4)
+    values=cast(data,POINTER(c_ulong))[:count.value]
+    xlib.XFree(data)
+    return values
+windows=numbers(root,'_NET_CLIENT_LIST','WINDOW')
+if len(windows)!=1 or numbers(windows[0],'_NET_WM_PID','CARDINAL')!=targets: raise SystemExit(5)
+if atom('WM_DELETE_WINDOW') not in numbers(windows[0],'WM_PROTOCOLS','ATOM'): raise SystemExit(6)
+if sys.argv[1]=='close':
+    event=(c_ulong*24)(33,0,0,display.value,windows[0],atom('WM_PROTOCOLS'),32,atom('WM_DELETE_WINDOW'),0)
+    if not xlib.XSendEvent(display,c_ulong(windows[0]),0,0,byref(event)): raise SystemExit(7)
+    xlib.XSync(display,0)
+xlib.XCloseDisplay(display)
+'''
 
 
 def require(condition, reason):
@@ -83,6 +113,7 @@ class Handoff:
         self.marker = self.profile / '.kxo-worker-owner'
         self.confirmation = folder / 'kxo.release'
         self.lease = None
+        self.owner_started = False
 
     def profile_identity(self):
         require(self.profile.resolve(strict=True) == self.profile, 'profile path')
@@ -106,6 +137,7 @@ class Handoff:
         network = json.loads(docker('network', 'inspect', self.original))[0]
         require(network['Driver'] == 'bridge' and set(network['Containers']) == {self.old_id}, 'original network')
         self.no_other_mounts()
+        docker('exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', STOP_CHROME, 'check')
         print('BROWSER_BASELINE', self.source, self.old_id[:12], self.identity, 'unless-stopped', flush=True)
 
     def no_other_mounts(self):
@@ -139,7 +171,7 @@ class Handoff:
                 and not os.path.lexists(self.marker), 'launcher changed')
         docker('update', '--restart=no', self.old_id)
         self.changed = True
-        docker('exec', '--user', '1001:1001', self.old_id, 'python3', '-c', STOP_CHROME)
+        docker('exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', STOP_CHROME, 'close')
         wait_for(lambda: not inspect(self.old_id)['State']['Running'], 'launcher did not exit')
         self.released()
         if self.source == 'KXO':
@@ -155,6 +187,7 @@ class Handoff:
             args.extend(['-e', 'BOOKS_ZLIBRARY_OWNER_PROFILE=/profile', '-e', 'BOOKS_ZLIBRARY_SINGLE_OWNER=1'])
         runtime = docker('create', '--name', self.name, '--network', self.network, *args, self.image, 'serve')
         self.created.append(runtime)
+        self.owner_started = True
         docker('start', runtime)
         wait_for(lambda: (self.directory / (self.source.lower() + '.sock')).is_socket() or not inspect(runtime)['State']['Running'], 'bridge not ready')
         docker('exec', runtime, 'python3', '-m', 'integrations.books.browser_runtime.runtime', 'health')
@@ -187,14 +220,18 @@ class Handoff:
                 info.st_uid == info.st_gid == 1001 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 24
                 and self.marker.read_bytes() == b'kxo-worker-exclusive-v1\n', 'KXO confirmation mismatch')
 
-    def released(self):
+    def released(self, returning=False):
         old = inspect(self.original)
         require(old['Id'] == self.old_id and old['State']['Status'] == 'exited' and old['State']['Pid'] == 0
                 and old['HostConfig']['RestartPolicy']['Name'] == 'no', 'launcher not released')
         require(self.profile_identity() == self.identity, 'profile changed')
         self.no_other_mounts()
-        require(not any(os.path.lexists(self.profile / name) for name in
-                        ('SingletonLock', 'SingletonSocket', 'SingletonCookie', 'DevToolsActivePort')), 'profile still occupied')
+        links = [self.profile / name for name in ('SingletonLock', 'SingletonSocket', 'SingletonCookie')]
+        require(not os.path.lexists(self.profile / 'DevToolsActivePort'), 'debug port file')
+        if any(os.path.lexists(link) for link in links):
+            require(returning and not self.owner_started and self.lease is None and old['Config']['Hostname'] == self.old_id[:12]
+                    and all(link.is_symlink() and not link.exists() for link in links)
+                    and os.readlink(links[0]).startswith(old['Config']['Hostname'] + '-'), 'profile still occupied')
         mount = subprocess.check_output(['findmnt', '-T', self.profile, '-no', 'MAJ:MIN,TARGET,FSROOT'], text=True).split()
         require(mount[1:] == ['/srv/media', '/'], 'unexpected volume root')
         root = '/' + str(self.profile.relative_to('/srv/media'))
@@ -225,7 +262,7 @@ class Handoff:
             docker('network', 'rm', self.network_id)
         if self.changed:
             if not inspect(self.old_id)['State']['Running']:
-                self.released()
+                self.released(returning=True)
                 if self.lease is not None:
                     self.verify_marker()
                     self.marker.unlink()
@@ -233,4 +270,9 @@ class Handoff:
                 docker('start', self.old_id)
             docker('update', '--restart=unless-stopped', self.old_id)
             wait_for(lambda: inspect(self.old_id)['State']['Running'] and os.path.lexists(self.profile / 'SingletonLock'), 'restore not confirmed')
+            wait_for(self.original_healthy, 'original Chrome not confirmed', 20)
             print('BROWSER_RESTORED', self.source, flush=True)
+
+    def original_healthy(self):
+        return subprocess.run(['docker', 'exec', '--user', '1001:1001', self.old_id, 'python3', '-B', '-c', CHROME],
+                              capture_output=True, timeout=5).returncode == 0

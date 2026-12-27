@@ -266,7 +266,10 @@ def install(backend, frontend):
                             owner.launch()
                         except Exception as error:
                             print('BROWSER_DISABLED', source, str(error) if isinstance(error, ValueError) else type(error).__name__, flush=True)
-                            owner.restore()
+                            try:
+                                owner.restore()
+                            except Exception as recovery:
+                                print('BROWSER_RECOVERY_REQUIRED', source, type(recovery).__name__, flush=True)
                         else:
                             owners.append(owner)
         if not existed:
