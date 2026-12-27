@@ -1,6 +1,8 @@
 package com.medianexus.orchestrator.controller;
 
+import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.integration.books.BooksWorkerClient;
 import com.medianexus.orchestrator.service.AuthService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -34,6 +36,7 @@ public class BooksNovelsController {
     @Operation(summary = "按书名、作者或轻小说编号查找版本")
     public ApiResponse<Catalog> search(@Valid @RequestBody Search request) {
         auth.requireAdminUser();
+        if (request.source() == Source.ZLIBRARY) worker.requireBrowser(BrowserSource.ZLIBRARY);
         return ApiResponse.success(worker.call("novels", "search",
                 Map.of("source", request.source().name(), "query", request.query().strip()), Catalog.class));
     }
@@ -42,13 +45,18 @@ public class BooksNovelsController {
     @Operation(summary = "读取所选版本的原封面")
     public ApiResponse<Cover> cover(@Valid @RequestBody Selection request) {
         auth.requireAdminUser();
+        worker.requireWritable();
         return ApiResponse.success(worker.call("novels", "cover", Map.of("itemId", request.itemId()), Cover.class));
     }
 
     public enum Source { ZLIBRARY, LIGHT_NOVEL }
 
     public record Search(@NotNull Source source, @NotBlank @Size(max = 100)
-                         @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query) { }
+                         @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query) {
+        @JsonAnySetter public void rejectUnknown(String key, Object value) {
+            throw new IllegalArgumentException("不支持的书目查询字段");
+        }
+    }
     public record Selection(@NotNull @Pattern(regexp = "nov_[a-f0-9]{32}") String itemId) { }
     public record Cover(String image) { }
     public record Catalog(boolean available, String message, List<Book> books) { }

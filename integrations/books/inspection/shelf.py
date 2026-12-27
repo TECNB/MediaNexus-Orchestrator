@@ -140,9 +140,15 @@ def visible(state, save):
     require(all(not queue.is_relative_to(other) and not other.is_relative_to(queue) for other in (root, stage)))
     relative = path.relative_to(root)
     request = dict(library=state['library'], relativePath=str(relative), sha256=state['sha256'], publication=state['publication'])
+    if f"BOOKS_{refresh.SERVICES[state['library']][0]}_LIBRARY_ID" in os.environ:
+        binding = refresh.Library(state['library'], relative, path.stat().st_size).binding
+        require(state.get('libraryBinding', binding) == binding)
+        state['libraryBinding'] = binding
+        save()
+        request.update(binding=binding, nextScanAt=state.get('nextScanAt', 0))
     key = digest(json.dumps(request, sort_keys=True))
     atomic_json(queue / (key + '.attempt.json'), request)
-    if not refresh.confirm(state, relative, path.stat().st_size, save):
+    if 'binding' not in request or not refresh.confirm(key):
         return False
     require(published(state))
     atomic_json(queue / (key + '.confirmed.json'), dict(request, visible=True))

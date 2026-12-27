@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.config.BooksProperties;
+import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -38,6 +39,14 @@ public class BooksWorkerClient {
     }
 
     public boolean readOnly() { return settings.readOnly(); }
+
+    public Set<BrowserSource> browserSources() { return settings.browserSources(); }
+
+    public void requireBrowser(BrowserSource source) {
+        if (readOnly() && !browserSources().contains(source)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "此来源尚未交接专属浏览器", HttpStatus.FORBIDDEN);
+        }
+    }
 
     public void requireWritable() {
         if (readOnly()) throw new BusinessException(ErrorCode.FORBIDDEN, "书库当前只读，尚未开放入库与订阅", HttpStatus.FORBIDDEN);

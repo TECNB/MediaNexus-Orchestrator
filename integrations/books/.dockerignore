@@ -2,6 +2,14 @@
 !worker.py
 !probe.py
 !quark/*.py
-!inspection/*.py
+!inspection/__init__.py
+!inspection/epub.py
+!inspection/refresh.py
+!inspection/shelf.py
 !manga/*.py
+!novels/public_catalog.py
+!novels/__init__.py
+!novels/browser.py
+!novels/owner.py
+!browser_runtime/bridge.py
 **/test_*.py

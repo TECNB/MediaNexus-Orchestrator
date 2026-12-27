@@ -4,9 +4,11 @@
 
 只从 Media 根执行 `./deploy.sh --dry-run --backend --frontend --books`，通过后去掉 `--dry-run`。两仓均须来自 `origin/main`。此组合不更新 AB、Telegram 或浏览器。安装器仅使用 Oracle 上的标准部署仓、现有站点配置与 SmartSTRM 服务授权，单独生成执行器鉴权值；不接收本机浏览器、会话或个人书架密码。
 
-Java 缺省 `BOOKS_READ_ONLY=true`。此安装包仅供只读：只开放夸克目录检索、任务与来源查询，关闭订阅、调度、提交和重试。书架挂载只读，选择索引、锁和暂存均在受限内存盘，重启后从根目录重新浏览。目录可读不等于已获得书架发布授权。此镜像不含浏览器运行时，不能仅改环境开关启用写入。
+Java 缺省 `BOOKS_READ_ONLY=true`。此安装包仅供只读：开放轻小说公开书目、夸克目录检索、任务与来源查询，关闭订阅、调度、提交和重试。书架挂载只读，选择索引、锁和暂存均在受限内存盘，重启后从根目录重新浏览。目录可读不等于已获得书架发布授权。此镜像不含浏览器运行时，不能仅改环境开关启用写入。
 
-执行器仅绑定独立内部网络上的 `books-ingress`，仅接受本机健康检查和 `books-java`，仍需 Bearer；不映射宿主机端口。另接现有服务网络访问 SmartSTRM，书架网络用于受限验收。发布前串行构建三张镜像并核对原镜像，检查鉴权、目录和真实来源后才切站点。失败自动恢复 `before-books-*` 中的原配置与镜像，旧应用无需删除新增表。遇 SSH 超时先停止，查明实际容器和上次切换结果后再处理。
+轻小说仅打包 `novels/public_catalog.py`，不装 Playwright，不挂载登录目录。`LIGHT_NOVEL` 的 `search` 只向 `lnovel.animes.garden` 请求固定公开 JSON 路径，不跟随重定向。纯数字按编号独立直查；关键词只查周访问、月访问、周票三个榜单，并行等待上限 4 秒，再并行核对最多 5 部作品，总等待上限 10 秒。`status` 仅检查榜单，全部失败不代表编号也不可用。结果只展示卷名，不生成可提交的选择，不触发封面或书籍获取。外站可用性不纳入容器存活检查。
+
+执行器仅绑定独立内部网络上的 `books-ingress`，仅接受本机健康检查和 `books-java`，仍需 Bearer；不映射宿主机端口。另接现有服务网络访问 SmartSTRM，不接书架网络。只有独立代理持有两馆身份，worker 只读挂载套接字目录。可在预演和正式命令同时追加 `--books-browsers`，按[两段交接](browser_runtime/README.md)逐源验证；只有成功项进入 `BOOKS_BROWSER_SOURCES`，管理员才可检索 KXO 或 Z-Library，空值一律禁用。安装器串行构建镜像，检查鉴权、目录和真实来源后才切站点。失败恢复 `before-books-*` 中的原配置与镜像，不回滚独立授权。遇 SSH 超时停发，不自动重试。
 
 ## 完整执行器契约（非本次只读包）
 
@@ -29,7 +31,7 @@ Java 缺省 `BOOKS_READ_ONLY=true`。此安装包仅供只读：只开放夸克�
 
 按 [检查与发布契约](inspection/README.md) 配置两个独立内网书架。每端的 `LIBRARY_ROOT` 是**书架服务自身看到的绝对馆路径**，对应 worker 侧相应挂载，不是由前端传入。默认服务名只允许解析到私网 IPv4；仅同网络命名空间部署时可将相应 `BOOKS_KOMGA_HOST` 或 `BOOKS_GRIMMORY_HOST` 设为 `127.0.0.1`。
 
-- Komga `oracle-komga:25600`：`BOOKS_KOMGA_LIBRARY_ID`、`BOOKS_KOMGA_LIBRARY_ROOT`、`BOOKS_KOMGA_BASIC`（仅 Basic 编码值，需管理权限）。核实目标馆及 EPUB 扫描开关；索引须唯一匹配馆、绝对路径、字节数，未删除且媒体为 READY。
-- Grimmory `oracle-grimmory:6060`：`BOOKS_GRIMMORY_LIBRARY_ID`、`BOOKS_GRIMMORY_LIBRARY_ROOT`、`BOOKS_GRIMMORY_ACCESS_TOKEN`（有效的独立访问令牌，需相应馆访问与管理权限）。核对馆与唯一路径 ID、主文件完整路径、文件名和 EPUB 类型，附加格式不算。
+- Komga `oracle-komga:25600`：`BOOKS_KOMGA_LIBRARY_ID`、`BOOKS_KOMGA_LIBRARY_ROOT`，代理使用独立 Key。索引须唯一匹配馆、绝对路径、字节数，未删除且媒体为 READY。
+- Grimmory `oracle-grimmory:6060`：`BOOKS_GRIMMORY_LIBRARY_ID`、`BOOKS_GRIMMORY_LIBRARY_ROOT`，代理使用专属非管理员与轮换凭据。核对馆与唯一路径 ID、主文件完整路径、文件名和 EPUB 类型，附加格式不算。
 
-`PUBLISHED` 仅表示文件落位。`refresh` 直接调用 HTTP，先读索引，未可见时按 60 秒冷却请求扫描，每轮最多再读三次。错误馆、错误路径、凭据失效或索引延迟均不算成功；只恢复刷新，不重新下载、检查或发布。索引确认后再次核实落点摘要才返回 `DONE`。`BOOKS_REFRESH_ROOT` 中的 `.attempt.json`、`.confirmed.json` 仅供审计，不需要回执消费进程，也不能写文件代替索引确认。来源页的检查状态仅表示目录可用，不代表书架已在线或已授权。
+`PUBLISHED` 仅表示文件落位。`refresh` 仅向 `/run/books-shelf/confirm.sock` 发送定位 `.attempt.json` 的摘要，代理独立核实落点和索引，无凭据直连兜底。逐馆扫描默认关闭。错误馆、错误路径、凭据失效或索引延迟均不算成功；只恢复刷新，不重新下载、检查或发布。索引确认后再次核实落点摘要才返回 `DONE`。来源页的检查状态仅表示目录可用，不代表书架已在线或已授权。

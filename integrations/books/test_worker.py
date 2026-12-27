@@ -2,14 +2,17 @@ import json
 import os
 import secrets
 import socket
+import socketserver
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from . import worker, quark, novels, manga
-from .inspection import refresh
+from .inspection import authorization, broker, refresh
+from .inspection.test_authorization import provision
 from .inspection.test_inspection import book
 
 
@@ -75,7 +78,8 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(download.call_count, 1)
 
     def test_source_and_shelf_environment_boundaries(self):
-        keys = set().union(*worker.MODULE_ENV.values(), {'BOOKS_WORKER_TOKEN', 'BOOKS_ZLIBRARY_OWNER_PROFILE'})
+        keys = set().union(*worker.MODULE_ENV.values(), {'BOOKS_WORKER_TOKEN', 'BOOKS_ZLIBRARY_OWNER_PROFILE',
+                                                        'BOOKS_KOMGA_BASIC', 'BOOKS_GRIMMORY_ACCESS_TOKEN'})
         for module in worker.ACTIONS:
             with self.subTest(module=module), patch.dict(os.environ, {key: secrets.token_hex() for key in keys}):
                 worker.isolate_environment(module)
@@ -86,7 +90,7 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(module == 'novels', 'BOOKS_ZLIBRARY_SOCKET_DIR' in os.environ)
                 self.assertEqual(module == 'quark', 'MEDIANEXUS_SMARTSTRM_PASSWORD' in os.environ)
                 for key in ('BOOKS_KOMGA_BASIC', 'BOOKS_GRIMMORY_ACCESS_TOKEN'):
-                    self.assertEqual(module == 'inspection', key in os.environ)
+                    self.assertNotIn(key, os.environ)
 
     def test_read_only_rejects_writes_before_dispatch(self):
         os.environ['BOOKS_READ_ONLY'] = 'true'
@@ -127,25 +131,45 @@ class WorkerTest(unittest.TestCase):
         return request, destination
 
     def verify_index(self, request, destination, port, sequence):
+        provision(self.root)
+        os.environ.update(BOOKS_KOMGA_USER_ID='test', BOOKS_GRIMMORY_USER_ID='7',
+                          BOOKS_KOMGA_ALLOW_SCAN='true', BOOKS_GRIMMORY_ALLOW_SCAN='true')
+        address = patch.object(refresh, 'SOCKET', str(self.root / 's.sock'))
+        address.start()
+        self.addCleanup(address.stop)
+        server = socketserver.UnixStreamServer(refresh.SOCKET, broker.Confirmation)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
         calls = []
         original_stat = destination.stat()
 
         def connection(host, actual_port, timeout):
-            def send(method, path, headers):
-                calls.append((host, actual_port, method, path, headers['Authorization'].split()[0]))
+            identity = False
+
+            def send(method, path, headers, body=None):
+                nonlocal identity
+                identity = path.endswith('/users/me')
+                if not identity:
+                    scheme = 'Key' if 'X-API-Key' in headers else headers['Authorization'].split()[0]
+                    calls.append((host, actual_port, method, path, scheme))
 
             def response():
+                if identity:
+                    return SimpleNamespace(status=200, read=lambda limit: json.dumps(dict(id='test' if port == 25600 else 7)).encode())
                 _, _, status, data = sequence[len(calls) - 1]
                 return SimpleNamespace(status=status, read=lambda limit: json.dumps(data).encode()[:limit])
 
             return SimpleNamespace(request=send, getresponse=response, close=lambda: None)
 
-        with patch.object(refresh.http.client, 'HTTPConnection', connection):
+        with patch.object(authorization.http.client, 'HTTPConnection', connection), patch.object(broker.time, 'sleep'):
             for status, count in [('PUBLISHED', 1), ('PUBLISHED', 7), ('DONE', 9), ('DONE', 9)]:
                 self.assertEqual(status, worker.execute('inspection', 'refresh', request)['status'])
                 self.assertEqual(count, len(calls))
                 self.assertEqual(status == 'DONE', any((self.root / 'REFRESH').glob('*.confirmed.json')))
-        scheme = 'Basic' if port == 25600 else 'Bearer'
+        scheme = 'Key' if port == 25600 else 'Bearer'
         self.assertEqual([('127.0.0.1', port, method, path, scheme) for method, path, _, _ in sequence], calls)
         self.assertEqual(original_stat.st_ino, destination.stat().st_ino)
         self.assertEqual(original_stat.st_mtime_ns, destination.stat().st_mtime_ns)
@@ -154,7 +178,7 @@ class WorkerTest(unittest.TestCase):
     def test_komga_recovery_waits_for_exact_ready_index(self):
         request, destination = self.recover_and_publish('MANGA')
         os.environ.update(BOOKS_KOMGA_HOST='127.0.0.1', BOOKS_KOMGA_LIBRARY_ID='art',
-                          BOOKS_KOMGA_LIBRARY_ROOT='/art', BOOKS_KOMGA_BASIC=secrets.token_hex())
+                          BOOKS_KOMGA_LIBRARY_ROOT='/art')
         worker.isolate_environment('inspection')
         path = '/art/' + str(destination.relative_to(self.root / 'MANGA'))
         library = dict(id='art', root='/art', unavailable=False, scanEpub=True)
@@ -173,7 +197,7 @@ class WorkerTest(unittest.TestCase):
     def test_grimmory_recovery_waits_for_exact_primary_file(self):
         request, destination = self.recover_and_publish('NOVEL')
         os.environ.update(BOOKS_GRIMMORY_HOST='127.0.0.1', BOOKS_GRIMMORY_LIBRARY_ID='9',
-                          BOOKS_GRIMMORY_LIBRARY_ROOT='/text', BOOKS_GRIMMORY_ACCESS_TOKEN=secrets.token_hex())
+                          BOOKS_GRIMMORY_LIBRARY_ROOT='/text')
         worker.isolate_environment('inspection')
         path = '/text/' + str(destination.relative_to(self.root / 'NOVEL'))
         library = dict(id=9, paths=[dict(id=12, libraryId=9, path='/text')])

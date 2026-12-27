@@ -1,6 +1,7 @@
 package com.medianexus.orchestrator.controller;
 
 import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.books.BooksTask;
 import com.medianexus.orchestrator.service.AuthService;
 import com.medianexus.orchestrator.service.BooksTaskQueue;
@@ -10,6 +11,7 @@ import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -29,6 +31,13 @@ public class BooksTaskController {
     public ApiResponse<Boolean> readOnly() {
         auth.requireAdminUser();
         return ApiResponse.success(queue.readOnly());
+    }
+
+    @GetMapping("/browser-sources")
+    @Operation(summary = "查看已交接的专属浏览器来源，不触发登录检查")
+    public ApiResponse<Set<BrowserSource>> browserSources() {
+        auth.requireAdminUser();
+        return ApiResponse.success(queue.browserSources());
     }
 
     @PostMapping("/tasks")

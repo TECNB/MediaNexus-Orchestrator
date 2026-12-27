@@ -84,7 +84,12 @@ class OwnerClient:
 
 def dispatch(context, stream):
     action, value = read(stream)
-    if action == 'status' and value is None:
+    if os.environ.get('BOOKS_READ_ONLY', 'false') != 'false' and action not in ('health', 'status', 'search'):
+        raise ValueError('只读浏览器拒绝此操作')
+    if action == 'health' and value is None:
+        with browser.private_page(context, browser.ZLIB) as page:
+            result = page.evaluate('6 * 7') == 42
+    elif action == 'status' and value is None:
         with browser.private_page(context, browser.ZLIB) as page:
             result = browser.check_library(page)
     elif action == 'search' and isinstance(value, str) and re.fullmatch(r'[^/\\\x00-\x1f]{1,100}', value) and value.strip() not in ('', '.', '..'):
@@ -122,9 +127,13 @@ def transfer(page, selection, stream):
 
 
 def serve(context):
-    path = socket_path()
+    serve_socket(socket_path(), lambda stream: dispatch(context, stream))
+
+
+def serve_socket(path, handler):
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
+        bound = path.lstat()
         try:
             path.chmod(0o600)
             listener.listen(1)
@@ -138,11 +147,13 @@ def serve(context):
                     connection.settimeout(15)
                     try:
                         with connection.makefile('rwb') as stream:
-                            dispatch(context, stream)
-                    except Exception:
+                            handler(stream)
+                    except Exception as error:
+                        print('BROWSER_REQUEST_FAILED', type(error).__name__, flush=True)
                         continue
         finally:
-            path.unlink(missing_ok=True)
+            if os.path.lexists(path) and os.path.samestat(bound, path.lstat()):
+                path.unlink()
 
 
 def main():

@@ -1,6 +1,7 @@
 package com.medianexus.orchestrator.controller;
 
 import com.medianexus.orchestrator.common.response.ApiResponse;
+import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
 import com.medianexus.orchestrator.dto.BooksManga.Details;
@@ -46,6 +47,7 @@ public class BooksMangaController {
     public ApiResponse<Search> search(@RequestParam @NotBlank @Size(max = 80)
                                       @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query) {
         auth.requireAdminUser();
+        worker.requireBrowser(BrowserSource.KXO);
         return ApiResponse.success(worker.call("manga", "search", Map.of("query", query.strip()), Search.class));
     }
 
@@ -53,6 +55,7 @@ public class BooksMangaController {
     @Operation(summary = "读取作品原封面")
     public ApiResponse<Cover> cover(@RequestParam @Pattern(regexp = "[1-9][0-9]{0,11}") String bookId) {
         auth.requireAdminUser();
+        worker.requireWritable();
         return ApiResponse.success(worker.call("manga", "cover", Map.of("bookId", bookId), Cover.class));
     }
 
@@ -60,6 +63,7 @@ public class BooksMangaController {
     @Operation(summary = "核对分卷、库存及本人的追更状态")
     public ApiResponse<Details> volumes(@RequestParam @Pattern(regexp = "[1-9][0-9]{0,11}") String bookId) {
         long adminId = auth.requireAdminUser().getId();
+        worker.requireBrowser(BrowserSource.KXO);
         var subscription = subscriptions.get(adminId, bookId);
         var catalog = catalog(bookId);
         return ApiResponse.success(new Details(catalog, subscription.preference(),
@@ -70,6 +74,7 @@ public class BooksMangaController {
     @Operation(summary = "独立设置追更和高清自动下载，不立即补旧卷")
     public ApiResponse<Preference> subscription(@Valid @RequestBody Preference preference) {
         long adminId = auth.requireAdminUser().getId();
+        worker.requireWritable();
         var catalog = preference.autoDownload() || preference.follow()
                 ? catalog(preference.bookId()) : new Catalog(List.of(), false, null);
         subscriptions.save(adminId, preference, catalog);

@@ -132,7 +132,7 @@ def handle(action, payload):
             roots = [root, shelf.shelf('manga'), shelf.shelf('novels'), shelf.directory('BOOKS_REFRESH_ROOT')]
             read_only = os.environ.get('BOOKS_READ_ONLY') == 'true'
             epub.require(all(os.access(path, os.R_OK | os.X_OK) for path in roots))
-            writable = (root, roots[3]) if read_only else roots
+            writable = (root,) if read_only else roots
             epub.require(all(os.access(path, os.W_OK) for path in writable))
             epub.require(all(not path.is_relative_to(other) for index, path in enumerate(roots)
                              for position, other in enumerate(roots) if index != position))

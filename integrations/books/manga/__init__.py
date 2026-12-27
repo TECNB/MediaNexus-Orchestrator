@@ -29,8 +29,9 @@ def session():
 
 @contextmanager
 def browser_page(engine, profile):
+    proxy = {'server': 'http://books-egress:3128'} if os.environ.get('BOOKS_BROWSER_SOURCE') == 'KXO' else None
     with engine.chromium.launch_persistent_context(str(profile), accept_downloads=False,
-                                                    service_workers='block', chromium_sandbox=True) as context:
+                                                    service_workers='block', chromium_sandbox=True, proxy=proxy) as context:
         def route_request(route):
             request = route.request
             parts = urlsplit(request.url)
@@ -51,9 +52,14 @@ def visit(page, path):
     require(not re.search('驗證碼|验证码|人機驗證|Just a moment', page.title(), re.I))
 
 
+def check_login(page):
+    visit(page, '/')
+    require(re.search('登出|退出登录|退出登錄', page.locator('body').inner_text()))
+
+
 def search(page, query):
     require(isinstance(query, str) and 0 < len(query.strip()) <= 80)
-    visit(page, '/')
+    check_login(page)
     field = page.locator('input[type=search]:visible, input[name=key]:visible, input[name=keyword]:visible, input[placeholder*=搜]:visible')
     field.fill(query.strip())
     with page.expect_navigation(wait_until='domcontentloaded'):
@@ -199,8 +205,7 @@ def handle(action, payload):
             return receipt(payload)
         with session() as page:
             if action == 'status':
-                visit(page, '/')
-                require(re.search('登出|退出登录|退出登錄', page.locator('body').inner_text()))
+                check_login(page)
                 return dict(available=True, message='已连接')
             if action == 'search':
                 return search(page, payload['query'])

@@ -20,7 +20,7 @@ import static org.mockito.Mockito.*;
 class BooksTaskRunnerTest {
     private final BooksWorkerClient worker = mock(BooksWorkerClient.class);
     private final BooksTaskMapper tasks = mock(BooksTaskMapper.class);
-    private final BooksProperties settings = new BooksProperties("127.0.0.1", 8786, "", 10, 120, 1000, false);
+    private final BooksProperties settings = new BooksProperties("127.0.0.1", 8786, "", 10, 120, 1000, false, java.util.Set.of());
 
     @BeforeEach void grant() { when(tasks.adminCount(1L)).thenReturn(1); }
 

@@ -55,6 +55,14 @@ def search(payload):
         else:
             raise ValueError('未知小说来源')
     books = []
+    if source == ZLIB and os.environ.get('BOOKS_READ_ONLY', 'false') != 'false':
+        for index, (title, author, rows) in enumerate(results):
+            editions = [dict(itemId=f'catalog:z:{index}:{ordinal}', label=row['label'], language=row['language'],
+                             size=row['size'], hasCover=False, claims=claims(row['label']), recommended=False)
+                        for ordinal, row in enumerate(rows)]
+            if editions:
+                books.append(dict(title=title, author=author, editions=editions))
+        return dict(available=True, books=books, message=message)
     now = int(time.time())
     with closing(database()) as connection, connection:
         connection.execute('DELETE FROM choices WHERE expires < ?', (now,))

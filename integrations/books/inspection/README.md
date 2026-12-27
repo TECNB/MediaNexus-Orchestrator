@@ -16,9 +16,17 @@
 
 ## 内网刷新
 
-`PUBLISHED` 只表示写入书库。`refresh` 内同步执行 HTTP 适配器，不再消费人工回执。两端都须配置 `BOOKS_<服务>_LIBRARY_ID` 和 `BOOKS_<服务>_LIBRARY_ROOT`；服务为 `KOMGA`、`GRIMMORY`，根是该服务容器内看见的绝对馆路径，对应执行器漫画或小说挂载根。不能由调用方传入。只允许下列固定服务名解析到私网 IPv4，或显式配置相应 `BOOKS_<服务>_HOST` 为 `127.0.0.1`。仅在隔离内网使用 HTTP，不走代理、不跟随重定向。凭据由执行环境分别注入，不复用来源登录态。
+`PUBLISHED` 只表示写入书库。执行器和独立代理都须配置 `BOOKS_<服务>_LIBRARY_ID` 和 `BOOKS_<服务>_LIBRARY_ROOT`；服务为 `KOMGA`、`GRIMMORY`，根是该服务容器内看见的绝对馆路径，对应执行器漫画或小说挂载根。不能由调用方传入。只有代理连接下列固定服务名解析的私网 IPv4，或显式配置相应 `BOOKS_<服务>_HOST` 为 `127.0.0.1`。仅在隔离内网使用 HTTP，不走代理、不跟随重定向。普通 worker 不注入任何两馆凭据，移除旧 Basic、静态 Bearer 白名单；缺代理不回退直连。
 
-- Komga 1.30.3：`oracle-komga:25600`；`BOOKS_KOMGA_BASIC` 仅为 Basic 编码值，需管理员权限。按上游 `LibraryController.kt`、`BookController.kt` 和 `LibraryDto.kt`、`BookDto.kt`：核对馆 ID、root、可用性与 EPUB 扫描开关；`POST /api/v1/libraries/{id}/scan` 期望 202；`GET /api/v1/books?library_id={id}&unpaged=true` 核对馆、绝对路径、未删除、字节数和 READY。该版本保留的 GET 列表接口已弃用，升级须重新核对。
-- Grimmory v3.7.0：`oracle-grimmory:6060`；`BOOKS_GRIMMORY_ACCESS_TOKEN` 为独立有效的 Bearer 令牌，需馆访问及管理权限，不代为登录或续期。按上游 `LibraryController.java`、`LibraryService.java`、`BookMapper.java`：核对馆和唯一匹配的 `paths` 路径 ID；`PUT /api/v1/libraries/{id}/refresh` 期望 204；`GET /api/v1/libraries/{id}/book` 核对 `libraryId`、`libraryPath.id` 与 `primaryFile` 的完整路径、文件名、EPUB 类型。仅作为附加格式出现时不算已确认。
+- Komga 1.30.3：`oracle-komga:25600`；独立 `X-API-Key` 继承管理员权限，普通账号看不到完整路径。先 `GET /api/v2/users/me` 核对 `BOOKS_KOMGA_USER_ID`。核对馆 ID、root、可用性与 EPUB 扫描开关；`POST /api/v1/libraries/{id}/scan` 期望 202；`GET /api/v1/books?library_id={id}&unpaged=true` 核对馆、绝对路径、未删除、字节数和 READY。该版本保留的 GET 列表接口已弃用，升级须重新核对。
+- Grimmory v3.7.0：`oracle-grimmory:6060`；专用非管理员只分配小说馆，主动扫描另需 `canManageLibrary`（也能修改馆，非仅扫描权）。先 `GET /api/v1/users/me` 核对 `BOOKS_GRIMMORY_USER_ID`。核对馆和唯一匹配的 `paths` 路径 ID；`PUT /api/v1/libraries/{id}/refresh` 期望 204；`GET /api/v1/libraries/{id}/book` 核对 `libraryId`、`libraryPath.id` 与 `primaryFile` 的完整路径、文件名、EPUB 类型。仅作为附加格式出现时不算已确认。
 
-先读馆与索引，已可见不重扫；发请求前保存馆绑定和 60 秒重扫冷却，超时也先回读。每次最多再轮询三次，单次连接超时 5 秒，索引 JSON 上限 16 MiB。失败或未收录仍为 `PUBLISHED`，只重试刷新。复核落点 SHA-256 后才返回 `DONE`。`BOOKS_REFRESH_ROOT` 下 `.attempt.json`、`.confirmed.json` 仅为审计，手写 `.visible.json` 无效。公共联调用例须模拟两端 HTTP 返回而非写文件（见 `test_refresh.py`）。目录可用不代表书架在线或凭据有效。
+## 代理交接与空闲维护
+
+代理单独打包 `inspection` 的非测试 Python 文件，入口 `python -m integrations.books.inspection.broker serve`，不继承 worker 的入口、健康检查、凭据或暂存目录。代理只读挂载与执行器一致的 `BOOKS_MANGA_ROOT`、`BOOKS_NOVEL_ROOT`、`BOOKS_REFRESH_ROOT`。`/run/books-shelf` 用代理所有、仅执行器共享组可进入的 0750 目录，执行器只读挂载，来源不得独立挂载。套接字 `confirm.sock` 0660，异常退出后由服务管理器确认旧进程已退出再清理残留。协议只有 64 字节小写 SHA-256 + 写半关闭，返回单字节 `1` 或 `0`，55 秒客户端超时。摘要只定位 `.attempt.json`，不是凭据；调用者不能指定方法、主机、路径或令牌。代理复核记录摘要、固定绑定、分馆文件名、非链接实际文件和内容摘要；每馆仅 `BOOKS_<服务>_ALLOW_SCAN=true` 才可主动扫，默认仅回读。共享 worker 内模块不构成 OS 隔离，套接字持有者可请求复核已知的真实发布记录，不能取密钥或原始响应。
+
+代理独占 `BOOKS_AUTH_ROOT`，使用本地持久文件系统、绝对无链接路径、专属 UID，目录 0700，文件 0600，绝不挂进 worker、来源、日志或 Git。初始化由受控运维通道完成：`komga.json` 必含 `key`，可另存撤销用 `id`；`grimmory.json` 必含 `accessToken`、`refreshToken`、整数 Unix 秒 `accessUntil`（签发前时间 + 返回 expires）、`refreshAfter`（收到新令牌后 120 秒）、`refreshUntil`（默认本地登录签发前时间 + 30 天）。不保存个人密码或个人令牌。轮换前先持久替换成仅含 `pending:true` 的记录，文件及父目录 fsync，跨进程共享 `rotation.lock`；任何结果不明、损坏、过期或中断均禁止回放旧令牌，停用并从专用账号重新授权，不从备份恢复旧令牌对。运维初始化与代理互斥，禁止并发恢复。
+
+访问剩余 10 分钟时按需 `POST /api/v1/auth/refresh`，仅提交 `refreshToken`。安全 GET 的 401 每次确认最多恢复一次并重验身份，403 及写请求不重试。根门禁 `--books` 启动 Oracle 独立代理，UID/GID 29161 独占 `/srv/media/books-shelf-auth`，两份 `*.binding.json` 固定 `userId`、`libraryId`、`root`，两馆主动扫描均关闭。`verify` 只核实身份、馆、每馆一个实际 EPUB 与索引。代理启动和每日空闲时做维护，刷新期限剩余不超过 7 天才换新；`python -m integrations.books.inspection.broker maintain` 仅供授权运维单独维护，不并发执行。`health` 检查 socket 和 `maintenance.json` 的成功状态与时效（25 小时），异常查 `SHELF_MAINTENANCE_FAILED`、`SHELF_REAUTHORIZE`、`SHELF_DENIED`，不打印凭据或重放失败轮换。撤权时删除专用 Komga Key，撤掉专用小说账号馆访问及管理权，不假设改密立即废止 JWT。
+
+先读馆与索引，已可见不重扫；发请求前保存馆绑定和代理侧每馆 60 秒重扫冷却，超时后下次确认先回读。每次最多再轮询三次，单次连接超时 5 秒，索引 JSON 上限 16 MiB。失败或未收录仍为 `PUBLISHED`，只重试刷新。复核落点 SHA-256 后才返回 `DONE`。`.confirmed.json` 仅为审计，手写 `.visible.json` 无效。离线用例 `integrations.books.inspection.test_authorization` 和 `integrations.books.inspection.test_refresh` 覆盖模拟 HTTP、临时套接字和并发轮换。

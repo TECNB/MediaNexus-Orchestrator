@@ -32,6 +32,7 @@ class BooksTaskQueueTest {
         when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN));
         var id = UUID.randomUUID();
         assertThrows(BusinessException.class, controller::readOnly);
+        assertThrows(BusinessException.class, controller::browserSources);
         assertThrows(BusinessException.class, () -> controller.submit(key, choice));
         assertThrows(BusinessException.class, controller::recent);
         assertThrows(BusinessException.class, () -> controller.detail(id));
@@ -62,16 +63,34 @@ class BooksTaskQueueTest {
     }
 
     @Test void readOnlyBlocksSubmissionAndResumeBeforeDatabaseAccess() {
-        var settings = new BooksProperties("127.0.0.1", 8786, "", 1, 1, 1000, true);
+        var settings = new BooksProperties("127.0.0.1", 8786, "", 1, 1, 1000, true, java.util.Set.of());
         var restricted = new BooksTaskQueue(tasks, new BooksWorkerClient(settings, new ObjectMapper()), null);
         assertTrue(restricted.readOnly());
+        var light = new Selection(Source.LIGHT_NOVEL, List.of("nov_" + "a".repeat(32)), false);
+        assertEquals(403, assertThrows(BusinessException.class, () -> restricted.submit(1, key, light)).getCode());
+        assertFalse(Source.LIGHT_NOVEL.accepts("catalog:3897:0"));
         assertEquals(403, assertThrows(BusinessException.class, () -> restricted.submit(1, key, choice)).getCode());
         assertEquals(403, assertThrows(BusinessException.class, () -> restricted.resume("task", 1)).getCode());
         verifyNoInteractions(tasks);
     }
 
+    @Test void readOnlyStatusChecksLightNovelButNotOtherBrowserSources() {
+        when(worker.readOnly()).thenReturn(true);
+        when(worker.call("novels", "status", Map.of("source", "LIGHT_NOVEL"), BooksTaskQueue.PublicCatalogStatus.class))
+                .thenReturn(new BooksTaskQueue.PublicCatalogStatus(true, true),
+                        new BooksTaskQueue.PublicCatalogStatus(false, true));
+        assertFalse(queue.status("KXO").available());
+        assertFalse(queue.status("ZLIBRARY").available());
+        var partial = queue.status("LIGHT_NOVEL");
+        assertTrue(partial.available());
+        assertTrue(partial.message().contains("部分榜单"));
+        assertFalse(queue.status("LIGHT_NOVEL").available());
+        verify(worker, times(2)).call(anyString(), anyString(), anyMap(), any());
+        verifyNoInteractions(tasks);
+    }
+
     @Test void workerClosedWithoutConfigurationAndUnknownActionsRejected() {
-        var settings = new BooksProperties("127.0.0.1", 8786, "", 1, 1, 1000, false);
+        var settings = new BooksProperties("127.0.0.1", 8786, "", 1, 1, 1000, false, java.util.Set.of());
         var client = new BooksWorkerClient(settings, new ObjectMapper());
         assertEquals(400, assertThrows(BusinessException.class,
                 () -> client.call("quark", "publish", Map.of(), Object.class)).getCode());
@@ -81,5 +100,15 @@ class BooksTaskQueueTest {
         when(worker.call(eq("novels"), eq("status"), eq(Map.of("source", "ZLIBRARY")), eq(BooksTaskQueue.Availability.class)))
                 .thenReturn(new BooksTaskQueue.Availability(true));
         assertTrue(queue.status("ZLIBRARY").available());
+    }
+
+    @Test void readOnlyOnlyChecksHandedOverBrowser() {
+        when(worker.readOnly()).thenReturn(true);
+        when(worker.browserSources()).thenReturn(java.util.Set.of(BooksProperties.BrowserSource.ZLIBRARY));
+        when(worker.call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class))
+                .thenReturn(new BooksTaskQueue.Availability(true));
+        assertFalse(queue.status("KXO").available());
+        assertTrue(queue.status("ZLIBRARY").available());
+        verify(worker, times(1)).call(anyString(), anyString(), anyMap(), any());
     }
 }

@@ -134,7 +134,7 @@ def z_books(page, query):
     from .owner import OwnerClient
     if isinstance(page, OwnerClient):
         return page.call('search', query)
-    responses = loaded_images(page)
+    responses = loaded_images(page) if os.environ.get('BOOKS_READ_ONLY', 'false') == 'false' else None
     visit(page, ZLIB, '/s/' + quote(query, safe=''))
     page.locator('#searchFieldx').first.wait_for(state='attached')
     cards = page.locator('z-bookcard')
@@ -157,7 +157,7 @@ def z_books(page, query):
         editions = grouped.setdefault(key, [])
         if not any(row['ref'] == identity for row in editions):
             editions.append(dict(ref=identity, label=title, language=text(language), size=text(size),
-                                 cover=image(card.locator('img'), responses)))
+                                 cover=image(card.locator('img'), responses) if responses is not None else None))
     return [(name, author, rows) for (name, author, _), rows in grouped.items()]
 
 

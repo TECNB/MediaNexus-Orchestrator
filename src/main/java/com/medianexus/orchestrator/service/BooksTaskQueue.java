@@ -3,6 +3,7 @@ package com.medianexus.orchestrator.service;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
+import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.books.BooksTask;
 import com.medianexus.orchestrator.dto.books.BooksTask.Selection;
 import com.medianexus.orchestrator.dto.books.BooksTask.Source;
@@ -19,6 +20,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -38,8 +40,11 @@ public class BooksTaskQueue {
     record Validation(boolean available, List<String> selectionKeys) {}
     @JsonIgnoreProperties(ignoreUnknown = true)
     record Availability(boolean available) {}
+    record PublicCatalogStatus(boolean available, boolean partial) {}
 
     public boolean readOnly() { return worker.readOnly(); }
+
+    public Set<BrowserSource> browserSources() { return worker.browserSources(); }
 
     public BooksTask submit(long owner, String key, Selection selection) {
         worker.requireWritable();
@@ -118,19 +123,36 @@ public class BooksTaskQueue {
         } catch (IllegalArgumentException invalid) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的来源");
         }
-        if (readOnly() && !module.equals("inspection") && !module.equals("quark")) {
+        if (readOnly() && Source.LIGHT_NOVEL.name().equals(name)) {
+            return publicCatalogStatus(name);
+        }
+        if (readOnly() && (module.equals("manga") || module.equals("novels"))
+                && !browserSources().contains(BrowserSource.valueOf(name))) {
             return new Status(name, false, "专用浏览器未接入，此来源暂未开放");
         }
         try {
             Map<String, Object> payload = module.equals("novels") ? Map.of("source", name) : Map.of();
             if (worker.call(module, "status", payload, Availability.class).available()) {
-                if (readOnly()) return new Status(name, true, module.equals("inspection")
-                        ? "书架目录可读，未启用发布和刷新" : "可浏览自有目录和搜索 EPUB，未启用下载");
+                if (readOnly()) return new Status(name, true, switch (module) {
+                    case "inspection" -> "书架目录可读，未启用发布和刷新";
+                    case "quark" -> "可浏览自有目录和搜索 EPUB，未启用下载";
+                    default -> "已确认专属浏览器登录，仅开放只读检索";
+                });
                 return new Status(name, true, module.equals("inspection") ? "检查与书架目录可用，入库后仍需确认可见" : "已连接，获取时会再次核对权限");
             }
         } catch (BusinessException unavailable) {
             return new Status(name, false, "未连接，请检查书库服务或稍后重试");
         }
         return new Status(name, false, module.equals("inspection") ? "请检查暂存区、书架和刷新目录" : "请核对来源授权和登录状态");
+    }
+
+    private Status publicCatalogStatus(String name) {
+        try {
+            var result = worker.call("novels", "status", Map.of("source", name), PublicCatalogStatus.class);
+            if (!result.available()) return new Status(name, false, "榜单暂不可用，仍可尝试按书目编号直查");
+            return new Status(name, true, result.partial() ? "部分榜单可查，仅供浏览，未开放下载" : "公开榜单可查，仅供浏览，未开放下载");
+        } catch (BusinessException unavailable) {
+            return new Status(name, false, "未能连接公开书目服务，请稍后重试");
+        }
     }
 }

@@ -24,12 +24,12 @@ IDENTIFIERS = {'manga': r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', 'novels': r'no
                'quark': r'[a-f0-9]{64}'}
 NETWORKS = tuple(map(ipaddress.ip_network, ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 MODULE_ENV = {
-    'manga': {'KXO_PROFILE', 'BOOKS_MANGA_ROOT'},
+    'manga': {'KXO_PROFILE', 'BOOKS_MANGA_ROOT', 'BOOKS_KXO_SOCKET_DIR'},
     'novels': {'BOOKS_NOVELS_PROFILE_ROOT', 'BOOKS_NOVELS_ASSET_HOSTS', 'BOOKS_ZLIBRARY_SOCKET_DIR'},
     'quark': {'MEDIANEXUS_SMARTSTRM_USERNAME', 'MEDIANEXUS_SMARTSTRM_PASSWORD', 'BOOKS_QUARK_STATE_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_SMARTSTRM_HOST'},
     'inspection': {'BOOKS_MANGA_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_EVIDENCE_ROOT', 'BOOKS_REFRESH_ROOT',
-                   'BOOKS_KOMGA_HOST', 'BOOKS_KOMGA_LIBRARY_ID', 'BOOKS_KOMGA_LIBRARY_ROOT', 'BOOKS_KOMGA_BASIC',
-                   'BOOKS_GRIMMORY_HOST', 'BOOKS_GRIMMORY_LIBRARY_ID', 'BOOKS_GRIMMORY_LIBRARY_ROOT', 'BOOKS_GRIMMORY_ACCESS_TOKEN'},
+                   'BOOKS_KOMGA_HOST', 'BOOKS_KOMGA_LIBRARY_ID', 'BOOKS_KOMGA_LIBRARY_ROOT',
+                   'BOOKS_GRIMMORY_HOST', 'BOOKS_GRIMMORY_LIBRARY_ID', 'BOOKS_GRIMMORY_LIBRARY_ROOT'},
 }
 
 
@@ -135,6 +135,17 @@ def execute(module, action, payload):
     require(action in ACTIONS.get(module, ()) and isinstance(payload, dict))
     root = directory('BOOKS_STAGING_ROOT')
     if os.environ.get('BOOKS_READ_ONLY', 'false') != 'false':
+        if module == 'novels' and payload.get('source') == 'LIGHT_NOVEL':
+            from .novels import public_catalog
+            return public_catalog.handle(action, payload)
+        if module == 'manga' and os.environ.get('BOOKS_KXO_SOCKET_DIR'):
+            from .browser_runtime.bridge import manga_request
+            return manga_request(action, payload)
+        if module == 'novels' and payload.get('source') == 'ZLIBRARY' and os.environ.get('BOOKS_ZLIBRARY_SOCKET_DIR'):
+            require(action in ('status', 'search'))
+            require(set(payload) == ({'source'} if action == 'status' else {'source', 'query'}))
+            from . import novels
+            return novels.handle(action, payload)
         if module in ('manga', 'novels') and action == 'status':
             return dict(available=False, message='专用浏览器未交接')
         require((module, action) in {('quark', 'status'), ('quark', 'browse'),
@@ -203,9 +214,13 @@ class Request(BaseHTTPRequestHandler):
             signal.alarm(self.server.stage_timeout if action in ('download', 'inspect', 'publish', 'refresh')
                          else self.server.query_timeout)
             root = directory('BOOKS_STAGING_ROOT')
-            with os.fdopen(os.open(root / ('.lock-' + module), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'w') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            if (module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'
+                    and os.environ.get('BOOKS_READ_ONLY', 'false') != 'false'):
                 response = execute(module, action, request['payload'])
+            else:
+                with os.fdopen(os.open(root / ('.lock-' + module), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    response = execute(module, action, request['payload'])
             require(isinstance(response, dict))
             body = json.dumps(response, allow_nan=False).encode()
             require(len(body) <= 8 * 1024 * 1024)
