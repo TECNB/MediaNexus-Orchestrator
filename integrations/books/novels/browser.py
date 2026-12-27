@@ -18,6 +18,13 @@ class Unavailable(Exception):
     pass
 
 
+class LibraryUnavailable(Unavailable):
+    def __init__(self, failure):
+        self.reason = 'HTTP_503' if failure.status == 503 else failure.code
+        super().__init__('书库本次访问 Z-Library 收到 HTTP 503，暂时无法完成查询，请稍后再试。'
+                         if failure.status == 503 else str(failure))
+
+
 @contextmanager
 def session(source):
     if source == ZLIB:

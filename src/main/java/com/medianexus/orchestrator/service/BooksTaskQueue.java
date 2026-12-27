@@ -39,7 +39,7 @@ public class BooksTaskQueue {
     @JsonIgnoreProperties(ignoreUnknown = true)
     record Validation(boolean available, List<String> selectionKeys) {}
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Availability(boolean available) {}
+    record Availability(boolean available, String reason) {}
     record PublicCatalogStatus(boolean available, boolean partial) {}
 
     public boolean readOnly() { return worker.readOnly(); }
@@ -132,7 +132,11 @@ public class BooksTaskQueue {
         }
         try {
             Map<String, Object> payload = module.equals("novels") ? Map.of("source", name) : Map.of();
-            if (worker.call(module, "status", payload, Availability.class).available()) {
+            var availability = worker.call(module, "status", payload, Availability.class);
+            if (!availability.available() && Source.ZLIBRARY.name().equals(name)) {
+                return new Status(name, false, libraryFailure(availability.reason()));
+            }
+            if (availability.available()) {
                 if (readOnly()) return new Status(name, true, switch (module) {
                     case "inspection" -> "书架目录可读，未启用发布和刷新";
                     case "quark" -> "可浏览自有目录和搜索 EPUB，未启用下载";
@@ -144,6 +148,18 @@ public class BooksTaskQueue {
             return new Status(name, false, "未连接，请检查书库服务或稍后重试");
         }
         return new Status(name, false, module.equals("inspection") ? "请检查暂存区、书架和刷新目录" : "请核对来源授权和登录状态");
+    }
+
+    private static String libraryFailure(String reason) {
+        return switch (reason == null ? "" : reason) {
+            case "HTTP_503" -> "书库本次访问 Z-Library 收到 HTTP 503，暂时无法确认可用性，请稍后再检查。";
+            case "LOGIN_REQUIRED" -> "来源显示登录页面，请检查专属浏览器登录。";
+            case "CHALLENGE" -> "来源要求人工验证，已停止。";
+            case "ORIGIN_REJECTED" -> "页面离开了允许的站点，已停止。";
+            case "NO_RESPONSE" -> "本次页面导航没有返回响应，请稍后再检查。";
+            case "HTTP_REJECTED" -> "本次访问未收到成功响应，请稍后再检查。";
+            default -> "暂时无法确认 Z-Library 是否可用，请稍后再检查。";
+        };
     }
 
     private Status publicCatalogStatus(String name) {

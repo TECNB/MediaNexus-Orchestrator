@@ -35,7 +35,12 @@ def request(source, action, value=None):
             owner.send(stream, [action, value])
             reply = owner.read(stream, 8 * 1024 * 1024)
     if isinstance(reply, dict) and reply.get('ok') is False:
-        raise checks.Failure(reply.get('code'), reply.get('status') if source == 'ZLIBRARY' else None)
+        failure = checks.Failure(reply.get('code'), reply.get('status') if source == 'ZLIBRARY' else None)
+        if source == 'KXO' and set(reply) == {'ok', 'code', 'kxo_stage', 'kxo_detail'}:
+            stage = {'status': 'LOGIN', 'search': 'SEARCH'}.get(action)
+            if stage == reply['kxo_stage']:
+                failure.kxo_detail = checks.kxo_detail(source, stage, failure.code, reply['kxo_detail'])
+        raise failure
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         raise ValueError('browser unavailable')
     return reply['result']

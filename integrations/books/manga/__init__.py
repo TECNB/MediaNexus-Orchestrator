@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -55,18 +56,26 @@ def visit(page, path):
 
 
 PAGE_STATE = r'''() => {
+    let login = false;
     const controls = document.querySelectorAll('a,button,[role="link"],[role="button"],input[type="submit"],input[type="button"]');
     for (const control of controls) {
         if (!control.getClientRects().length || getComputedStyle(control).visibility === 'hidden') continue;
         const labels = [control.innerText, control.getAttribute('aria-label'), control.getAttribute('value'), control.title];
-        if (labels.some(label => /^(登入|登錄|登录)$/.test((label || '').replace(/\s/g, '')))) return 'login';
+        if (!labels.some(label => /^(登入|登錄|登录)$/.test((label || '').replace(/\s/g, '')))) continue;
+        if (control.form && control.type === 'submit' && ['BUTTON', 'INPUT'].includes(control.tagName)) return 'form';
+        const navigation = control.tagName === 'A' && control.closest('nav,[role="navigation"]')
+            && !control.closest('form,[role="form"],[role="dialog"],[role="button"]')
+            && !control.hasAttribute('onclick') && !control.hasAttribute('aria-haspopup')
+            && control.origin === location.origin && /^\/(login|signin|sign-in)$/i.test(control.pathname);
+        if (!navigation) login = true;
     }
 '''
 
-CONTROL_STATE = PAGE_STATE + 'return true; }'
-PAGE_STATE += "if (document.readyState !== 'complete' || !document.body) return false;"
-HOME_STATE = PAGE_STATE + 'return true; }'
+CONTROL_STATE = PAGE_STATE + "return login ? 'login' : true; }"
+PAGE_STATE += "if (document.readyState !== 'complete' || !document.body) return login ? 'login' : false;"
+HOME_STATE = PAGE_STATE + "return login ? 'login' : true; }"
 ACCOUNT_STATE = PAGE_STATE + r'''
+    const evidence = (() => {
     const visible = document.body.innerText;
     if (new TextEncoder().encode(visible).length > 256 * 1024) return 'ambiguous';
     const body = visible.normalize('NFKC').replace(/\s/g, '');
@@ -87,12 +96,15 @@ ACCOUNT_STATE = PAGE_STATE + r'''
     const total = tenths(pair[1]);
     const left = tenths(pair[2]);
     if (left > total) return 'ambiguous';
-    if (body.includes('用VIP額度:')) {
+    if (body.includes('用VIP額度')) {
         const used = /本月已[|,;。·、.()\[\]/-]*用VIP額度:([0-9]{1,8}\.[0-9])M(?=VIP每月額度:|[^a-zA-Z0-9]|$)/.exec(body);
-        if (!used || used.index >= previous || body.indexOf('用VIP額度:') !== body.lastIndexOf('用VIP額度:')
-            || tenths(used[1]) + left !== total) return 'ambiguous';
+        if (body.indexOf('用VIP額度') !== body.lastIndexOf('用VIP額度')
+            || (used && tenths(used[1]) + left !== total)) return 'ambiguous';
     }
     return true;
+    })();
+    if (login) return evidence === true ? 'conflict' : 'login';
+    return evidence;
 }'''
 
 
@@ -100,8 +112,10 @@ def page_ready(page, path, script):
     if page.url != ORIGIN + path:
         raise checks.Failure('LOGIN_UNKNOWN')
     state = page.evaluate(script)
-    if state == 'login':
-        raise checks.Failure('LOGIN_REQUIRED')
+    if state in ('login', 'conflict', 'form'):
+        failure = checks.Failure('LOGIN_REQUIRED')
+        failure.branch = {'form': 'FORM_SUBMIT', 'conflict': 'CONTROL_CONFLICT', 'login': 'CONTROL'}[state]
+        raise failure
     if state == 'ambiguous' or page.url != ORIGIN + path:
         raise checks.Failure('LOGIN_UNKNOWN')
     return state is True
@@ -120,22 +134,39 @@ def guard_results(page):
         raise checks.Failure('LOGIN_REQUIRED')
 
 
+@contextmanager
+def login_receipt(scope):
+    try:
+        yield
+    except checks.Failure as failure:
+        if failure.code == 'LOGIN_REQUIRED' and os.environ.get('BOOKS_READ_ONLY') == 'true':
+            branch = getattr(failure, 'branch', None)
+            detail = checks.kxo_detail('KXO', 'SEARCH', failure.code, f'{scope}_{branch}')
+            failure.kxo_detail = detail or scope + '_GUARD_UNCONFIRMED'
+            print('KXO_LOGIN_REJECTED', *failure.kxo_detail.split('_', 1), file=sys.stderr, flush=True)
+        raise
+
+
+def probe_page(page, path, budget, script):
+    with login_receipt('ACCOUNT' if path == '/my.php' else 'HOME'):
+        checks.authenticated(page, ORIGIN, path, budget, lambda current: page_ready(current, path, script))
+
+
 def check_login(page):
-    checks.authenticated(page, ORIGIN, '/my.php', 10000,
-                         lambda current: page_ready(current, '/my.php', ACCOUNT_STATE))
+    probe_page(page, '/my.php', 10000, ACCOUNT_STATE)
 
 
 def search(page, query):
     require(isinstance(query, str) and 0 < len(query.strip()) <= 80)
     deadline = time.monotonic() + 10
     check_login(page)
-    checks.authenticated(page, ORIGIN, '/', remaining_ms(deadline),
-                         lambda current: page_ready(current, '/', HOME_STATE))
+    probe_page(page, '/', remaining_ms(deadline), HOME_STATE)
     field = page.locator('input[type=search]:visible, input[name=key]:visible, input[name=keyword]:visible, input[placeholder*=搜]:visible')
     field.fill(query.strip(), timeout=remaining_ms(deadline))
-    checks.guard(page, ORIGIN)
-    if not page_ready(page, '/', HOME_STATE):
-        raise checks.Failure('LOGIN_UNKNOWN')
+    with login_receipt('HOME'):
+        checks.guard(page, ORIGIN)
+        if not page_ready(page, '/', HOME_STATE):
+            raise checks.Failure('LOGIN_UNKNOWN')
     with page.expect_navigation(wait_until='domcontentloaded') as navigation:
         field.press('Enter', timeout=remaining_ms(deadline))
     checks.response_ok(page, navigation.value, ORIGIN)
@@ -157,9 +188,21 @@ def search(page, query):
     return {'books': list(books.values())}
 
 
+def page_quota(page):
+    guard_results(page)
+    if page.url != ORIGIN + '/my.php':
+        return None
+    visible = page.locator('body').inner_text()
+    guard_results(page)
+    return remaining_bytes(visible, require_usage=True) if page.url == ORIGIN + '/my.php' else None
+
+
 def detail(page, book):
     path = f'/c/{book_id(book)}.htm'
+    on_account = page.url == ORIGIN + '/my.php'
+    remaining = page_quota(page) if on_account else None
     visit(page, path)
+    guard_results(page)
     require(urlsplit(page.url).path == path)
     epub = page.get_by_role('tab', name='EPUB', exact=True)
     if epub.count() == 1 and epub.is_visible():
@@ -174,15 +217,10 @@ def detail(page, book):
     })''')
     stock = read_inventory(book)
     volumes = parse_rows(book, rows, stock)
-    remaining = remaining_bytes(page.locator('body').inner_text())
-    if remaining is None:
-        account = page.get_by_role('link', name=re.compile('我的額度|下載額度|账户额度|帳戶額度|個人設定|个人设置'))
-        if account.count() == 1:
-            parts = urlsplit(account.evaluate('link => link.href'))
-            if (parts.scheme == 'https' and parts.netloc == 'kxo.moe'
-                    and re.fullmatch(r'/(?:user|my|account|setting|settings|vip|quota)(?:/|\.php|\.htm)?', parts.path)):
-                visit(page, parts.path)
-                remaining = remaining_bytes(page.locator('body').inner_text())
+    guard_results(page)
+    if not on_account:
+        check_login(page)
+        remaining = page_quota(page)
     return dict(volumes=volumes, remainingBytes=remaining,
                 automaticEligible=stock is not None and not stock.manual_only)
 
@@ -221,12 +259,16 @@ def identity(payload):
     return book_id(book), book_id(volume)
 
 
-def selection(page, payload):
+def selection(page, payload, *, for_charge=False):
     book, volume = identity(payload)
     catalog = detail(page, book)
     selected, = [row for row in catalog['volumes'] if row['itemId'] == payload['itemId']]
     expected = 'OTHER' if payload.get('replaceExisting') is True else 'MISSING'
     require(selected['stock'] == expected)
+    if for_charge:
+        size = selected.get('sizeBytes')
+        balance = catalog.get('remainingBytes')
+        require(type(size) is int and type(balance) is int and 0 < size <= balance)
     return book, volume
 
 
@@ -258,7 +300,7 @@ def download(page, payload):
     require(not artifact.exists() and not artifact.is_symlink())
     if marker.exists():
         raise RuntimeError('下载结果待核实，请勿重复申请')
-    book, volume = selection(page, payload)
+    book, volume = selection(page, payload, for_charge=True)
     require(re.search('登出|退出登录|退出登錄', page.locator('body').inner_text()))
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as target:
         marker.touch(exist_ok=False)
@@ -292,7 +334,7 @@ def handle(action, payload):
             if action == 'volumes':
                 return detail(page, payload['bookId'])
             if action == 'validate':
-                selection(page, payload)
+                selection(page, payload, for_charge=True)
                 return dict(available=True, message='已核实卷次和库存')
             return download(page, payload)
     except Exception:

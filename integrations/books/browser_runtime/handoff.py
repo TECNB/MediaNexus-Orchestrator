@@ -99,6 +99,14 @@ def verify_catalog(runtime, source):
                 print('BROWSER_PROBE_FAILED', source, stage, 'HTTP_REJECTED', status, flush=True)
                 raise checks.Failure('HTTP_REJECTED', status)
         print('BROWSER_PROBE_FAILED', source, stage, code, flush=True)
+        if source == 'KXO' and code == 'LOGIN_REQUIRED' and result.returncode == 1:
+            expected = [b'BROWSER_LOGIN_OK KXO'] if confirmed else []
+            expected.append(f'BROWSER_PROBE_FAILED {stage} LOGIN_REQUIRED'.encode())
+            prefix = f'KXO_LOGIN_REJECTED {stage} '.encode()
+            if lines[:-1] == expected and lines[-1].startswith(prefix):
+                detail = checks.kxo_detail(source, stage, code, lines[-1][len(prefix):].decode('ascii', 'replace'))
+                if detail:
+                    print('KXO_LOGIN_REJECTED', stage, detail, flush=True)
         raise checks.Failure(code)
 
 

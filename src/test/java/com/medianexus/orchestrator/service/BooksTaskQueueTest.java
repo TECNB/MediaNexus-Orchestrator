@@ -38,6 +38,8 @@ class BooksTaskQueueTest {
         assertThrows(BusinessException.class, () -> controller.detail(id));
         assertThrows(BusinessException.class, () -> controller.resume(id, 1));
         assertThrows(BusinessException.class, () -> controller.status("KXO"));
+        assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("ZLIBRARY")).getCode());
+        assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("LIGHT_NOVEL")).getCode());
         verifyNoInteractions(tasks, worker);
     }
 
@@ -98,7 +100,7 @@ class BooksTaskQueueTest {
                 () -> client.call("quark", "status", Map.of(), Object.class)).getCode());
         assertFalse(new BooksTaskQueue(tasks, client, null).status("KXO").available());
         when(worker.call(eq("novels"), eq("status"), eq(Map.of("source", "ZLIBRARY")), eq(BooksTaskQueue.Availability.class)))
-                .thenReturn(new BooksTaskQueue.Availability(true));
+                .thenReturn(new BooksTaskQueue.Availability(true, null));
         assertTrue(queue.status("ZLIBRARY").available());
     }
 
@@ -106,9 +108,56 @@ class BooksTaskQueueTest {
         when(worker.readOnly()).thenReturn(true);
         when(worker.browserSources()).thenReturn(java.util.Set.of(BooksProperties.BrowserSource.ZLIBRARY));
         when(worker.call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class))
-                .thenReturn(new BooksTaskQueue.Availability(true));
+                .thenReturn(new BooksTaskQueue.Availability(true, null));
         assertFalse(queue.status("KXO").available());
         assertTrue(queue.status("ZLIBRARY").available());
         verify(worker, times(1)).call(anyString(), anyString(), anyMap(), any());
+    }
+
+    @Test void libraryFailureIsScopedToCurrentHandoffAndRecoversWithoutReplay() throws Exception {
+        var json = new ObjectMapper();
+        var failed = json.readValue("""
+                {"available":false,"message":"synthetic-private","reason":"HTTP_503"}
+                """, BooksTaskQueue.Availability.class);
+        var enabled = java.util.Set.of(BooksProperties.BrowserSource.ZLIBRARY);
+        when(worker.readOnly()).thenReturn(true);
+        when(worker.browserSources()).thenReturn(enabled).thenReturn(java.util.Set.of()).thenReturn(enabled);
+        when(worker.call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class))
+                .thenReturn(failed, json.readValue("{\"available\":true}", BooksTaskQueue.Availability.class));
+        when(worker.call("novels", "status", Map.of("source", "LIGHT_NOVEL"), BooksTaskQueue.PublicCatalogStatus.class))
+                .thenReturn(new BooksTaskQueue.PublicCatalogStatus(true, false));
+        var controller = new BooksTaskController(mock(AuthService.class), queue);
+        var current = controller.status("ZLIBRARY").data();
+        assertFalse(current.available());
+        assertTrue(current.message().contains("HTTP 503"));
+        assertFalse(current.message().matches(".*(登录|掉线|没有结果|没有匹配|synthetic-private).*"));
+        assertTrue(controller.status("LIGHT_NOVEL").data().available());
+        var closed = controller.status("ZLIBRARY").data();
+        assertFalse(closed.available());
+        assertTrue(closed.message().contains("未接入"));
+        assertFalse(closed.message().contains("503"));
+        var recovered = controller.status("ZLIBRARY").data();
+        assertTrue(recovered.available());
+        assertFalse(recovered.message().contains("503"));
+        verify(worker, times(2)).call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class);
+        verify(worker, times(3)).call(anyString(), anyString(), anyMap(), any());
+        verifyNoInteractions(tasks);
+    }
+
+    @Test void onlyFixedLibraryReasonsCanChangeTheStatusMessage() {
+        when(worker.readOnly()).thenReturn(true);
+        when(worker.browserSources()).thenReturn(java.util.Set.of(BooksProperties.BrowserSource.ZLIBRARY));
+        for (String reason : new String[]{null, "HTTP_503 synthetic-private", "503", "LOGIN_TIMEOUT", "synthetic-private"}) {
+            when(worker.call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class))
+                    .thenReturn(new BooksTaskQueue.Availability(false, reason));
+            assertEquals("暂时无法确认 Z-Library 是否可用，请稍后再检查。", queue.status("ZLIBRARY").message());
+        }
+        Map.of("LOGIN_REQUIRED", "登录页面", "CHALLENGE", "人工验证", "ORIGIN_REJECTED", "允许的站点",
+                "NO_RESPONSE", "没有返回响应", "HTTP_REJECTED", "未收到成功响应").forEach((reason, expected) -> {
+            when(worker.call("novels", "status", Map.of("source", "ZLIBRARY"), BooksTaskQueue.Availability.class))
+                    .thenReturn(new BooksTaskQueue.Availability(false, reason));
+            assertTrue(queue.status("ZLIBRARY").message().contains(expected));
+        });
+        verifyNoInteractions(tasks);
     }
 }

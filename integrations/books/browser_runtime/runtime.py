@@ -103,12 +103,21 @@ def kxo_dispatch(stream):
         result = True
     else:
         payload = kxo_query(action, value)
-        with manga.session() as page:
-            if action == 'search':
-                result = manga.search(page, payload['query'])
-            else:
-                manga.check_login(page)
-                result = {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
+        try:
+            with manga.session() as page:
+                if action == 'search':
+                    result = manga.search(page, payload['query'])
+                else:
+                    manga.check_login(page)
+                    result = {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
+        except checks.Failure as error:
+            stage = {'status': 'LOGIN', 'search': 'SEARCH'}.get(action)
+            detail = checks.kxo_detail(os.environ.get('BOOKS_BROWSER_SOURCE'), stage, error.code,
+                                       getattr(error, 'kxo_detail', None))
+            if not detail or os.environ.get('BOOKS_READ_ONLY') != 'true':
+                raise
+            owner.send(stream, {'ok': False, 'code': error.code, 'kxo_stage': stage, 'kxo_detail': detail})
+            return
     owner.send(stream, {'ok': True, 'result': result})
 
 
@@ -150,6 +159,7 @@ def probe(source):
     require(source in ('KXO', 'ZLIBRARY'))
     stage = 'LOGIN'
     status = None
+    detail = None
     try:
         result = request(source, 'status')
         if not (result is True if source == 'ZLIBRARY' else isinstance(result, dict) and result.get('available') is True):
@@ -174,6 +184,7 @@ def probe(source):
         return
     except checks.Failure as error:
         code = error.code
+        detail = checks.kxo_detail(source, stage, code, getattr(error, 'kxo_detail', None))
         if source == 'ZLIBRARY':
             status = error.status
     except (socket.timeout, TimeoutError):
@@ -181,6 +192,8 @@ def probe(source):
     except Exception:
         code = 'IPC_FAILED'
     print('BROWSER_PROBE_FAILED', stage, code, *(() if status is None else (status,)), flush=True)
+    if detail:
+        print('KXO_LOGIN_REJECTED', stage, detail, flush=True)
     raise SystemExit(1)
 
 

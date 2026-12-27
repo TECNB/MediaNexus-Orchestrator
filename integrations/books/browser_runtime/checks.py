@@ -19,6 +19,15 @@ REASONS = {
 }
 
 
+def kxo_detail(source, stage, code, value):
+    if source != 'KXO' or code != 'LOGIN_REQUIRED' or stage not in ('LOGIN', 'SEARCH') or type(value) is not str:
+        return None
+    scopes = ('ACCOUNT',) if stage == 'LOGIN' else ('ACCOUNT', 'HOME')
+    branches = ('FORM_SUBMIT', 'CONTROL', 'CONTROL_CONFLICT', 'GUARD_PATH', 'GUARD_URL_ONLY', 'GUARD_PASSWORD', 'GUARD_UNCONFIRMED')
+    scope, _, branch = value.partition('_')
+    return value if scope in scopes and branch in branches else None
+
+
 class Failure(ValueError):
     def __init__(self, code, status=None):
         self.code = code if isinstance(code, str) and code in REASONS else 'OWNER_FAILED'
@@ -48,9 +57,19 @@ def guard(page, origin):
     if (page.locator('iframe[src*="captcha"], #challenge-form').count()
             or any(word in title for word in ('just a moment', '驗證碼', '验证码', '人機驗證', '人机验证'))):
         raise Failure('CHALLENGE')
-    if ('/login' in page.url.lower() or urlsplit(page.url).path.lower().startswith(('/signin', '/sign-in'))
-            or page.locator('input[type="password"]:visible').count()):
-        raise Failure('LOGIN_REQUIRED')
+    url = page.url.lower()
+    path = urlsplit(url).path
+    if '/login' in path or path.startswith(('/signin', '/sign-in')):
+        branch = 'GUARD_PATH'
+    elif '/login' in url:
+        branch = 'GUARD_URL_ONLY'
+    elif page.locator('input[type="password"]:visible').count():
+        branch = 'GUARD_PASSWORD'
+    else:
+        return
+    failure = Failure('LOGIN_REQUIRED')
+    failure.branch = branch
+    raise failure
 
 
 def authenticated(page, origin, path, budget_ms, signed_in, *, diagnose=False):

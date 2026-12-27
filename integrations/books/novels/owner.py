@@ -13,7 +13,7 @@ from . import browser
 from ..browser_runtime import checks
 
 
-OFFLINE = '专属浏览器未连接或会话不可用，请检查登录和本机桥接服务。'
+OFFLINE = '暂时无法连接 Z-Library 专属浏览器，请稍后再试。'
 LIMIT = 512 * 1024 * 1024
 
 
@@ -58,7 +58,7 @@ class OwnerClient:
             send(stream, [action, value])
             reply = read(stream, 14 * 1024 * 1024)
             if isinstance(reply, dict) and reply.get('ok') is False:
-                raise browser.Unavailable(str(checks.Failure(reply.get('code'))))
+                raise browser.LibraryUnavailable(checks.Failure(reply.get('code'), reply.get('status')))
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise browser.Unavailable(OFFLINE)
             if action == 'search' and isinstance(reply.get('result'), list):

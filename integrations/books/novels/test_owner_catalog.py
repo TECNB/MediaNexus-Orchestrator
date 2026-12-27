@@ -85,6 +85,47 @@ class OwnerTests(unittest.TestCase):
             self.assertIn('登录页面', result['message'])
         self.page.close.assert_called_once()
 
+    @patch.dict(os.environ, BOOKS_READ_ONLY='true')
+    def test_temporary_failure_is_not_logout_or_empty_and_recovers_on_manual_search(self):
+        response = self.page.goto.return_value
+        response.ok = False
+        response.status = 503
+        with self.bridge():
+            status = handle('status', {'source': ZLIB})
+        self.assertFalse(status['available'])
+        self.assertEqual(status['reason'], 'HTTP_503')
+        self.assertNotIn('登录', status['message'])
+        with self.bridge():
+            failed = handle('search', dict(source=ZLIB, query='星河'))
+        self.assertEqual(failed, dict(available=False, books=[], message=status['message']))
+        self.assertIn('503', failed['message'])
+        self.assertEqual(self.page.goto.call_count, 2)
+        response.ok = True
+        response.status = 200
+        cards = Mock()
+        cards.count.return_value = 1
+        card = Mock()
+        card.evaluate.return_value = ['星河', '作者', 'epub', '/book/12/abc', '中文', '1 MB']
+        cards.all.return_value = [card]
+        self.page.locator.side_effect = lambda selector: cards if selector == 'z-bookcard' else Mock(count=lambda: int('logout' in selector))
+        with self.bridge():
+            recovered = handle('search', dict(source=ZLIB, query='星河'))
+        self.assertTrue(recovered['available'])
+        self.assertEqual(recovered['books'][0]['title'], '星河')
+        self.assertNotIn('503', recovered['message'])
+        self.assertEqual(self.page.goto.call_count, 3)
+
+    def test_only_validated_503_is_service_unavailable(self):
+        for code, status, expected in [('HTTP_REJECTED', '503', 'HTTP_REJECTED'), ('NO_RESPONSE', 503, 'NO_RESPONSE'),
+                                       ('CHALLENGE', 503, 'CHALLENGE'), ('synthetic-private', 503, 'OWNER_FAILED')]:
+            with patch.object(owner.OwnerClient, 'connect', return_value=nullcontext(Mock())), \
+                    patch.object(owner, 'read', return_value=dict(ok=False, code=code, status=status)):
+                result = handle('status', {'source': ZLIB})
+            self.assertEqual(result['reason'], expected)
+            self.assertFalse(result['available'])
+            self.assertNotIn('503', result['message'])
+            self.assertNotIn('synthetic-private', str(result))
+
     def test_only_fixed_actions_and_references(self):
         for request in (['goto', '/'], ['verify', ['../book', '星河', '', '星河']], ['search', '../']):
             stream = Mock()

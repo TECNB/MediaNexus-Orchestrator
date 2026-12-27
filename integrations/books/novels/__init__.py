@@ -202,6 +202,8 @@ def handle(action, payload):
             return dict(image=row[0] if row else None)
     except Exception as error:
         message = str(error) if isinstance(error, Unavailable) else '小说来源暂时不可用，请检查独立浏览器或稍后再试。'
+        if action == 'status' and isinstance(error, browser.LibraryUnavailable):
+            return dict(available=False, message=message, reason=error.reason)
         if action in ('status', 'search', 'validate'):
             return dict(available=False, message=message, **({'books': []} if action == 'search' else {}))
         raise ValueError(message) from None
