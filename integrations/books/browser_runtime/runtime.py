@@ -97,14 +97,24 @@ def display():
             process.wait(timeout=5)
 
 
-def kxo_dispatch(stream):
+@contextmanager
+def kxo_request_page(context):
+    page = context.new_page()
+    try:
+        page.set_default_timeout(10000)
+        yield page
+    finally:
+        page.close()
+
+
+def kxo_dispatch(stream, context=None):
     action, value = owner.read(stream)
     if action == 'health' and value is None:
         result = True
     else:
         payload = kxo_query(action, value)
         try:
-            with manga.session() as page:
+            with (manga.session() if context is None else kxo_request_page(context)) as page:
                 if action == 'search':
                     result = manga.search(page, payload['query'])
                 else:
@@ -126,7 +136,7 @@ def serve(source):
     if source == 'KXO':
         with handoff(source) as profile, sync_playwright() as engine, manga.browser_page(engine, profile) as page:
             require(page.evaluate('6 * 7') == 42)
-        owner.serve_socket(endpoint(source), kxo_dispatch)
+            owner.serve_socket(endpoint(source), lambda stream: kxo_dispatch(stream, page.context))
     else:
         with handoff(source) as profile, display(), sync_playwright() as engine:
             with engine.chromium.launch_persistent_context(str(profile), headless=False, chromium_sandbox=True,
