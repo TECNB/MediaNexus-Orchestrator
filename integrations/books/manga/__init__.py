@@ -228,7 +228,8 @@ def search(page, query):
             const empty = /沒有找到|没有找到|查無結果/.test(document.body.innerText);
             if (!titles.length && !empty) return false;
             return {empty, anchors: titles.map(title => {
-                const anchor = {href: title.parentElement.href, title: title.innerText.trim()};
+                const link = title.parentElement;
+                const anchor = {href: link.href, title: link.innerText.trim()};
                 const card = title.closest('td[id^="div_info_"]');
                 if (!card) return anchor;
                 anchor.covers = Array.from(card.querySelectorAll('a[href] div[style]'))

@@ -30,7 +30,7 @@ class Covers(unittest.TestCase):
         result = evaluate(page.predicate, '''
             const selector = 'td[id^="div_info_"]';
             function label(id, picture, other) {
-                const parentElement = {href:`https://kxo.moe/c/${id}.htm`};
+                const parentElement = {href:`https://kxo.moe/c/${id}.htm`,innerText:'同名'};
                 const box = (href, url, scope) => ({style:{backgroundImage:`url("${url}")`},
                     closest:kind => kind === 'a[href]' ? {href} : kind === selector ? scope : null});
                 const card = {querySelectorAll:query => query === 'a[href] div[style]' ? [

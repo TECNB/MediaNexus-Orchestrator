@@ -133,14 +133,15 @@ class SearchTests(unittest.TestCase):
         page.after_results = manga.ORIGIN + '/login'
         self.assert_rejected(page, 'LOGIN_REQUIRED')
 
-    def test_visible_bold_title_only_and_explicit_empty(self):
+    def test_visible_title_link_preserves_version_and_explicit_empty(self):
         page = SearchPage(card('42'))
         self.assertTrue(dispatch(page)['ok'])
         script = '''
 const predicate = eval('(' + require('fs').readFileSync(0, 'utf8') + ')');
-const parentElement = {href:'https://kxo.moe/c/42.htm', innerText:'其他文字', title:'其他标题'};
-const label = {parentElement, innerText:'  合成  ', getClientRects:() => [1], visibility:'visible', closest:() => null};
-let labels = [label, {...label, visibility:'hidden'}, {...label, getClientRects:() => []}];
+const parentElement = {href:'https://kxo.moe/c/42.htm', innerText:'  阿衰on line  ', title:'其他标题'};
+const label = {parentElement, innerText:'阿衰', getClientRects:() => [1], visibility:'visible', closest:() => null};
+const color = {...label, parentElement:{href:'https://kxo.moe/c/43.htm', innerText:'阿衰on line(全彩)'}};
+let labels = [label, color, {...label, visibility:'hidden'}, {...label, getClientRects:() => []}];
 global.getComputedStyle = element => element;
 global.document = {body:{innerText:''}, querySelectorAll(selector) {
     if (selector !== 'div > a[href*="/c/"][href$=".htm"] > b') throw Error('unexpected selector');
@@ -153,7 +154,8 @@ document.body.innerText = '没有找到';
 process.stdout.write(JSON.stringify([visible, waiting, predicate()]));
 '''
         observed = subprocess.check_output(['node', '-e', script], input=page.predicate, text=True, timeout=5)
-        self.assertEqual(json.loads(observed), [dict(empty=False, anchors=[card('42')]), False, dict(empty=True, anchors=[])])
+        anchors = [card('42', '阿衰on line'), card('43', '阿衰on line(全彩)')]
+        self.assertEqual(json.loads(observed), [dict(empty=False, anchors=anchors), False, dict(empty=True, anchors=[])])
         page = SearchPage()
         page.empty = True
         self.assertEqual(dispatch(page), {'ok': True, 'result': {'books': []}})
