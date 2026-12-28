@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from .. import manga, worker
 from ..manga.test_account_probe import Page
 from . import checks, manual_client, manual_control, resident, runtime
+from .maintenance_control import MaintenanceControl
 
 
 def frame(kind, data):
@@ -29,7 +30,7 @@ class EntryTests(unittest.TestCase):
             serve.assert_not_called()
             check.side_effect = None
             runtime.main()
-            self.assertIsInstance(serve.call_args.kwargs['control'], manual_control.ManualControl)
+            self.assertIsInstance(serve.call_args.kwargs['control'], MaintenanceControl)
             os.environ['BOOKS_BROWSER_SOURCE'] = 'ZLIBRARY'
             runtime.main()
             self.assertEqual(serve.call_args.args, ('ZLIBRARY',))
@@ -41,7 +42,7 @@ class ResidentTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()
-        self.control = manual_control.ManualControl()
+        self.control = MaintenanceControl()
         self.control.path = root / 'manual.sock'
         self.gate = runtime.KxoGate(self.control.snapshot)
         self.browser = Mock()
@@ -163,6 +164,69 @@ class ResidentTests(unittest.TestCase):
         self.browser.pages[0].close.assert_not_called()
         for _, page in self.pages:
             page.close.assert_called_once_with()
+
+    def test_health_waits_for_earlier_socket_work(self):
+        self.window()
+        with self.owner.approval():
+            pass
+        started, release, sent = threading.Event(), threading.Event(), threading.Event()
+
+        def search(page, query):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return {'books': []}
+
+        original = runtime.owner.send
+
+        def send(stream, packet):
+            original(stream, packet)
+            if packet == ['health', None]:
+                sent.set()
+
+        with patch.object(manga, 'search', search), patch.object(runtime.owner, 'send', send), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            active = pool.submit(worker.execute, 'manga', 'search', {'query': '合成'})
+            self.assertTrue(started.wait(2))
+            health = pool.submit(runtime.request, 'KXO', 'health')
+            self.assertTrue(sent.wait(2))
+            self.assertFalse(health.done())
+            release.set()
+            self.assertEqual(active.result(2), {'books': []})
+            self.assertIs(health.result(2), True)
+        self.phase(b'READY')
+
+    def test_maintenance_drains_and_stays_closed(self):
+        self.window()
+        with self.owner.approval():
+            pass
+        self.quiet.return_value = False
+        with self.connect() as channel:
+            resident.exchange(channel, b'DRAIN', b'BUSY')
+        self.phase(b'READY')
+        self.quiet.return_value = True
+        started, release = threading.Event(), threading.Event()
+
+        def work():
+            started.set()
+            self.assertTrue(release.wait(3))
+            return {'available': True}
+
+        with ThreadPoolExecutor(max_workers=1) as pool, self.connect() as channel:
+            active = pool.submit(self.gate.run, 'status', {}, work)
+            self.assertTrue(started.wait(2))
+            channel.sendall(b'DRAIN\n')
+            with self.gate.condition:
+                self.assertTrue(self.gate.condition.wait_for(lambda: self.gate.phase == 'draining', 2))
+            with self.assertRaises(checks.Failure):
+                self.gate.run('search', {}, self.fail)
+            release.set()
+            with self.assertRaises(checks.Failure):
+                active.result(2)
+            self.assertEqual(manual_control.command(channel), b'QUIET')
+        self.phase(b'QUIESCED')
+        with self.connect() as channel:
+            resident.exchange(channel, b'BEGIN', b'REFUSED')
+        self.blocked()
 
     def test_loss_and_failed_admin_revoke(self):
         self.window(lost=True)

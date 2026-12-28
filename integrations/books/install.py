@@ -15,8 +15,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 if __package__:
+    from . import java_upgrade, maintenance
     from .browser_runtime import handoff, resident
 else:
+    import java_upgrade, maintenance
     from browser_runtime import handoff, resident
 
 
@@ -95,6 +97,10 @@ def healthy(service, expected):
 
 def switch(service, image):
     started = time.monotonic()
+    if service == JAVA and os.environ.get('BOOKS_HANDOFF') in (*maintenance.MODES, *INGEST, 'KXO_FINISH'):
+        current = live(service)
+        if current['State']['Running']:
+            run('docker', 'stop', '--timeout', '-1', current['Id'], timeout=90)
     subprocess.run([*COMPOSE, 'up', '-d', '--no-deps', service], check=True)
     healthy(service, image)
     print('SWITCH', service, round(time.monotonic() - started, 1), 's', flush=True)
@@ -345,6 +351,7 @@ def read_ready(source):
 
 
 def verify_ipc(owner):
+    backups = set()
     identities = run('docker', 'ps', '-aq', '--no-trunc').split()
     require(owner.created[-1] in identities, 'missing browser owner')
     rows = run('docker', 'inspect', '--format', '{{.Id}} {{.Name}} {{.State.Running}} {{json .Mounts}}', *identities)
@@ -361,12 +368,19 @@ def verify_ipc(owner):
             path = Path(entry['Source']).resolve()
             if not (path.is_relative_to(protected) or protected.is_relative_to(path)):
                 continue
+            if owner.source == 'KXO' and owner.archived_bind(identity, entry) is True:
+                continue
             backup = running == 'false' and re.fullmatch('/' + WORKER + r'-before-books-[a-z0-9_]+', name)
             require((name == '/' + WORKER or backup) and path == owner.directory and entry['Type'] == 'bind'
                     and not entry['RW'] and entry['Destination'] == '/run/books-' + owner.source.lower()
                     and docker('inspect', identity)['Config']['Labels'].get('media.books') in ('readonly', 'kxo-manual'),
                     'unexpected browser socket consumer')
+            if backup:
+                state = docker('inspect', identity)['State']
+                require(state['Status'] == 'exited' and state['Pid'] == 0 and not state['Running'], 'backup still active')
+                backups.add(identity)
     require(seen == set(identities), 'incomplete browser mount inventory')
+    return sorted(backups)
 
 
 def owner_identity(owner, revision):
@@ -375,19 +389,20 @@ def owner_identity(owner, revision):
     require(old['Id'] == owner.old_id and old['Image'] == handoff.OLD_IMAGE and old['State']['Status'] == 'exited'
             and old['HostConfig']['RestartPolicy']['Name'] == 'no', 'original launcher changed')
     owner.no_other_mounts(resident=owner.created[-1])
-    verify_ipc(owner)
     if owner.source == 'KXO':
         owner.verify_marker()
         state = owner.state.lstat()
         require(stat.S_ISREG(state.st_mode) and state.st_uid == 0 and state.st_nlink == 1
                 and stat.S_IMODE(state.st_mode) == 0o600 and state.st_size < 4096, 'unsafe KXO operation')
         operation = json.loads(owner.state.read_bytes())
+        owner.select_ipc(operation)
         require(operation['revision'] == revision and operation['containers'] == owner.created
                 and operation['identity'] == owner.identity and operation['old'] == owner.old_id
                 and operation['network'] == owner.network_id and operation['image'] == owner.image
                 and operation['marker'] == owner.lease, 'KXO operation drift')
     else:
         require(not os.path.lexists(owner.marker), 'unexpected browser marker')
+    verify_ipc(owner)
     image = docker('image', 'inspect', owner.image)
     require(image['Id'] == owner.image and image['Config']['Labels']['org.opencontainers.image.revision'] == revision,
             'browser image provenance')
@@ -429,7 +444,7 @@ def owner_identity(owner, revision):
                 network=owner.network_id, image=owner.image, ipc=[directory.st_dev, directory.st_ino, endpoint.st_ino])
 
 
-def retained_owner(source):
+def retained_owner(source, *, phase=b'READY'):
     record = read_ready(source)
     revision = record['revision']
     repo = str(ROOT / 'MediaNexus-Orchestrator')
@@ -449,7 +464,7 @@ def retained_owner(source):
     owner.accepted = record
     if source == 'KXO':
         with owner.controller() as channel:
-            resident.exchange(channel, b'STATUS', b'READY')
+            resident.exchange(channel, b'STATUS', phase)
     return owner
 
 
@@ -632,12 +647,20 @@ def check_owners(mode):
 
 
 def release_plan(mode):
+    if mode in maintenance.MODES:
+        return maintenance.plan(sys.modules[__name__], mode)
+    maintenance.unlocked(SITE)
     require(mode in ('false', 'ZLIBRARY', 'KXO_PREPARE', 'KXO_SMOKE', *CONTINUATIONS, *INGEST), 'unknown release mode')
     owners = check_owners(mode)
     require(owners or mode not in INGEST, 'manual grant requires an active KXO owner')
     records = [owner.accepted for owner in owners]
     if owners:
         previous = docker('inspect', WORKER)['Config']['Labels']['media.books'] == 'kxo-manual'
+        if previous:
+            require(mode == 'INGEST_DISABLE', 'disable manual ingest before site changes')
+            java_upgrade.verify_baseline(sys.modules[__name__], owners)
+            with maintenance.admission(sys.modules[__name__], owners, preview=True):
+                pass
         _, manual = ingest_plan(mode, owners, previous)
         records.append([previous, manual])
     if mode in CONTINUATIONS:
@@ -717,10 +740,16 @@ def verify_kxo_transition(repo, backend, frontend, mode, owner):
 
 
 def install(backend, frontend, mode, owner_revision=None):
+    with ExitStack() as guards:
+        return install_guarded(backend, frontend, mode, owner_revision, guards)
+
+
+def install_guarded(backend, frontend, mode, owner_revision, guards):
     require(mode == os.environ.get('BOOKS_HANDOFF'), 'browser selection mismatch')
     require(mode not in ('true', 'KXO'), 'KXO requires explicit resident preparation')
     permanent = mode in ('KXO_SMOKE', 'KXO_PREPARE', 'KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK')
-    browsers = () if permanent else browser_sources(mode)
+    maintaining = mode in maintenance.MODES
+    browsers = () if permanent or maintaining or mode == 'JAVA_UPGRADE' else browser_sources(mode)
     for repo, revision in [('MediaNexus-Orchestrator', backend), ('MediaNexus', frontend)]:
         require(re.fullmatch('[a-f0-9]{40}', revision) and run('git', '-C', str(ROOT / repo), 'rev-parse', 'HEAD') == revision
                 and not run('git', '-C', str(ROOT / repo), 'status', '--porcelain'), 'source mismatch')
@@ -729,6 +758,20 @@ def install(backend, frontend, mode, owner_revision=None):
         verify_kxo_transition(ROOT / 'MediaNexus-Orchestrator', backend, frontend, mode, owner_revision)
         require(run('git', '-C', str(ROOT / 'MediaNexus'), 'rev-parse', 'refs/remotes/origin/main') == frontend,
                 'frontend drift')
+    if maintaining:
+        require(owner_revision is None, 'maintenance cannot use a transition installer')
+        operation = maintenance.Operation(sys.modules[__name__], mode)
+        if operation.finalize_only:
+            return operation.finish_recovery()
+        if operation.unchanged:
+            return operation.cancel_unchanged()
+        if mode == 'MAINT_RETIRE':
+            return operation.retire()
+    else:
+        maintenance.unlocked(SITE)
+    if mode == 'JAVA_UPGRADE':
+        require(owner_revision is None, 'unexpected transition')
+        return java_upgrade.upgrade(sys.modules[__name__], backend, frontend)
     if mode == 'KXO_SMOKE':
         with tempfile.TemporaryDirectory(dir='/run') as assets:
             image, policy = handoff.build(Path(assets), backend, desktop=True)
@@ -738,7 +781,12 @@ def install(backend, frontend, mode, owner_revision=None):
     pending = None
     current = run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()
     kept = [retained_owner(source) for source in inventory(mode, current)]
+    if maintaining:
+        require([item.accepted for item in kept] == [operation.owner.accepted], 'maintenance owner drift')
+        if mode == 'MAINT_RECOVER':
+            kept = []
     was_manual = verify_consumers(kept) if kept or (SITE / 'books.env').exists() else False
+    require(not was_manual or mode == 'INGEST_DISABLE', 'disable manual ingest before site changes')
     grant_owner, manual = ingest_plan(mode, kept, was_manual)
     if permanent:
         pending = resident.Resident(SITE, owner_revision if owner_revision is not None else backend)
@@ -773,7 +821,7 @@ def install(backend, frontend, mode, owner_revision=None):
         directory = LIBRARY / name
         require(directory.resolve(strict=True) == directory and directory.is_dir(), 'library mount')
     known = run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()
-    require(inventory(mode, known) == [owner.source for owner in kept], 'browser inventory drift')
+    require(inventory(mode, known) == (['KXO'] if maintaining else [owner.source for owner in kept]), 'browser inventory drift')
     shared, private = bindings()
     previous_broker = BROKER in known
     queue = None
@@ -792,6 +840,7 @@ def install(backend, frontend, mode, owner_revision=None):
                 all(row['Name'] in (WORKER, 'oracle-medianexus-orchestrator') for row in network['Containers'].values()), 'network ownership')
     context = Path(__file__).resolve().parent
     retained = existing_shelf(backend, {**shared, **private}, was_manual) if previous_broker else None
+    require(not maintaining or (retained and previous and existed and not was_manual), 'readonly baseline required')
     require(mode != 'INGEST_ENABLE' or retained, 'refresh the readonly shelf before enabling manual ingest')
     require(not pending or (retained and previous and existed), 'resident requires existing healthy books service')
     if manual or was_manual:
@@ -822,14 +871,18 @@ def install(backend, frontend, mode, owner_revision=None):
     token = secrets.token_hex(32)
     approvals = ExitStack()
     created_grant = None
+    if was_manual:
+        recheck(kept)
+        guards.enter_context(maintenance.admission(sys.modules[__name__], kept))
+        java_upgrade.verify_baseline(sys.modules[__name__], kept)
+    if maintaining:
+        operation.begin(backup.name)
     try:
         recheck(kept)
         if manual:
             check_stage(initialize=not was_manual)
-        if was_manual and not manual and grant_present(grant_owner):
-            (grant_owner.directory / 'manual-ingest').unlink()
         if previous_broker and not retained:
-            run('docker', 'stop', BROKER)
+            run('docker', 'stop', '--timeout', '-1', BROKER, timeout=55)
             run('docker', 'rename', BROKER, saved_broker)
         if pending:
             approvals.enter_context(pending.approval())
@@ -868,13 +921,18 @@ def install(backend, frontend, mode, owner_revision=None):
                             print('BROWSER_HANDOFF_MS', source, round((time.monotonic() - started) * 1000), flush=True)
         if len(browsers) == 1:
             require(source_list(owners) == mode, 'single browser not confirmed')
-        active = kept + owners
+        active = operation.target if maintaining else kept + owners
         sources = source_list(active)
         recheck(kept)
         if not existed:
             run('docker', 'network', 'create', '--internal', '--label', 'media.books=readonly', NETWORK)
         if previous:
-            run('docker', 'stop', WORKER)
+            if maintaining or mode in (*INGEST, 'KXO_FINISH'):
+                if maintaining:
+                    operation.before_switch()
+                run('docker', 'stop', '--timeout', '-1', operation.worker if maintaining else WORKER, timeout=55)
+            else:
+                run('docker', 'stop', WORKER)
             run('docker', 'rename', WORKER, saved)
         if manual:
             check_stage()
@@ -898,6 +956,8 @@ def install(backend, frontend, mode, owner_revision=None):
         images = before['images.env'].replace(old[JAVA].encode(), java.encode()).replace(old[WEB].encode(), web.encode())
         atomic(SITE / 'images.env', images)
         run(*COMPOSE, 'config', '--quiet')
+        if maintaining:
+            operation.stage_target(java, web, worker)
         for service, image in [(JAVA, java), (WEB, web)]:
             if old[service] == image and service == WEB:
                 continue
@@ -922,7 +982,14 @@ def install(backend, frontend, mode, owner_revision=None):
                     os.fsync(stream.fileno())
             require(grant_present(grant_owner), 'manual grant revoked')
         approvals.close()
+        if was_manual and not manual and grant_present(grant_owner):
+            (grant_owner.directory / 'manual-ingest').unlink()
+        if maintaining:
+            operation.switched(active)
     except BaseException:
+        if (maintaining and operation.committing) or isinstance(sys.exc_info()[1], subprocess.TimeoutExpired):
+            print('KXO_MAINTENANCE_RECONCILE_REQUIRED', flush=True)
+            raise
         if created_grant is not None:
             created_grant.unlink(missing_ok=True)
         approvals.__exit__(*sys.exc_info())
@@ -938,12 +1005,16 @@ def install(backend, frontend, mode, owner_revision=None):
         current = run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()
         if WORKER in current and (not previous or saved in current):
             require(docker('inspect', WORKER)['Image'] == worker, 'worker changed')
-            run('docker', 'rm', '-f', WORKER)
+            if maintaining or mode in (*INGEST, 'KXO_FINISH'):
+                run('docker', 'stop', '--timeout', '-1', WORKER, timeout=55)
+                run('docker', 'rm', WORKER)
+            else:
+                run('docker', 'rm', '-f', WORKER)
         if saved in current:
             run('docker', 'rename', saved, WORKER)
         if BROKER in current and not retained and (not previous_broker or saved_broker in current):
             require(docker('inspect', BROKER)['Image'] == broker, 'broker changed')
-            run('docker', 'stop', BROKER)
+            run('docker', 'stop', '--timeout', '-1', BROKER, timeout=55)
             run('docker', 'rm', BROKER)
         if saved_broker in current:
             run('docker', 'rename', saved_broker, BROKER)
@@ -965,6 +1036,8 @@ def install(backend, frontend, mode, owner_revision=None):
         recheck(kept)
         if kept:
             verify_consumers(kept)
+        if maintaining:
+            operation.switched(kept, rollback=True)
         print('ROLLBACK_OK', flush=True)
         raise
     print('BOOKS_RELEASE_OK', flush=True)

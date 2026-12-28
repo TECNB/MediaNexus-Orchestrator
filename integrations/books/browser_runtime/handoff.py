@@ -412,9 +412,10 @@ class Handoff:
         docker('rename', replacement, self.original)
         self.old_id = replacement
         self.no_other_mounts()
-    def restore(self):
+    def restore(self, *, exited=None):
         for container in reversed(self.created):
             if inspect(container)['State']['Running']:
+                require(container != exited, 'retired owner unexpectedly running')
                 docker('stop', '--timeout', '-1', container, timeout=55)
             docker('rm', container)
         if self.network_id:

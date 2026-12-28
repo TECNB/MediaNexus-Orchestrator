@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import select
 import socket
 import stat
@@ -70,6 +71,34 @@ class Resident(Handoff):
         os.chown(self.control, 1001, 1001)
         args.extend(['--mount', f'type=bind,src={self.control},dst=/control'])
 
+    def select_ipc(self, record):
+        name = record.get('ipc_name', 'kxo')
+        require(re.fullmatch(r'kxo(?:-[a-f0-9]{24})?', name), 'invalid IPC generation')
+        self.directory = self.folder / name
+
+    def archived_bind(self, identity, entry):
+        root = Path(entry['Source'])
+        if (root.parent != self.folder or root == self.directory or os.path.lexists(root)
+                or not re.fullmatch(r'kxo(?:-[a-f0-9]{24})?', root.name)):
+            return False
+        previous = inspect(identity)
+        return (self.retired_access(identity, root.name) and previous['Id'] == identity and previous['State']['Status'] == 'exited'
+                and previous['State']['Pid'] == 0 and previous['State']['Running'] is False
+                and re.fullmatch(r'/oracle-books-worker-before-books-[a-z0-9_]+', previous['Name'])
+                and previous['Config']['Labels'].get('media.books') in ('readonly', 'kxo-manual')
+                and entry['Type'] == 'bind' and not entry['RW'] and entry['Destination'] == '/run/books-kxo')
+
+    def retired_access(self, identity, name):
+        for path in self.folder.parent.glob('.books-kxo-maintenance-*'):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size < 16384, 'unsafe archive')
+            record = json.loads(path.read_bytes())
+            if (record['phase'] == 'DESKTOP_RESTORED' and record['ipc_name'] == name
+                    and identity in record['ipc_backups']):
+                return True
+        return False
+
     def isolated(self):
         rows = docker('ps', '-aq', '--no-trunc').split()
         for line in docker('inspect', '--format', '{{.Id}} {{json .Mounts}}', *rows).splitlines():
@@ -78,6 +107,8 @@ class Resident(Handoff):
                 continue
             for entry in json.loads(mounts):
                 if entry.get('Source'):
+                    if self.archived_bind(identity, entry):
+                        continue
                     root = Path(os.path.normpath(entry['Source']))
                     require(not root.is_relative_to(self.folder) and not self.folder.is_relative_to(root),
                             'unexpected resident access')
@@ -104,7 +135,7 @@ class Resident(Handoff):
         self.isolated()
         record = dict(revision=self.revision, old=self.old_id, restart=self.restart, identity=self.identity,
                       marker=self.lease, containers=self.created, started=self.started, network=self.network_id,
-                      image=self.image)
+                      image=self.image, ipc_name=self.directory.name)
         with self.state.open('x') as output:
             json.dump(record, output)
             output.flush()
@@ -119,6 +150,7 @@ class Resident(Handoff):
                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size < 4096, 'unsafe receipt')
         record = json.loads(self.state.read_bytes())
         require(record['revision'] == self.revision, 'resident revision mismatch')
+        self.select_ipc(record)
         self.old_id, self.identity, self.restart = record['old'], record['identity'], record['restart']
         self.lease, self.created, self.started = record['marker'], record['containers'], record['started']
         self.image, self.network_id = record['image'], record['network']
@@ -153,6 +185,7 @@ class Resident(Handoff):
 
     def prepare(self):
         require(not os.path.lexists(self.folder), 'resident already prepared')
+        self.select_ipc({'ipc_name': 'kxo-' + os.urandom(12).hex()})
         self.isolated()
         with tempfile.TemporaryDirectory(dir='/run') as assets:
             self.image, self.policy = handoff.build(Path(assets), self.revision, desktop=True)
@@ -164,8 +197,8 @@ class Resident(Handoff):
                 raise
         print('KXO_WAITING_FOR_MANUAL_NOT_LIVE', flush=True)
 
-    def retire(self):
-        super().restore()
+    def retire(self, *, exited=None):
+        super().restore(exited=exited)
         self.folder.rename(self.folder.with_name('.retired-kxo-' + os.urandom(8).hex()))
 
     def rollback(self):

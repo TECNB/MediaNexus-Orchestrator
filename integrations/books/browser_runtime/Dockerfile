@@ -27,5 +27,5 @@ RUN --network=none --mount=type=bind,from=wheels,target=/inputs --mount=type=tmp
     done; \
     ldd /usr/bin/x11vnc > /extract/linked; if grep -q 'not found' /extract/linked; then exit 1; fi; \
     /usr/bin/x11vnc -norc -version
-COPY browser_runtime/manual_control.py integrations/books/browser_runtime/
+COPY browser_runtime/manual_control.py browser_runtime/maintenance_control.py integrations/books/browser_runtime/
 USER 1001:1001

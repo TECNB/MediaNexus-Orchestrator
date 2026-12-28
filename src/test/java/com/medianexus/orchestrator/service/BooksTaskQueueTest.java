@@ -12,6 +12,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -42,6 +44,25 @@ class BooksTaskQueueTest {
         assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("ZLIBRARY")).getCode());
         assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("LIGHT_NOVEL")).getCode());
         verifyNoInteractions(tasks, worker);
+    }
+
+    @Test void maintenanceBlocksSubmitAndResumeBeforeDatabaseAccess() throws Exception {
+        when(worker.manualMangaEnabled()).thenReturn(true);
+        var channel = mock(FileChannel.class);
+        try (var files = mockStatic(FileChannel.class)) {
+            files.when(() -> FileChannel.open(any(), anySet(), any(java.nio.file.attribute.FileAttribute.class)))
+                    .thenReturn(channel);
+            var guarded = new BooksTaskQueue(tasks, worker, null);
+            assertThrows(BusinessException.class, () -> guarded.submit(1, key, choice));
+            assertThrows(BusinessException.class, () -> guarded.resume(key, 1));
+            verifyNoInteractions(tasks);
+            var lease = mock(FileLock.class);
+            when(channel.tryLock()).thenReturn(lease);
+            assertThrows(BusinessException.class, () -> guarded.resume(key, 1));
+            var order = inOrder(tasks, lease);
+            order.verify(tasks).resume(eq(key), eq(1), anyLong());
+            order.verify(lease).close();
+        }
     }
 
     @Test void manualScopeGrantsOnlyNewNonReplacingKxoTasks() {

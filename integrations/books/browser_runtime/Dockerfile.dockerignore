@@ -4,6 +4,7 @@
 !browser_runtime/checks.py
 !browser_runtime/runtime.py
 !browser_runtime/manual_control.py
+!browser_runtime/maintenance_control.py
 !browser_runtime/egress.py
 !novels/__init__.py
 !novels/owner.py

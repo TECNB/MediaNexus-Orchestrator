@@ -414,8 +414,8 @@ def main():
             print('HANDOFF_READY', source)
     elif command == 'serve':
         if source == 'KXO':
-            from .manual_control import ManualControl
-            serve(source, control=ManualControl())
+            from .maintenance_control import MaintenanceControl
+            serve(source, control=MaintenanceControl())
         else:
             serve(source)
     else:

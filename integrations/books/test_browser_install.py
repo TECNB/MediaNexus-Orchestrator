@@ -252,7 +252,7 @@ class BrowserInstallTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory
         stack.enter_context(patch.object(tempfile, 'TemporaryDirectory', lambda **kwargs: temporary(dir=root)))
 
-    def run_command(self, *args):
+    def run_command(self, *args, **kwargs):
         self.calls.append(args)
         if args[0] == 'git':
             if 'status' in args:
@@ -360,6 +360,54 @@ class BrowserInstallTests(unittest.TestCase):
         self.admin.assert_not_called()
         kept.restore.assert_not_called()
         self.register.assert_not_called()
+
+    def test_manual_busy_never_revokes_or_stops_for_disable_or_sync(self):
+        kept = self.keep('KXO')
+        self.consumers.return_value = True
+        kept.directory.mkdir()
+        marker = kept.directory / 'manual-ingest'
+        marker.write_text('retained')
+        def inspect(*args):
+            result = self.inspect(*args)
+            if args[-1] == install.WORKER:
+                result['Config']['Labels']['media.books'] = 'kxo-manual'
+            return result
+        with patch.object(install, 'retained_owner', return_value=kept), patch.object(install, 'docker', inspect), \
+                patch.object(install, 'grant_present', return_value=True), \
+                patch.object(install.maintenance, 'admission', side_effect=BlockingIOError()) as gate:
+            for mode, error in [('false', RuntimeError), ('INGEST_DISABLE', BlockingIOError)]:
+                with patch.dict(os.environ, BOOKS_HANDOFF=mode), self.assertRaises(error):
+                    install.install(self.revision, self.frontend, mode)
+                self.assertEqual(marker.read_text(), 'retained')
+                self.assertFalse(any(call[1] in ('stop', 'rm', 'rename') for call in self.calls))
+            gate.assert_called_once()
+
+    def test_recovery_finalize_does_not_switch(self):
+        operation = Mock(finalize_only=True)
+        with patch.object(install.maintenance, 'Operation', return_value=operation), \
+                patch.dict(os.environ, BOOKS_HANDOFF='MAINT_RECOVER'):
+            install.install(self.revision, self.frontend, 'MAINT_RECOVER')
+        operation.finish_recovery.assert_called_once()
+        self.assertTrue(all(call[0] == 'git' for call in self.calls))
+
+    def test_maintenance_site_switch_only(self):
+        kept = self.keep('KXO')
+        for mode, target in [('MAINT_DETACH', []), ('MAINT_RECOVER', [kept])]:
+            operation = Mock(owner=kept, target=target, worker='old-worker', unchanged=False, committing=False, finalize_only=False)
+            def start(*args, **kwargs):
+                self.assertEqual(args[-1], target)
+                self.containers.add(install.WORKER)
+            with patch.object(install, 'retained_owner', return_value=kept), patch.object(install, 'start_worker', start), \
+                    patch.object(install.maintenance, 'Operation', return_value=operation), \
+                    patch.object(install, 'run', lambda *args, **kwargs: self.run_command(*args)), \
+                    patch.dict(os.environ, BOOKS_HANDOFF=mode):
+                install.install(self.revision, self.frontend, mode)
+            operation.before_switch.assert_called_once()
+            operation.switched.assert_called_once_with(target)
+            self.assertIn('BOOKS_BROWSER_SOURCES=' + ('KXO' if target else '') + '\n', (self.site / 'books.env').read_text())
+            kept.restore.assert_not_called()
+            self.build.assert_not_called()
+            self.register.assert_not_called()
 
     def test_finish_retains_zlibrary_and_registers_only_kxo(self):
         kept = self.keep('ZLIBRARY')

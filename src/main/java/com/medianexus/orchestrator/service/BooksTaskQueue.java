@@ -17,11 +17,18 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Service
@@ -29,11 +36,19 @@ public class BooksTaskQueue {
     private final BooksTaskMapper tasks;
     private final BooksWorkerClient worker;
     private final TransactionTemplate transaction;
+    private final FileChannel admission;
 
     public BooksTaskQueue(BooksTaskMapper tasks, BooksWorkerClient worker, TransactionTemplate transaction) {
         this.tasks = tasks;
         this.worker = worker;
         this.transaction = transaction;
+        try {
+            admission = worker.manualMangaEnabled() ? FileChannel.open(Path.of("/tmp/books-kxo-admission-v1"),
+                    Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))) : null;
+        } catch (IOException failure) {
+            throw new IllegalStateException("KXO admission unavailable", failure);
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -49,6 +64,20 @@ public class BooksTaskQueue {
     public Set<BrowserSource> browserSources() { return worker.browserSources(); }
 
     public BooksTask submit(long owner, String key, Selection selection) {
+        return admitted(() -> submitChecked(owner, key, selection));
+    }
+
+    private synchronized BooksTask admitted(Supplier<BooksTask> action) {
+        if (admission == null) return action.get();
+        try (var lease = admission.tryLock()) {
+            if (lease == null) throw conflict("入库维护中，请稍后核对任务状态");
+            return action.get();
+        } catch (IOException failure) {
+            throw conflict("入库状态待核对，请勿重复提交");
+        }
+    }
+
+    private BooksTask submitChecked(long owner, String key, Selection selection) {
         boolean manual = manualMangaEnabled() && selection.source() == Source.KXO && !selection.replacing();
         if (!manual) worker.requireWritable();
         List<String> ids = selection.itemIds();
@@ -115,6 +144,10 @@ public class BooksTaskQueue {
     }
 
     public BooksTask resume(String taskId, int ordinal) {
+        return admitted(() -> resumeChecked(taskId, ordinal));
+    }
+
+    private BooksTask resumeChecked(String taskId, int ordinal) {
         if (!manualMangaEnabled() || tasks.manualKxoCount(taskId, ordinal) != 1) worker.requireWritable();
         if (tasks.resume(taskId, ordinal, System.currentTimeMillis()) != 1) throw conflict("任务状态已变化，请刷新后再试");
         return detail(taskId);
