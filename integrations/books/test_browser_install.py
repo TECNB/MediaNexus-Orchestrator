@@ -182,6 +182,8 @@ class BrowserInstallTests(unittest.TestCase):
             docker.assert_called_once()
             args = docker.call_args.args
             self.assertEqual(args[args.index('--network') + 1], 'none')
+            self.assertEqual(args[args.index('--log-driver') + 1], 'none')
+            self.assertNotIn('--log-opt', args)
             self.assertIn('--pull=never', args)
             self.assertFalse(set(args) & {'--mount', '-v', '-p', '--publish', '--privileged'})
             self.assertEqual(args[-2:], ('browser', 'smoke'))
@@ -190,6 +192,45 @@ class BrowserInstallTests(unittest.TestCase):
             docker.return_value = 'BROWSER_SANDBOX_OK KXO 159.0.8154.6'
             with self.assertRaisesRegex(ValueError, 'receipt'):
                 install.handoff.offline_smoke('KXO', 'browser', 'policy')
+
+    def test_browser_docker_logging_and_isolation(self):
+        for source in ('KXO', 'ZLIBRARY'):
+            transfer = Handoff(source, 'browser', 'policy', self.site)
+            transfer.profile = self.site / 'profile'
+            transfer.marker = transfer.profile / '.kxo-worker-owner'
+            transfer.identity = '10:15'
+            transfer.old_id = 'original'
+            transfer.restart = 'no'
+            receipt = 'BROWSER_SANDBOX_OK ' + source + ' 159.0.8154.6'
+            if source == 'KXO':
+                receipt += '\nKXO_OFFLINE_RFB_CLOSED ZRLE'
+            with patch.multiple(transfer, check=Mock(), check_launcher=Mock(), no_other_mounts=Mock(),
+                                profile_identity=Mock(return_value=transfer.identity), released=Mock(),
+                                await_confirmation=Mock(), accept_owner=Mock()), \
+                    patch.object(os, 'chown'), patch.object(install.handoff, 'wait_for'), \
+                    patch.object(install.handoff, 'inspect', return_value={'HostConfig': {'RestartPolicy': {'Name': 'no'}}}), \
+                    patch.object(install.handoff, 'docker', return_value=receipt) as docker:
+                transfer.launch()
+            smoke, gateway, owner = [call.args for call in docker.call_args_list if call.args[0] in ('run', 'create')]
+            self.assertEqual(smoke[-1], 'smoke')
+            self.assertEqual(smoke[smoke.index('--log-driver') + 1], 'none')
+            self.assertNotIn('--log-opt', smoke)
+            self.assertEqual(gateway[-1], 'integrations.books.browser_runtime.egress')
+            self.assertEqual(owner[-1], 'serve')
+            for args in (gateway, owner):
+                self.assertNotIn('--log-driver', args)
+                self.assertEqual([args[index + 1] for index, item in enumerate(args) if item == '--log-opt'],
+                                 ['max-size=2m', 'max-file=2'])
+            for args in (smoke, gateway, owner):
+                self.assertIn('--init', args)
+                self.assertIn('--read-only', args)
+                for flag, value in (('--user', '1001:1001'), ('--cap-drop', 'ALL'), ('--security-opt', 'no-new-privileges'),
+                                    ('--cpus', '1'), ('--pids-limit', '160'), ('--memory', '192m' if args is gateway else '1100m')):
+                    self.assertEqual(args[args.index(flag) + 1], value)
+            for args in (smoke, owner):
+                self.assertIn('seccomp=policy', args)
+                self.assertEqual(args[args.index('--shm-size') + 1], '192m')
+                self.assertEqual(args[args.index('--tmpfs') + 1], '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777')
 
     def test_prepare_is_not_a_site_release(self):
         for legacy in ('KXO', 'true'):

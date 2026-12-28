@@ -19,7 +19,8 @@ LAUNCHERS = {'KXO': '492763acee192f7149f7f49a6ceb1e4adb2cbe5d4d71b2993cbd8aa7e1b
              'ZLIBRARY': 'e1d18854442f9283ef3aeda0f9d3df68dd0da7baeec988853d0a830567dea71c'}
 DISPLAY_TMP = 'rw,nosuid,nodev,noexec,mode=1777,size=256m'
 LIMITS = ['--init', '--read-only', '--user', '1001:1001', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-          '--cpus', '1', '--pids-limit', '160', '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
+          '--cpus', '1', '--pids-limit', '160']
+LOG_ROTATION = ['--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
 CHROME = '''import os,pathlib
 targets=[]
 for proc in pathlib.Path('/proc').glob('[0-9]*'):
@@ -277,7 +278,7 @@ class Handoff:
         os.chown(self.directory, 1001, 1001)
         self.network_id = docker('network', 'create', '--internal', '--label', 'media.books=browser', self.network)
         gateway = docker('create', '--name', self.name + '-egress', '--network', self.network, '--network-alias', 'books-egress',
-                         *LIMITS, '--memory', '192m', '--no-healthcheck', '-e', 'BOOKS_BROWSER_SOURCE=' + self.source,
+                         *LIMITS, *LOG_ROTATION, '--memory', '192m', '--no-healthcheck', '-e', 'BOOKS_BROWSER_SOURCE=' + self.source,
                          '--entrypoint', 'python3', self.image, '-m', 'integrations.books.browser_runtime.egress')
         self.created.append(gateway)
         docker('network', 'connect', self.original, gateway)
@@ -309,7 +310,7 @@ class Handoff:
         else:
             args.extend(['-e', 'BOOKS_ZLIBRARY_OWNER_PROFILE=/profile', '-e', 'BOOKS_ZLIBRARY_SINGLE_OWNER=1'])
         self.stage = 'OWNER_START'
-        runtime = docker('create', '--name', self.name, '--network', self.network, *args, self.image, 'serve')
+        runtime = docker('create', '--name', self.name, '--network', self.network, *args, *LOG_ROTATION, self.image, 'serve')
         self.created.append(runtime)
         self.owner_started = True
         docker('start', runtime)
