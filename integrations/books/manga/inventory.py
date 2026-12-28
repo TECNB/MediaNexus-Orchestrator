@@ -10,6 +10,10 @@ from .catalog import book_id, require
 from .ownership import mount_identity
 
 
+OPF = '{http://www.idpf.org/2007/opf}'
+DC = '{http://purl.org/dc/elements/1.1/}'
+
+
 class Snapshot(dict):
     def __init__(self, empty):
         super().__init__()
@@ -52,13 +56,39 @@ def xml(archive, name):
     return ElementTree.fromstring(content)
 
 
+def legacy_identity(package, metadata, identifiers):
+    node, = identifiers
+    key = node.get('id')
+    require(package.tag == OPF + 'package' and metadata.tag == OPF + 'metadata'
+            and node.tag == DC + 'identifier' and len(node) == 0
+            and key == package.get('unique-identifier') == node.get(OPF + 'scheme')
+            and key.casefold() in ('ksbn', 'kbookid')
+            and sum(item.get('id') == key for item in package.iter()) == 1)
+    publisher, = metadata.findall('{*}publisher')
+    rights, = metadata.findall('{*}rights')
+    require(publisher.tag == DC + 'publisher' and (publisher.text or '').strip().lower() == 'kox.moe'
+            and rights.tag == DC + 'rights' and re.search(r'(?<![a-z0-9.-])kox\.moe(?![a-z0-9.-])', rights.text or '', re.I)
+            and not metadata.findall('{*}source'))
+    match = re.fullmatch(r'(200([0-9]{5})([0-9]{4})[0-9])-[0-9]{10}', (node.text or '').strip())
+    require(match and sum(int(digit) * (3 if index % 2 else 1)
+                          for index, digit in enumerate(match[1])) % 10 == 0)
+    series, volume = int(match[2]), int(match[3])
+    require(series and volume)
+    return (str(series), str(volume)), 'LEGACY'
+
+
 def identifiers(archive):
     container = xml(archive, 'META-INF/container.xml')
-    package, = container.findall('./{*}rootfiles/{*}rootfile')
-    name = package.attrib['full-path']
+    rootfile, = container.findall('./{*}rootfiles/{*}rootfile')
+    name = rootfile.attrib['full-path']
     require(name.lower().endswith('.opf') and not name.startswith('/') and '..' not in name.split('/'))
-    metadata, = xml(archive, name).findall('./{*}metadata')
-    codes = [node.text for node in metadata.findall('{*}identifier') if node.get('id') == 'KSBN']
+    package = xml(archive, name)
+    metadata, = package.findall('./{*}metadata')
+    nodes = metadata.findall('{*}identifier')
+    if any(node.get('id', '').casefold() == 'kbookid' or
+           (node.get('id', '').casefold() == 'ksbn' and '-' in (node.text or '')) for node in nodes):
+        return legacy_identity(package, metadata, nodes)
+    codes = [node.text for node in nodes if node.get('id') == 'KSBN']
     sources = set()
     works = set()
     for node in metadata.findall('{*}source'):
@@ -127,9 +157,16 @@ def inventory(book):
         identity = shelf_identity(root)
         files = census(root)
         entries = Snapshot(empty=not files)
+        legacy_works = set()
+        confirmed_works = set()
         for path in files:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream, zipfile.ZipFile(stream) as archive:
                 (series, volume), stock = identifiers(archive)
+            if stock == 'LEGACY':
+                legacy_works.add(series)
+                stock = 'AMBIGUOUS'
+            elif stock == 'OWNED':
+                confirmed_works.add(series)
             if series is not None and series != book:
                 continue
             if series is None:
@@ -139,6 +176,8 @@ def inventory(book):
                 entries.manual_only = True
                 continue
             entries[volume] = 'AMBIGUOUS' if volume in entries else stock
+        if not legacy_works.issubset(confirmed_works):
+            entries.unresolved = entries.manual_only = True
         require(files == census(root) and identity == shelf_identity(root))
         return entries
     except (OSError, KeyError, ValueError, RuntimeError, ElementTree.ParseError, zipfile.BadZipFile):
