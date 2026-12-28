@@ -115,6 +115,33 @@ class OwnerTests(unittest.TestCase):
         self.assertNotIn('503', recovered['message'])
         self.assertEqual(self.page.goto.call_count, 3)
 
+    @patch.dict(os.environ, BOOKS_READ_ONLY='true')
+    def test_delayed_cards_do_not_require_another_navigation(self):
+        cards = Mock()
+        cards.count.side_effect = [0, 1]
+        card = Mock()
+        card.evaluate.return_value = ['星河', '作者', 'epub', '/book/12/abc', '', '']
+        cards.all.return_value = [card]
+        locate = self.page.locator.side_effect
+        self.page.locator.side_effect = lambda selector: cards if selector == 'z-bookcard' else locate(selector)
+        self.page.get_by_text.return_value.first.is_visible.return_value = False
+        self.assertEqual(browser.z_books(self.page, '星河')[0][0], '星河')
+        self.page.goto.assert_called_once()
+        self.page.wait_for_timeout.assert_called_once()
+
+    @patch.dict(os.environ, BOOKS_READ_ONLY='true')
+    def test_pending_results_stop_on_challenge_or_deadline(self):
+        self.page.get_by_text.return_value.count.return_value = 0
+        self.page.wait_for_timeout.side_effect = lambda delay: setattr(self.page.title, 'return_value', 'Just a moment')
+        with self.assertRaises(browser.checks.Failure) as caught:
+            browser.z_books(self.page, '星河')
+        self.assertEqual(caught.exception.code, 'CHALLENGE')
+        self.page.title.return_value = '合成书目'
+        with patch.object(browser, 'visit'), patch.object(browser.time, 'monotonic', side_effect=[0, 12]):
+            with self.assertRaises(browser.checks.Failure) as caught:
+                browser.z_books(self.page, '星河')
+        self.assertEqual(caught.exception.code, 'SEARCH_PARSE')
+
     def test_only_validated_503_is_service_unavailable(self):
         for code, status, expected in [('HTTP_REJECTED', '503', 'HTTP_REJECTED'), ('NO_RESPONSE', 503, 'NO_RESPONSE'),
                                        ('CHALLENGE', 503, 'CHALLENGE'), ('synthetic-private', 503, 'OWNER_FAILED')]:

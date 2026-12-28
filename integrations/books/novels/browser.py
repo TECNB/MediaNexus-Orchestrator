@@ -2,6 +2,7 @@ import base64
 import fcntl
 import os
 import re
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -147,12 +148,22 @@ def z_books(page, query):
     if isinstance(page, OwnerClient):
         return page.call('search', query)
     responses = loaded_images(page) if os.environ.get('BOOKS_READ_ONLY', 'false') == 'false' else None
+    deadline = time.monotonic() + 12
     visit(page, ZLIB, '/s/' + quote(query, safe=''))
     page.locator('#searchFieldx').first.wait_for(state='attached')
     cards = page.locator('z-bookcard')
-    checks.guard(page, ORIGINS[ZLIB])
-    if not cards.count() and not page.get_by_text(re.compile('未找到|没有找到|No results', re.I)).count():
-        raise checks.Failure('SEARCH_PARSE')
+    empty = page.get_by_text(re.compile('未找到|没有找到|No results', re.I))
+    while True:
+        checks.guard(page, ORIGINS[ZLIB])
+        if cards.count():
+            break
+        if empty.count() and empty.first.is_visible():
+            checks.guard(page, ORIGINS[ZLIB])
+            return []
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise checks.Failure('SEARCH_PARSE')
+        page.wait_for_timeout(min(100, remaining * 1000))
     grouped = {}
     recognized = False
     for card in cards.all()[:30]:
@@ -174,7 +185,7 @@ def z_books(page, query):
             editions.append(dict(ref=identity, label=title, language=text(language), size=text(size),
                                  cover=image(card.locator('img'), responses) if responses is not None else None))
     checks.guard(page, ORIGINS[ZLIB])
-    if cards.count() and not recognized:
+    if not recognized:
         raise checks.Failure('SEARCH_PARSE')
     return [(name, author, rows) for (name, author, _), rows in grouped.items()]
 
