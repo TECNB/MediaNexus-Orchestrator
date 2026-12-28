@@ -61,14 +61,27 @@ class Komga(Library):
     def scan(self):
         self.request('POST', self.endpoint + '/scan', 202)
 
-    def indexed(self):
+    def indexed_book(self):
         page = self.request('GET', '/api/v1/books?library_id=' + self.identifier + '&unpaged=true')
         books = page['content']
         require(isinstance(books, list))
         matches = [book for book in books if book['libraryId'] == self.identifier and book['url'] == str(self.path)
                    and book['deleted'] is False]
-        return (len(matches) == 1 and matches[0]['sizeBytes'] == self.size
-                and matches[0]['media']['status'] == 'READY')
+        if len(matches) == 1 and matches[0]['sizeBytes'] == self.size and matches[0]['media']['status'] == 'READY':
+            return matches[0]
+
+    def indexed(self):
+        return self.indexed_book() is not None
+
+
+class ReadableKomga(Komga):
+    def indexed(self):
+        book = self.indexed_book()
+        if not book:
+            return False
+        identifier = book['id']
+        require(isinstance(identifier, str) and re.fullmatch('[A-Za-z0-9_-]{1,80}', identifier))
+        return self.request('GET', f'/api/v1/books/{identifier}/pages/1') is True
 
 
 class Grimmory(Library):

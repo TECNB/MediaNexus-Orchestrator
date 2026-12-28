@@ -49,7 +49,11 @@ def resolve(key):
         data = stream.read(8193)
         require(len(data) <= 8192)
         record = json.loads(data)
-    require(set(record) == {'library', 'relativePath', 'publication', 'sha256', 'binding', 'nextScanAt'}
+    fields = {'library', 'relativePath', 'publication', 'sha256', 'binding', 'nextScanAt'}
+    if record.get('verifyFirstPage') is True:
+        require(record['library'] == 'manga')
+        fields.add('verifyFirstPage')
+    require(set(record) == fields
             and digest(json.dumps(record, sort_keys=True)) == key
             and re.fullmatch('[0-9a-f]{32}', record['publication'])
             and re.fullmatch('[0-9a-f]{64}', record['sha256']))
@@ -61,7 +65,10 @@ def resolve(key):
             and str(relative) == record['relativePath'] and '\\' not in str(relative)
             and str(relative).isprintable() and re.fullmatch(pattern, relative.name))
     size = verified_size(root, relative, record['sha256'])
-    library = {'manga': refresh.Komga, 'novels': refresh.Grimmory}[target](target, relative, size)
+    adapter = {'manga': refresh.Komga, 'novels': refresh.Grimmory}[target]
+    if record.get('verifyFirstPage'):
+        adapter = refresh.ReadableKomga
+    library = adapter(target, relative, size)
     require(library.binding == record['binding'])
     deadline = record['nextScanAt']
     require(type(deadline) in (int, float) and math.isfinite(deadline) and deadline >= 0)

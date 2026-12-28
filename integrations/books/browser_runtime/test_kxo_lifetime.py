@@ -39,7 +39,7 @@ class LifetimeTests(unittest.TestCase):
             self.assertEqual(display, ':synthetic')
             self.assertTrue(complete(begin()))
             for action, value, expected in [('health', None, True), ('status', None, {'available': True}),
-                                            ('search', runtime.KXO_PROBE_QUERY, catalog)]:
+                                            ('search', '合成', catalog)]:
                 packet = json.dumps([action, value]).encode() + b'\n'
                 stream = io.BytesIO(packet)
                 handler(stream)
@@ -73,6 +73,6 @@ class LifetimeTests(unittest.TestCase):
         self.assertIs(launch.call_args.kwargs['chromium_sandbox'], True)
         self.assertEqual(launch.call_args.kwargs['proxy'], {'server': 'http://books-egress:3128'})
         context.route.assert_called_once_with('**/*', runtime.kxo_route)
-        lookup.assert_called_once_with(search, runtime.KXO_PROBE_QUERY)
+        lookup.assert_called_once_with(search, '合成')
         self.assertEqual(context.new_page.call_count, 4)
         self.assertEqual(events, ['lease', 'context', 'close context', 'close lease'])

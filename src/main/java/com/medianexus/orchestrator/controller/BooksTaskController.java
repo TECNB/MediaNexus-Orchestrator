@@ -33,6 +33,13 @@ public class BooksTaskController {
         return ApiResponse.success(queue.readOnly());
     }
 
+    @GetMapping("/manual-manga")
+    @Operation(summary = "查看管理员是否可手动下载缺少的漫画卷次")
+    public ApiResponse<Boolean> manualManga() {
+        auth.requireAdminUser();
+        return ApiResponse.success(queue.manualMangaEnabled());
+    }
+
     @GetMapping("/browser-sources")
     @Operation(summary = "查看已交接的专属浏览器来源，不触发登录检查")
     public ApiResponse<Set<BrowserSource>> browserSources() {

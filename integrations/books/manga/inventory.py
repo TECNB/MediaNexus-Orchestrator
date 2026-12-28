@@ -41,7 +41,7 @@ def volume_index(metadata):
     if not all(re.fullmatch(r'[1-9][0-9]{0,2}(?:\.0+)?', value) for value in positions):
         return None
     numbers = {int(value.split('.')[0]) for value in positions}
-    return str(1000 + numbers.pop()) if len(numbers) == 1 else None
+    return f'position:{numbers.pop()}' if len(numbers) == 1 else None
 
 
 def xml(archive, name):
@@ -87,7 +87,6 @@ def identifiers(archive):
     index = volume_index(metadata)
     if sources:
         source, = sources
-        require(index is None or source[1] == index)
         return source, 'OTHER'
     return (next(iter(works), None), index), 'AMBIGUOUS'
 

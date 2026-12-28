@@ -18,8 +18,10 @@ PRESERVED = {'KXO': '9d6d7a8e377de0d27cd4e191f8e1bceb20cc29976d89699b70037cf2e4d
 LAUNCHERS = {'KXO': '492763acee192f7149f7f49a6ceb1e4adb2cbe5d4d71b2993cbd8aa7e1b435d7',
              'ZLIBRARY': 'e1d18854442f9283ef3aeda0f9d3df68dd0da7baeec988853d0a830567dea71c'}
 DISPLAY_TMP = 'rw,nosuid,nodev,noexec,mode=1777,size=256m'
-LIMITS = ['--init', '--read-only', '--user', '1001:1001', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-          '--cpus', '1', '--pids-limit', '160']
+BASE_LIMITS = ['--init', '--read-only', '--user', '1001:1001', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+               '--cpus', '1']
+LIMITS = [*BASE_LIMITS, '--pids-limit', '160']
+KXO_BROWSER_LIMITS = [*BASE_LIMITS, '--pids-limit', '512']
 LOG_ROTATION = ['--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
 CHROME = '''import os,pathlib
 targets=[]
@@ -80,7 +82,7 @@ def docker(*args, timeout=60):
     return subprocess.check_output(['docker', *args], timeout=timeout, text=True).strip()
 
 
-def verify_catalog(runtime, source):
+def verify_handoff(runtime, source):
     started = time.monotonic()
     try:
         result = subprocess.run(['docker', 'exec', runtime, 'python3', '-m',
@@ -92,11 +94,14 @@ def verify_catalog(runtime, source):
     finally:
         print('BROWSER_PROBE_MS', source, round((time.monotonic() - started) * 1000), flush=True)
     lines = result.stdout.splitlines()
-    confirmed = f'BROWSER_LOGIN_OK {source}'.encode() in lines
+    login = f'BROWSER_LOGIN_OK {source}'.encode()
+    confirmed = lines == [login] and result.returncode == 0 if source == 'KXO' else login in lines
     if confirmed:
         print('BROWSER_LOGIN_OK', source, flush=True)
+        if source == 'KXO':
+            return
     searched = f'BROWSER_SEARCH_OK {source}'.encode()
-    if result.returncode or not confirmed or searched not in lines or lines.index(searched) < lines.index(f'BROWSER_LOGIN_OK {source}'.encode()):
+    if result.returncode or not confirmed or searched not in lines or lines.index(searched) < lines.index(login):
         stage = 'SEARCH' if confirmed else 'LOGIN'
         code = next((key for key in checks.REASONS if f'BROWSER_PROBE_FAILED {stage} {key}'.encode() in lines),
                     'IPC_FAILED')
@@ -110,10 +115,8 @@ def verify_catalog(runtime, source):
                 raise checks.Failure('HTTP_REJECTED', status)
         print('BROWSER_PROBE_FAILED', source, stage, code, flush=True)
         if source == 'KXO' and code == 'LOGIN_REQUIRED' and result.returncode == 1:
-            expected = [b'BROWSER_LOGIN_OK KXO'] if confirmed else []
-            expected.append(f'BROWSER_PROBE_FAILED {stage} LOGIN_REQUIRED'.encode())
-            prefix = f'KXO_LOGIN_REJECTED {stage} '.encode()
-            if lines[:-1] == expected and lines[-1].startswith(prefix):
+            prefix = b'KXO_LOGIN_REJECTED LOGIN '
+            if lines[:-1] == [b'BROWSER_PROBE_FAILED LOGIN LOGIN_REQUIRED'] and lines[-1].startswith(prefix):
                 detail = checks.kxo_detail(source, stage, code, lines[-1][len(prefix):].decode('ascii', 'replace'))
                 if detail:
                     print('KXO_LOGIN_REJECTED', stage, detail, flush=True)
@@ -158,7 +161,8 @@ def build(directory, revision, *, desktop=False):
 
 
 def offline_smoke(source, image, policy):
-    args = [*LIMITS, '--memory', '1100m', '--shm-size', '192m', '--security-opt', 'seccomp=' + str(policy),
+    limits = KXO_BROWSER_LIMITS if source == 'KXO' else LIMITS
+    args = [*limits, '--memory', '1100m', '--shm-size', '192m', '--security-opt', 'seccomp=' + str(policy),
             '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777', '-e', 'BOOKS_BROWSER_SOURCE=' + source]
     result = docker('run', '--rm', '--pull=never', '--no-healthcheck', '--log-driver', 'none', '--network', 'none',
                     *args, image, 'smoke')
@@ -324,8 +328,9 @@ class Handoff:
 
     def accept_owner(self, runtime):
         self.stage = 'STATUS'
-        verify_catalog(runtime, self.source)
-        print('BROWSER_LOGIN_SEARCH_OK', self.source, flush=True)
+        verify_handoff(runtime, self.source)
+        if self.source == 'ZLIBRARY':
+            print('BROWSER_LOGIN_SEARCH_OK', self.source, flush=True)
 
     def await_confirmation(self):
         require(not os.path.lexists(self.marker), 'unexpected KXO marker')

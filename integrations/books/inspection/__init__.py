@@ -114,7 +114,7 @@ def advance(action, payload, folder, record):
         epub.require(state and state['status'] == 'PUBLISHED' and artifact == state['artifactId'])
         try:
             if shelf.visible(state, save):
-                state.update(status='DONE', message='书架已可见')
+                state.update(status='DONE', message='漫画已收录，首页可读取' if state['source'] == 'KXO' else '书架已可见')
             else:
                 state.update(message='等待书架索引确认；只需重试刷新')
         except Exception:
@@ -133,6 +133,9 @@ def handle(action, payload):
             read_only = os.environ.get('BOOKS_READ_ONLY') == 'true'
             epub.require(all(os.access(path, os.R_OK | os.X_OK) for path in roots))
             writable = (root,) if read_only else roots
+            if read_only and os.environ.get('BOOKS_KXO_MANUAL_INGEST') == 'true':
+                writable = (root, roots[1], roots[3])
+                epub.require(not os.access(roots[2], os.W_OK))
             epub.require(all(os.access(path, os.W_OK) for path in writable))
             epub.require(all(not path.is_relative_to(other) for index, path in enumerate(roots)
                              for position, other in enumerate(roots) if index != position))

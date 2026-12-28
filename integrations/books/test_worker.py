@@ -10,7 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from . import worker, quark, novels, manga
+from . import worker, quark, novels
+from .browser_runtime import bridge
 from .inspection import authorization, broker, refresh
 from .inspection.test_authorization import provision
 from .inspection.test_inspection import book
@@ -26,6 +27,7 @@ class WorkerTest(unittest.TestCase):
             (self.root / key).mkdir()
         environment = patch.dict(os.environ, {f'BOOKS_{key}_ROOT': str(self.root / key) for key in keys}, clear=True)
         environment.start()
+        os.environ['BOOKS_READ_ONLY'] = 'false'
         self.addCleanup(environment.stop)
         self.request = dict(taskId='task', source='QUARK', itemId='a' * 64, replaceExisting=False)
         self.folder = self.root / 'STAGING' / 'task'
@@ -55,9 +57,11 @@ class WorkerTest(unittest.TestCase):
 
     def test_validate_uses_only_trusted_selections(self):
         payload = dict(source='KXO', itemIds=['KXO:1:2'], replaceExisting=False)
-        with patch.object(manga, 'handle', return_value={'volumes': [{'itemId': 'KXO:1:2', 'stock': 'OTHER'}]}):
+        with patch.dict(os.environ, BOOKS_READ_ONLY='true', BOOKS_KXO_MANUAL_INGEST='true', BOOKS_KXO_SOCKET_DIR=str(self.root)), \
+                patch.object(bridge, 'request', return_value={'volumes': [{'itemId': 'KXO:1:2', 'stock': 'OTHER'}]}):
             self.assertFalse(worker.execute('manga', 'validate', payload)['available'])
-            self.assertTrue(worker.execute('manga', 'validate', dict(payload, replaceExisting=True))['available'])
+            with self.assertRaises(ValueError):
+                worker.execute('manga', 'validate', dict(payload, replaceExisting=True))
         choice = dict(source='ZLIBRARY', itemIds=['nov_' + 'b' * 32], replaceExisting=False)
         with patch.object(novels, 'handle', return_value={'available': False}) as validate:
             self.assertFalse(worker.execute('novels', 'validate', choice)['available'])

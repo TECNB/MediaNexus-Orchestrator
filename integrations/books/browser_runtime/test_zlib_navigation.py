@@ -71,7 +71,7 @@ class NavigationTests(unittest.TestCase):
         report = io.StringIO()
         process = subprocess.CompletedProcess([], 1, output, PRIVATE.encode())
         with patch.object(subprocess, 'run', return_value=process), redirect_stdout(report), self.assertRaises(checks.Failure) as caught:
-            handoff.verify_catalog('synthetic', SOURCE)
+            handoff.verify_handoff('synthetic', SOURCE)
         self.assertNotIn(PRIVATE, report.getvalue() + str(caught.exception))
         return caught.exception, report.getvalue()
 

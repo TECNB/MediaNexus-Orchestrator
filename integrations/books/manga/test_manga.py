@@ -4,9 +4,9 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from . import handle, selection
+from . import ORIGIN, detail, handle, parse_open_detail, selection
 from .catalog import parse_rows, remaining_bytes
 from .inventory import census, inventory
 from .ownership import exclusive_profile, mount_identity
@@ -21,7 +21,7 @@ def epub(path, code=None, source='', metadata=''):
 
 
 def row(volume, label, vip=0):
-    return dict(href=f'https://kxo.moe/getdownurl.php?b=42&v={volume}&mobi=2&vip={vip}',
+    return dict(volume=str(volume), disabled=False, links=[f'https://kxo.moe/getdownurl.php?b=42&v={volume}&mobi=2&vip={vip}'],
                 label=label, description='12.5 MB')
 
 
@@ -40,6 +40,27 @@ class MangaTest(unittest.TestCase):
         environment = patch.dict(os.environ, {'BOOKS_MANGA_ROOT': str(self.root)}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_open_alias_and_numeric_recheck_only_trust_consistent_ids(self):
+        page = Mock(url=ORIGIN + '/c/aB12.htm')
+        page.get_by_role.return_value.count.return_value = 0
+        data = dict(books=['42', '42'], references=['42', '42'], rows=[dict(row(7054, '卷03'), links=[])])
+        page.locator.return_value.evaluate_all.return_value = data
+        with patch(__package__ + '.guard_results'), patch(__package__ + '.visit') as visit, \
+                patch(__package__ + '.check_login'), patch(__package__ + '.page_quota', return_value=9000):
+            result = parse_open_detail(page, '42')
+            visit.assert_not_called()
+            self.assertEqual(result['volumes'][0]['itemId'], 'KXO:42:7054')
+            self.assertEqual(detail(page, '42'), result)
+            visit.assert_called_once_with(page, '/c/42.htm')
+            with self.assertRaises(ValueError):
+                parse_open_detail(page, 'aB12')
+            data['references'] = ['43']
+            with self.assertRaises(ValueError):
+                parse_open_detail(page, '42')
+            data.update(references=[], books=['42', '43'])
+            with self.assertRaises(ValueError):
+                parse_open_detail(page, '42')
 
     def test_ksbn_complete_snapshot_refresh_and_groups(self):
         epub(self.root / 'one.epub', '2000004210019')
@@ -94,7 +115,7 @@ class MangaTest(unittest.TestCase):
              '<meta name="calibre:series_index" content="1"/>')
         stock = inventory('44')
         self.assertTrue(stock.manual_only)
-        self.assertEqual(stock['1001'], 'AMBIGUOUS')
+        self.assertEqual(stock['position:1'], 'AMBIGUOUS')
         self.assertNotIn('1999', stock)
 
     def test_conflicting_ksbn_and_work_id_fail_closed(self):
@@ -153,5 +174,8 @@ class MangaTest(unittest.TestCase):
         self.assertTrue(check_selection(adapter, 'manga', request)['available'])
         epub(self.root / 'unidentified.epub')
         self.assertFalse(check_selection(adapter, 'manga', request)['available'])
+        self.assertEqual(parse_rows('42', [row(7054, '卷03')], {})[0]['itemId'], 'KXO:42:7054')
         with self.assertRaises(ValueError):
-            parse_rows('42', [row(1002, '卷03')], {})
+            parse_rows('42', [dict(row(1002, '卷03'), volume='7054')], {})
+        with self.assertRaises(ValueError):
+            parse_rows('42', [row(7054, '卷03'), row(7054, '卷04')], {})

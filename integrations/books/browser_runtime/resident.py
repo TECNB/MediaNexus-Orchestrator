@@ -184,7 +184,7 @@ class Resident(Handoff):
             result = command(channel)
             require(result != b'BUSY', 'KXO_NOT_IDLE_NO_PROBE')
             require(result == b'PROBE', 'KXO_NOT_DETACHED')
-            handoff.verify_catalog(self.created[-1], 'KXO')
+            handoff.verify_handoff(self.created[-1], 'KXO')
             self.validate()
             self.isolated()
             exchange(channel, b'VERIFIED', b'PROVISIONAL')

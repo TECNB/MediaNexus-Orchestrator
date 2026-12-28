@@ -70,6 +70,20 @@ def store(name, data):
         os.close(directory)
 
 
+def readable_page(response):
+    content_type = response.getheader('Content-Type', '').split(';')[0].lower()
+    limit = 32 * 1024**2
+    data = response.read(limit + 1)
+    require(32 <= len(data) <= limit)
+    if content_type == 'image/jpeg':
+        return data.startswith(b'\xff\xd8\xff') and data.endswith(b'\xff\xd9')
+    if content_type == 'image/png':
+        return data.startswith(b'\x89PNG\r\n\x1a\n') and data.endswith(b'IEND\xaeB`\x82')
+    if content_type == 'image/webp':
+        return data.startswith(b'RIFF') and data[8:12] == b'WEBP' and int.from_bytes(data[4:8], 'little') == len(data) - 8
+    return False
+
+
 def exchange(address, port, method, endpoint, headers, expected, body=None):
     connection = http.client.HTTPConnection(address, port, timeout=5)
     try:
@@ -79,6 +93,8 @@ def exchange(address, port, method, endpoint, headers, expected, body=None):
             raise Denied(response.status)
         require(response.status == expected)
         if expected == 200:
+            if headers.get('Accept') == 'image/*':
+                return readable_page(response)
             limit = 32768 if body else 16 * 1024**2
             data = response.read(limit + 1)
             require(len(data) <= limit)
@@ -149,6 +165,8 @@ class Session:
                     require(expected_id and type(user['id']) is (str if komga else int)
                             and str(user['id']) == expected_id)
                     self.verified = credential
+                if komga and method == 'GET' and re.fullmatch(r'/api/v1/books/[A-Za-z0-9_-]{1,80}/pages/1', endpoint):
+                    headers['Accept'] = 'image/*'
                 return exchange(self.address, self.port, method, endpoint, headers, expected)
             except Denied as error:
                 if komga or method != 'GET' or error.args != (401,) or self.recovered:

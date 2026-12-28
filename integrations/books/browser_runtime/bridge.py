@@ -4,6 +4,7 @@ import socket
 import stat
 from pathlib import Path
 
+from ..manga import is_candidate_id
 from ..novels import owner
 from . import checks
 
@@ -29,7 +30,7 @@ def request(source, action, value=None):
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
         raise ValueError('unsafe browser socket')
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5 if action == 'health' else 40)
+        connection.settimeout({'health': 5, 'authorize': 85}.get(action, 40))
         connection.connect(str(path))
         with connection.makefile('rwb') as stream:
             owner.send(stream, [action, value])
@@ -53,11 +54,40 @@ def kxo_query(action, value):
         return {'query': value.strip()}
     if action == 'volumes' and isinstance(value, str) and re.fullmatch('[1-9][0-9]{0,11}', value):
         return {'bookId': value}
+    if (action == 'volumes' and isinstance(value, dict) and set(value) == {'candidateId'}
+            and is_candidate_id(value['candidateId'])):
+        return value
     raise ValueError('unsupported manga query')
+
+
+def ingest_approved():
+    path = endpoint('KXO').parent / 'manual-ingest'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as marker:
+        info = os.fstat(marker.fileno())
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o444 and marker.read(32) == b'KXO_MANUAL_ONLY\n')
+
+
+def authorize_volume(item):
+    result = request('KXO', 'authorize', item)
+    if not isinstance(result, str):
+        raise ValueError('未确认漫画授权')
+    return result
+
+
+def handle(action, payload):
+    from .. import manga
+    if action == 'download':
+        return manga.download(payload, authorize_volume)
+    if action == 'receipt':
+        return manga.receipt(payload)
+    return manga_request(action, payload)
 
 
 def manga_request(action, payload):
     value = payload.get('query') if action == 'search' else payload.get('bookId')
+    if action == 'volumes' and 'candidateId' in payload:
+        value = payload
     expected = kxo_query(action, value)
     if set(expected) != set(payload):
         raise ValueError('unexpected manga fields')

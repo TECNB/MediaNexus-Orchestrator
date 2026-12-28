@@ -129,42 +129,51 @@ class ProbeTests(unittest.TestCase):
     def test_untrusted_subprocess_output_and_timeout_fail_closed(self):
         for result in (subprocess.CompletedProcess([], 1, ('BROWSER_PROBE_FAILED LOGIN ' + PRIVATE).encode()),
                        subprocess.CompletedProcess([], 0, b''), subprocess.TimeoutExpired(PRIVATE, 90),
-                       subprocess.CompletedProcess([], 0, b'BROWSER_LOGIN_OK KXO\n'),
+                       subprocess.CompletedProcess([], 1, b'BROWSER_LOGIN_OK KXO\n'),
+                       subprocess.CompletedProcess([], 0, b'BROWSER_LOGIN_OK KXO\nBROWSER_SEARCH_OK KXO\n'),
+                       subprocess.CompletedProcess([], 0, b'BROWSER_LOGIN_OK KXO\nBROWSER_LOGIN_OK KXO\n'),
+                       subprocess.CompletedProcess([], 0, b'BROWSER_LOGIN_OK KXO\nBROWSER_PROBE_FAILED LOGIN CHALLENGE\n'),
                        subprocess.CompletedProcess([], 0, b'BROWSER_SEARCH_OK KXO\nBROWSER_LOGIN_OK KXO\n')):
             report = io.StringIO()
             with patch.object(subprocess, 'run', side_effect=[result]), redirect_stdout(report), \
                     self.assertRaises(checks.Failure) as caught:
-                handoff.verify_catalog('synthetic', 'KXO')
-            self.assertIn(caught.exception.code, ('IPC_FAILED', 'IPC_TIMEOUT'))
+                handoff.verify_handoff('synthetic', 'KXO')
+            self.assertIn(caught.exception.code, ('IPC_FAILED', 'IPC_TIMEOUT', 'CHALLENGE'))
+            self.assertNotIn('BROWSER_LOGIN_OK', report.getvalue())
             self.assertNotIn(PRIVATE, report.getvalue() + str(caught.exception))
 
     def test_catalog_gate_and_sanitized_handoff(self):
         for source, check, budget in SOURCES:
-            login = True if source == 'ZLIBRARY' else {'available': True}
-            empty = [] if source == 'ZLIBRARY' else {'books': []}
-            valid = [['合成', '', [{}]]] if source == 'ZLIBRARY' else {'books': [{'bookId': '1', 'title': '合成'}]}
-            for replies, code in (([login, valid], None), ([login, empty], 'SEARCH_EMPTY'),
-                                  ([login, {}], 'SEARCH_PARSE'), ([login, [None]], 'SEARCH_PARSE'),
-                                  ([checks.Failure('CHALLENGE')], 'CHALLENGE'),
-                                  ([socket.timeout(PRIVATE)], 'IPC_TIMEOUT'), ([ValueError(PRIVATE)], 'IPC_FAILED')):
+            cases = [([checks.Failure('CHALLENGE')], 'CHALLENGE'), ([socket.timeout(PRIVATE)], 'IPC_TIMEOUT'),
+                     ([ValueError(PRIVATE)], 'IPC_FAILED')]
+            if source == 'KXO':
+                cases.extend([([{'available': True}], None), ([{'available': 1}], 'LOGIN_UNKNOWN'),
+                              ([{'books': []}], 'LOGIN_UNKNOWN')])
+            else:
+                cases.extend([([True, [['合成', '', [{}]]]], None), ([True, []], 'SEARCH_EMPTY'),
+                              ([True, {}], 'SEARCH_PARSE'), ([True, [None]], 'SEARCH_PARSE')])
+            for replies, code in cases:
                 capture = io.StringIO()
-                with patch.object(runtime, 'request', side_effect=replies), redirect_stdout(capture):
+                with patch.object(runtime, 'request', side_effect=replies) as request, redirect_stdout(capture):
                     if code:
                         with self.assertRaises(SystemExit):
                             runtime.probe(source)
                     else:
                         runtime.probe(source)
+                if source == 'KXO':
+                    request.assert_called_once_with('KXO', 'status')
+                    self.assertNotIn('SEARCH', capture.getvalue())
                 self.assertNotIn(PRIVATE, capture.getvalue())
-                output = (PRIVATE + '\n' + capture.getvalue()).encode()
+                output = capture.getvalue().encode()
                 result = subprocess.CompletedProcess([], int(bool(code)), output, PRIVATE.encode())
                 report = io.StringIO()
                 with patch.object(subprocess, 'run', return_value=result), redirect_stdout(report):
                     if code:
                         with self.assertRaises(checks.Failure) as caught:
-                            handoff.verify_catalog('synthetic', source)
+                            handoff.verify_handoff('synthetic', source)
                         self.assertEqual(caught.exception.code, code)
                         self.assertIn('SEARCH' if len(replies) == 2 else 'LOGIN', report.getvalue())
                     else:
-                        handoff.verify_catalog('synthetic', source)
+                        handoff.verify_handoff('synthetic', source)
                 self.assertNotIn(PRIVATE, report.getvalue())
-                self.assertEqual('BROWSER_LOGIN_OK' in report.getvalue(), len(replies) == 2)
+                self.assertEqual('BROWSER_LOGIN_OK' in report.getvalue(), code is None or len(replies) == 2)

@@ -1,6 +1,7 @@
 import fcntl
 import io
 import os
+import re
 import select
 import signal
 import socket
@@ -111,18 +112,6 @@ def kxo_request_page(context):
         page.close()
 
 
-KXO_PROBE_QUERY = '柯南'
-
-
-def validate_kxo_books(result):
-    books = result.get('books') if isinstance(result, dict) else None
-    if not isinstance(books, list) or not all(isinstance(book, dict) and book.get('bookId') and book.get('title')
-                                              for book in books):
-        raise checks.Failure('SEARCH_PARSE')
-    if not books:
-        raise checks.Failure('SEARCH_EMPTY')
-
-
 class KxoGate:
     def __init__(self, snapshot):
         self.snapshot = snapshot
@@ -172,31 +161,32 @@ class KxoGate:
     def run(self, action, payload, operation):
         with self.condition:
             phase, ticket = self.phase, self.ticket
-            allowed = (phase == 'ready' or (phase == 'login' and action == 'status') or
-                       (phase == 'search' and action == 'search' and payload['query'] == KXO_PROBE_QUERY))
+            allowed = phase == 'ready' or (phase == 'login' and action == 'status')
             if self.active or not allowed:
                 raise checks.Failure('LOGIN_UNKNOWN')
             self.active = True
+        keep_session = False
         try:
             self.check(ticket)
             result = operation()
             if action == 'status' and (not isinstance(result, dict) or result.get('available') is not True):
                 raise checks.Failure('LOGIN_UNKNOWN')
-            if phase == 'search':
-                validate_kxo_books(result)
             self.check(ticket)
             with self.condition:
                 if self.ticket is not ticket:
                     raise checks.Failure('LOGIN_UNKNOWN')
-                self.phase = 'search' if phase == 'login' else 'ready'
+                self.phase = 'ready'
+                keep_session = True
             return result
-        except BaseException:
-            with self.condition:
-                if self.ticket is ticket:
-                    self.pause()
+        except checks.Failure as error:
+            if action in ('search', 'volumes') and error.code in ('SEARCH_PARSE', 'SEARCH_EMPTY', 'NAVIGATION'):
+                self.check(ticket)
+                keep_session = True
             raise
         finally:
             with self.condition:
+                if not keep_session and self.ticket is ticket:
+                    self.pause()
                 self.active = False
                 self.condition.notify_all()
 
@@ -206,12 +196,28 @@ def kxo_dispatch(stream, context=None, *, gate=None):
     if action == 'health' and value is None:
         result = True
     else:
-        payload = kxo_query(action, value)
+        if action == 'authorize':
+            from .bridge import ingest_approved
+            require(context is not None and gate is not None and os.environ.get('BOOKS_BROWSER_SOURCE') == 'KXO'
+                    and os.environ.get('BOOKS_READ_ONLY') == 'true' and isinstance(value, str)
+                    and re.fullmatch(r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', value) and ingest_approved())
+            ticket = gate.ticket
+            payload = dict(source='KXO', itemId=value, replaceExisting=False)
+
+            def check_grant():
+                require(ingest_approved())
+                gate.check(ticket)
+        else:
+            payload = kxo_query(action, value)
         def operation():
             with (manga.session() if context is None else kxo_request_page(context)) as page:
                 if action == 'search':
                     return manga.search(page, payload['query'])
                 manga.check_login(page)
+                if action == 'volumes' and 'candidateId' in payload:
+                    return manga.candidate_detail(page, payload['candidateId'])
+                if action == 'authorize':
+                    return manga.authorize(page, payload, check_grant)
                 return {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
 
         try:
@@ -340,11 +346,11 @@ def probe(source):
         if not (result is True if source == 'ZLIBRARY' else isinstance(result, dict) and result.get('available') is True):
             raise checks.Failure('LOGIN_UNKNOWN')
         print('BROWSER_LOGIN_OK', source, flush=True)
-        stage = 'SEARCH'
-        catalog = request(source, 'search', '三体' if source == 'ZLIBRARY' else KXO_PROBE_QUERY)
         if source == 'KXO':
-            validate_kxo_books(catalog)
-        elif not isinstance(catalog, list):
+            return
+        stage = 'SEARCH'
+        catalog = request(source, 'search', '三体')
+        if not isinstance(catalog, list):
             raise checks.Failure('SEARCH_PARSE')
         elif not catalog:
             raise checks.Failure('SEARCH_EMPTY')

@@ -32,23 +32,28 @@ class ReceiptTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 1, text.encode(), b'ignored')
         with patch.object(subprocess, 'run', return_value=result), redirect_stdout(output), \
                 self.assertRaises(checks.Failure) as caught:
-            handoff.verify_catalog('synthetic', source)
+            handoff.verify_handoff('synthetic', source)
         self.assertEqual(caught.exception.code, code)
         self.assertNotIn('ignored', output.getvalue())
         return output.getvalue()
 
     def test_owner_to_handoff(self):
-        for action, stage, path, detail in [('status', 'LOGIN', '/my.php', 'ACCOUNT_CONTROL_CONFLICT'),
-                                            ('search', 'SEARCH', '/', 'HOME_CONTROL')]:
-            page = Page()
-            page.controls[path] = '登入'
-            with patch.dict(os.environ, BOOKS_BROWSER_SOURCE='KXO'), redirect_stderr(io.StringIO()):
-                failure = dispatch(page, action)
-            replies = [] if action == 'status' else [{'ok': True, 'result': {'available': True}}]
-            report = self.report('KXO', self.probe('KXO', replies + [failure]))
-            self.assertIn(f'BROWSER_PROBE_FAILED KXO {stage} LOGIN_REQUIRED\n', report)
-            self.assertIn(f'KXO_LOGIN_REJECTED {stage} {detail}\n', report)
-            page.field.press.assert_not_called()
+        page = Page()
+        page.controls['/my.php'] = '登入'
+        with patch.dict(os.environ, BOOKS_BROWSER_SOURCE='KXO'), redirect_stderr(io.StringIO()):
+            failure = dispatch(page, 'status')
+        report = self.report('KXO', self.probe('KXO', [failure]))
+        self.assertIn('BROWSER_PROBE_FAILED KXO LOGIN LOGIN_REQUIRED\n', report)
+        self.assertIn('KXO_LOGIN_REJECTED LOGIN ACCOUNT_CONTROL_CONFLICT\n', report)
+        page.field.press.assert_not_called()
+
+    def test_search_rejection_stays_on_business_channel(self):
+        page = Page()
+        page.controls['/'] = '登入'
+        with patch.dict(os.environ, BOOKS_BROWSER_SOURCE='KXO'), redirect_stderr(io.StringIO()):
+            failure = dispatch(page, 'search')
+        self.assertEqual(failure, dict(ok=False, code='LOGIN_REQUIRED', kxo_stage='SEARCH', kxo_detail='HOME_CONTROL'))
+        page.field.press.assert_not_called()
 
     def test_invalid_ipc_and_source(self):
         reply = dict(ok=False, code='LOGIN_REQUIRED', kxo_stage='LOGIN', kxo_detail='ACCOUNT_CONTROL')

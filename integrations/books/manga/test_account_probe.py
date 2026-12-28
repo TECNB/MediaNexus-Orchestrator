@@ -3,10 +3,11 @@ import json
 import os
 import subprocess
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
 from .. import manga
 from ..browser_runtime import checks, runtime
@@ -36,6 +37,8 @@ class Page:
         self.controls = {}
         self.visits = []
         self.field = Mock()
+        self.field.count.return_value = 1
+        self.field.evaluate.return_value = True
         self.response = SimpleNamespace(ok=True, request=None)
         self.now = 0
         self.ready = {}
@@ -56,10 +59,10 @@ class Page:
         return '驗證碼' if self.reject == 'challenge' else ''
 
     def locator(self, selector):
-        if selector.startswith('input[type=search]'):
+        if selector == 'form[name="search2"] input[name="s"]:visible':
             return self.field
         password = self.reject == 'password' and 'password' in selector
-        return Mock(count=lambda: int(password), evaluate_all=lambda script: [dict(href=manga.ORIGIN + '/c/42.htm', title='合成')])
+        return Mock(count=lambda: int(password))
 
     def evaluate(self, script):
         return evaluate_state(script, self.bodies[self.path], self.controls.get(self.path),
@@ -68,11 +71,16 @@ class Page:
     def wait_for_timeout(self, milliseconds):
         self.now += milliseconds / 1000
 
+    @contextmanager
     def expect_navigation(self, **options):
-        return nullcontext(SimpleNamespace(value=self.response))
+        navigation = SimpleNamespace()
+        yield navigation
+        self.url = manga.ORIGIN + '/list.php?' + urlencode({'s': self.field.fill.call_args.args[0]})
+        request = SimpleNamespace(url=self.url, method='GET', redirected_from=None)
+        navigation.value = SimpleNamespace(ok=True, request=request, url=self.url)
 
-    def wait_for_function(self, script):
-        pass
+    def wait_for_function(self, script, **options):
+        return Mock(json_value=lambda: dict(empty=False, anchors=[dict(href=manga.ORIGIN + '/c/42.htm', title='合成')]))
 
 
 def dispatch(page, action='search'):

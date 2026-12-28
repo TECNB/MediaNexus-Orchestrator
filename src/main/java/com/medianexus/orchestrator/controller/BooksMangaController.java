@@ -1,13 +1,17 @@
 package com.medianexus.orchestrator.controller;
 
+import com.medianexus.orchestrator.common.exception.BusinessException;
+import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.common.response.ApiResponse;
 import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
 import com.medianexus.orchestrator.dto.BooksManga.Details;
 import com.medianexus.orchestrator.dto.BooksManga.Preference;
+import com.medianexus.orchestrator.dto.BooksManga.ResolvedCatalog;
 import com.medianexus.orchestrator.dto.BooksManga.Search;
 import com.medianexus.orchestrator.integration.books.BooksWorkerClient;
+import com.medianexus.orchestrator.integration.books.MangaCovers;
 import com.medianexus.orchestrator.service.AuthService;
 import com.medianexus.orchestrator.service.BooksMangaSubscriptions;
 import io.swagger.v3.oas.annotations.Operation;
@@ -16,6 +20,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
+import org.springframework.http.HttpStatus;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -32,9 +37,12 @@ import java.util.Map;
 @Tag(name = "管理员漫画书库")
 @RequestMapping("/api/v1/books/manga")
 public class BooksMangaController {
+    private static final String BOOK_ID = "[1-9][0-9]{0,11}";
+    private static final String CANDIDATE_ID = "(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,128}";
     private final AuthService auth;
     private final BooksWorkerClient worker;
     private final BooksMangaSubscriptions subscriptions;
+    private final MangaCovers covers = new MangaCovers();
 
     public BooksMangaController(AuthService auth, BooksWorkerClient worker, BooksMangaSubscriptions subscriptions) {
         this.auth = auth;
@@ -46,26 +54,49 @@ public class BooksMangaController {
     @Operation(summary = "按名称搜索漫画")
     public ApiResponse<Search> search(@RequestParam @NotBlank @Size(max = 80)
                                       @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query) {
-        auth.requireAdminUser();
+        long adminId = auth.requireAdminUser().getId();
         worker.requireBrowser(BrowserSource.KXO);
-        return ApiResponse.success(worker.call("manga", "search", Map.of("query", query.strip()), Search.class));
+        var results = worker.call("manga", "search", Map.of("query", query.strip()), Search.class);
+        for (var book : results.books()) {
+            covers.remember(adminId, book.bookId() != null ? book.bookId() : book.candidateId(), book.coverUrl());
+        }
+        return ApiResponse.success(results);
     }
 
     @GetMapping("/cover")
-    @Operation(summary = "读取作品原封面")
-    public ApiResponse<Cover> cover(@RequestParam @Pattern(regexp = "[1-9][0-9]{0,11}") String bookId) {
-        auth.requireAdminUser();
-        worker.requireWritable();
-        return ApiResponse.success(worker.call("manga", "cover", Map.of("bookId", bookId), Cover.class));
+    @Operation(summary = "读取已查看作品的原封面", description = "仅查询本人近期结果中的 bookId 或 candidateId，不重新打开详情")
+    public ApiResponse<Cover> cover(@RequestParam(required = false) String bookId,
+                                    @RequestParam(required = false) String candidateId) {
+        long adminId = auth.requireAdminUser().getId();
+        requireWork(bookId, candidateId);
+        worker.requireBrowser(BrowserSource.KXO);
+        return ApiResponse.success(covers.read(worker, adminId, bookId != null ? bookId : candidateId));
+    }
+
+    private static void requireWork(String bookId, String candidateId) {
+        if ((bookId == null) == (candidateId == null) || bookId != null && !bookId.matches(BOOK_ID)
+                || candidateId != null && !candidateId.matches(CANDIDATE_ID)) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "请选择一个有效的漫画作品");
+        }
     }
 
     @GetMapping("/volumes")
-    @Operation(summary = "核对分卷、库存及本人的追更状态")
-    public ApiResponse<Details> volumes(@RequestParam @Pattern(regexp = "[1-9][0-9]{0,11}") String bookId) {
+    @Operation(summary = "核对分卷、库存及本人的追更状态", description = "bookId 与 candidateId 必须且只能提供一个")
+    public ApiResponse<Details> volumes(@RequestParam(required = false) String bookId,
+                                        @RequestParam(required = false) String candidateId) {
         long adminId = auth.requireAdminUser().getId();
+        requireWork(bookId, candidateId);
         worker.requireBrowser(BrowserSource.KXO);
-        var subscription = subscriptions.get(adminId, bookId);
-        var catalog = catalog(bookId);
+        var resolved = candidateId == null ? new ResolvedCatalog(bookId, catalog(bookId))
+                : worker.call("manga", "volumes", Map.of("candidateId", candidateId), ResolvedCatalog.class);
+        var catalog = resolved.catalog();
+        if (resolved.bookId() == null || !resolved.bookId().matches(BOOK_ID) || catalog == null || catalog.volumes() == null
+                || catalog.volumes().stream().anyMatch(volume -> volume == null || volume.itemId() == null
+                || !volume.itemId().matches("KXO:" + resolved.bookId() + ":" + BOOK_ID))) {
+            throw new BusinessException(ErrorCode.BAD_GATEWAY, "无法确认这部漫画的书号或分卷，请返回列表另选", HttpStatus.BAD_GATEWAY);
+        }
+        var subscription = subscriptions.get(adminId, resolved.bookId());
+        covers.remember(adminId, resolved.bookId(), catalog.coverUrl());
         return ApiResponse.success(new Details(catalog, subscription.preference(),
                 BooksMangaSubscriptions.evaluate(subscription, catalog).message()));
     }

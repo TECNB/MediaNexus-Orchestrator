@@ -24,6 +24,20 @@ class BooksTaskRunnerTest {
 
     @BeforeEach void grant() { when(tasks.adminCount(1L)).thenReturn(1); }
 
+    @Test void manualScopeOnlyClaimsAuthorizedRowsAndVerifiesAfterRestart() {
+        var restricted = new BooksProperties("127.0.0.1", 8786, "x".repeat(32), 10, 120, 1000, true,
+                java.util.Set.of(BooksProperties.BrowserSource.KXO), true);
+        var row = row(Stage.DOWNLOAD, State.RUNNING, null);
+        when(tasks.nextManualKxo(anyLong())).thenReturn(row);
+        when(tasks.claim(eq(row), anyLong(), anyLong())).thenReturn(1);
+        when(worker.call(eq("manga"), eq("receipt"), anyMap(), eq(Receipt.class)))
+                .thenReturn(new Receipt(null, "KXO-1-2.epub", 42L));
+        new BooksTaskRunner(tasks, worker, restricted).tick();
+        verify(tasks, never()).next(anyLong());
+        verify(worker, only()).call(eq("manga"), eq("receipt"), anyMap(), eq(Receipt.class));
+        verify(tasks).finish(eq(row), eq(Stage.INSPECT), eq(State.QUEUED), eq("KXO-1-2.epub"), eq(42L), eq(0L), anyLong());
+    }
+
     @Test void revokedCreatorCannotStartOrReplayWrites() {
         when(tasks.adminCount(1L)).thenReturn(0);
         tick(row(Stage.DOWNLOAD, State.QUEUED, null));
@@ -73,6 +87,7 @@ class BooksTaskRunnerTest {
         tick(resumed);
         verify(tasks).finish(eq(resumed), eq(Stage.REFRESH), eq(State.DONE), eq("fixed.epub"), eq(42L), eq(Long.MAX_VALUE), anyLong());
         verify(worker, times(6)).call("inspection", "refresh", payload, Receipt.class);
+        verify(worker).manualMangaEnabled();
         verify(worker).requireWritable();
         verifyNoMoreInteractions(worker);
     }

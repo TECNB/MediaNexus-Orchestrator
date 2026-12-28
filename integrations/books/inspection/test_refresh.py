@@ -60,7 +60,12 @@ class RefreshTest(unittest.TestCase):
         else:
             status, data = self.responses.pop(0)
         class Reply:
+            def getheader(self, name, default):
+                return 'image/png' if isinstance(data, bytes) else 'application/json'
+
             def read(self, limit):
+                if isinstance(data, bytes):
+                    return data[:limit]
                 return json.dumps(data).encode()[:limit]
         reply = Reply()
         reply.status = status

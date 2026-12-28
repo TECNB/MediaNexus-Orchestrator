@@ -44,10 +44,13 @@ public class BooksTaskQueue {
 
     public boolean readOnly() { return worker.readOnly(); }
 
+    public boolean manualMangaEnabled() { return worker.manualMangaEnabled(); }
+
     public Set<BrowserSource> browserSources() { return worker.browserSources(); }
 
     public BooksTask submit(long owner, String key, Selection selection) {
-        worker.requireWritable();
+        boolean manual = manualMangaEnabled() && selection.source() == Source.KXO && !selection.replacing();
+        if (!manual) worker.requireWritable();
         List<String> ids = selection.itemIds();
         Source source = selection.source();
         if (key == null || !key.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -68,6 +71,7 @@ public class BooksTaskQueue {
         long now = System.currentTimeMillis();
         try {
             transaction.executeWithoutResult(status -> {
+                if (manual) tasks.authorizeManualKxo(taskId, owner);
                 for (int index = 0; index < ids.size(); index++) {
                     tasks.insert(taskId, index + 1, owner, key, source, ids.get(index), selection.replacing(), now, keys.get(index));
                 }
@@ -111,7 +115,7 @@ public class BooksTaskQueue {
     }
 
     public BooksTask resume(String taskId, int ordinal) {
-        worker.requireWritable();
+        if (!manualMangaEnabled() || tasks.manualKxoCount(taskId, ordinal) != 1) worker.requireWritable();
         if (tasks.resume(taskId, ordinal, System.currentTimeMillis()) != 1) throw conflict("任务状态已变化，请刷新后再试");
         return detail(taskId);
     }
@@ -137,6 +141,8 @@ public class BooksTaskQueue {
                 return new Status(name, false, libraryFailure(availability.reason()));
             }
             if (availability.available()) {
+                if (manualMangaEnabled() && module.equals("manga")) return new Status(name, true, "已连接，仅开放管理员手动下载缺卷");
+                if (manualMangaEnabled() && module.equals("inspection")) return new Status(name, true, "漫画发布已启用，书架页面可读后才算完成");
                 if (readOnly()) return new Status(name, true, switch (module) {
                     case "inspection" -> "书架目录可读，未启用发布和刷新";
                     case "quark" -> "可浏览自有目录和搜索 EPUB，未启用下载";

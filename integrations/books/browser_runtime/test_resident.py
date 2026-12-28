@@ -58,7 +58,7 @@ class ResidentTests(unittest.TestCase):
         stack.enter_context(patch.object(manga, 'session', side_effect=AssertionError('relaunch')))
         stack.enter_context(patch.dict(os.environ, BOOKS_READ_ONLY='true', BOOKS_KXO_SOCKET_DIR=str(root),
                                       BOOKS_BROWSER_SOURCE='KXO', BOOKS_STAGING_ROOT=str(root)))
-        stack.enter_context(patch.object(resident.handoff, 'verify_catalog', side_effect=lambda _, source: runtime.probe(source)))
+        stack.enter_context(patch.object(resident.handoff, 'verify_handoff', side_effect=lambda _, source: runtime.probe(source)))
         stack.enter_context(self.control.bind(':91', self.gate.begin, self.gate.complete, self.gate.pause))
 
         def page():
@@ -149,11 +149,16 @@ class ResidentTests(unittest.TestCase):
         self.phase(b'DISCONNECTED')
         self.assertFalse(self.pages)
         self.quiet.return_value = True
-        with self.owner.approval():
+        with patch.object(manga, 'search', side_effect=[checks.Failure('SEARCH_PARSE'), {'books': []}]) as lookup, \
+                self.owner.approval():
             self.assertEqual(self.control.phase, 'PROVISIONAL')
-            self.assertTrue(worker.execute('manga', 'search', {'query': '合成'})['books'])
+            lookup.assert_not_called()
+            with self.assertRaises(checks.Failure) as caught:
+                worker.execute('manga', 'search', {'query': '合成'})
+            self.assertEqual(caught.exception.code, 'SEARCH_PARSE')
+            self.assertEqual(worker.execute('manga', 'search', {'query': '重试'}), {'books': []})
         self.phase(b'READY')
-        self.assertTrue(worker.execute('manga', 'search', {'query': '合成'})['books'])
+        self.assertTrue(worker.execute('manga', 'status', {})['available'])
         self.assertEqual([ident for ident, _ in self.pages], [self.thread.ident] * 4)
         self.browser.pages[0].close.assert_not_called()
         for _, page in self.pages:

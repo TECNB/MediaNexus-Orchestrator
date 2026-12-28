@@ -46,17 +46,29 @@ def remaining_bytes(visible, *, require_usage=False):
     return int(left * 1024**2) if left <= total else None
 
 
-def parse_rows(book, rows, stock):
+def parse_volumes(book, rows):
+    require(isinstance(rows, list))
     volumes = {}
+    seen = set()
     for row in rows:
-        link = urlsplit(row['href'])
-        if link.scheme != 'https' or link.netloc != 'kxo.moe' or link.path != '/getdownurl.php':
+        require(isinstance(row, dict) and isinstance(row.get('links'), list)
+                and isinstance(row.get('disabled'), bool))
+        volume = book_id(row.get('volume'))
+        require(volume not in seen)
+        seen.add(volume)
+        matched = False
+        for href in row['links']:
+            require(isinstance(href, str))
+            link = urlsplit(href)
+            if link.scheme != 'https' or link.netloc != 'kxo.moe' or link.path != '/getdownurl.php':
+                continue
+            query = parse_qs(link.query, keep_blank_values=True)
+            if query.get('mobi') == ['2'] and query.get('vip') == ['0']:
+                require(query.get('b') == [book] and query.get('v') == [volume])
+                matched = True
+        if row['disabled'] or (row['links'] and not matched):
             continue
-        query = parse_qs(link.query, keep_blank_values=True)
-        if query.get('b') != [book] or query.get('mobi') != ['2'] or query.get('vip') != ['0']:
-            continue
-        require(len(query.get('v', [])) == 1)
-        volume = book_id(query['v'][0])
+        require(isinstance(row.get('label'), str) and isinstance(row.get('description'), str))
         label = text(row['label'])
         normalized = unicodedata.normalize('NFKC', label)
         if re.search('番外|特別篇|特别篇|外傳|外传', normalized):
@@ -65,21 +77,28 @@ def parse_rows(book, rows, stock):
             group = 'CHAPTER'
         elif re.fullmatch(r'(?:第\s*\d+\s*卷|卷\s*\d+|\d+\s*卷)', normalized):
             group = 'VOLUME'
-            require(1000 < int(volume) < 2000 and int(volume) - 1000 == int(re.search(r'\d+', normalized)[0]))
         else:
             raise ValueError('无法核实分卷类型')
         sizes = re.findall(r'(?<![\d.])(\d{1,4}(?:\.\d{1,3})?)\s*M(?:B)?\b', row['description'], re.I)
         size = int(Decimal(sizes[0]) * 1024**2) if len(sizes) == 1 else None
-        entry = dict(itemId=f'KXO:{book}:{volume}', label=label, group=group, sizeBytes=size or None,
-                     stock='UNKNOWN' if stock is None else stock.get(volume, 'MISSING'))
-        if volume in volumes and volumes[volume] != entry:
-            volumes[volume]['stock'] = 'AMBIGUOUS'
-        else:
-            volumes[volume] = entry
-    regular = [entry for entry in volumes.values() if entry['group'] == 'VOLUME']
-    numbers = Counter(int(re.search(r'\d+', entry['label'])[0]) for entry in regular)
-    for entry in regular:
-        if numbers[int(re.search(r'\d+', entry['label'])[0])] > 1:
-            entry['stock'] = 'AMBIGUOUS'
+        volumes[volume] = dict(itemId=f'KXO:{book}:{volume}', label=label, group=group, sizeBytes=size or None)
     require(volumes)
+    return volumes
+
+
+def apply_stock(volumes, stock):
+    positions = {volume: int(re.search(r'\d+', unicodedata.normalize('NFKC', entry['label']))[0])
+                 for volume, entry in volumes.items() if entry['group'] == 'VOLUME'}
+    numbers = Counter(positions.values())
+    for volume, entry in volumes.items():
+        entry['stock'] = 'UNKNOWN' if stock is None else stock.get(volume, 'MISSING')
+        if volume in positions:
+            position = positions[volume]
+            if numbers[position] > 1 or (stock is not None and f'position:{position}' in stock
+                                        and entry['stock'] != 'OWNED'):
+                entry['stock'] = 'AMBIGUOUS'
     return list(volumes.values())
+
+
+def parse_rows(book, rows, stock):
+    return apply_stock(parse_volumes(book, rows), stock)

@@ -1,9 +1,10 @@
 # 专属浏览器交接
 
-只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books` 追加一个动作，逐次预演通过后只去掉 `--dry-run`。默认不交接。Z-Library 单独使用 `--books-browser ZLIBRARY`。旧 KXO 单步和全量交接不能保证人工登录，先于停机拒绝。其他 owner、启动身份漂移或交叉挂载均拒绝。选中原桌面空闲至少 60 秒且无活动连接才允许交接。
+只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books` 发布，每次最多追加一个动作，预演通过并获批后只去掉 `--dry-run`。默认不交接、不新授写权限，保留复核通过的现有来源和有效授权。Z-Library 单独使用 `--books-browser ZLIBRARY`。旧 KXO 单步和全量交接不能保证人工登录，先于停机拒绝。未核实的 owner、启动身份漂移或交叉挂载均拒绝。选中原桌面空闲至少 60 秒且无活动连接才允许交接。
 
 ## KXO 同实例接入（隔离候选，缺可信桌面资源时禁止准备）
 
+- 新建的 KXO 常驻有界面浏览器和对应离线自检容器使用 `--pids-limit 512`，CPU 仍为 1 核、内存仍为 `1100m`。KXO 出口网关、Z-Library 浏览器及其自检和出口网关仍为 160。此配置不会调整已运行实例或回退后的原桌面。
 - `--books-kxo smoke` 是独立验收门禁，不执行交接。仅合入后经根入口预演及正式 SHA 校验；正式 smoke 同步两仓部署检出并构建独立 `medianexus-books-kxo` 镜像，不更新网站或原桌面。只接受 Chromium 沙箱及 `KXO_OFFLINE_RFB_CLOSED RAW` 或 `ZRLE` 两项回执。它不是线上登录、管理员可用或跨命名空间身份的证据。
 - 桌面层仅在 KXO 构建。沿用构建前受限取材；`assets.DESKTOP` 锁定 Ubuntu Ports Noble ARM64 `universe/x/x11vnc` 0.9.16-10 和 `noble-security` 的 `main/libv/libvncserver` 两库 0.9.14+dfsg-1ubuntu0.2。固定 HTTPS 地址、字节数与 SHA-256；无候选包回退。镜像构建断网，二次校验，只解出可执行文件、两个运行库和版权材料，不执行包脚本，不装 Tk、不运行图形配置器。缺符号或版本不兼容则停止。镜像对外再分发前须另核实对应源码及许可义务。
 - 桌面验证限无网临时 Xvfb。私有 socketpair、`-inetd`、禁止配置文件/远程命令/剪贴板；验协议 3.8、无额外认证、首个合成像素更新、无 TCP 监听、关闭写侧后服务端自行成功退出。桌面程序提前死亡、退出码异常、超时、普通 WebSocket 关闭或 EOF 一律不认可正常关页。仅 RFB 已连接后的 `pagehide` 专用 4000 关闭码可进入断开确认；不代表登录成功。
@@ -11,7 +12,8 @@
 
 - `--books-kxo prepare` 仅准备。须先审定与后端 SHA 绑定的自包含 noVNC ESM（同目录 `novnc-rfb.bundle.js`，默认导出 RFB，不从外部加载资源）及受信镜像内的 `/usr/bin/x11vnc`、X11、Xss。缺件不可临时下载。先在无网、无登录卷下验证协议、权限与不监听，再执行下述原卷独占步骤。运维确认归属的 180 秒不是用户登录窗口。`KXO_WAITING_FOR_MANUAL_NOT_LIVE` 后安装器退出，常驻上下文暂停，网站仍未挂业务套接字。
 - `--books-kxo manual` 只复核同一启动身份。根控制通道与业务 IPC 隔离；进程内新票排空后，本机仅在回环临时接收同用户、同源、单个连接，入口等候 120 秒，连接最长 30 分钟。只关闭本地网页，不要关闭远端 Chrome。正常关页、撤销桌面并确认断开后才显示 `KXO_DETACHED_NOT_VERIFIED`。此时可再通知完成；无等待回退计时器。异常断线、超时或失去独占则停用，不以断开代替确认，不自动重启。
-- 本人明确完成后才可 `--books-kxo finish`。未满 60 秒空闲则不触发探针。确认同代、脱离、空闲及无其他业务挂载后，既有 status、固定非空搜索顺序成功才能挂业务 IPC。管理员验收仍按下文独立确认。失败恢复网站，保留暂停实例；不自动重试。普通前后端更新不切浏览器。
+- 本人明确完成后才可 `--books-kxo finish`。未满 60 秒空闲则不触发探针。确认同代、脱离、空闲及 KXO 尚未挂接业务后，`status` 只核实登录，不执行固定检索。临时接入后仍须按下文完成管理员真实检索验收，才正式登记该实例。失败恢复网站，保留暂停实例；不自动重试。普通前后端更新不切浏览器。
+- `finish` 不授予下载权限。仅对已登记、能力核验通过的 KXO，另行使用 `--books-kxo-ingest enable` 或 `--books-kxo-ingest disable` 切换[管理员手动入库](../manga/README.md)。停用下载不等于交还原卷。
 - `--books-kxo rollback` 限尚未接入的网站、已核实同代且无操作的暂停实例。按下文恢复原启动器。已启用或挂载中的 owner 需先另行安全下线，禁止强退、抢卷；不支持跨版本恢复或在业务仍挂载时重新登录。任何状态不明、SSH 异常立即停报。
 
 `assets.py` 核对本机 MCR Playwright Python 1.65.3 noble ARM64 基础镜像 ID 和构建后层前缀；仅取固定 PyPI wheel（`requirements.txt` SHA-256）与 Microsoft 官方 seccomp（固定 SHA-256，漂移拒绝）。独立 wheels 上下文断网安装。策略只限该容器：保留 Chromium 沙箱与 AppArmor，允许沙箱内部 chroot、拒绝 io_uring、clone3 返回 ENOSYS；UID/GID 1001、全删能力、禁止提权、只读根、独立 tmpfs。无宿主端口、调试端口、Docker 接口和个人登录副本。每源独立内部网络，只通过无卷网关 CONNECT 对应站点 HTTPS，worker 只读挂 0700 目录内的 0600 Unix socket。
@@ -19,4 +21,4 @@
 1. 记录旧容器 ID、唯一原卷设备与 inode、UID、启动与恢复策略；核对 `Last Version` 159.0.8154.6、镜像、网络和卷。若旧启动器运行时已有标记，停止交接并核实。新镜像先用空临时目录、断网 `smoke`，再验证网关；逐源禁用旧自动重启，仅向 PID、锁和协议一致的唯一 Chrome 客户端发送正常退出请求 `WM_DELETE_WINDOW`，不杀进程。确认容器退出、原挂载释放、无其他挂载/持有者或 Chromium 锁、身份一致。残留链接一律不交接；仅在未启动新 owner、未签标记、无实际持有者且三条均为原启动器的失效链接时，允许原容器原样恢复，由原浏览器判断能否启动，不清锁。`BROWSER_RECOVERY_REQUIRED` 需要人工核对，该源保持关闭。
 2. `KXO_RELEASED_AWAIT_OPERATOR` 后仅授权运维可在 180 秒内通过保护通道独立确认。对本次根专属 `kxo.release` 加排他锁，核对首行旧容器完整 ID、设备与 inode，复核停机、独占、版本及恢复条件。按 [KXO 契约](../manga/README.md) 排他新建标记、核对内容和权限，向同一有锁记录追加其十进制 inode 及换行，落盘后释放锁。不能预置、代签用户声明或复制登录态。门禁收回记录，再核验停机、独占、身份及标记才放行。漫画馆库存另有独立标记，缺失不推断库存。Z-Library 只用原专属卷和 `owner.serve(context)`，不用 KXO 标记。
 3. 仅精确同名的运行桌面可交接；同卷旧副本仅允许已核定的完整 ID、保留名、停止且 `restart=no`。原策略只接受 `no` 或 `unless-stopped`。失败先收回本次 owner 和网关，复核完全释放，仅收回本次确认且 inode、内容和权限仍匹配的标记。已具私有 `/tmp` 时启动原容器；已核定的旧 Z-Library 启动器没有私有临时目录，保留停用原件，以同镜像、同启动命令、仅原回环映射和干净私有 tmpfs 回交。Chrome、桌面和 RFB 健康后才恢复快照策略，不把 `no` 改为自动启动。无法证明安全则停报，绝不清锁。人工回交同样先禁用来源、停 owner、核实释放、收回归属再启动原桌面；禁止同时运行旧脚本。书架授权不参与回退。
-4. `health` 仅测协议，顺序收到登录和非空检索回执后才对 Java 启用。`BROWSER_PROBE_FAILED` 只输出来源、阶段与固定码，`BROWSER_PROBE_MS` 和 `BROWSER_HANDOFF_MS` 分别记录检索验收与交接总耗时。仅有成功项时出现 `BOOKS_AWAIT_ADMIN_API`；运维经 SSH 在站点回环使用管理员 API 核对只读模式、来源集合及每个来源的非空真实检索。仅全部通过后，对本次根专属 `admin.release` 加排他锁、核验首行完整版本和来源列表、追加 `VERIFIED` 和 LF 并落盘。失败或 240 秒超时回退。无成功项保持全部禁用。
+4. `health` 仅测协议。KXO 交接探针只接受 `BROWSER_LOGIN_OK KXO`；Z-Library 仍须依次通过登录和固定非空检索。`BROWSER_PROBE_MS` 记录探针耗时，不是管理员验收回执。出现 `BOOKS_AWAIT_ADMIN_API` 后，运维经 SSH 在站点回环使用管理员 API 核对全局只读模式、完整来源集合及每个来源的非空真实检索。仅全部通过后，对本次根专属 `admin.release` 加排他锁、核验首行后端完整版本和本次新接入来源列表、追加 `VERIFIED` 和 LF 并落盘。失败或 240 秒超时回退，不用登录成功代替检索验收。

@@ -12,6 +12,178 @@ from .browser_runtime.handoff import Handoff
 from .install import confirm_admin, start_worker
 
 
+class RetentionChecks(unittest.TestCase):
+    def test_old_probe_cannot_prepare_or_finish_with_new_adapter(self):
+        pending = Mock()
+        with patch.object(install, 'handoff', Mock(spec=['verify_catalog'])), patch.object(install, 'docker') as docker:
+            for mode in ('KXO_PREPARE', 'KXO_FINISH'):
+                with self.assertRaisesRegex(RuntimeError, 'login-only'):
+                    install.check_pending(pending, mode, 'main')
+            for mode in ('KXO_MANUAL', 'KXO_ROLLBACK'):
+                install.check_pending(pending, mode, 'main')
+            docker.assert_not_called()
+            pending.approval.assert_not_called()
+            install.handoff.verify_catalog.assert_not_called()
+
+    def test_new_contract_does_not_probe_old_image_or_require_search(self):
+        pending = Mock(image='image', revision='main')
+        labels = {'org.opencontainers.image.revision': 'old'}
+        with patch.object(install, 'handoff', Mock(spec=['verify_handoff'])), \
+                patch.object(install, 'docker', return_value=dict(Id='image', Config=dict(Labels=labels))):
+            with self.assertRaisesRegex(RuntimeError, 'generation mismatch'):
+                install.check_pending(pending, 'KXO_FINISH', 'main')
+            labels['org.opencontainers.image.revision'] = 'main'
+            install.check_pending(pending, 'KXO_FINISH', 'main')
+            self.assertEqual(install.probe_contract('KXO'), 'login-only-v1')
+            install.handoff.verify_handoff.assert_not_called()
+            pending.approval.assert_not_called()
+
+    def test_consumer_set_must_match_both_readonly_mounts(self):
+        owners = [Mock(source=source, directory=Path('/fixture') / source) for source in install.SOURCES]
+        java = dict(Config=dict(Env=['BOOKS_BROWSER_SOURCES=KXO,ZLIBRARY', 'BOOKS_READ_ONLY=true']))
+        mounts = [dict(Destination='/run/books-' + owner.source.lower(), Type='bind', RW=False,
+                       Source=str(owner.directory)) for owner in owners]
+        env = ['BOOKS_READ_ONLY=true'] + ['BOOKS_' + owner.source + '_SOCKET_DIR=' + mount['Destination']
+                                         for owner, mount in zip(owners, mounts)]
+        worker = dict(State=dict(Running=True), Mounts=mounts, Config=dict(Env=env, Labels={'media.books': 'readonly'}))
+        with patch.object(install, 'live', return_value=java), patch.object(install, 'docker', return_value=worker):
+            install.verify_consumers(owners[::-1])
+            mounts[0]['RW'] = True
+            with self.assertRaisesRegex(RuntimeError, 'mounts'):
+                install.verify_consumers(owners)
+            mounts[0]['RW'] = False
+            env.pop()
+            with self.assertRaisesRegex(RuntimeError, 'worker browser selection'):
+                install.verify_consumers(owners)
+            with self.assertRaisesRegex(RuntimeError, 'website browser selection'):
+                install.verify_consumers(owners[:1])
+
+    def test_ipc_rejects_parent_mount_and_unrelated_consumer(self):
+        owner = Mock(source='KXO', directory=Path('/fixture/resident/kxo'), created=['gateway', 'owner'])
+        mount = dict(Type='bind', Source=str(owner.directory), Destination='/run/books-kxo', RW=False)
+        worker = dict(Config=dict(Labels={'media.books': 'readonly'}))
+        with patch.object(install, 'docker', return_value=worker), patch.object(install, 'run') as run:
+            for path, name, accepted in [(owner.directory, install.WORKER, True), (owner.directory, 'other', False),
+                                         (owner.directory.parent, install.WORKER, False)]:
+                mount['Source'] = str(path)
+                run.side_effect = ['owner consumer', 'owner /owner true []\nconsumer /' + name + ' true ' + json.dumps([mount])]
+                with nullcontext() if accepted else self.assertRaisesRegex(RuntimeError, 'socket consumer'):
+                    install.verify_ipc(owner)
+
+    def test_retention_rejects_changed_contract_and_generation(self):
+        record = dict(source='ZLIBRARY', revision='a' * 40, folder='books-runtime-fixture', old='old',
+                      profile='profile', marker=None, containers=['gateway', 'owner'], image='image', network='network')
+        with patch.object(install, 'read_ready', return_value=record), patch.object(install, 'run') as run, \
+                patch.object(install, 'owner_identity', return_value=record) as identity:
+            run.side_effect = ['', 'changed']
+            with self.assertRaisesRegex(RuntimeError, 'contract'):
+                install.retained_owner('ZLIBRARY')
+            identity.assert_not_called()
+            run.side_effect = ['', '', '', '']
+            self.assertEqual(install.retained_owner('ZLIBRARY').accepted, record)
+            identity.return_value = dict(record, image='different')
+            with self.assertRaisesRegex(RuntimeError, 'generation changed'):
+                install.retained_owner('ZLIBRARY')
+
+
+class ManualRelease(unittest.TestCase):
+    def test_grant_is_explicit_revocable_and_source_local(self):
+        kxo, novels = [Mock(source=source) for source in install.SOURCES]
+        with patch.object(install, 'grant_present', return_value=False) as grant, \
+                patch.object(install, 'check_stage') as stage, patch.object(install, 'write_capability') as capability:
+            with self.assertRaisesRegex(RuntimeError, 'active KXO'):
+                install.ingest_plan('INGEST_ENABLE', [novels], False)
+            self.assertEqual(install.ingest_plan('false', [kxo, novels], False), (kxo, False))
+            capability.assert_not_called()
+            self.assertEqual(install.ingest_plan('INGEST_ENABLE', [novels, kxo], False), (kxo, True))
+            capability.assert_called_once_with(kxo)
+            stage.assert_called_once_with(initialize=True, preview=True)
+            grant.return_value = True
+            self.assertEqual(install.ingest_plan('ZLIBRARY', [kxo], True), (kxo, True))
+            self.assertEqual(install.ingest_plan('INGEST_DISABLE', [kxo, novels], True), (kxo, False))
+            grant.return_value = False
+            self.assertEqual(install.ingest_plan('false', [kxo], True), (kxo, False))
+            capability.side_effect = RuntimeError('old image')
+            with self.assertRaisesRegex(RuntimeError, 'old image'):
+                install.ingest_plan('INGEST_ENABLE', [kxo], False)
+
+    def test_stage_first_enable_only_and_intent_survives(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(install, 'stage_mounts'), ExitStack() as stack:
+            site = Path(temp).resolve()
+            stage = site / 'kxo-stage'
+            stack.enter_context(patch.multiple(install, SITE=site, KXO_STAGE=stage))
+            original = Path.lstat
+            def metadata(path):
+                info = list(original(path))
+                info[4:6] = [1001, 1001] if path == stage else [0, 0]
+                return os.stat_result(info)
+            stack.enter_context(patch.object(Path, 'lstat', metadata))
+            stack.enter_context(patch.object(os, 'fstat', return_value=Mock(st_uid=0)))
+            change = stack.enter_context(patch.object(os, 'fchown'))
+            install.check_stage(initialize=True, preview=True)
+            self.assertEqual(list(site.iterdir()), [])
+            install.check_stage(initialize=True)
+            self.assertEqual(change.call_args.args[1:], (1001, 1001))
+            intent = stage / 'unknown.sent'
+            intent.touch()
+            install.check_stage(initialize=True)
+            stage.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, 'private persistent'):
+                install.check_stage(initialize=True)
+            stage.chmod(0o700)
+            saved = site / 'saved'
+            stage.rename(saved)
+            with self.assertRaisesRegex(RuntimeError, 'missing persistent'):
+                install.check_stage(initialize=True)
+            stage.mkdir(mode=0o700)
+            with self.assertRaisesRegex(RuntimeError, 'generation changed'):
+                install.check_stage(initialize=True)
+            (site / '.books-kxo-stage').unlink()
+            (stage / 'unknown.sent').touch()
+            with self.assertRaisesRegex(RuntimeError, 'intents'):
+                install.check_stage(initialize=True)
+            self.assertTrue((saved / intent.name).exists())
+            change.assert_called_once()
+
+    def test_stage_parent_mount_rejected(self):
+        mount = dict(Source=str(install.KXO_STAGE.parent), Destination='/data', Type='bind', RW=False)
+        with patch.object(install, 'run', side_effect=['id', '/other ' + json.dumps([mount])]), \
+                self.assertRaisesRegex(RuntimeError, 'shared KXO stage'):
+            install.stage_mounts()
+
+    def test_manual_consumer_accepts_only_known_label_and_disabled_schedule(self):
+        owner = Mock(source='KXO', directory=Path('/fixture/kxo'))
+        env = ['BOOKS_READ_ONLY=true', install.MANUAL + '=true']
+        java = dict(Config=dict(Env=env + ['BOOKS_BROWSER_SOURCES=KXO', 'BOOKS_MANGA_CRON=-']))
+        worker = dict(State=dict(Running=True), Config=dict(Labels={'media.books': 'kxo-manual'},
+                      Env=env + ['BOOKS_KXO_SOCKET_DIR=/run/books-kxo']),
+                      Mounts=[dict(Source=str(owner.directory), Type='bind', Destination='/run/books-kxo', RW=False)])
+        with patch.object(install, 'docker', return_value=worker), patch.object(install, 'live', return_value=java), \
+                patch.object(install, 'check_stage'), patch.object(install, 'verify_manual_mounts'):
+            self.assertTrue(install.verify_consumers([owner]))
+            java['Config']['Env'].pop()
+            with self.assertRaisesRegex(RuntimeError, 'scheduled'):
+                install.verify_consumers([owner])
+            worker['Config']['Labels']['media.books'] = 'other'
+            with self.assertRaisesRegex(RuntimeError, 'unknown worker'):
+                install.verify_consumers([owner])
+
+    def test_manual_worker_preserves_readonly_novels_and_queue(self):
+        folder = Path('/fixture')
+        owners = [Mock(source=source, directory=folder / source) for source in install.SOURCES]
+        settings = ['MEDIANEXUS_SMARTSTRM_' + name + '=fixture' for name in ('USERNAME', 'PASSWORD')]
+        with patch.object(install, 'live', return_value={'Config': {'Env': settings}}), \
+                patch.object(install, 'run') as run, patch.object(install.subprocess, 'run', return_value=Mock(returncode=0)):
+            start_worker('image', 'fixture', folder, {install.MANUAL: 'true'}, owners, queue=Path('/old/refresh'))
+        args = run.call_args_list[0].args
+        self.assertIn('media.books=kxo-manual', args)
+        self.assertIn('type=bind,src=/fixture/ZLIBRARY,dst=/run/books-zlibrary,readonly', args)
+        self.assertIn('type=bind,src=/srv/media/books/library/novels,dst=/library/novels,readonly', args)
+        self.assertEqual({arg.split('dst=')[1] for arg in args if arg.startswith('type=bind') and not arg.endswith('readonly')},
+                         {'/library/manga', '/stage', '/refresh'})
+        self.assertIn('type=bind,src=/old/refresh,dst=/refresh', args)
+
+
 class BrowserInstallTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -33,6 +205,10 @@ class BrowserInstallTests(unittest.TestCase):
         self.owners = []
         self.images = {install.JAVA: 'old-java', install.WEB: 'old-web'}
         self.admin = Mock()
+        stack.enter_context(patch.object(install, 'refresh_queue', return_value=self.site / 'refresh'))
+        self.consumers = stack.enter_context(patch.object(install, 'verify_consumers', return_value=False))
+        self.register = stack.enter_context(patch.object(install, 'register_owner'))
+        self.contract = stack.enter_context(patch.object(install, 'probe_contract', return_value='login-only-v1'))
         self.build = Mock(return_value=('browser', 'policy'))
         self.failure = None
         self.selected = 'ZLIBRARY'
@@ -67,6 +243,8 @@ class BrowserInstallTests(unittest.TestCase):
         return ''
 
     def inspect(self, *args):
+        if args[0] == 'image':
+            return dict(Id=args[-1], Config=dict(Labels={'org.opencontainers.image.revision': self.revision}))
         if args[0] == 'network':
             return dict(Internal=True, Labels={'media.books': 'readonly'}, Containers={})
         label = 'shelf' if args[-1] == install.BROKER else 'readonly'
@@ -79,7 +257,7 @@ class BrowserInstallTests(unittest.TestCase):
         self.owners.append(owner)
         return owner
 
-    def start_worker(self, image, token, folder, settings, owners):
+    def start_worker(self, image, token, folder, settings, owners, queue=None):
         self.assertEqual([owner.source for owner in owners], [self.selected])
         self.containers.add(install.WORKER)
 
@@ -122,6 +300,79 @@ class BrowserInstallTests(unittest.TestCase):
         self.assertIn('BOOKS_BROWSER_SOURCES=ZLIBRARY', settings)
         self.assertIn('BOOKS_READ_ONLY=true', settings)
         self.assertNotIn('kxo', str(self.calls).lower())
+
+    def keep(self, source):
+        owner = Mock(source=source, accepted={'source': source}, directory=self.site / source.lower())
+        install.ready_file(source).touch()
+        name = 'oracle-books-owner-' + source.lower()
+        self.containers.update((name, name + '-egress'))
+        return owner
+
+    def test_zlibrary_retains_kxo_and_rolls_back_only_new_owner(self):
+        kept = self.keep('KXO')
+        self.admin.side_effect = RuntimeError('rejected')
+        with patch.object(install, 'retained_owner', return_value=kept), patch.object(install, 'start_worker') as start, \
+                self.assertRaisesRegex(RuntimeError, 'rejected'):
+            self.release()
+        selected, = self.owners
+        self.assertEqual(start.call_args.args[-1], [kept, selected])
+        self.assertEqual(self.admin.call_args.args[1], [selected])
+        selected.restore.assert_called_once_with()
+        kept.restore.assert_not_called()
+        self.assertEqual(self.consumers.call_args.args[0], [kept])
+        self.register.assert_not_called()
+
+    def test_website_keeps_verified_owner_without_handoff(self):
+        kept = self.keep('ZLIBRARY')
+        with patch.object(install, 'retained_owner', return_value=kept), patch.object(install, 'start_worker') as start, \
+                patch.dict(os.environ, BOOKS_HANDOFF='false'):
+            install.install(self.revision, self.frontend, 'false')
+        self.assertEqual(start.call_args.args[-1], [kept])
+        self.assertIn('BOOKS_BROWSER_SOURCES=ZLIBRARY\n', (self.site / 'books.env').read_text())
+        self.build.assert_not_called()
+        self.admin.assert_not_called()
+        kept.restore.assert_not_called()
+        self.register.assert_not_called()
+
+    def test_finish_retains_zlibrary_and_registers_only_kxo(self):
+        kept = self.keep('ZLIBRARY')
+        pending = Mock(source='KXO', revision=self.revision)
+        pending.approval.return_value = nullcontext()
+        self.containers.update(('oracle-books-owner-kxo', 'oracle-books-owner-kxo-egress'))
+        original = install.live
+
+        def live(service):
+            result = original(service)
+            result['Config']['Env'][-1] = 'BOOKS_BROWSER_SOURCES=ZLIBRARY'
+            return result
+
+        with patch.object(install, 'retained_owner', return_value=kept), patch.object(install, 'start_worker') as start, \
+                patch.object(install.resident, 'Resident', return_value=pending), patch.object(install, 'live', live), \
+                patch.dict(os.environ, BOOKS_HANDOFF='KXO_FINISH'):
+            install.install(self.revision, self.frontend, 'KXO_FINISH')
+        self.assertEqual(start.call_args.args[-1], [kept, pending])
+        self.assertIn('BOOKS_BROWSER_SOURCES=KXO,ZLIBRARY\n', (self.site / 'books.env').read_text())
+        self.register.assert_called_once_with(pending, self.revision)
+        self.assertEqual(self.admin.call_args.args[1], [pending])
+        kept.restore.assert_not_called()
+
+    def test_old_unregistered_pair_and_duplicate_selection_rejected(self):
+        self.containers.update(('oracle-books-owner-kxo', 'oracle-books-owner-kxo-egress'))
+        with self.assertRaisesRegex(RuntimeError, 'verified receipts'):
+            self.release()
+        self.keep('ZLIBRARY')
+        with self.assertRaisesRegex(RuntimeError, 'already active'):
+            self.release()
+        self.build.assert_not_called()
+
+    def test_drift_stops_before_new_browser(self):
+        kept = self.keep('KXO')
+        changed = Mock(source='KXO', accepted={'source': 'KXO', 'changed': True})
+        with patch.object(install, 'retained_owner', side_effect=[kept, changed, changed]), \
+                self.assertRaisesRegex(RuntimeError, 'changed during release'):
+            self.release()
+        self.build.assert_not_called()
+        kept.restore.assert_not_called()
 
     def test_build_failure_stops_before_desktop(self):
         self.build.side_effect = ValueError()
@@ -181,6 +432,8 @@ class BrowserInstallTests(unittest.TestCase):
             self.assertEqual(self.build.call_args.kwargs, {'desktop': True})
             docker.assert_called_once()
             args = docker.call_args.args
+            self.assertEqual(args.count('--pids-limit'), 1)
+            self.assertEqual(args[args.index('--pids-limit') + 1], '512')
             self.assertEqual(args[args.index('--network') + 1], 'none')
             self.assertEqual(args[args.index('--log-driver') + 1], 'none')
             self.assertNotIn('--log-opt', args)
@@ -195,7 +448,11 @@ class BrowserInstallTests(unittest.TestCase):
 
     def test_browser_docker_logging_and_isolation(self):
         for source in ('KXO', 'ZLIBRARY'):
-            transfer = Handoff(source, 'browser', 'policy', self.site)
+            if source == 'KXO':
+                transfer = install.resident.Resident(self.site, self.revision, 'browser', 'policy')
+                transfer.folder.mkdir(mode=0o700)
+            else:
+                transfer = Handoff(source, 'browser', 'policy', self.site)
             transfer.profile = self.site / 'profile'
             transfer.marker = transfer.profile / '.kxo-worker-owner'
             transfer.identity = '10:15'
@@ -224,13 +481,32 @@ class BrowserInstallTests(unittest.TestCase):
             for args in (smoke, gateway, owner):
                 self.assertIn('--init', args)
                 self.assertIn('--read-only', args)
+                self.assertEqual(args.count('--pids-limit'), 1)
+                expected_pids = '512' if source == 'KXO' and args is not gateway else '160'
                 for flag, value in (('--user', '1001:1001'), ('--cap-drop', 'ALL'), ('--security-opt', 'no-new-privileges'),
-                                    ('--cpus', '1'), ('--pids-limit', '160'), ('--memory', '192m' if args is gateway else '1100m')):
+                                    ('--cpus', '1'), ('--pids-limit', expected_pids), ('--memory', '192m' if args is gateway else '1100m')):
                     self.assertEqual(args[args.index(flag) + 1], value)
             for args in (smoke, owner):
                 self.assertIn('seccomp=policy', args)
                 self.assertEqual(args[args.index('--shm-size') + 1], '192m')
                 self.assertEqual(args[args.index('--tmpfs') + 1], '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777')
+
+    def test_shelf_drift_blocks_prepare_before_browser(self):
+        with patch.dict(os.environ, BOOKS_HANDOFF='KXO_PREPARE'), patch.object(install.resident, 'Resident') as owner, \
+                patch.object(install, 'existing_shelf', return_value=None), self.assertRaisesRegex(RuntimeError, 'refresh'):
+            install.install(self.revision, self.frontend, 'KXO_PREPARE')
+        owner.return_value.prepare.assert_not_called()
+        self.assert_restored()
+
+    def test_shelf_refresh_failure_restores_original_before_worker_switch(self):
+        with patch.dict(os.environ, BOOKS_HANDOFF='false'), patch.object(install, 'existing_shelf', return_value=None), \
+                patch.object(install, 'start_broker', side_effect=RuntimeError('shelf verification')) as start, \
+                patch.object(install.handoff, 'wait_for') as wait, self.assertRaisesRegex(RuntimeError, 'shelf verification'):
+            install.install(self.revision, self.frontend, 'false')
+        self.assertEqual(start.call_args.args[-1], self.site / 'refresh')
+        self.assertNotIn(('docker', 'stop', install.WORKER), self.calls)
+        wait.assert_called_once()
+        self.assert_restored()
 
     def test_prepare_is_not_a_site_release(self):
         for legacy in ('KXO', 'true'):
@@ -247,7 +523,7 @@ class BrowserInstallTests(unittest.TestCase):
 
     def test_finish_failure_restores_site_not_browser(self):
         self.selected = 'KXO'
-        resident = Mock(source='KXO')
+        resident = Mock(source='KXO', revision=self.revision)
         resident.name = 'oracle-books-owner-kxo'
         resident.approval.return_value = nullcontext()
         self.containers.update((resident.name, resident.name + '-egress'))

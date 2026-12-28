@@ -32,6 +32,7 @@ class BooksTaskQueueTest {
         when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN));
         var id = UUID.randomUUID();
         assertThrows(BusinessException.class, controller::readOnly);
+        assertThrows(BusinessException.class, controller::manualManga);
         assertThrows(BusinessException.class, controller::browserSources);
         assertThrows(BusinessException.class, () -> controller.submit(key, choice));
         assertThrows(BusinessException.class, controller::recent);
@@ -41,6 +42,21 @@ class BooksTaskQueueTest {
         assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("ZLIBRARY")).getCode());
         assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("LIGHT_NOVEL")).getCode());
         verifyNoInteractions(tasks, worker);
+    }
+
+    @Test void manualScopeGrantsOnlyNewNonReplacingKxoTasks() {
+        when(worker.manualMangaEnabled()).thenReturn(true);
+        doThrow(new BusinessException(ErrorCode.FORBIDDEN)).when(worker).requireWritable();
+        var row = BooksTaskRunnerTest.row(Stage.DOWNLOAD, State.QUEUED, null);
+        when(tasks.find(anyString())).thenReturn(List.of(row));
+        when(worker.call(eq("manga"), eq("validate"), anyMap(), eq(BooksTaskQueue.Validation.class)))
+                .thenReturn(new BooksTaskQueue.Validation(true, List.of(row.selectionKey())));
+        queue.submit(1, key, choice);
+        verify(tasks).authorizeManualKxo(anyString(), eq(1L));
+        assertThrows(BusinessException.class, () -> queue.submit(1, key, new Selection(Source.KXO, choice.itemIds(), true)));
+        assertThrows(BusinessException.class, () -> queue.submit(1, key, new Selection(Source.QUARK, List.of("a".repeat(64)), false)));
+        assertThrows(BusinessException.class, () -> queue.resume("legacy", 1));
+        verify(tasks, never()).resume(anyString(), anyInt(), anyLong());
     }
 
     @Test void submitRevalidatesAndReplayDoesNotCallSourceAgain() {

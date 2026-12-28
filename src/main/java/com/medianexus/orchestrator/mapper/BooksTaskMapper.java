@@ -28,6 +28,31 @@ public interface BooksTaskMapper {
             """)
     void initialize();
 
+    @Update("""
+            CREATE TABLE IF NOT EXISTS books_manual_kxo (
+              task_id CHAR(36) PRIMARY KEY, owner_id BIGINT NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin
+            """)
+    void initializeManualKxo();
+
+    @Insert("INSERT INTO books_manual_kxo(task_id,owner_id) VALUES(#{taskId},#{owner})")
+    void authorizeManualKxo(String taskId, long owner);
+
+    String MANUAL_KXO = """
+            FROM books_task_items items JOIN books_manual_kxo grants_kxo
+              ON grants_kxo.task_id=items.task_id AND grants_kxo.owner_id=items.owner_id
+            WHERE items.source='KXO' AND items.replace_existing=0
+            """;
+
+    @Select("SELECT items.* " + MANUAL_KXO + """
+            AND items.state IN ('QUEUED','RUNNING','VERIFY') AND items.due<=#{now}
+            ORDER BY items.due, items.task_id, items.ordinal LIMIT 1
+            """)
+    Row nextManualKxo(long now);
+
+    @Select("SELECT COUNT(*) " + MANUAL_KXO + " AND items.task_id=#{taskId} AND items.ordinal=#{ordinal}")
+    int manualKxoCount(String taskId, int ordinal);
+
     record Row(String taskId, int ordinal, long ownerId, String requestKey, Source source, String itemId,
                boolean replaceExisting, long createdAt, Stage stage, State state, String artifactId, Long sizeBytes,
                long downloadMs, long inspectMs, long publishMs, long refreshMs, long version, long due, long started,

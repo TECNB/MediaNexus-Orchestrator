@@ -40,6 +40,8 @@ public class BooksWorkerClient {
 
     public boolean readOnly() { return settings.readOnly(); }
 
+    public boolean manualMangaEnabled() { return settings.manualMangaEnabled(); }
+
     public Set<BrowserSource> browserSources() { return settings.browserSources(); }
 
     public void requireBrowser(BrowserSource source) {

@@ -28,6 +28,9 @@ def directory(key):
 
 def atomic_json(path, value):
     with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as stream:
+        if path.name.endswith('.attempt.json'):
+            os.fchown(stream.fileno(), -1, path.parent.stat().st_gid)
+            os.fchmod(stream.fileno(), 0o640)
         json.dump(value, stream, ensure_ascii=False)
         stream.flush()
         os.fsync(stream.fileno())
@@ -102,6 +105,11 @@ def publish(file, state, save):
         identity = f'KXO-{series}-{int(volume):012d}'
     with os.fdopen(os.open(root / '.books-publish.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if state['source'] == 'KXO' and os.environ.get('BOOKS_KXO_MANUAL_INGEST') == 'true':
+            from ..manga.inventory import inventory
+            current = inventory(series)
+            if current is None or current.get(volume, 'MISSING') != 'MISSING':
+                return False
         folder = locate(root, book, state)
         if folder is None:
             return False
@@ -109,7 +117,9 @@ def publish(file, state, save):
         require(not folder.is_symlink() and not target.is_symlink())
         if target.exists():
             return False
-        folder.mkdir(exist_ok=True)
+        if not folder.exists():
+            folder.mkdir()
+            folder.chmod(0o755)
         state['destination'] = str(target)
         save()
         with tempfile.NamedTemporaryFile(dir=folder, suffix='.part') as temp:
@@ -140,6 +150,9 @@ def visible(state, save):
     require(all(not queue.is_relative_to(other) and not other.is_relative_to(queue) for other in (root, stage)))
     relative = path.relative_to(root)
     request = dict(library=state['library'], relativePath=str(relative), sha256=state['sha256'], publication=state['publication'])
+    if state['source'] == 'KXO':
+        require(state['library'] == 'manga')
+        request['verifyFirstPage'] = True
     if f"BOOKS_{refresh.SERVICES[state['library']][0]}_LIBRARY_ID" in os.environ:
         binding = refresh.Library(state['library'], relative, path.stat().st_size).binding
         require(state.get('libraryBinding', binding) == binding)

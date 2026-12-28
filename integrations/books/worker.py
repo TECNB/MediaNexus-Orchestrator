@@ -24,10 +24,10 @@ IDENTIFIERS = {'manga': r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', 'novels': r'no
                'quark': r'[a-f0-9]{64}'}
 NETWORKS = tuple(map(ipaddress.ip_network, ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 MODULE_ENV = {
-    'manga': {'KXO_PROFILE', 'BOOKS_MANGA_ROOT', 'BOOKS_KXO_SOCKET_DIR'},
+    'manga': {'BOOKS_MANGA_ROOT', 'BOOKS_KXO_SOCKET_DIR', 'BOOKS_KXO_MANUAL_INGEST'},
     'novels': {'BOOKS_NOVELS_PROFILE_ROOT', 'BOOKS_NOVELS_ASSET_HOSTS', 'BOOKS_ZLIBRARY_SOCKET_DIR'},
     'quark': {'MEDIANEXUS_SMARTSTRM_USERNAME', 'MEDIANEXUS_SMARTSTRM_PASSWORD', 'BOOKS_QUARK_STATE_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_SMARTSTRM_HOST'},
-    'inspection': {'BOOKS_MANGA_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_EVIDENCE_ROOT', 'BOOKS_REFRESH_ROOT',
+    'inspection': {'BOOKS_MANGA_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_EVIDENCE_ROOT', 'BOOKS_REFRESH_ROOT', 'BOOKS_KXO_MANUAL_INGEST',
                    'BOOKS_KOMGA_HOST', 'BOOKS_KOMGA_LIBRARY_ID', 'BOOKS_KOMGA_LIBRARY_ROOT',
                    'BOOKS_GRIMMORY_HOST', 'BOOKS_GRIMMORY_LIBRARY_ID', 'BOOKS_GRIMMORY_LIBRARY_ROOT'},
 }
@@ -68,10 +68,16 @@ def check_selection(adapter, module, payload):
         require(all(item.split(':')[1] == book for item in items))
         catalog = adapter.handle('volumes', {'bookId': book})
         expected = 'OTHER' if payload['replaceExisting'] else 'MISSING'
+        balance = catalog.get('remainingBytes')
         for item in items:
             matches = [entry for entry in catalog['volumes'] if entry['itemId'] == item]
             if len(matches) != 1 or matches[0]['stock'] != expected:
                 return {'available': False}
+            if os.environ.get('BOOKS_KXO_MANUAL_INGEST') == 'true':
+                size = matches[0].get('sizeBytes')
+                if type(size) is not int or type(balance) is not int or not 0 < size <= balance:
+                    return {'available': False}
+                balance -= size
             keys.append(digest(item))
     else:
         for item in items:
@@ -98,6 +104,8 @@ def acquire(adapter, module, action, payload, folder):
     require(not marker.is_symlink())
     if action == 'receipt' or marker.exists():
         if not marker.exists():
+            if module == 'manga':
+                return {'status': 'UNKNOWN'}
             return {'status': 'NOT_STARTED'}
         require(marker.read_text('ascii') == digest(payload))
         path = artifact(folder, expected)
@@ -105,6 +113,8 @@ def acquire(adapter, module, action, payload, folder):
             require(adapter.handle('receipt', payload)['artifactId'] == path.name)
         return {'artifactId': path.name, 'sizeBytes': path.stat().st_size}
     require(not (folder / expected).exists() and not (folder / expected).is_symlink())
+    if module == 'manga':
+        require(os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK) and adapter.ingest_approved())
     with marker.open('x', encoding='ascii') as stream:
         stream.write(digest(payload))
         stream.flush()
@@ -131,10 +141,25 @@ def inspect_stage(adapter, action, payload, folder):
     return result
 
 
+def manual_kxo(module, action, payload):
+    if os.environ.get('BOOKS_KXO_MANUAL_INGEST') != 'true' or os.environ.get('BOOKS_READ_ONLY') != 'true':
+        return False
+    if payload.get('source') != 'KXO' or payload.get('replaceExisting') is not False:
+        return False
+    if module == 'manga':
+        return bool(os.environ.get('BOOKS_KXO_SOCKET_DIR')) and action in ('validate', 'download', 'receipt')
+    return module == 'inspection' and action in ('inspect', 'publish', 'refresh', 'receipt')
+
+
 def execute(module, action, payload):
     require(action in ACTIONS.get(module, ()) and isinstance(payload, dict))
     root = directory('BOOKS_STAGING_ROOT')
-    if os.environ.get('BOOKS_READ_ONLY', 'false') != 'false':
+    if (module, action) == ('manga', 'cover'):
+        require(set(payload) == {'coverUrl'} and os.environ.get('BOOKS_KXO_SOCKET_DIR'))
+        from .manga import cover
+        return cover(payload['coverUrl'])
+    manual = manual_kxo(module, action, payload)
+    if not manual and os.environ.get('BOOKS_READ_ONLY') != 'false':
         if module == 'novels' and payload.get('source') == 'LIGHT_NOVEL':
             from .novels import public_catalog
             return public_catalog.handle(action, payload)
@@ -150,7 +175,12 @@ def execute(module, action, payload):
             return dict(available=False, message='专用浏览器未交接')
         require((module, action) in {('quark', 'status'), ('quark', 'browse'),
                                     ('inspection', 'status'), ('inspection', 'detail')})
-    adapter = importlib.import_module('.' + module, __package__)
+    if module == 'manga':
+        from .browser_runtime import bridge as adapter
+        require(os.environ.get('BOOKS_KXO_SOCKET_DIR'))
+        require(manual or action in ('status', 'search', 'volumes'))
+    else:
+        adapter = importlib.import_module('.' + module, __package__)
     if action in ('download', 'receipt', 'inspect', 'publish', 'refresh'):
         if module != 'inspection' and 'replaceExisting' not in payload:
             payload = dict(payload, replaceExisting=False)
@@ -162,6 +192,10 @@ def execute(module, action, payload):
             folder.mkdir(mode=0o700, exist_ok=True)
         require(not folder.is_symlink() and folder.resolve().parent == root)
         if module == 'inspection':
+            if manual:
+                from .browser_runtime import bridge
+                original = {key: value for key, value in payload.items() if key != 'artifactId'}
+                require(acquire(bridge, 'manga', 'receipt', original, folder).get('artifactId'))
             return inspect_stage(adapter, action, payload, folder)
         return acquire(adapter, module, action, payload, folder)
     if action == 'validate':
@@ -214,7 +248,8 @@ class Request(BaseHTTPRequestHandler):
             signal.alarm(self.server.stage_timeout if action in ('download', 'inspect', 'publish', 'refresh')
                          else self.server.query_timeout)
             root = directory('BOOKS_STAGING_ROOT')
-            if (module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'
+            if (module, action) == ('manga', 'cover') or (
+                    module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'
                     and os.environ.get('BOOKS_READ_ONLY', 'false') != 'false'):
                 response = execute(module, action, request['payload'])
             else:
