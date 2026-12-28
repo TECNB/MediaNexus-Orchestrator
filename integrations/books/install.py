@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 if __package__:
-    from .browser_runtime import handoff
+    from .browser_runtime import handoff, resident
 else:
-    from browser_runtime import handoff
+    from browser_runtime import handoff, resident
 
 
 SITE = Path('/srv/media/replicas/runtime/website-stage1')
@@ -254,10 +255,38 @@ def browser_sources(mode):
 
 def install(backend, frontend, mode):
     require(mode == os.environ.get('BOOKS_HANDOFF'), 'browser selection mismatch')
-    browsers = browser_sources(mode)
+    require(mode not in ('true', 'KXO'), 'KXO requires explicit resident preparation')
+    permanent = mode in ('KXO_SMOKE', 'KXO_PREPARE', 'KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK')
+    browsers = () if permanent else browser_sources(mode)
     for repo, revision in [('MediaNexus-Orchestrator', backend), ('MediaNexus', frontend)]:
         require(re.fullmatch('[a-f0-9]{40}', revision) and run('git', '-C', str(ROOT / repo), 'rev-parse', 'HEAD') == revision
                 and not run('git', '-C', str(ROOT / repo), 'status', '--porcelain'), 'source mismatch')
+    if mode == 'KXO_SMOKE':
+        with tempfile.TemporaryDirectory(dir='/run') as assets:
+            image, policy = handoff.build(Path(assets), backend, desktop=True)
+            handoff.offline_smoke('KXO', image, policy)
+        print('KXO_SMOKE_ONLY_NOT_LIVE', flush=True)
+        return
+    pending = None
+    if permanent:
+        pending = resident.Resident(SITE, backend)
+        current = set(run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines())
+        expected = set() if mode == 'KXO_PREPARE' else {pending.name, pending.name + '-egress'}
+        require({name for name in current if name.startswith('oracle-books-owner-')} == expected,
+                'unexpected browser ownership')
+        for service in (live(JAVA), docker('inspect', WORKER)):
+            settings = service['Config']['Env']
+            require(service['State']['Running'] and 'BOOKS_READ_ONLY=true' in settings
+                    and not any(key.startswith('BOOKS_KXO_SOCKET_DIR=') for key in settings), 'site must be detached')
+        require('BOOKS_BROWSER_SOURCES=' in live(JAVA)['Config']['Env'], 'active browser not supported')
+        if mode == 'KXO_PREPARE':
+            return pending.prepare()
+        pending.resume()
+        if mode == 'KXO_MANUAL':
+            with pending.controller() as channel:
+                return resident.manual_connection(channel)
+        if mode == 'KXO_ROLLBACK':
+            return pending.rollback()
     files = ['compose.yaml', 'images.env', 'books.env']
     require(all(not (SITE / name).is_symlink() for name in files), 'unexpected config link')
     before = {name: (SITE / name).read_bytes() for name in files if (SITE / name).is_file()}
@@ -270,7 +299,9 @@ def install(backend, frontend, mode):
         directory = LIBRARY / name
         require(directory.resolve(strict=True) == directory and directory.is_dir(), 'library mount')
     known = run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()
-    require(not any(name.startswith('oracle-books-owner-') for name in known), 'existing browser owners require explicit retention plan')
+    allowed = {pending.name, pending.name + '-egress'} if pending else set()
+    require({name for name in known if name.startswith('oracle-books-owner-')} == allowed,
+            'existing browser owners require explicit retention plan')
     shared, private = bindings()
     previous_broker = BROKER in known
     if previous_broker:
@@ -285,7 +316,8 @@ def install(backend, frontend, mode):
         require(network['Internal'] and network['Labels'].get('media.books') == 'readonly' and
                 all(row['Name'] in (WORKER, 'oracle-medianexus-orchestrator') for row in network['Containers'].values()), 'network ownership')
     context = Path(__file__).resolve().parent
-    retained = existing_shelf(backend, {**shared, **private}) if browsers and previous_broker else None
+    retained = existing_shelf(backend, {**shared, **private}) if (browsers or pending) and previous_broker else None
+    require(not pending or (retained and previous and existed), 'resident requires existing healthy books service')
     broker = None if retained else build('medianexus-books-shelf', backend, context, 'Shelf.Dockerfile')
     worker = build('medianexus-books', backend, context)
     java = build('medianexus-orchestrator', backend, ROOT / 'MediaNexus-Orchestrator')
@@ -304,10 +336,14 @@ def install(backend, frontend, mode):
     switched = []
     configuring = False
     token = secrets.token_hex(32)
+    approvals = ExitStack()
     if previous_broker and not retained:
         run('docker', 'stop', BROKER)
         run('docker', 'rename', BROKER, saved_broker)
     try:
+        if pending:
+            approvals.enter_context(pending.approval())
+            owners.append(pending)
         if not retained:
             start_broker(broker, folder, {**shared, **private})
         if browsers:
@@ -362,7 +398,9 @@ def install(backend, frontend, mode):
         healthy(JAVA, java)
         if owners:
             confirm_admin(folder, owners, backend)
+        approvals.close()
     except BaseException:
+        approvals.__exit__(*sys.exc_info())
         print('RESTORING_PREVIOUS_SITE', flush=True)
         if configuring:
             for name in files:
@@ -386,7 +424,8 @@ def install(backend, frontend, mode):
             run('docker', 'rename', saved_broker, BROKER)
             run('docker', 'start', BROKER)
         for owner in reversed(owners):
-            owner.restore()
+            if owner is not pending:
+                owner.restore()
         for service in switched:
             switch(service, old[service])
         if not existed and NETWORK in run('docker', 'network', 'ls', '--format', '{{.Name}}').splitlines():

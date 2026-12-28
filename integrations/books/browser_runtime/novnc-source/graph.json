@@ -1,0 +1,821 @@
+{
+  "inputs": {
+    "package/core/util/int.js": {
+      "bytes": 326,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/util/logging.js": {
+      "bytes": 1351,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/util/strings.js": {
+      "bytes": 745,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/base64.js": {
+      "bytes": 4182,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "./util/logging.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/util/browser.js": {
+      "bytes": 6887,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "./logging.js"
+        },
+        {
+          "path": "package/core/base64.js",
+          "kind": "import-statement",
+          "original": "../base64.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/util/element.js": {
+      "bytes": 729,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/util/events.js": {
+      "bytes": 4327,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/util/eventtarget.js": {
+      "bytes": 896,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/display.js": {
+      "bytes": 16835,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "./util/logging.js"
+        },
+        {
+          "path": "package/core/base64.js",
+          "kind": "import-statement",
+          "original": "./base64.js"
+        },
+        {
+          "path": "package/core/util/int.js",
+          "kind": "import-statement",
+          "original": "./util/int.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/utils/common.js": {
+      "bytes": 1062,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/adler32.js": {
+      "bytes": 666,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/crc32.js": {
+      "bytes": 764,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/inffast.js": {
+      "bytes": 11690,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/inftrees.js": {
+      "bytes": 11527,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/utils/common.js",
+          "kind": "import-statement",
+          "original": "../utils/common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/inflate.js": {
+      "bytes": 47281,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/utils/common.js",
+          "kind": "import-statement",
+          "original": "../utils/common.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/adler32.js",
+          "kind": "import-statement",
+          "original": "./adler32.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/crc32.js",
+          "kind": "import-statement",
+          "original": "./crc32.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/inffast.js",
+          "kind": "import-statement",
+          "original": "./inffast.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/inftrees.js",
+          "kind": "import-statement",
+          "original": "./inftrees.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/zstream.js": {
+      "bytes": 823,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/inflator.js": {
+      "bytes": 1913,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/zlib/inflate.js",
+          "kind": "import-statement",
+          "original": "../vendor/pako/lib/zlib/inflate.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/zstream.js",
+          "kind": "import-statement",
+          "original": "../vendor/pako/lib/zlib/zstream.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/trees.js": {
+      "bytes": 38767,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/utils/common.js",
+          "kind": "import-statement",
+          "original": "../utils/common.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/messages.js": {
+      "bytes": 560,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/vendor/pako/lib/zlib/deflate.js": {
+      "bytes": 60286,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/utils/common.js",
+          "kind": "import-statement",
+          "original": "../utils/common.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/trees.js",
+          "kind": "import-statement",
+          "original": "./trees.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/adler32.js",
+          "kind": "import-statement",
+          "original": "./adler32.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/crc32.js",
+          "kind": "import-statement",
+          "original": "./crc32.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/messages.js",
+          "kind": "import-statement",
+          "original": "./messages.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/deflator.js": {
+      "bytes": 2589,
+      "imports": [
+        {
+          "path": "package/vendor/pako/lib/zlib/deflate.js",
+          "kind": "import-statement",
+          "original": "../vendor/pako/lib/zlib/deflate.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/deflate.js",
+          "kind": "import-statement",
+          "original": "../vendor/pako/lib/zlib/deflate.js"
+        },
+        {
+          "path": "package/vendor/pako/lib/zlib/zstream.js",
+          "kind": "import-statement",
+          "original": "../vendor/pako/lib/zlib/zstream.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/input/keysym.js": {
+      "bytes": 34609,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/input/keysymdef.js": {
+      "bytes": 25374,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/input/vkeys.js": {
+      "bytes": 2509,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/input/fixedkeys.js": {
+      "bytes": 3804,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/input/domkeytable.js": {
+      "bytes": 11478,
+      "imports": [
+        {
+          "path": "package/core/input/keysym.js",
+          "kind": "import-statement",
+          "original": "./keysym.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/input/util.js": {
+      "bytes": 6069,
+      "imports": [
+        {
+          "path": "package/core/input/keysym.js",
+          "kind": "import-statement",
+          "original": "./keysym.js"
+        },
+        {
+          "path": "package/core/input/keysymdef.js",
+          "kind": "import-statement",
+          "original": "./keysymdef.js"
+        },
+        {
+          "path": "package/core/input/vkeys.js",
+          "kind": "import-statement",
+          "original": "./vkeys.js"
+        },
+        {
+          "path": "package/core/input/fixedkeys.js",
+          "kind": "import-statement",
+          "original": "./fixedkeys.js"
+        },
+        {
+          "path": "package/core/input/domkeytable.js",
+          "kind": "import-statement",
+          "original": "./domkeytable.js"
+        },
+        {
+          "path": "package/core/util/browser.js",
+          "kind": "import-statement",
+          "original": "../util/browser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/input/keyboard.js": {
+      "bytes": 10849,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "../util/logging.js"
+        },
+        {
+          "path": "package/core/util/events.js",
+          "kind": "import-statement",
+          "original": "../util/events.js"
+        },
+        {
+          "path": "package/core/input/util.js",
+          "kind": "import-statement",
+          "original": "./util.js"
+        },
+        {
+          "path": "package/core/input/keysym.js",
+          "kind": "import-statement",
+          "original": "./keysym.js"
+        },
+        {
+          "path": "package/core/util/browser.js",
+          "kind": "import-statement",
+          "original": "../util/browser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/input/gesturehandler.js": {
+      "bytes": 18260,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/util/cursor.js": {
+      "bytes": 8188,
+      "imports": [
+        {
+          "path": "package/core/util/browser.js",
+          "kind": "import-statement",
+          "original": "./browser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/websock.js": {
+      "bytes": 11258,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "./util/logging.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/input/xtscancodes.js": {
+      "bytes": 14400,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/encodings.js": {
+      "bytes": 1819,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/crypto/aes.js": {
+      "bytes": 5965,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/crypto/des.js": {
+      "bytes": 12723,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/crypto/bigint.js": {
+      "bytes": 825,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/crypto/rsa.js": {
+      "bytes": 4493,
+      "imports": [
+        {
+          "path": "package/core/base64.js",
+          "kind": "import-statement",
+          "original": "../base64.js"
+        },
+        {
+          "path": "package/core/crypto/bigint.js",
+          "kind": "import-statement",
+          "original": "./bigint.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/crypto/dh.js": {
+      "bytes": 1612,
+      "imports": [
+        {
+          "path": "package/core/crypto/bigint.js",
+          "kind": "import-statement",
+          "original": "./bigint.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/crypto/md5.js": {
+      "bytes": 4686,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/crypto/crypto.js": {
+      "bytes": 3042,
+      "imports": [
+        {
+          "path": "package/core/crypto/aes.js",
+          "kind": "import-statement",
+          "original": "./aes.js"
+        },
+        {
+          "path": "package/core/crypto/des.js",
+          "kind": "import-statement",
+          "original": "./des.js"
+        },
+        {
+          "path": "package/core/crypto/rsa.js",
+          "kind": "import-statement",
+          "original": "./rsa.js"
+        },
+        {
+          "path": "package/core/crypto/dh.js",
+          "kind": "import-statement",
+          "original": "./dh.js"
+        },
+        {
+          "path": "package/core/crypto/md5.js",
+          "kind": "import-statement",
+          "original": "./md5.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/ra2.js": {
+      "bytes": 12474,
+      "imports": [
+        {
+          "path": "package/core/util/strings.js",
+          "kind": "import-statement",
+          "original": "./util/strings.js"
+        },
+        {
+          "path": "package/core/util/eventtarget.js",
+          "kind": "import-statement",
+          "original": "./util/eventtarget.js"
+        },
+        {
+          "path": "package/core/crypto/crypto.js",
+          "kind": "import-statement",
+          "original": "./crypto/crypto.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/decoders/raw.js": {
+      "bytes": 1622,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/decoders/copyrect.js": {
+      "bytes": 616,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/decoders/rre.js": {
+      "bytes": 1114,
+      "imports": [],
+      "format": "esm"
+    },
+    "package/core/decoders/hextile.js": {
+      "bytes": 6060,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "../util/logging.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/decoders/zlib.js": {
+      "bytes": 1211,
+      "imports": [
+        {
+          "path": "package/core/inflator.js",
+          "kind": "import-statement",
+          "original": "../inflator.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/decoders/zrle.js": {
+      "bytes": 6484,
+      "imports": [
+        {
+          "path": "package/core/inflator.js",
+          "kind": "import-statement",
+          "original": "../inflator.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/decoders/h264.js": {
+      "bytes": 9322,
+      "imports": [
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "../util/logging.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "package/core/rfb.js": {
+      "bytes": 121746,
+      "imports": [
+        {
+          "path": "package/core/util/int.js",
+          "kind": "import-statement",
+          "original": "./util/int.js"
+        },
+        {
+          "path": "package/core/util/logging.js",
+          "kind": "import-statement",
+          "original": "./util/logging.js"
+        },
+        {
+          "path": "package/core/util/strings.js",
+          "kind": "import-statement",
+          "original": "./util/strings.js"
+        },
+        {
+          "path": "package/core/util/browser.js",
+          "kind": "import-statement",
+          "original": "./util/browser.js"
+        },
+        {
+          "path": "package/core/util/element.js",
+          "kind": "import-statement",
+          "original": "./util/element.js"
+        },
+        {
+          "path": "package/core/util/events.js",
+          "kind": "import-statement",
+          "original": "./util/events.js"
+        },
+        {
+          "path": "package/core/util/eventtarget.js",
+          "kind": "import-statement",
+          "original": "./util/eventtarget.js"
+        },
+        {
+          "path": "package/core/display.js",
+          "kind": "import-statement",
+          "original": "./display.js"
+        },
+        {
+          "path": "package/core/inflator.js",
+          "kind": "import-statement",
+          "original": "./inflator.js"
+        },
+        {
+          "path": "package/core/deflator.js",
+          "kind": "import-statement",
+          "original": "./deflator.js"
+        },
+        {
+          "path": "package/core/input/keyboard.js",
+          "kind": "import-statement",
+          "original": "./input/keyboard.js"
+        },
+        {
+          "path": "package/core/input/gesturehandler.js",
+          "kind": "import-statement",
+          "original": "./input/gesturehandler.js"
+        },
+        {
+          "path": "package/core/util/cursor.js",
+          "kind": "import-statement",
+          "original": "./util/cursor.js"
+        },
+        {
+          "path": "package/core/websock.js",
+          "kind": "import-statement",
+          "original": "./websock.js"
+        },
+        {
+          "path": "package/core/input/keysym.js",
+          "kind": "import-statement",
+          "original": "./input/keysym.js"
+        },
+        {
+          "path": "package/core/input/xtscancodes.js",
+          "kind": "import-statement",
+          "original": "./input/xtscancodes.js"
+        },
+        {
+          "path": "package/core/encodings.js",
+          "kind": "import-statement",
+          "original": "./encodings.js"
+        },
+        {
+          "path": "package/core/ra2.js",
+          "kind": "import-statement",
+          "original": "./ra2.js"
+        },
+        {
+          "path": "package/core/crypto/crypto.js",
+          "kind": "import-statement",
+          "original": "./crypto/crypto.js"
+        },
+        {
+          "path": "package/core/decoders/raw.js",
+          "kind": "import-statement",
+          "original": "./decoders/raw.js"
+        },
+        {
+          "path": "package/core/decoders/copyrect.js",
+          "kind": "import-statement",
+          "original": "./decoders/copyrect.js"
+        },
+        {
+          "path": "package/core/decoders/rre.js",
+          "kind": "import-statement",
+          "original": "./decoders/rre.js"
+        },
+        {
+          "path": "package/core/decoders/hextile.js",
+          "kind": "import-statement",
+          "original": "./decoders/hextile.js"
+        },
+        {
+          "path": "package/core/decoders/zlib.js",
+          "kind": "import-statement",
+          "original": "./decoders/zlib.js"
+        },
+        {
+          "path": "package/core/decoders/zrle.js",
+          "kind": "import-statement",
+          "original": "./decoders/zrle.js"
+        },
+        {
+          "path": "package/core/decoders/h264.js",
+          "kind": "import-statement",
+          "original": "./decoders/h264.js"
+        }
+      ],
+      "format": "esm"
+    }
+  },
+  "outputs": {
+    "novnc-rfb.bundle.js": {
+      "imports": [],
+      "exports": [
+        "default"
+      ],
+      "entryPoint": "package/core/rfb.js",
+      "inputs": {
+        "package/core/util/int.js": {
+          "bytesInOutput": 128
+        },
+        "package/core/util/logging.js": {
+          "bytesInOutput": 789
+        },
+        "package/core/util/strings.js": {
+          "bytesInOutput": 336
+        },
+        "package/core/base64.js": {
+          "bytesInOutput": 3379
+        },
+        "package/core/util/browser.js": {
+          "bytesInOutput": 3274
+        },
+        "package/core/util/element.js": {
+          "bytesInOutput": 426
+        },
+        "package/core/util/events.js": {
+          "bytesInOutput": 2594
+        },
+        "package/core/util/eventtarget.js": {
+          "bytesInOutput": 653
+        },
+        "package/core/display.js": {
+          "bytesInOutput": 11852
+        },
+        "package/vendor/pako/lib/utils/common.js": {
+          "bytesInOutput": 334
+        },
+        "package/vendor/pako/lib/zlib/adler32.js": {
+          "bytesInOutput": 328
+        },
+        "package/vendor/pako/lib/zlib/crc32.js": {
+          "bytesInOutput": 254
+        },
+        "package/vendor/pako/lib/zlib/inffast.js": {
+          "bytesInOutput": 6918
+        },
+        "package/vendor/pako/lib/zlib/inftrees.js": {
+          "bytesInOutput": 4665
+        },
+        "package/vendor/pako/lib/zlib/inflate.js": {
+          "bytesInOutput": 32142
+        },
+        "package/vendor/pako/lib/zlib/zstream.js": {
+          "bytesInOutput": 271
+        },
+        "package/core/inflator.js": {
+          "bytesInOutput": 1003
+        },
+        "package/vendor/pako/lib/zlib/trees.js": {
+          "bytesInOutput": 15824
+        },
+        "package/vendor/pako/lib/zlib/messages.js": {
+          "bytesInOutput": 495
+        },
+        "package/vendor/pako/lib/zlib/deflate.js": {
+          "bytesInOutput": 26994
+        },
+        "package/core/deflator.js": {
+          "bytesInOutput": 1582
+        },
+        "package/core/input/keysym.js": {
+          "bytesInOutput": 22247
+        },
+        "package/core/input/keysymdef.js": {
+          "bytesInOutput": 22167
+        },
+        "package/core/input/vkeys.js": {
+          "bytesInOutput": 1930
+        },
+        "package/core/input/fixedkeys.js": {
+          "bytesInOutput": 2292
+        },
+        "package/core/input/domkeytable.js": {
+          "bytesInOutput": 10792
+        },
+        "package/core/input/util.js": {
+          "bytesInOutput": 3537
+        },
+        "package/core/input/keyboard.js": {
+          "bytesInOutput": 5962
+        },
+        "package/core/input/gesturehandler.js": {
+          "bytesInOutput": 12048
+        },
+        "package/core/util/cursor.js": {
+          "bytesInOutput": 5457
+        },
+        "package/core/websock.js": {
+          "bytesInOutput": 8068
+        },
+        "package/core/input/xtscancodes.js": {
+          "bytesInOutput": 14257
+        },
+        "package/core/encodings.js": {
+          "bytesInOutput": 859
+        },
+        "package/core/crypto/aes.js": {
+          "bytesInOutput": 5388
+        },
+        "package/core/crypto/des.js": {
+          "bytesInOutput": 10459
+        },
+        "package/core/crypto/bigint.js": {
+          "bytesInOutput": 742
+        },
+        "package/core/crypto/rsa.js": {
+          "bytesInOutput": 3935
+        },
+        "package/core/crypto/dh.js": {
+          "bytesInOutput": 1431
+        },
+        "package/core/crypto/md5.js": {
+          "bytesInOutput": 4493
+        },
+        "package/core/crypto/crypto.js": {
+          "bytesInOutput": 2390
+        },
+        "package/core/ra2.js": {
+          "bytesInOutput": 10781
+        },
+        "package/core/decoders/raw.js": {
+          "bytesInOutput": 1110
+        },
+        "package/core/decoders/copyrect.js": {
+          "bytesInOutput": 370
+        },
+        "package/core/decoders/rre.js": {
+          "bytesInOutput": 770
+        },
+        "package/core/decoders/hextile.js": {
+          "bytesInOutput": 4339
+        },
+        "package/core/decoders/zlib.js": {
+          "bytesInOutput": 801
+        },
+        "package/core/decoders/zrle.js": {
+          "bytesInOutput": 5322
+        },
+        "package/core/decoders/h264.js": {
+          "bytesInOutput": 7497
+        },
+        "package/core/rfb.js": {
+          "bytesInOutput": 87877
+        }
+      },
+      "bytes": 373294
+    }
+  }
+}

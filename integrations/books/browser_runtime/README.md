@@ -1,6 +1,18 @@
 # 专属浏览器交接
 
-只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books --books-browser KXO` 预演，通过后只去掉 `--dry-run`。单项只接受 `KXO` 或 `ZLIBRARY`；单项构建或交接失败立即中止并恢复本次变更，不切换站点。旧 `--books-browsers` 仍为全量逐项尝试，拒绝重复或混用。默认不交接。安装器不创建归属标记，不接管已有 owner；任意来源已有 owner 均须先制定保留或收回计划。未选来源不参与启动、交接、管理员回执或回退。选中桌面在预检和关闭前均须至少空闲 60 秒且无活动 VNC 或 Web 连接；无法核实即停止。
+只经 Media 根 `./deploy.sh --dry-run --backend --frontend --books` 追加一个动作，逐次预演通过后只去掉 `--dry-run`。默认不交接。Z-Library 单独使用 `--books-browser ZLIBRARY`。旧 KXO 单步和全量交接不能保证人工登录，先于停机拒绝。其他 owner、启动身份漂移或交叉挂载均拒绝。选中原桌面空闲至少 60 秒且无活动连接才允许交接。
+
+## KXO 同实例接入（隔离候选，缺可信桌面资源时禁止准备）
+
+- `--books-kxo smoke` 是独立验收门禁，不执行交接。仅合入后经根入口预演及正式 SHA 校验；正式 smoke 同步两仓部署检出并构建独立 `medianexus-books-kxo` 镜像，不更新网站或原桌面。只接受 Chromium 沙箱及 `KXO_OFFLINE_RFB_CLOSED RAW` 或 `ZRLE` 两项回执。它不是线上登录、管理员可用或跨命名空间身份的证据。
+- 桌面层仅在 KXO 构建。沿用构建前受限取材；`assets.DESKTOP` 锁定 Ubuntu Ports Noble ARM64 `universe/x/x11vnc` 0.9.16-10 和 `noble-security` 的 `main/libv/libvncserver` 两库 0.9.14+dfsg-1ubuntu0.2。固定 HTTPS 地址、字节数与 SHA-256；无候选包回退。镜像构建断网，二次校验，只解出可执行文件、两个运行库和版权材料，不执行包脚本，不装 Tk、不运行图形配置器。缺符号或版本不兼容则停止。镜像对外再分发前须另核实对应源码及许可义务。
+- 桌面验证限无网临时 Xvfb。私有 socketpair、`-inetd`、禁止配置文件/远程命令/剪贴板；验协议 3.8、无额外认证、首个合成像素更新、无 TCP 监听、关闭写侧后服务端自行成功退出。桌面程序提前死亡、退出码异常、超时、普通 WebSocket 关闭或 EOF 一律不认可正常关页。仅 RFB 已连接后的 `pagehide` 专用 4000 关闭码可进入断开确认；不代表登录成功。
+- 客户端只从通过门禁的本地 HEAD 与 origin/main 同一完整 SHA 读取。`novnc-rfb.bundle.js` 与 `novnc-source/` 一同交付；校验清单、构建配方、许可源包及 JS，缺任意一项拒绝。仅 JS 经回环服务，源码包与构建工具不入镜像，不从网络补取。离线复现时将 `novnc-source/` 内容和同级 JS 一起放入新的临时目录，按 `SOURCE.md` 操作。保持原 CSP；不支持 Tight、TightPNG、JPEG。
+
+- `--books-kxo prepare` 仅准备。须先审定与后端 SHA 绑定的自包含 noVNC ESM（同目录 `novnc-rfb.bundle.js`，默认导出 RFB，不从外部加载资源）及受信镜像内的 `/usr/bin/x11vnc`、X11、Xss。缺件不可临时下载。先在无网、无登录卷下验证协议、权限与不监听，再执行下述原卷独占步骤。运维确认归属的 180 秒不是用户登录窗口。`KXO_WAITING_FOR_MANUAL_NOT_LIVE` 后安装器退出，常驻上下文暂停，网站仍未挂业务套接字。
+- `--books-kxo manual` 只复核同一启动身份。根控制通道与业务 IPC 隔离；进程内新票排空后，本机仅在回环临时接收同用户、同源、单个连接，入口等候 120 秒，连接最长 30 分钟。只关闭本地网页，不要关闭远端 Chrome。正常关页、撤销桌面并确认断开后才显示 `KXO_DETACHED_NOT_VERIFIED`。此时可再通知完成；无等待回退计时器。异常断线、超时或失去独占则停用，不以断开代替确认，不自动重启。
+- 本人明确完成后才可 `--books-kxo finish`。未满 60 秒空闲则不触发探针。确认同代、脱离、空闲及无其他业务挂载后，既有 status、固定非空搜索顺序成功才能挂业务 IPC。管理员验收仍按下文独立确认。失败恢复网站，保留暂停实例；不自动重试。普通前后端更新不切浏览器。
+- `--books-kxo rollback` 限尚未接入的网站、已核实同代且无操作的暂停实例。按下文恢复原启动器。已启用或挂载中的 owner 需先另行安全下线，禁止强退、抢卷；不支持跨版本恢复或在业务仍挂载时重新登录。任何状态不明、SSH 异常立即停报。
 
 `assets.py` 核对本机 MCR Playwright Python 1.65.3 noble ARM64 基础镜像 ID 和构建后层前缀；仅取固定 PyPI wheel（`requirements.txt` SHA-256）与 Microsoft 官方 seccomp（固定 SHA-256，漂移拒绝）。独立 wheels 上下文断网安装。策略只限该容器：保留 Chromium 沙箱与 AppArmor，允许沙箱内部 chroot、拒绝 io_uring、clone3 返回 ENOSYS；UID/GID 1001、全删能力、禁止提权、只读根、独立 tmpfs。无宿主端口、调试端口、Docker 接口和个人登录副本。每源独立内部网络，只通过无卷网关 CONNECT 对应站点 HTTPS，worker 只读挂 0700 目录内的 0600 Unix socket。
 

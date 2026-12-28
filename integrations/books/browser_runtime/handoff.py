@@ -132,12 +132,12 @@ def wait_for(check, reason, seconds=35):
     raise ValueError(reason)
 
 
-def build(directory, revision):
+def build(directory, revision, *, desktop=False):
     base = inspect(assets.IMAGE)
     require(base['Id'] == assets.IMAGE_ID and base['Architecture'] == 'arm64', 'browser base image drift')
     policy = assets.prepare(directory)
     context = Path(__file__).resolve().parents[1]
-    tag = 'medianexus-books-browser:' + revision[:12]
+    tag = ('medianexus-books-kxo:' if desktop else 'medianexus-books-browser:') + revision[:12]
     args = ['build', '--platform', 'linux/arm64', '--network', 'none', '--pull=false', '-t', tag,
             '-f', str(context / 'browser_runtime/Dockerfile'), '--label', 'org.opencontainers.image.revision=' + revision]
     wheels = directory / 'wheels'
@@ -145,12 +145,28 @@ def build(directory, revision):
     for name in assets.WHEELS.values():
         (directory / name).rename(wheels / name)
     args.extend(['--build-context', f'wheels={wheels}'])
+    if desktop:
+        assets.prepare_desktop(wheels / 'desktop')
+    args.extend(['--target', 'kxo-desktop' if desktop else 'browser'])
     subprocess.run(['docker', *args, str(context)], check=True)
     image = inspect(tag)
     layers = base['RootFS']['Layers']
     require(image['RootFS']['Layers'][:len(layers)] == layers and image['Config']['Labels']['org.opencontainers.image.revision'] == revision,
             'browser image drift')
     return image['Id'], policy
+
+
+def offline_smoke(source, image, policy):
+    args = [*LIMITS, '--memory', '1100m', '--shm-size', '192m', '--security-opt', 'seccomp=' + str(policy),
+            '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777', '-e', 'BOOKS_BROWSER_SOURCE=' + source]
+    result = docker('run', '--rm', '--pull=never', '--no-healthcheck', '--log-driver', 'none', '--network', 'none',
+                    *args, image, 'smoke')
+    if source == 'KXO':
+        require(result.splitlines() in (['BROWSER_SANDBOX_OK KXO 159.0.8154.6', 'KXO_OFFLINE_RFB_CLOSED RAW'],
+                                        ['BROWSER_SANDBOX_OK KXO 159.0.8154.6', 'KXO_OFFLINE_RFB_CLOSED ZRLE']),
+                'missing sandbox or desktop receipt')
+    print(result, flush=True)
+    return args
 
 
 class Handoff:
@@ -229,7 +245,7 @@ class Handoff:
                 and len(container['Mounts']) == 1 and container['Mounts'][0]['Source'] == str(self.profile)
                 and container['Mounts'][0]['Destination'] == '/profile', 'profile shared')
 
-    def no_other_mounts(self):
+    def no_other_mounts(self, resident=None):
         containers = docker('ps', '-aq', '--no-trunc').split()
         rows = docker('inspect', '--format', '{{.Id}} {{.State.Pid}} {{json .Mounts}}', *containers)
         sibling = '/srv/media/books/' + ORIGINAL['ZLIBRARY' if self.source == 'KXO' else 'KXO']
@@ -238,6 +254,8 @@ class Handoff:
             if identity == self.old_id:
                 continue
             for mount in json.loads(mounts):
+                if identity == resident and mount.get('Source') == str(self.profile) and mount['Destination'] == '/profile' and mount['RW']:
+                    continue
                 if mount.get('Source') == sibling and mount['Destination'] == '/profile':
                     if int(pid):
                         records = Path('/proc', pid, 'mountinfo').read_text().splitlines()
@@ -252,9 +270,8 @@ class Handoff:
     def launch(self):
         self.check()
         self.stage = 'SANDBOX'
-        args = [*LIMITS, '--memory', '1100m', '--shm-size', '192m', '--security-opt', 'seccomp=' + str(self.policy),
-                '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=384m,mode=1777', '-e', 'BOOKS_BROWSER_SOURCE=' + self.source]
-        print(docker('run', '--rm', '--network', 'none', *args, self.image, 'smoke'), flush=True)
+        args = offline_smoke(self.source, self.image, self.policy)
+        self.prepare_display(args)
         self.stage = 'EGRESS'
         self.directory.mkdir(mode=0o700)
         os.chown(self.directory, 1001, 1001)
@@ -299,6 +316,12 @@ class Handoff:
         wait_for(lambda: (self.directory / (self.source.lower() + '.sock')).is_socket() or not inspect(runtime)['State']['Running'], 'bridge not ready')
         self.stage = 'HEALTH'
         docker('exec', runtime, 'python3', '-m', 'integrations.books.browser_runtime.runtime', 'health')
+        self.accept_owner(runtime)
+
+    def prepare_display(self, args):
+        return
+
+    def accept_owner(self, runtime):
         self.stage = 'STATUS'
         verify_catalog(runtime, self.source)
         print('BROWSER_LOGIN_SEARCH_OK', self.source, flush=True)

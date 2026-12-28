@@ -6,6 +6,12 @@ from pathlib import Path
 
 IMAGE = 'mcr.microsoft.com/playwright/python:v1.65.3-noble'
 IMAGE_ID = 'sha256:480ed4660a817474a498c4d4f8cd58871a6d4354e57aa048d8ed53c3f2cc17f6'
+UBUNTU = 'https://ports.ubuntu.com/ubuntu-ports/pool/'
+DESKTOP = {
+    'universe/x/x11vnc/x11vnc_0.9.16-10_arm64.deb': (1007554, '68f3043730a26a897e71205225a10ae02d9f2b4ee8c68ed80c03fee0a04456db'),
+    'main/libv/libvncserver/libvncserver1_0.9.14+dfsg-1ubuntu0.2_arm64.deb': (132188, 'fe8c8fa37e4b8d3b830b2f435f8669bb330a0a5fd81940d8cc72368c99763261'),
+    'main/libv/libvncserver/libvncclient1_0.9.14+dfsg-1ubuntu0.2_arm64.deb': (74686, '93338d23947d93b80789b82ca286c76d5d49bc660fbdd5f5dc3b350ac8f02730'),
+}
 PROFILE = 'seccomp_profile.json'
 WHEELS = {
     'playwright': 'playwright-1.65.3-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl',
@@ -16,6 +22,23 @@ SOURCES = {
     WHEELS['playwright']: 'https://files.pythonhosted.org/packages/68/82/66829d7dd832368e02dba6345b3ee0efe5f8e1d00a9d74056dc256455fec/' + WHEELS['playwright'],
     WHEELS['greenlet']: 'https://files.pythonhosted.org/packages/46/e9/d2a80c99f19a153eff70bc451ab78615583b8dac0754cfb942223d2c1a0d/' + WHEELS['greenlet'],
 }
+
+
+def prepare_desktop(directory):
+    directory.mkdir(mode=0o700)
+    manifest = []
+    for relative, (size, digest) in DESKTOP.items():
+        url = UBUNTU + relative
+        with urllib.request.urlopen(url, timeout=24) as response:
+            if response.geturl() != url:
+                raise ValueError('unexpected desktop asset redirect')
+            data = response.read(size + 1)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('unverified desktop package')
+        name = Path(relative).name
+        (directory / name).write_bytes(data)
+        manifest.append(f'{digest}  {name}\n')
+    (directory / 'SHA256SUMS').write_text(''.join(manifest))
 
 
 def prepare(directory):

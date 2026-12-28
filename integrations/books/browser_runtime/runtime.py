@@ -1,4 +1,5 @@
 import fcntl
+import io
 import os
 import select
 import signal
@@ -7,9 +8,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager, nullcontext
+import threading
+import time
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .. import manga
 from ..manga.ownership import exclusive_profile, mount_identity
@@ -107,19 +111,115 @@ def kxo_request_page(context):
         page.close()
 
 
-def kxo_dispatch(stream, context=None):
+KXO_PROBE_QUERY = '柯南'
+
+
+def validate_kxo_books(result):
+    books = result.get('books') if isinstance(result, dict) else None
+    if not isinstance(books, list) or not all(isinstance(book, dict) and book.get('bookId') and book.get('title')
+                                              for book in books):
+        raise checks.Failure('SEARCH_PARSE')
+    if not books:
+        raise checks.Failure('SEARCH_EMPTY')
+
+
+class KxoGate:
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+        self.condition = threading.Condition()
+        self.active = False
+        self.phase = 'paused'
+        self.ticket = None
+
+    def pause(self):
+        with self.condition:
+            self.phase = 'paused'
+            self.ticket = None
+            self.condition.notify_all()
+
+    def begin(self, timeout=40):
+        with self.condition:
+            if self.phase in ('draining', 'manual'):
+                return None
+            self.phase = 'draining'
+            ticket = self.ticket = object()
+            self.condition.notify_all()
+            if not self.condition.wait_for(lambda: not self.active or ticket is not self.ticket, timeout):
+                self.pause()
+                return None
+            if ticket is not self.ticket:
+                return None
+            self.phase = 'manual'
+            return ticket
+
+    def complete(self, ticket):
+        with self.condition:
+            if self.phase != 'manual' or ticket is not self.ticket:
+                return False
+            self.phase = 'login'
+            return True
+
+    def check(self, ticket):
+        try:
+            disconnected, idle = self.snapshot(ticket)
+            safe = disconnected is True and idle is True
+        except Exception:
+            safe = False
+        with self.condition:
+            if ticket is not self.ticket or not safe:
+                raise checks.Failure('LOGIN_UNKNOWN')
+
+    def run(self, action, payload, operation):
+        with self.condition:
+            phase, ticket = self.phase, self.ticket
+            allowed = (phase == 'ready' or (phase == 'login' and action == 'status') or
+                       (phase == 'search' and action == 'search' and payload['query'] == KXO_PROBE_QUERY))
+            if self.active or not allowed:
+                raise checks.Failure('LOGIN_UNKNOWN')
+            self.active = True
+        try:
+            self.check(ticket)
+            result = operation()
+            if action == 'status' and (not isinstance(result, dict) or result.get('available') is not True):
+                raise checks.Failure('LOGIN_UNKNOWN')
+            if phase == 'search':
+                validate_kxo_books(result)
+            self.check(ticket)
+            with self.condition:
+                if self.ticket is not ticket:
+                    raise checks.Failure('LOGIN_UNKNOWN')
+                self.phase = 'search' if phase == 'login' else 'ready'
+            return result
+        except BaseException:
+            with self.condition:
+                if self.ticket is ticket:
+                    self.pause()
+            raise
+        finally:
+            with self.condition:
+                self.active = False
+                self.condition.notify_all()
+
+
+def kxo_dispatch(stream, context=None, *, gate=None):
     action, value = owner.read(stream)
     if action == 'health' and value is None:
         result = True
     else:
         payload = kxo_query(action, value)
-        try:
+        def operation():
             with (manga.session() if context is None else kxo_request_page(context)) as page:
                 if action == 'search':
-                    result = manga.search(page, payload['query'])
-                else:
-                    manga.check_login(page)
-                    result = {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
+                    return manga.search(page, payload['query'])
+                manga.check_login(page)
+                return {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
+
+        try:
+            if context is None and gate is None:
+                result = operation()
+            else:
+                require(context is not None and gate is not None)
+                result = gate.run(action, payload, operation)
         except checks.Failure as error:
             stage = {'status': 'LOGIN', 'search': 'SEARCH'}.get(action)
             detail = checks.kxo_detail(os.environ.get('BOOKS_BROWSER_SOURCE'), stage, error.code,
@@ -131,12 +231,77 @@ def kxo_dispatch(stream, context=None):
     owner.send(stream, {'ok': True, 'result': result})
 
 
-def serve(source):
+def kxo_route(route):
+    request = route.request
+    parts = urlsplit(request.url)
+    if (parts.scheme == 'https' and parts.netloc == 'kxo.moe' and parts.path != '/getdownurl.php'
+            and request.resource_type not in ('image', 'media')):
+        route.continue_()
+    else:
+        route.abort()
+
+
+def kxo_pump(context):
+    pages = context.pages
+    require(pages)
+    pages[0].wait_for_timeout(50)
+
+
+def kxo_socket(path, context, gate):
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        bound = path.lstat()
+        try:
+            path.chmod(0o600)
+            listener.listen(1)
+            while True:
+                kxo_pump(context)
+                if not select.select([listener], [], [], 0)[0]:
+                    continue
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(15)
+                    packet = bytearray()
+                    deadline = time.monotonic() + 15
+                    try:
+                        while b'\n' not in packet and len(packet) <= 8192 and time.monotonic() < deadline:
+                            if not select.select([connection], [], [], 0)[0]:
+                                kxo_pump(context)
+                                continue
+                            chunk = connection.recv(8193 - len(packet))
+                            if not chunk:
+                                break
+                            packet.extend(chunk)
+                        if not packet.endswith(b'\n') or packet.count(b'\n') != 1 or len(packet) > 8192:
+                            continue
+                        stream = io.BytesIO(packet)
+                        owner.respond(stream, lambda channel: kxo_dispatch(channel, context, gate=gate))
+                        connection.sendall(stream.getvalue()[len(packet):])
+                    except OSError:
+                        gate.pause()
+        finally:
+            if os.path.lexists(path) and os.path.samestat(bound, path.lstat()):
+                path.unlink()
+
+
+def serve(source, *, control=None):
+    if source == 'KXO':
+        require(control is not None and callable(control.bind) and callable(control.snapshot))
     from playwright.sync_api import sync_playwright
     if source == 'KXO':
-        with handoff(source) as profile, sync_playwright() as engine, manga.browser_page(engine, profile) as page:
-            require(page.evaluate('6 * 7') == 42)
-            owner.serve_socket(endpoint(source), lambda stream: kxo_dispatch(stream, page.context))
+        with handoff(source) as profile, display(), sync_playwright() as engine:
+            with engine.chromium.launch_persistent_context(str(profile), headless=False, chromium_sandbox=True,
+                    proxy={'server': 'http://books-egress:3128'}, accept_downloads=False,
+                    service_workers='block', timeout=15000) as context:
+                context.route('**/*', kxo_route)
+                page = context.new_page()
+                require(page.evaluate('6 * 7') == 42)
+                gate = KxoGate(control.snapshot)
+                with control.bind(os.environ['DISPLAY'], gate.begin, gate.complete, gate.pause):
+                    try:
+                        kxo_socket(endpoint(source), context, gate)
+                    finally:
+                        gate.pause()
     else:
         with handoff(source) as profile, display(), sync_playwright() as engine:
             with engine.chromium.launch_persistent_context(str(profile), headless=False, chromium_sandbox=True,
@@ -148,14 +313,14 @@ def serve(source):
 def smoke(source):
     from playwright.sync_api import sync_playwright
     require(set(os.listdir('/sys/class/net')) == {'lo'})
-    with tempfile.TemporaryDirectory() as profile, (display() if source == 'ZLIBRARY' else nullcontext()), \
+    with tempfile.TemporaryDirectory() as profile, display(), \
             sync_playwright() as engine:
-        with engine.chromium.launch_persistent_context(profile, headless=source == 'KXO', chromium_sandbox=True,
+        with engine.chromium.launch_persistent_context(profile, headless=False, chromium_sandbox=True,
                 accept_downloads=False, service_workers='block', timeout=15000) as context:
             page = context.new_page()
             page.set_content('<title>offline</title><p>42</p>')
             require(page.evaluate('Number(document.body.innerText)') == 42)
-            if source == 'ZLIBRARY':
+            if source in ('KXO', 'ZLIBRARY'):
                 page.goto('chrome://sandbox/', timeout=5000)
                 require('adequately sandboxed' in page.evaluate('document.body.innerText'))
             print('BROWSER_SANDBOX_OK', source, context.browser.version, flush=True)
@@ -176,19 +341,15 @@ def probe(source):
             raise checks.Failure('LOGIN_UNKNOWN')
         print('BROWSER_LOGIN_OK', source, flush=True)
         stage = 'SEARCH'
-        catalog = request(source, 'search', '三体' if source == 'ZLIBRARY' else '柯南')
+        catalog = request(source, 'search', '三体' if source == 'ZLIBRARY' else KXO_PROBE_QUERY)
         if source == 'KXO':
-            catalog = catalog.get('books') if isinstance(catalog, dict) else None
-        if not isinstance(catalog, list):
+            validate_kxo_books(catalog)
+        elif not isinstance(catalog, list):
             raise checks.Failure('SEARCH_PARSE')
-        if not catalog:
+        elif not catalog:
             raise checks.Failure('SEARCH_EMPTY')
-        if source == 'KXO':
-            valid = all(isinstance(book, dict) and book.get('bookId') and book.get('title') for book in catalog)
-        else:
-            valid = all(isinstance(book, list) and len(book) == 3 and book[0]
-                        and isinstance(book[2], list) and book[2] for book in catalog)
-        if not valid:
+        elif not all(isinstance(book, list) and len(book) == 3 and book[0]
+                     and isinstance(book[2], list) and book[2] for book in catalog):
             raise checks.Failure('SEARCH_PARSE')
         print('BROWSER_SEARCH_OK', source, flush=True)
         return
@@ -222,11 +383,19 @@ def main():
     runtime_check()
     if command == 'smoke':
         smoke(source)
+        if source == 'KXO':
+            from .manual_control import check_tools
+            with display():
+                check_tools()
     elif command == 'preflight':
         with handoff(source):
             print('HANDOFF_READY', source)
     elif command == 'serve':
-        serve(source)
+        if source == 'KXO':
+            from .manual_control import ManualControl
+            serve(source, control=ManualControl())
+        else:
+            serve(source)
     else:
         raise ValueError('unknown command')
 

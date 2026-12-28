@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -35,9 +35,11 @@ class BrowserInstallTests(unittest.TestCase):
         self.admin = Mock()
         self.build = Mock(return_value=('browser', 'policy'))
         self.failure = None
-        stack.enter_context(patch.dict(os.environ, BOOKS_HANDOFF='KXO'))
+        self.selected = 'ZLIBRARY'
+        stack.enter_context(patch.dict(os.environ, BOOKS_HANDOFF=self.selected))
         stack.enter_context(patch.multiple(install, SITE=self.site, LIBRARY=root, run=self.run_command,
-            docker=self.inspect, live=lambda service: dict(Image=self.images[service], Config=dict(Labels={
+            docker=self.inspect, live=lambda service: dict(Image=self.images[service], State=dict(Running=True),
+                Config=dict(Env=['BOOKS_READ_ONLY=true', 'BOOKS_BROWSER_SOURCES='], Labels={
                 'org.opencontainers.image.revision': self.frontend})), prepare_compose=lambda original: original,
             bindings=lambda: ({}, {}), existing_shelf=lambda *args: self.site, healthy=Mock(),
             build=lambda name, *args: name, start_worker=self.start_worker, confirm_admin=self.admin,
@@ -68,7 +70,8 @@ class BrowserInstallTests(unittest.TestCase):
         if args[0] == 'network':
             return dict(Internal=True, Labels={'media.books': 'readonly'}, Containers={})
         label = 'shelf' if args[-1] == install.BROKER else 'readonly'
-        return dict(Config=dict(Labels={'media.books': label}), State=dict(Running=True), Image='medianexus-books')
+        return dict(Config=dict(Labels={'media.books': label}, Env=['BOOKS_READ_ONLY=true']),
+                    State=dict(Running=True), Image='medianexus-books')
 
     def new_owner(self, source, *args):
         owner = Mock(source=source, stage='STATUS')
@@ -77,16 +80,16 @@ class BrowserInstallTests(unittest.TestCase):
         return owner
 
     def start_worker(self, image, token, folder, settings, owners):
-        self.assertEqual([owner.source for owner in owners], ['KXO'])
+        self.assertEqual([owner.source for owner in owners], [self.selected])
         self.containers.add(install.WORKER)
 
     def release(self):
-        install.install(self.revision, self.frontend, 'KXO')
+        install.install(self.revision, self.frontend, self.selected)
 
     def assert_restored(self):
         self.assertEqual(self.containers, {install.WORKER, install.BROKER})
         self.assertEqual(self.images[install.JAVA], 'old-java')
-        self.assertNotIn('zlibrary', str(self.calls).lower())
+        self.assertNotIn('kxo', str(self.calls).lower())
         for name, content in self.before.items():
             self.assertEqual((self.site / name).read_text(), content)
 
@@ -102,7 +105,7 @@ class BrowserInstallTests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_existing_unselected_owner_blocks_before_build(self):
-        self.containers.add('oracle-books-owner-zlibrary')
+        self.containers.add('oracle-books-owner-kxo')
         with self.assertRaisesRegex(RuntimeError, 'existing browser owners'):
             self.release()
         self.build.assert_not_called()
@@ -116,9 +119,9 @@ class BrowserInstallTests(unittest.TestCase):
         owner.restore.assert_not_called()
         self.assertEqual(self.admin.call_args.args[1:], ([owner], self.revision))
         settings = (self.site / 'books.env').read_text().splitlines()
-        self.assertIn('BOOKS_BROWSER_SOURCES=KXO', settings)
+        self.assertIn('BOOKS_BROWSER_SOURCES=ZLIBRARY', settings)
         self.assertIn('BOOKS_READ_ONLY=true', settings)
-        self.assertNotIn('zlibrary', str(self.calls).lower())
+        self.assertNotIn('kxo', str(self.calls).lower())
 
     def test_build_failure_stops_before_desktop(self):
         self.build.side_effect = ValueError()
@@ -154,10 +157,10 @@ class BrowserInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'handoff failed'):
             self.release()
         owner, = self.owners
-        self.assertEqual(owner.source, 'KXO')
+        self.assertEqual(owner.source, 'ZLIBRARY')
         owner.launch.assert_called_once_with()
         owner.restore.assert_called_once_with()
-        self.assertIn('BROWSER_DISABLED KXO STATUS LOGIN_REQUIRED', self.log.getvalue())
+        self.assertIn('BROWSER_DISABLED ZLIBRARY STATUS LOGIN_REQUIRED', self.log.getvalue())
         self.admin.assert_not_called()
         self.assert_restored()
 
@@ -166,9 +169,63 @@ class BrowserInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'rejected'):
             self.release()
         owner, = self.owners
-        self.assertEqual(owner.source, 'KXO')
+        self.assertEqual(owner.source, 'ZLIBRARY')
         owner.restore.assert_called_once_with()
         self.assert_restored()
+
+    def test_smoke_cannot_hand_off_or_release(self):
+        with patch.dict(os.environ, BOOKS_HANDOFF='KXO_SMOKE'), patch.object(install.resident, 'Resident') as owner, \
+                patch.object(install.handoff, 'docker', return_value='BROWSER_SANDBOX_OK KXO 159.0.8154.6\nKXO_OFFLINE_RFB_CLOSED RAW') as docker:
+            install.install(self.revision, self.frontend, 'KXO_SMOKE')
+            owner.assert_not_called()
+            self.assertEqual(self.build.call_args.kwargs, {'desktop': True})
+            docker.assert_called_once()
+            args = docker.call_args.args
+            self.assertEqual(args[args.index('--network') + 1], 'none')
+            self.assertIn('--pull=never', args)
+            self.assertFalse(set(args) & {'--mount', '-v', '-p', '--publish', '--privileged'})
+            self.assertEqual(args[-2:], ('browser', 'smoke'))
+            self.assertTrue(all(call[0] == 'git' for call in self.calls))
+            self.assert_restored()
+            docker.return_value = 'BROWSER_SANDBOX_OK KXO 159.0.8154.6'
+            with self.assertRaisesRegex(ValueError, 'receipt'):
+                install.handoff.offline_smoke('KXO', 'browser', 'policy')
+
+    def test_prepare_is_not_a_site_release(self):
+        for legacy in ('KXO', 'true'):
+            with patch.dict(os.environ, BOOKS_HANDOFF=legacy), self.assertRaisesRegex(RuntimeError, 'resident'):
+                install.install(self.revision, self.frontend, legacy)
+        with patch.dict(os.environ, BOOKS_HANDOFF='KXO_PREPARE'), \
+                patch.object(install.resident, 'Resident') as constructor:
+            install.install(self.revision, self.frontend, 'KXO_PREPARE')
+            constructor.return_value.prepare.assert_called_once_with()
+            constructor.return_value.restore.assert_not_called()
+            constructor.return_value.approval.assert_not_called()
+        self.admin.assert_not_called()
+        self.assert_restored()
+
+    def test_finish_failure_restores_site_not_browser(self):
+        self.selected = 'KXO'
+        resident = Mock(source='KXO')
+        resident.name = 'oracle-books-owner-kxo'
+        resident.approval.return_value = nullcontext()
+        self.containers.update((resident.name, resident.name + '-egress'))
+        previous = self.containers.copy()
+        self.admin.side_effect = RuntimeError('rejected')
+        with patch.dict(os.environ, BOOKS_HANDOFF='KXO_FINISH'), \
+                patch.object(install.resident, 'Resident', return_value=resident), self.assertRaisesRegex(RuntimeError, 'rejected'):
+            install.install(self.revision, self.frontend, 'KXO_FINISH')
+        resident.resume.assert_called_once_with()
+        resident.approval.assert_called_once_with()
+        resident.restore.assert_not_called()
+        resident.retire.assert_not_called()
+        resident.launch.assert_not_called()
+        self.build.assert_not_called()
+        self.assertEqual(self.containers, previous)
+        self.assertEqual(self.images[install.JAVA], 'old-java')
+        self.assertNotIn('zlibrary', str(self.calls).lower())
+        for name, content in self.before.items():
+            self.assertEqual((self.site / name).read_text(), content)
 
     def test_sibling_volume_not_opened(self):
         transfer = Handoff('KXO', None, None, self.site)
