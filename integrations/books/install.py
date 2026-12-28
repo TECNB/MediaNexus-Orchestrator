@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -253,7 +254,51 @@ def browser_sources(mode):
     return (mode,)
 
 
-def install(backend, frontend, mode):
+def verify_kxo_transition(repo, backend, frontend, mode, owner):
+    require(mode in ('KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK') and
+            owner == '627c1b880d02543e123d6bdb3381f835dc9ad184' and
+            frontend == 'bea07d5068f5cbcbee518bff7fe60e35c3c38cbb' and
+            re.fullmatch('[a-f0-9]{40}', backend), 'unapproved resident transition')
+
+    def git(*args):
+        return run('git', '--no-replace-objects', '-C', str(repo), *args)
+
+    def parent(revision):
+        row = git('rev-list', '--parents', '-1', revision).split()
+        require(len(row) == 2 and row[0] == revision, 'linear transition required')
+        return row[1]
+
+    def paths(before, after):
+        raw = git('diff-tree', '-r', '--no-renames', '--no-ext-diff', '--no-commit-id', '--raw', '-z', before, after)
+        fields = raw.split('\0')
+        require(fields[-1] == '' and len(fields) % 2 == 1, 'invalid tree delta')
+        result = {}
+        for item, path in zip(fields[:-1:2], fields[1::2]):
+            old_mode, mode, _, _, change = item.split()
+            require(mode == '100644' and (old_mode, change) in ((':100644', 'M'), (':000000', 'A'))
+                    and path not in result, 'unexpected file kind')
+            result[path] = change
+        return result
+
+    require(git('rev-parse', 'HEAD', 'refs/remotes/origin/main').splitlines() == [backend, backend], 'backend drift')
+    client = parent(backend)
+    require(parent(client) == owner, 'unexpected client base')
+    approved = {
+        'integrations/books/browser_runtime/manual_client.py': ('M', '304852530309f894a0c142bfbfde75360883ef4ee7e93c4bd8c8ee89c0241c9b'),
+        'integrations/books/browser_runtime/test_display.py': ('M', '326895a8f8b6cd556c0a719dc1e25c234da490cb57e174535954873058606e63'),
+        'integrations/books/test_manual_client.py': ('A', 'b421aac2424355013d3cb1235d91414f8d277d624d95b30c687f05381d86e7f7'),
+    }
+    require(paths(owner, client) == {path: kind for path, (kind, _) in approved.items()}, 'non-client change')
+    require(paths(client, backend) == {'integrations/books/install.py': 'M'}, 'unexpected adapter change')
+    for path, (_, digest) in approved.items():
+        content = subprocess.check_output(['git', '--no-replace-objects', '-C', str(repo), 'cat-file', 'blob', backend + ':' + path])
+        actual = repo / path
+        mode_bits = actual.lstat().st_mode
+        require(hashlib.sha256(content).hexdigest() == digest and stat.S_ISREG(mode_bits)
+                and not mode_bits & 0o111 and actual.read_bytes() == content, 'client content drift')
+
+
+def install(backend, frontend, mode, owner_revision=None):
     require(mode == os.environ.get('BOOKS_HANDOFF'), 'browser selection mismatch')
     require(mode not in ('true', 'KXO'), 'KXO requires explicit resident preparation')
     permanent = mode in ('KXO_SMOKE', 'KXO_PREPARE', 'KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK')
@@ -261,6 +306,10 @@ def install(backend, frontend, mode):
     for repo, revision in [('MediaNexus-Orchestrator', backend), ('MediaNexus', frontend)]:
         require(re.fullmatch('[a-f0-9]{40}', revision) and run('git', '-C', str(ROOT / repo), 'rev-parse', 'HEAD') == revision
                 and not run('git', '-C', str(ROOT / repo), 'status', '--porcelain'), 'source mismatch')
+    if owner_revision is not None:
+        verify_kxo_transition(ROOT / 'MediaNexus-Orchestrator', backend, frontend, mode, owner_revision)
+        require(run('git', '-C', str(ROOT / 'MediaNexus'), 'rev-parse', 'refs/remotes/origin/main') == frontend,
+                'frontend drift')
     if mode == 'KXO_SMOKE':
         with tempfile.TemporaryDirectory(dir='/run') as assets:
             image, policy = handoff.build(Path(assets), backend, desktop=True)
@@ -269,7 +318,7 @@ def install(backend, frontend, mode):
         return
     pending = None
     if permanent:
-        pending = resident.Resident(SITE, backend)
+        pending = resident.Resident(SITE, owner_revision if owner_revision is not None else backend)
         current = set(run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines())
         expected = set() if mode == 'KXO_PREPARE' else {pending.name, pending.name + '-egress'}
         require({name for name in current if name.startswith('oracle-books-owner-')} == expected,
@@ -282,6 +331,9 @@ def install(backend, frontend, mode):
         if mode == 'KXO_PREPARE':
             return pending.prepare()
         pending.resume()
+        if owner_revision is not None:
+            require(run('docker', 'image', 'inspect', '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+                        pending.image) == owner_revision, 'resident image revision drift')
         if mode == 'KXO_MANUAL':
             with pending.controller() as channel:
                 return resident.manual_connection(channel)
@@ -437,6 +489,8 @@ def install(backend, frontend, mode):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    with (SITE / '.books-release.lock').open('a') as lock:
+    path = SITE / '.books-release.lock'
+    with (os.fdopen(9, 'rb') if len(sys.argv) == 5 else path.open('a')) as lock:
+        require(os.path.samestat(os.fstat(lock.fileno()), path.stat()), 'release lock mismatch')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         install(*sys.argv[1:])
