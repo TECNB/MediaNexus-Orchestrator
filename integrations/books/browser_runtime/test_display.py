@@ -43,11 +43,37 @@ class DisplayTests(unittest.TestCase):
         end = script.index('await start.link', start)
         entry = manual_client.bootstrap('127.0.0.1:12345', 'synthetic').decode()
         script = script[:start] + 'const start = new vm.SourceTextModule(`' + entry + 'export {desktop};`, {context});\n' + script[end:]
-        script = script.replace('close() { this.readyState = 3; }', 'close(code) { assert.equal(code,4000); this.readyState = 3; }')
-        result = subprocess.run(['node', '--experimental-vm-modules', '--input-type=module'], input=script,
-                                text=True, cwd=ROOT, capture_output=True, timeout=6)
-        self.assertEqual(result.returncode, 0, result.stderr[-850:])
-        self.assertIn('PASS:', result.stdout)
+        script = script.replace('context.window = context;', '''
+context.window = context;
+const finish = Object.assign(new EventTarget(), {disabled:true});
+const elements = {finish, notice:{}, desktop:element()};
+context.document.getElementById = id => elements[id];
+const closeCodes = [];
+const events = new EventTarget();
+const closed = Channel.prototype.close;
+Channel.prototype.addEventListener = events.addEventListener.bind(events);
+Channel.prototype.close = function(code) { closeCodes.push(code); this.readyState = Channel.CLOSING; };''')
+        script = script.replace('pagehide();', '''
+assert.equal(finish.disabled, false);
+assert.deepEqual(closeCodes, []);
+if (process.argv[2] === 'finish') {
+    finish.dispatchEvent(new Event('click'));
+    assert.equal(finish.disabled, true);
+    assert.equal(socket.readyState, Channel.CLOSING);
+}
+pagehide?.();
+closed.call(socket);
+events.dispatchEvent(new Event('close'));
+assert.equal(finish.disabled, true);
+assert.deepEqual(closeCodes, process.argv[2] === 'finish' ? [4000] : []);
+console.log('CHECKED:', process.argv[2]);''')
+        for action in ('finish', 'pagehide'):
+            with self.subTest(action=action):
+                result = subprocess.run(['node', '--experimental-vm-modules', '--input-type=module', '-', action],
+                                        input=script, text=True, cwd=ROOT, capture_output=True, timeout=6)
+                self.assertEqual(result.returncode, 0, result.stderr[-850:])
+                self.assertIn('CHECKED: ' + action, result.stdout)
+                self.assertIn('PASS:', result.stdout)
 
     def test_close_is_not_an_implicit_detach(self):
         for code in (b'', b'\x03\xe8', b'\x03\xe9', b'\x0f\xa0'):

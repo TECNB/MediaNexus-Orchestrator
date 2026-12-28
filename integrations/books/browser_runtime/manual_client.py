@@ -43,13 +43,46 @@ def bundle(revision):
     return data
 
 
+PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>KXO 人工登录</title>
+<body style="margin:0;height:100vh;display:flex;flex-direction:column">
+<header style="display:flex;align-items:center;gap:12px;padding:10px">
+<button id="finish" type="button" disabled style="flex:none;padding:8px 16px">完成登录</button>
+<span id="notice" role="status">正在连接远端桌面，请勿关闭此页。</span>
+</header>
+<main id="desktop" style="flex:1;min-height:0;overflow:hidden"></main>
+<script type="module" src="/start.js"></script></body></html>'''.encode()
+
+
 def bootstrap(host, nonce):
-    return ("import RFB from '/rfb.js'; const channel=new WebSocket('ws://" + host + '/' + nonce + "',[]);"
-            "const desktop=new RFB(document.body,channel); desktop.scaleViewport=true;"
-            "let connected=false; desktop.addEventListener('connect',()=>{connected=true;});"
-            "desktop.addEventListener('disconnect',()=>{connected=false;});"
-            "addEventListener('pagehide',()=>{if(connected && channel.readyState===WebSocket.OPEN)"
-            "channel.close(4000);desktop.disconnect();},{once:true});").encode()
+    return ("import RFB from '/rfb.js';\nconst channel=new WebSocket('ws://" + host + '/' + nonce + "',[]);\n" + '''
+const finish = document.getElementById('finish');
+const notice = document.getElementById('notice');
+const desktop = new RFB(document.getElementById('desktop'), channel);
+desktop.scaleViewport = true;
+let ending = false;
+function interrupted() {
+    finish.disabled = true;
+    if (!ending) notice.textContent = '连接中断，交接未确认。请联系操作人员核对终端回执。';
+    ending = true;
+}
+channel.addEventListener('close', interrupted);
+channel.addEventListener('error', interrupted);
+desktop.addEventListener('disconnect', interrupted);
+desktop.addEventListener('connect', () => {
+    if (ending || channel.readyState !== WebSocket.OPEN) return;
+    notice.textContent = '请在远端登录后点击「完成登录」，不要关闭远端浏览器或本机标签页。';
+    finish.disabled = false;
+});
+finish.addEventListener('click', () => {
+    if (ending || finish.disabled) return;
+    if (channel.readyState !== WebSocket.OPEN) return interrupted();
+    ending = true;
+    finish.disabled = true;
+    notice.textContent = '请保持此页打开，等待操作人员核对终端交接回执。登录状态尚未验证。';
+    channel.close(4000);
+    desktop.disconnect();
+});
+''').encode()
 
 
 def read(stream, size, timeout=5):
@@ -144,7 +177,7 @@ class LocalDesktop(BaseHTTPRequestHandler):
         require(rows.returncode == 0 and 'n127.0.0.1:' + client + '->' + host in rows.stdout.splitlines())
         if self.path == '/' and not server.nonce and self.headers.get('Sec-Fetch-Site') == 'none':
             server.nonce = secrets.token_urlsafe(32)
-            content = b'<!doctype html><meta charset=utf-8><body style="margin:0;height:100vh"><script type=module src="/start.js"></script>'
+            content = PAGE
             mime = 'text/html'
         elif self.path == '/start.js' and server.nonce and self.headers.get('Sec-Fetch-Site') == 'same-origin':
             content = bootstrap(host, server.nonce)
