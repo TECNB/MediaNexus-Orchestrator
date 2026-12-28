@@ -22,27 +22,47 @@ def text(value):
 
 
 def remaining_bytes(visible, *, require_usage=False):
-    compact = ''.join(unicodedata.normalize('NFKC', visible).split())
+    normalized = unicodedata.normalize('NFKC', visible)
+    compact = ''.join(normalized.split())
     labels = ('VIP開通日期', 'VIP期限至', 'VIP額度:每月', 'VIP每月額度:')
     if any(compact.count(label) != 1 for label in labels):
         return None
     positions = [compact.index(label) for label in labels]
-    prompts = re.sub(r'上次(?:登入|登錄|登录):|退出登录|退出登錄', '|', compact)
+    prompts = re.sub(r'(?m)(?:^|\t) *登錄郵箱: *(?=\t)', '|', normalized)
+    prompts = re.sub(r'上次(?:登入|登錄|登录):|退出登录|退出登錄', '|', ''.join(prompts.split()))
     if positions != sorted(positions) or re.search('登入|登錄|登录', prompts):
         return None
-    quota = re.split('免費每月額度:|額外額度剩餘:', compact[positions[-1]:], maxsplit=1)[0]
+    amount = r'([0-9]{1,8}\.[0-9])M'
+    separators = r'[|,;。·、.()\[\]/-]*'
+    vip = compact[positions[-1]:]
+    quota = re.split('免費每月額度:|額外額度剩餘:', vip, maxsplit=1)[0]
     if quota.count('剩餘:') != 1:
         return None
-    values = re.findall(r'VIP每月額度:([0-9]{1,8}\.[0-9])M[|,;。·、.()\[\]/-]*剩餘:([0-9]{1,8}\.[0-9])M(?![a-zA-Z0-9])', compact)
-    if len(values) != 1:
+    pair = re.match('VIP每月額度:' + amount + separators + '剩餘:' + amount + r'(?![a-zA-Z0-9])', quota)
+    if not pair:
         return None
-    total, left = map(Decimal, values[0])
+    total, left = map(Decimal, pair.groups())
     usage = compact[positions[2]:positions[3]]
-    used = re.findall(r'本月已[|,;。·、.()\[\]/-]*用VIP額度:([0-9]{1,8}\.[0-9])M(?![a-zA-Z0-9])', usage)
-    if require_usage and not used:
+    used = re.search(r'本月已(?:經|' + separators + ')用VIP額度:' + amount, usage)
+    if compact.count('用VIP額度') != (1 if used else 0) or (require_usage and not used):
         return None
-    if len(used) != compact.count('用VIP額度') or len(used) > 1 or (used and Decimal(used[0]) + left != total):
-        return None
+    if used:
+        if Decimal(used[1]) + left != total:
+            return None
+        following = usage[used.end():]
+        if '每月額度:' in usage or '剩餘:' in usage:
+            if (compact.count('本月已用免費額度:') != 1 or compact.count('每月額度:') != 2
+                    or usage.count('剩餘:') != 1 or compact.count('額外額度剩餘:') != 1):
+                return None
+            if (not re.search('本月已用免費額度:' + amount + r',\Z', usage[:used.start()])
+                    or not re.match(',額外額度剩餘:' + amount + r'(?![a-zA-Z0-9])', vip[pair.end():])):
+                return None
+            other = re.fullmatch(r'(?![BbMm]|[iI][Bb])[A-Za-z]+[0-9]+每月額度:' + amount + ',剩餘:' + amount + ',',
+                                 following)
+            if not other or Decimal(other[2]) > Decimal(other[1]):
+                return None
+        elif re.match('[a-zA-Z0-9]', following):
+            return None
     return int(left * 1024**2) if left <= total else None
 
 
