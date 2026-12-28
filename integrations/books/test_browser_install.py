@@ -111,7 +111,9 @@ class ManualRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(install, 'stage_mounts'), ExitStack() as stack:
             site = Path(temp).resolve()
             stage = site / 'kxo-stage'
-            stack.enter_context(patch.multiple(install, SITE=site, KXO_STAGE=stage))
+            legacy = site / 'legacy'
+            stack.enter_context(patch.multiple(install, SITE=site, KXO_STAGE=stage, LEGACY_KXO_STAGE=legacy))
+            stack.enter_context(patch.object(install, 'check_stage_parent'))
             original = Path.lstat
             def metadata(path):
                 info = list(original(path))
@@ -122,6 +124,19 @@ class ManualRelease(unittest.TestCase):
             change = stack.enter_context(patch.object(os, 'fchown'))
             install.check_stage(initialize=True, preview=True)
             self.assertEqual(list(site.iterdir()), [])
+            legacy.symlink_to(site / 'missing')
+            with self.assertRaisesRegex(RuntimeError, 'legacy'):
+                install.check_stage(initialize=True, preview=True)
+            legacy.unlink()
+            receipt = site / '.books-kxo-stage'
+            receipt.write_bytes(b'1:2\n')
+            with self.assertRaisesRegex(RuntimeError, 'missing persistent'):
+                install.check_stage(initialize=True, preview=True)
+            receipt.unlink()
+            stage.mkdir(mode=0o700)
+            with self.assertRaisesRegex(RuntimeError, 'unregistered'):
+                install.check_stage(initialize=True, preview=True)
+            stage.rmdir()
             install.check_stage(initialize=True)
             self.assertEqual(change.call_args.args[1:], (1001, 1001))
             intent = stage / 'unknown.sent'
@@ -144,6 +159,18 @@ class ManualRelease(unittest.TestCase):
                 install.check_stage(initialize=True)
             self.assertTrue((saved / intent.name).exists())
             change.assert_called_once()
+
+    def test_stage_requires_private_root_parent_and_safe_ancestors(self):
+        parent = install.KXO_STAGE.parent
+        def metadata(path):
+            return Mock(st_uid=0, st_mode=0o40700 if path == parent else 0o40755)
+        with patch.object(Path, 'lstat', metadata):
+            install.check_stage_parent()
+        for target, uid, mode in ((parent.parent, 1001, 0o40755), (parent.parent, 0, 0o40775),
+                                  (parent.parent, 0, 0o120777), (parent, 0, 0o40755)):
+            with patch.object(Path, 'lstat', lambda path: Mock(st_uid=uid, st_mode=mode)
+                              if path == target else metadata(path)), self.assertRaisesRegex(RuntimeError, 'stage parent'):
+                install.check_stage_parent()
 
     def test_stage_parent_mount_rejected(self):
         mount = dict(Source=str(install.KXO_STAGE.parent), Destination='/data', Type='bind', RW=False)

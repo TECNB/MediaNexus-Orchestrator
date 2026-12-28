@@ -23,7 +23,8 @@ else:
 SITE = Path('/srv/media/replicas/runtime/website-stage1')
 ROOT = Path('/srv/media/deploy-repos')
 LIBRARY = Path('/srv/media/books/library')
-KXO_STAGE = Path('/srv/media/books/kxo-stage')
+LEGACY_KXO_STAGE = Path('/srv/media/books/kxo-stage')
+KXO_STAGE = SITE.parent / 'kxo-stage'
 INGEST = ('INGEST_ENABLE', 'INGEST_DISABLE')
 MANUAL = 'BOOKS_KXO_MANUAL_INGEST'
 NETWORK = 'oracle-books-private'
@@ -463,12 +464,22 @@ def grant_present(owner):
     return True
 
 
+def check_stage_parent():
+    for parent in KXO_STAGE.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                'unsafe KXO stage parent')
+        if parent == KXO_STAGE.parent:
+            require(stat.S_IMODE(info.st_mode) == 0o700, 'private KXO stage parent required')
+
+
 def stage_identity():
     info = KXO_STAGE.lstat()
     require(KXO_STAGE.resolve(strict=True) == KXO_STAGE and stat.S_ISDIR(info.st_mode)
             and info.st_uid == info.st_gid == 1001 and stat.S_IMODE(info.st_mode) == 0o700,
             'private persistent KXO stage required')
-    return f'{info.st_dev}:{info.st_ino}\n'.encode()
+    require(info.st_dev == KXO_STAGE.parent.stat().st_dev, 'unexpected KXO stage filesystem')
+    return f'{KXO_STAGE} {info.st_dev}:{info.st_ino}\n'.encode()
 
 
 def stage_mounts():
@@ -489,14 +500,17 @@ def stage_mounts():
 
 def check_stage(*, initialize=False, preview=False):
     receipt = SITE / '.books-kxo-stage'
+    check_stage_parent()
+    try:
+        LEGACY_KXO_STAGE.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError('legacy KXO stage requires reconciliation')
     stage_mounts()
     fresh = initialize and not os.path.lexists(receipt)
     if not os.path.lexists(KXO_STAGE):
         require(fresh, 'missing persistent KXO stage; reconcile before retry')
-        parent = KXO_STAGE.parent
-        info = parent.lstat()
-        require(parent.resolve(strict=True) == parent and stat.S_ISDIR(info.st_mode) and info.st_uid == 0
-                and not info.st_mode & 0o022, 'unsafe KXO stage parent')
         if preview:
             return
         KXO_STAGE.mkdir(mode=0o700)
@@ -506,11 +520,11 @@ def check_stage(*, initialize=False, preview=False):
             os.fchown(descriptor, 1001, 1001)
         finally:
             os.close(descriptor)
+    else:
+        require(not fresh, 'unregistered KXO stage or intents require reconciliation')
     identity = stage_identity()
     if fresh:
         require(not any(KXO_STAGE.iterdir()), 'existing KXO intents require reconciliation')
-        if preview:
-            return
         with receipt.open('xb') as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(identity)
