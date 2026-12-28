@@ -247,6 +247,23 @@ def kxo_route(route):
         route.abort()
 
 
+def prepare_kxo_desktop(context):
+    from playwright.sync_api import Error
+
+    blank = ('about:blank', 'chrome://newtab/', 'chrome://new-tab-page/')
+    pages = context.pages or [context.new_page()]
+    occupied = [page for page in pages if page.url not in blank]
+    page = occupied[0] if occupied else pages[0]
+    require(page.evaluate('6 * 7') == 42)
+    try:
+        if len(pages) > 1 and len(occupied) <= 1:
+            page.bring_to_front()
+        if not occupied and page.url in blank:
+            page.goto(manga.ORIGIN + '/my.php', wait_until='domcontentloaded', timeout=5000)
+    except Error:
+        print('KXO_MANUAL_NAVIGATION_REQUIRED', flush=True)
+
+
 def kxo_pump(context):
     pages = context.pages
     require(pages)
@@ -300,8 +317,7 @@ def serve(source, *, control=None):
                     proxy={'server': 'http://books-egress:3128'}, accept_downloads=False,
                     service_workers='block', timeout=15000) as context:
                 context.route('**/*', kxo_route)
-                page = context.new_page()
-                require(page.evaluate('6 * 7') == 42)
+                prepare_kxo_desktop(context)
                 gate = KxoGate(control.snapshot)
                 with control.bind(os.environ['DISPLAY'], gate.begin, gate.complete, gate.pause):
                     try:
