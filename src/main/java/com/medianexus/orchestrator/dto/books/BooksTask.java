@@ -2,14 +2,18 @@ package com.medianexus.orchestrator.dto.books;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
 import java.util.List;
 import java.util.Map;
 
 @Schema(description = "书库入库任务，时间为 Unix 毫秒")
-public record BooksTask(String taskId, Source source, long createdAt, boolean replaceExisting, List<Item> items) {
+public record BooksTask(String taskId, Source source, long createdAt, boolean replaceExisting, List<Item> items,
+                        @Schema(description = "仅原提交人的单卷手动任务详情返回；无权限、非暂停或未核实时为 null", nullable = true)
+                        Redownload redownload) {
     public enum Source {
         KXO("manga", "KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}"),
         ZLIBRARY("novels", "nov_[a-f0-9]{32}"), LIGHT_NOVEL("novels", "nov_[a-f0-9]{32}"),
@@ -24,6 +28,21 @@ public record BooksTask(String taskId, Source source, long createdAt, boolean re
 
     public enum Stage { DOWNLOAD, INSPECT, PUBLISH, REFRESH }
     public enum State { QUEUED, RUNNING, VERIFY, REVIEW, FAILED, BLOCKED, DONE }
+
+    public enum RedownloadState { AVAILABLE, RECOVER, USED }
+
+    @Schema(description = "单卷重下状态，版本只对当前暂停记录有效")
+    public record Redownload(String itemId, long version,
+                             @Schema(description = "AVAILABLE 可确认、RECOVER 已有文件、USED 已占用唯一机会")
+                             RedownloadState status) {}
+
+    @Schema(description = "确认原卷可能重复扣额，仅授权这一次，不允许替换或批量")
+    public record RedownloadConsent(@NotNull String itemId, @NotNull @Positive Long version,
+                                    @NotNull @AssertTrue Boolean acceptDuplicateCharge) {
+        @JsonAnySetter public void rejectUnknown(String key, Object value) {
+            throw new IllegalArgumentException("不支持的重下字段");
+        }
+    }
 
     @Schema(description = "由书目或网盘返回的选择，不接受链接或路径")
     public record Selection(@NotNull Source source, @NotNull @Size(min = 1, max = 200) List<String> itemIds,

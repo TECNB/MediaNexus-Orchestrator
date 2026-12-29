@@ -18,6 +18,7 @@ Java 缺省 `BOOKS_READ_ONLY=true`。此安装包仅供只读：开放轻小说�
 - 两端注入同一 `BOOKS_WORKER_TOKEN`（32–512 位无空格可打印 ASCII 随机值），不得写入仓库。两端端口 `BOOKS_WORKER_PORT` 缺省 8786，查询 `BOOKS_QUERY_SECONDS` 缺省 15 秒，执行 `BOOKS_STAGE_SECONDS` 缺省 180 秒。Java 缺少配置时不调度，不返回模拟结果。
 - 预建独立持久挂载 `BOOKS_STAGING_ROOT`、`BOOKS_MANGA_ROOT`、`BOOKS_NOVEL_ROOT`、`BOOKS_REFRESH_ROOT`，必须为绝对路径、互不包含、禁止软链。书库文件系统需支持硬链接和锁。暂存根仅允许执行器读写，按任务保留原件、意图标记和检查记录，禁止单独清空标记或重建空卷恢复任务。可选 `BOOKS_EVIDENCE_ROOT` 仅挂载经过审核的只读证据。
 - `POST /api/v1/books/tasks` 由 Java 管理员接口接收，`Idempotency-Key` 为小写 UUID；同键同选择返回原任务，换选择拒绝。每次最多 200 项，来源和版本标识去重。`BOOKS_POLL_MS` 缺省 2000；首次刷新未可见时最多再检查四次，之后从详情只重试刷新。未知下载只读核实，切勿通过另建任务绕过。
+- 「核实结果」始终只查回执。仅恢复 KXO 手动权限后，原管理员可在单卷缺藏任务暂停于 `DOWNLOAD/VERIFY` 时另行确认「重新下载一次」（可能重复扣额）。`POST /api/v1/books/tasks/{taskId}/redownload` 必须匹配原卷、当前版本、明确同意及原意图与 `.sent`；已有文件优先核实。额外授权在取链前独占创建并同步 `.redownload-once`，即使失败、超时或重启也不补发。与原记录一并永久保留，禁止手动删除或重置。
 
 ## 来源前提
 

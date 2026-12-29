@@ -578,18 +578,26 @@ def download(payload, authorize_volume):
     require(not artifact.exists() and not artifact.is_symlink())
     if marker.exists():
         raise RuntimeError('下载结果待核实，请勿重复申请')
-    book, volume = identity(payload)
     with tempfile.NamedTemporaryFile(dir=directory) as target:
         marker.touch(exist_ok=False)
         sync_directory(directory)
         sync_directory(directory.parent)
-        transfer(authorize_volume(payload['itemId']), target, 300 * 1024**2)
-        with zipfile.ZipFile(target) as archive:
-            require(archive.getinfo('mimetype').file_size == 20 and archive.read('mimetype') == b'application/epub+zip')
-            require(identifiers(archive) == ((book, volume), 'OWNED'))
-        os.fsync(target.fileno())
-        os.link(target.name, artifact)
-        sync_directory(directory)
+        return fetch_volume(payload, authorize_volume, target)
+
+
+def fetch_volume(payload, authorize_volume, target):
+    artifact = staged(payload)
+    if artifact.exists():
+        return receipt(payload)
+    require(not artifact.is_symlink())
+    book, volume = identity(payload)
+    transfer(authorize_volume(payload['itemId']), target, 300 * 1024**2)
+    with zipfile.ZipFile(target) as archive:
+        require(archive.getinfo('mimetype').file_size == 20 and archive.read('mimetype') == b'application/epub+zip')
+        require(identifiers(archive) == ((book, volume), 'OWNED'))
+    os.fsync(target.fileno())
+    os.link(target.name, artifact)
+    sync_directory(artifact.parent)
     return dict(artifactId=artifact.name, sizeBytes=artifact.stat().st_size)
 
 

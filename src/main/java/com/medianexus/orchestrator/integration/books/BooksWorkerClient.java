@@ -21,11 +21,11 @@ import java.util.Set;
 @Component
 public class BooksWorkerClient {
     private static final Map<String, Set<String>> ACTIONS = Map.of(
-            "manga", Set.of("status", "search", "cover", "volumes", "validate", "download", "receipt"),
+            "manga", Set.of("status", "search", "cover", "volumes", "validate", "download", "receipt", "redownloadStatus", "redownload"),
             "novels", Set.of("status", "search", "cover", "validate", "download", "receipt"),
             "quark", Set.of("status", "browse", "validate", "download", "receipt"),
             "inspection", Set.of("status", "inspect", "publish", "refresh", "detail", "receipt"));
-    private static final Set<String> STAGES = Set.of("download", "inspect", "publish", "refresh");
+    private static final Set<String> STAGES = Set.of("download", "redownload", "inspect", "publish", "refresh");
     private final BooksProperties settings;
     private final ObjectMapper json;
     private final HttpClient http;
@@ -41,6 +41,8 @@ public class BooksWorkerClient {
     public boolean readOnly() { return settings.readOnly(); }
 
     public boolean manualMangaEnabled() { return settings.manualMangaEnabled(); }
+
+    public long stageLeaseMs() { return (settings.stageSeconds() + settings.querySeconds() + 10) * 1000L; }
 
     public Set<BrowserSource> browserSources() { return settings.browserSources(); }
 

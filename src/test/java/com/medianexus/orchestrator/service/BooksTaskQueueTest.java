@@ -8,6 +8,7 @@ import com.medianexus.orchestrator.controller.BooksTaskController;
 import com.medianexus.orchestrator.dto.books.BooksTask.*;
 import com.medianexus.orchestrator.integration.books.BooksWorkerClient;
 import com.medianexus.orchestrator.mapper.BooksTaskMapper;
+import com.medianexus.orchestrator.mapper.BooksTaskMapper.Row;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -29,6 +30,8 @@ class BooksTaskQueueTest {
     private final String key = UUID.randomUUID().toString();
 
     @Test void adminRequiredOnEveryEndpoint() {
+        verify(worker, only()).manualMangaEnabled();
+        clearInvocations(worker);
         var auth = mock(AuthService.class);
         var controller = new BooksTaskController(auth, queue);
         when(auth.requireAdminUser()).thenThrow(new BusinessException(ErrorCode.FORBIDDEN));
@@ -39,6 +42,7 @@ class BooksTaskQueueTest {
         assertThrows(BusinessException.class, () -> controller.submit(key, choice));
         assertThrows(BusinessException.class, controller::recent);
         assertThrows(BusinessException.class, () -> controller.detail(id));
+        assertThrows(BusinessException.class, () -> controller.redownload(id, new RedownloadConsent("KXO:1:2", 4L, true)));
         assertThrows(BusinessException.class, () -> controller.resume(id, 1));
         assertThrows(BusinessException.class, () -> controller.status("KXO"));
         assertEquals(403, assertThrows(BusinessException.class, () -> controller.status("ZLIBRARY")).getCode());
@@ -55,6 +59,7 @@ class BooksTaskQueueTest {
             var guarded = new BooksTaskQueue(tasks, worker, null);
             assertThrows(BusinessException.class, () -> guarded.submit(1, key, choice));
             assertThrows(BusinessException.class, () -> guarded.resume(key, 1));
+            assertThrows(BusinessException.class, () -> guarded.redownload(1, key, new RedownloadConsent("KXO:1:2", 4L, true)));
             verifyNoInteractions(tasks);
             var lease = mock(FileLock.class);
             when(channel.tryLock()).thenReturn(lease);
@@ -63,6 +68,66 @@ class BooksTaskQueueTest {
             order.verify(tasks).resume(eq(key), eq(1), anyLong());
             order.verify(lease).close();
         }
+    }
+
+    private Row pausedVolume() {
+        var row = new Row(key, 1, 1, "request", Source.KXO, "KXO:1:2", false, 100, Stage.DOWNLOAD,
+                State.VERIFY, null, null, 13, 0, 0, 0, 4, Long.MAX_VALUE, 0, "a".repeat(64), 0);
+        when(tasks.find(key)).thenReturn(List.of(row));
+        when(tasks.manualKxoCount(key, 1)).thenReturn(1);
+        when(tasks.adminCount(1)).thenReturn(1);
+        when(worker.manualMangaEnabled()).thenReturn(true);
+        when(worker.stageLeaseMs()).thenReturn(120000L);
+        return row;
+    }
+
+    @Test void redownloadRequiresOwnerSinglePausedItemAndFreshExplicitConsent() throws Exception {
+        var row = pausedVolume();
+        var consent = new RedownloadConsent(row.itemId(), row.version(), true);
+        assertNull(queue.detailForAdmin(2, key).redownload());
+        assertThrows(BusinessException.class, () -> queue.redownload(2, key, consent));
+        for (var invalid : List.of(new RedownloadConsent(row.itemId(), 4L, false),
+                new RedownloadConsent(row.itemId(), 3L, true), new RedownloadConsent("KXO:1:3", 4L, true))) {
+            assertThrows(BusinessException.class, () -> queue.redownload(1, key, invalid));
+        }
+        assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class, () -> new ObjectMapper().readValue("""
+                {"itemId":"KXO:1:2","version":4,"acceptDuplicateCharge":true,"replaceExisting":true}
+                """, RedownloadConsent.class));
+        when(worker.manualMangaEnabled()).thenReturn(false);
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        when(worker.manualMangaEnabled()).thenReturn(true);
+        when(tasks.manualKxoCount(key, 1)).thenReturn(0);
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        when(tasks.manualKxoCount(key, 1)).thenReturn(1);
+        when(tasks.adminCount(1)).thenReturn(0);
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        when(tasks.adminCount(1)).thenReturn(1);
+        when(tasks.find(key)).thenReturn(List.of(row, row));
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        when(tasks.find(key)).thenReturn(List.of(BooksTaskRunnerTest.row(Stage.DOWNLOAD, State.VERIFY, null)));
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        verify(tasks, never()).claim(any(), anyLong(), anyLong());
+        verify(worker, never()).call(any(), any(), any(), any());
+    }
+
+    @Test void redownloadOnlyOnExplicitClaimThenReturnsToReceiptEvenAfterTimeout() {
+        var row = pausedVolume();
+        var consent = new RedownloadConsent(row.itemId(), row.version(), true);
+        when(worker.call(eq("manga"), eq("redownloadStatus"), anyMap(), eq(BooksTaskQueue.RetryStatus.class)))
+                .thenReturn(new BooksTaskQueue.RetryStatus(RedownloadState.AVAILABLE));
+        assertEquals(new Redownload(row.itemId(), row.version(), RedownloadState.AVAILABLE), queue.detailForAdmin(1, key).redownload());
+        verify(tasks, never()).claim(any(), anyLong(), anyLong());
+        when(tasks.claim(eq(row), anyLong(), anyLong())).thenReturn(1, 0);
+        Map<String, Object> request = Map.of("source", "KXO", "itemId", row.itemId(), "taskId", key,
+                "replaceExisting", false, "ownerId", 1L, "version", row.version(), "acceptDuplicateCharge", true);
+        when(worker.call("manga", "redownload", request, BooksTaskRunner.Receipt.class))
+                .thenThrow(new BusinessException(ErrorCode.SERVICE_UNAVAILABLE));
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        verify(tasks).finish(eq(row), eq(Stage.DOWNLOAD), eq(State.VERIFY), isNull(), isNull(), anyLong(), anyLong());
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, consent));
+        verify(worker, times(1)).call(eq("manga"), eq("redownload"), eq(request), eq(BooksTaskRunner.Receipt.class));
+        verify(worker, never()).call(any(), eq("download"), any(), any());
+        verify(tasks, never()).insert(any(), anyInt(), anyLong(), any(), any(), any(), anyBoolean(), anyLong(), any());
     }
 
     @Test void manualScopeGrantsOnlyNewNonReplacingKxoTasks() {

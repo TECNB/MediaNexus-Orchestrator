@@ -4,7 +4,9 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -260,3 +262,113 @@ class ManualKxoTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.dispatch('KXO', 'authorize', self.item)
         self.page.request.get.assert_not_called()
+
+    def paused_volume(self):
+        self.folder.chmod(0o700)
+        self.intent = self.folder / ('.intent-' + worker.digest(self.item))
+        self.intent.write_text(worker.digest(self.request), encoding='ascii')
+        self.intent.chmod(0o600)
+        self.sent = manga.staged(self.request).with_suffix('.sent')
+        self.sent.touch(mode=0o600)
+        self.audit = self.folder / '.redownload-once'
+        return dict(self.request, ownerId=17, version=4, acceptDuplicateCharge=True)
+
+    def test_redownload_keeps_original_proof_and_uses_normal_receipt(self):
+        consent = self.paused_volume()
+        before = [(path.stat().st_ino, path.read_bytes()) for path in (self.intent, self.sent)]
+        self.assertEqual(worker.execute('manga', 'redownloadStatus', self.request), {'status': 'AVAILABLE'})
+        self.context.new_page.assert_not_called()
+        self.assertFalse(self.audit.exists())
+        with self.assertRaises(ValueError):
+            worker.execute('manga', 'receipt', self.request)
+        self.page.request.get.assert_not_called()
+        sample = self.root / 'sample.epub'
+        test_inspection.book(sample, image=True)
+        with patch.object(manga, 'transfer', side_effect=lambda url, target, limit: target.write(sample.read_bytes())):
+            receipt = worker.execute('manga', 'redownload', consent)
+        self.assertEqual(worker.execute('manga', 'receipt', self.request), receipt)
+        self.assertEqual(worker.execute('manga', 'redownloadStatus', self.request), {'status': 'RECOVER'})
+        self.assertEqual(worker.execute('manga', 'redownload', consent), receipt)
+        self.assertEqual(before, [(path.stat().st_ino, path.read_bytes()) for path in (self.intent, self.sent)])
+        audit = json.loads(self.audit.read_text())
+        self.assertEqual(audit['intent'], worker.digest(self.request))
+        self.assertEqual(audit['actor'], worker.digest(['task', 17]))
+        self.assertIs(audit['acceptDuplicateCharge'], True)
+        self.assertEqual(self.audit.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('https:', self.audit.read_text())
+        self.page.request.get.assert_called_once()
+        self.assertEqual(worker.execute('inspection', 'inspect', dict(self.request, artifactId=receipt['artifactId']))['status'], 'READY')
+
+    def test_redownload_atomic_race_timeout_and_restart_never_reauthorize(self):
+        consent = self.paused_volume()
+        status = worker.redownload_status
+        barrier = threading.Barrier(2, timeout=5)
+
+        def simultaneous(original, folder):
+            result = status(original, folder)
+            barrier.wait()
+            return result
+
+        def timeout(*args, **kwargs):
+            self.assertTrue(json.loads(self.audit.read_text())['acceptDuplicateCharge'])
+            raise TimeoutError()
+
+        self.page.request.get.side_effect = timeout
+        with patch.object(worker, 'redownload_status', side_effect=simultaneous), ThreadPoolExecutor(2) as pool:
+            attempts = [pool.submit(worker.execute, 'manga', 'redownload', consent) for _ in range(2)]
+            self.assertCountEqual([type(attempt.exception()) for attempt in attempts], [FileExistsError, TimeoutError])
+        self.gate.complete(self.gate.begin())
+        self.gate.run('status', {}, lambda: {'available': True})
+        self.assertEqual(worker.execute('manga', 'redownloadStatus', self.request), {'status': 'USED'})
+        for action, payload in [('receipt', self.request), ('download', self.request), ('redownload', dict(consent, version=8))]:
+            with self.assertRaises(ValueError):
+                worker.execute('manga', action, payload)
+        self.page.request.get.assert_called_once()
+
+    def test_redownload_rejects_missing_or_changed_proof_and_occupied_stock(self):
+        consent = self.paused_volume()
+
+        def refused(payload):
+            with self.assertRaises((OSError, ValueError)):
+                worker.execute('manga', 'redownload', payload)
+            self.assertFalse(self.audit.exists())
+            self.page.request.get.assert_not_called()
+
+        for change in (dict(replaceExisting=True), dict(acceptDuplicateCharge=False), dict(itemId='KXO:1:1002'),
+                       dict(itemIds=[self.item]), dict(source='QUARK'), dict(taskId='..')):
+            refused(dict(consent, **change))
+        for key in ('BOOKS_READ_ONLY', 'BOOKS_KXO_MANUAL_INGEST', 'BOOKS_KXO_SOCKET_DIR'):
+            with patch.dict(os.environ, {key: ''}):
+                refused(consent)
+        with patch.object(bridge, 'ingest_approved', return_value=False):
+            refused(consent)
+        with patch.object(manga, 'read_inventory', side_effect=[None, {'1001': 'OWNED'}, {'1001': 'AMBIGUOUS'}]):
+            for _ in range(3):
+                refused(consent)
+        self.intent.write_text('0' * 64)
+        refused(consent)
+        self.intent.write_text(worker.digest(self.request))
+        self.sent.unlink()
+        refused(consent)
+        self.sent.symlink_to(self.intent)
+        refused(consent)
+        self.sent.unlink()
+        self.sent.touch(mode=0o600)
+        (self.folder / 'unresolved.epub').touch()
+        refused(consent)
+
+    def test_redownload_rechecks_quota_before_application(self):
+        consent = self.paused_volume()
+        self.catalog['remainingBytes'] = None
+        with self.assertRaises(ValueError):
+            worker.execute('manga', 'redownload', consent)
+        self.page.request.get.assert_not_called()
+        self.assertTrue(self.audit.exists())
+
+    def test_redownload_prefers_recovered_original_without_spending_retry(self):
+        consent = self.paused_volume()
+        test_inspection.book(manga.staged(self.request), image=True)
+        self.assertEqual(worker.execute('manga', 'redownloadStatus', self.request), {'status': 'RECOVER'})
+        self.assertEqual(worker.execute('manga', 'redownload', consent), worker.execute('manga', 'receipt', self.request))
+        self.assertFalse(self.audit.exists())
+        self.context.new_page.assert_not_called()

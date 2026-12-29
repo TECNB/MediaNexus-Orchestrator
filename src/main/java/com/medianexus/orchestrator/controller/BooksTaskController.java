@@ -64,8 +64,14 @@ public class BooksTaskController {
     @GetMapping("/tasks/{taskId}")
     @Operation(summary = "查看各项进度和耗时")
     public ApiResponse<BooksTask> detail(@PathVariable UUID taskId) {
-        auth.requireAdminUser();
-        return ApiResponse.success(queue.detail(taskId.toString()));
+        return ApiResponse.success(queue.detailForAdmin(auth.requireAdminUser().getId(), taskId.toString()));
+    }
+
+    @PostMapping("/tasks/{taskId}/redownload")
+    @Operation(summary = "原管理员明确接受重复扣额风险后，仅为暂停的单卷 KXO 任务重新下载一次")
+    public ApiResponse<BooksTask> redownload(@PathVariable UUID taskId,
+                                             @Valid @RequestBody BooksTask.RedownloadConsent consent) {
+        return ApiResponse.success(queue.redownload(auth.requireAdminUser().getId(), taskId.toString(), consent));
     }
 
     @PostMapping("/tasks/{taskId}/items/{ordinal}/resume")

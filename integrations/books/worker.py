@@ -9,12 +9,15 @@ import re
 import signal
 import socket
 import socketserver
+import stat
+import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 
 ACTIONS = {
-    'manga': {'status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt'},
+    'manga': {'status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt', 'redownloadStatus', 'redownload'},
     'novels': {'status', 'search', 'cover', 'validate', 'download', 'receipt'},
     'quark': {'status', 'browse', 'validate', 'download', 'receipt'},
     'inspection': {'status', 'detail', 'inspect', 'publish', 'refresh', 'receipt'},
@@ -127,6 +130,58 @@ def acquire(adapter, module, action, payload, folder):
     return {'artifactId': expected, 'sizeBytes': result['sizeBytes']}
 
 
+def redownload_status(original, folder):
+    from . import manga
+    from .browser_runtime import bridge
+    require(bridge.ingest_approved() and os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK))
+    directory_info = folder.lstat()
+    require(stat.S_ISDIR(directory_info.st_mode) and directory_info.st_uid == os.geteuid()
+            and stat.S_IMODE(directory_info.st_mode) == 0o700)
+    intent = folder / ('.intent-' + digest(original['itemId']))
+    target = manga.staged(original)
+    sent = target.with_suffix('.sent')
+    for path, size in ((intent, 64), (sent, 0)):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == size)
+    require(intent.read_text('ascii') == digest(original))
+    if target.exists() or target.is_symlink():
+        artifact(folder, target.name)
+        return 'RECOVER'
+    entries = set(folder.iterdir())
+    if folder / '.redownload-once' in entries:
+        return 'USED'
+    require(entries == {intent, sent})
+    book, volume = manga.identity(original)
+    stock = manga.read_inventory(book)
+    require(stock is not None and stock.get(volume, 'MISSING') == 'MISSING')
+    return 'AVAILABLE'
+
+
+def redownload(payload, folder):
+    from . import manga
+    from .browser_runtime import bridge
+    original = {key: payload[key] for key in ('taskId', 'itemId', 'source', 'replaceExisting')}
+    require(set(payload) == set(original) | {'ownerId', 'version', 'acceptDuplicateCharge'}
+            and payload['acceptDuplicateCharge'] is True and type(payload['ownerId']) is int and payload['ownerId'] > 0
+            and type(payload['version']) is int and payload['version'] > 0)
+    state = redownload_status(original, folder)
+    if state == 'RECOVER':
+        return acquire(bridge, 'manga', 'receipt', original, folder)
+    require(state == 'AVAILABLE')
+    audit = dict(intent=digest(original), actor=digest([original['taskId'], payload['ownerId']]),
+                 version=payload['version'], acceptDuplicateCharge=True, confirmedAtMs=time.time_ns() // 1_000_000)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with tempfile.NamedTemporaryFile(dir=folder) as target:
+        with os.fdopen(os.open(folder / '.redownload-once', flags, 0o600), 'w', encoding='ascii') as stream:
+            json.dump(audit, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        manga.sync_directory(folder)
+        require(bridge.ingest_approved())
+        return manga.fetch_volume(original, bridge.authorize_volume, target)
+
+
 def inspect_stage(adapter, action, payload, folder):
     require(set(payload) == {'source', 'taskId', 'itemId', 'replaceExisting', 'artifactId'})
     artifact(folder, payload['artifactId'])
@@ -147,7 +202,8 @@ def manual_kxo(module, action, payload):
     if payload.get('source') != 'KXO' or payload.get('replaceExisting') is not False:
         return False
     if module == 'manga':
-        return bool(os.environ.get('BOOKS_KXO_SOCKET_DIR')) and action in ('validate', 'download', 'receipt')
+        return bool(os.environ.get('BOOKS_KXO_SOCKET_DIR')) and action in (
+            'validate', 'download', 'receipt', 'redownloadStatus', 'redownload')
     return module == 'inspection' and action in ('inspect', 'publish', 'refresh', 'receipt')
 
 
@@ -159,6 +215,15 @@ def execute(module, action, payload):
         from .manga import cover
         return cover(payload['coverUrl'])
     manual = manual_kxo(module, action, payload)
+    if action in ('redownloadStatus', 'redownload'):
+        require(manual and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload['taskId'])
+                and re.fullmatch(IDENTIFIERS['manga'], payload['itemId']))
+        folder = root / payload['taskId']
+        require(not folder.is_symlink() and folder.resolve(strict=True).parent == root)
+        if action == 'redownloadStatus':
+            require(set(payload) == {'taskId', 'itemId', 'source', 'replaceExisting'})
+            return {'status': redownload_status(payload, folder)}
+        return redownload(payload, folder)
     if not manual and os.environ.get('BOOKS_READ_ONLY') != 'false':
         if module == 'novels' and payload.get('source') == 'LIGHT_NOVEL':
             from .novels import public_catalog
@@ -245,7 +310,7 @@ class Request(BaseHTTPRequestHandler):
             module, action = request['module'], request['action']
             require(action in ACTIONS.get(module, ()))
             isolate_environment(module)
-            signal.alarm(self.server.stage_timeout if action in ('download', 'inspect', 'publish', 'refresh')
+            signal.alarm(self.server.stage_timeout if action in ('download', 'redownload', 'inspect', 'publish', 'refresh')
                          else self.server.query_timeout)
             root = directory('BOOKS_STAGING_ROOT')
             if (module, action) == ('manga', 'cover') or (

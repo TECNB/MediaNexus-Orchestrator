@@ -5,9 +5,13 @@ import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.books.BooksTask;
+import com.medianexus.orchestrator.dto.books.BooksTask.Redownload;
+import com.medianexus.orchestrator.dto.books.BooksTask.RedownloadConsent;
+import com.medianexus.orchestrator.dto.books.BooksTask.RedownloadState;
 import com.medianexus.orchestrator.dto.books.BooksTask.Selection;
 import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import com.medianexus.orchestrator.dto.books.BooksTask.Stage;
+import com.medianexus.orchestrator.dto.books.BooksTask.State;
 import com.medianexus.orchestrator.dto.books.BooksTask.Status;
 import com.medianexus.orchestrator.integration.books.BooksWorkerClient;
 import com.medianexus.orchestrator.mapper.BooksTaskMapper;
@@ -130,17 +134,71 @@ public class BooksTaskQueue {
     }
 
     public BooksTask detail(String taskId) {
+        return view(rowsFor(taskId));
+    }
+
+    private List<Row> rowsFor(String taskId) {
         var rows = tasks.find(taskId);
         if (rows.isEmpty()) throw new BusinessException(ErrorCode.NOT_FOUND, "未找到入库任务", HttpStatus.NOT_FOUND);
-        return view(rows);
+        return rows;
     }
 
     private BooksTask view(List<Row> rows) {
+        return view(rows, null);
+    }
+
+    private BooksTask view(List<Row> rows, Redownload redownload) {
         Row first = rows.get(0);
         return new BooksTask(first.taskId(), first.source(), first.createdAt(), first.replaceExisting(),
                 rows.stream().map(row -> new BooksTask.Item(row.ordinal(), row.stage(), row.state(), row.due() != Long.MAX_VALUE,
                         Map.of(Stage.DOWNLOAD, row.downloadMs(), Stage.INSPECT, row.inspectMs(),
-                                Stage.PUBLISH, row.publishMs(), Stage.REFRESH, row.refreshMs()), row.sizeBytes())).toList());
+                                Stage.PUBLISH, row.publishMs(), Stage.REFRESH, row.refreshMs()), row.sizeBytes())).toList(), redownload);
+    }
+
+    record RetryStatus(RedownloadState status) {}
+
+    private boolean pausedManualVolume(long admin, List<Row> rows) {
+        Row row = rows.get(0);
+        return manualMangaEnabled() && rows.size() == 1 && row.ordinal() == 1 && row.ownerId() == admin
+                && row.source() == Source.KXO && Source.KXO.accepts(row.itemId()) && !row.replaceExisting()
+                && row.stage() == Stage.DOWNLOAD && row.state() == State.VERIFY && row.due() == Long.MAX_VALUE
+                && row.started() == 0 && row.artifactId() == null && row.sizeBytes() == null
+                && tasks.manualKxoCount(row.taskId(), 1) == 1 && tasks.adminCount(admin) == 1;
+    }
+
+    public BooksTask detailForAdmin(long admin, String taskId) {
+        var rows = rowsFor(taskId);
+        if (!pausedManualVolume(admin, rows)) return view(rows);
+        Row row = rows.get(0);
+        try {
+            var check = worker.call("manga", "redownloadStatus", Map.of("source", "KXO", "taskId", taskId,
+                    "itemId", row.itemId(), "replaceExisting", false), RetryStatus.class);
+            return view(rows, new Redownload(row.itemId(), row.version(), check.status()));
+        } catch (BusinessException unavailable) {
+            return view(rows);
+        }
+    }
+
+    public BooksTask redownload(long admin, String taskId, RedownloadConsent consent) {
+        return admitted(() -> {
+            var rows = rowsFor(taskId);
+            Row row = rows.get(0);
+            if (!pausedManualVolume(admin, rows) || !row.itemId().equals(consent.itemId())
+                    || !Long.valueOf(row.version()).equals(consent.version()) || !Boolean.TRUE.equals(consent.acceptDuplicateCharge())) {
+                throw conflict("重下授权或任务状态已变化，请重新核实");
+            }
+            long start = System.currentTimeMillis();
+            if (tasks.claim(row, start, start + worker.stageLeaseMs()) != 1) throw conflict("任务状态已变化，请核实结果");
+            try {
+                worker.call("manga", "redownload", Map.of("source", "KXO", "taskId", taskId, "itemId", row.itemId(),
+                        "replaceExisting", false, "ownerId", admin, "version", row.version(), "acceptDuplicateCharge", true),
+                        BooksTaskRunner.Receipt.class);
+            } finally {
+                long now = System.currentTimeMillis();
+                tasks.finish(row, Stage.DOWNLOAD, State.VERIFY, null, null, now, Math.max(0, now - start));
+            }
+            return detail(taskId);
+        });
     }
 
     public BooksTask resume(String taskId, int ordinal) {
