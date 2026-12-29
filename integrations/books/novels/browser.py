@@ -1,11 +1,14 @@
 import base64
+import http.client
 import ipaddress
 import os
 import re
 import socket
+import ssl
 import time
 from contextlib import contextmanager, suppress
-from urllib.parse import quote, urlsplit
+from pathlib import Path
+from urllib.parse import quote, urljoin, urlsplit
 
 from ..browser import BrowserUnavailable, checks, novnc_hint, open_tab
 
@@ -15,6 +18,10 @@ LIGHT = 'LIGHT_NOVEL'
 ORIGINS = {ZLIB: 'https://zh.z-library.sk', LIGHT: 'https://lnovel.animes.garden'}
 ZLIB_ASSET_SUFFIXES = ('.cdn-zlib.sk', '.z-library.sk', '.zlibcdn.com')
 ALLOWED_IMAGE_TYPES = ('image/jpeg', 'image/png', 'image/webp')
+MAX_EPUB_BYTES = 150 * 1024 * 1024
+MAX_DOWNLOAD_REDIRECTS = 5
+ZIP_MAGIC = b'PK\x03\x04'
+HTML_CONTENT_TYPES = ('text/html', 'application/xhtml+xml')
 
 
 class Unavailable(Exception):
@@ -33,41 +40,48 @@ class LibraryUnavailable(Unavailable):
         super().__init__(message)
 
 
+def _resolve_public_ip(hostname):
+    if not hostname:
+        return None
+    host = hostname.rstrip('.').lower()
+    if host == 'localhost' or host.endswith(('.local', '.internal', '.localhost')):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        return str(ip) if (ip.is_global and not ip.is_multicast) else None
+    except ValueError:
+        pass
+    if '.' not in host:
+        return None
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not infos:
+        return None
+    resolved = None
+    for *_, sockaddr in infos:
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return None
+        if not (ip.is_global and not ip.is_multicast):
+            return None
+        if resolved is None:
+            resolved = str(ip)
+    return resolved
+
+
 def _is_public_host(hostname, cache=None):
     if not hostname:
         return False
     host = hostname.rstrip('.').lower()
     if cache is not None and host in cache:
         return cache[host]
-
-    def remember(value):
-        if cache is not None:
-            cache[host] = value
-        return value
-
-    if host == 'localhost' or host.endswith(('.local', '.internal', '.localhost')):
-        return remember(False)
-    try:
-        ip = ipaddress.ip_address(host)
-        return remember(ip.is_global and not ip.is_multicast)
-    except ValueError:
-        pass
-    if '.' not in host:
-        return remember(False)
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError:
-        return remember(False)
-    if not infos:
-        return remember(False)
-    for *_, sockaddr in infos:
-        try:
-            ip = ipaddress.ip_address(sockaddr[0])
-        except ValueError:
-            return remember(False)
-        if not (ip.is_global and not ip.is_multicast):
-            return remember(False)
-    return remember(True)
+    result = _resolve_public_ip(host) is not None
+    if cache is not None:
+        cache[host] = result
+    return result
 
 
 def _is_zlib_asset_host(hostname):
@@ -217,27 +231,174 @@ def _dl_path_valid(ref, path):
     return len(parts) >= 3 and bool(re.fullmatch('/dl/' + re.escape(parts[2]) + '/[a-zA-Z0-9_-]+', path or ''))
 
 
-def _download_route_filter(initial_url):
-    public_cache = {}
+def _validate_https_url(url):
+    if not isinstance(url, str) or re.search(r'[\x00-\x20"\\\x7f]', url):
+        raise Unavailable('下载目标地址无效或不安全，已拒绝下载。')
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or not parts.hostname or parts.port not in (None, 443)
+            or parts.username is not None or parts.password is not None
+            or not parts.path.startswith('/') or parts.path.startswith('//')):
+        raise Unavailable('下载目标地址无效或不安全，已拒绝下载。')
+    return parts
 
-    def allow_download(route):
-        request = route.request
-        if request.resource_type not in ('document', 'other'):
-            route.fallback()
-            return
-        if request.method != 'GET':
-            route.abort()
-            return
-        url = urlsplit(request.url)
-        if request.url == initial_url:
-            route.continue_()
-            return
-        if url.scheme == 'https' and url.port in (None, 443) and _is_public_host(url.hostname, public_cache):
-            route.continue_()
-        else:
-            route.abort()
 
-    return allow_download
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, resolved_ip, timeout=60):
+        super().__init__(host, port=443, timeout=timeout)
+        self._resolved_ip = resolved_ip
+
+    def connect(self):
+        raw = socket.create_connection((self._resolved_ip, 443), timeout=15)
+        try:
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
+            self.sock.settimeout(self.timeout)
+        except BaseException:
+            raw.close()
+            raise
+
+
+def _check_epub_headers(status, headers):
+    if status != 200:
+        raise Unavailable(f'来源下载失败（HTTP {status}），请稍后重试。')
+    content_type = (headers.get('content-type') or '').split(';')[0].strip().lower()
+    if content_type in HTML_CONTENT_TYPES:
+        raise Unavailable('来源返回了网页而非 EPUB 文件，请检查登录状态或每日下载额度。')
+    raw_length = headers.get('content-length')
+    if raw_length is None:
+        return None
+    try:
+        length = int(raw_length)
+    except ValueError:
+        raise Unavailable('来源返回了无效的文件长度。') from None
+    if length <= 0:
+        raise Unavailable('来源返回了空的 EPUB 文件。')
+    if length > MAX_EPUB_BYTES:
+        raise Unavailable('EPUB 文件超过 150 MiB 上限，已拒绝下载。')
+    return length
+
+
+def _write_bytes_to_destination(data, destination):
+    if not data:
+        raise Unavailable('来源返回了空的 EPUB 文件。')
+    if len(data) > MAX_EPUB_BYTES:
+        raise Unavailable('EPUB 文件超过 150 MiB 上限，已拒绝下载。')
+    if not data.startswith(ZIP_MAGIC):
+        raise Unavailable('下载内容不是有效的 EPUB 文件。')
+    try:
+        with open(destination, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except Exception:
+        with suppress(OSError):
+            Path(destination).unlink(missing_ok=True)
+        raise
+
+
+def _stream_epub_https(url, destination, *, user_agent='', max_redirects=MAX_DOWNLOAD_REDIRECTS):
+    current_url = url
+    for hop in range(max_redirects + 1):
+        parts = _validate_https_url(current_url)
+        resolved_ip = _resolve_public_ip(parts.hostname)
+        if not resolved_ip:
+            raise Unavailable('下载目标地址未通过公网安全校验，已拒绝下载。')
+        headers = {'Accept': 'application/epub+zip, application/octet-stream;q=0.9, */*;q=0.8'}
+        if user_agent:
+            headers['User-Agent'] = user_agent
+        target = parts.path + ('?' + parts.query if parts.query else '')
+        connection = _PublicHTTPSConnection(parts.hostname, resolved_ip, timeout=60)
+        try:
+            connection.request('GET', target, headers=headers)
+            with connection.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = (response.getheader('Location') or '').strip()
+                    if not location:
+                        raise Unavailable('下载跳转缺少目标地址。')
+                    if hop >= max_redirects:
+                        raise Unavailable('下载跳转次数过多，已中止下载。')
+                    current_url = urljoin(current_url, location)
+                    continue
+                resp_headers = {key.lower(): value for key, value in response.getheaders()}
+                expected_length = _check_epub_headers(response.status, resp_headers)
+                written = 0
+                magic = bytearray()
+                try:
+                    with open(destination, 'wb') as stream:
+                        while True:
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            if len(magic) < len(ZIP_MAGIC):
+                                magic.extend(chunk[:len(ZIP_MAGIC) - len(magic)])
+                                if len(magic) == len(ZIP_MAGIC) and bytes(magic) != ZIP_MAGIC:
+                                    raise Unavailable('下载内容不是有效的 EPUB 文件。')
+                            written += len(chunk)
+                            if written > MAX_EPUB_BYTES:
+                                raise Unavailable('EPUB 文件超过 150 MiB 上限，已拒绝下载。')
+                            stream.write(chunk)
+                        if written == 0:
+                            raise Unavailable('来源返回了空的 EPUB 文件。')
+                        if bytes(magic) != ZIP_MAGIC:
+                            raise Unavailable('下载内容不是有效的 EPUB 文件。')
+                        if expected_length is not None and written != expected_length:
+                            raise Unavailable('下载文件未完整接收，请稍后重试。')
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except Exception:
+                    with suppress(OSError):
+                        Path(destination).unlink(missing_ok=True)
+                    raise
+                return
+        finally:
+            connection.close()
+    raise Unavailable('下载跳转次数过多，已中止下载。')
+
+
+def _browser_user_agent(page):
+    with suppress(Exception):
+        value = page.evaluate('() => navigator.userAgent')
+        if isinstance(value, str) and value and not re.search(r'[\r\n\x00]', value):
+            return value
+    return ''
+
+
+def _download_epub(page, dl_url, referer, user_agent, destination):
+    zlib_host = urlsplit(ORIGINS[ZLIB]).netloc
+    req_headers = {'Referer': referer}
+    if user_agent:
+        req_headers['User-Agent'] = user_agent
+    current_url = dl_url
+    for hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
+        handoff_url = None
+        remaining_redirects = 0
+        response = page.request.get(current_url, max_redirects=0, max_retries=0, headers=req_headers, timeout=30000)
+        try:
+            status = response.status
+            headers = {key.lower(): value for key, value in (response.headers or {}).items()}
+            if status in (301, 302, 303, 307, 308):
+                location = (headers.get('location') or '').strip()
+                if not location:
+                    raise Unavailable('下载跳转缺少目标地址。')
+                if hop >= MAX_DOWNLOAD_REDIRECTS:
+                    raise Unavailable('下载跳转次数过多，已中止下载。')
+                next_url = urljoin(current_url, location)
+                parts = _validate_https_url(next_url)
+                if parts.netloc == zlib_host:
+                    current_url = next_url
+                    continue
+                handoff_url = next_url
+                remaining_redirects = MAX_DOWNLOAD_REDIRECTS - hop - 1
+            else:
+                _check_epub_headers(status, headers)
+                _write_bytes_to_destination(response.body(), destination)
+                return
+        finally:
+            with suppress(Exception):
+                response.dispose()
+        if handoff_url is not None:
+            _stream_epub_https(handoff_url, destination, user_agent=user_agent, max_redirects=remaining_redirects)
+            return
+    raise Unavailable('下载跳转次数过多，已中止下载。')
 
 
 def z_books(page, query):
@@ -328,16 +489,8 @@ def acquire(page, source, selection, destination, register):
     path = button.get_attribute('href') or ''
     if not _dl_path_valid(selection[0], path):
         raise Unavailable('无法确认当前版本的 EPUB 入口。')
-    dl_handler = _download_route_filter(ORIGINS[ZLIB] + path)
-    page.route('**/*', dl_handler)
-    try:
-        with page.expect_download(timeout=90000) as pending:
-            register()
-            button.click()
-    finally:
-        with suppress(Exception):
-            page.unroute('**/*', dl_handler)
-    download = pending.value
-    if not download.suggested_filename.lower().endswith('.epub'):
-        raise Unavailable('来源未返回 EPUB。')
-    download.save_as(destination)
+    dl_url = ORIGINS[ZLIB] + path
+    referer = page.url
+    user_agent = _browser_user_agent(page)
+    register()
+    _download_epub(page, dl_url, referer, user_agent, destination)

@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -10,6 +11,16 @@ from pathlib import Path
 
 from . import browser, public_catalog
 from .browser import LIGHT, ZLIB, Unavailable
+
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_error(error):
+    reason = ' '.join(str(error).split())[:160]
+    reason = re.sub(r'https?://\S+', '<url>', reason, flags=re.I)
+    reason = re.sub(r'(?i)(cookie|token|signature|password|authorization|secret)\s*[=:]\s*\S+', r'\1=<redacted>', reason)
+    reason = re.sub(r'[A-Za-z0-9_-]{28,}', '<redacted>', reason)
+    return reason or '-'
 
 
 def database():
@@ -175,6 +186,9 @@ def handle(action, payload):
                                      (payload['itemId'], time.time(), ZLIB)).fetchone()
             return dict(image=row[0] if row else None)
     except Exception as error:
+        if not isinstance(error, Unavailable):
+            logger.warning('novels handle unexpected error action=%s error=%s reason=%s',
+                           action, type(error).__name__, _sanitize_error(error))
         message = str(error) if isinstance(error, Unavailable) else '小说来源暂时不可用，请检查常驻浏览器或稍后再试。'
         if action == 'status' and isinstance(error, browser.LibraryUnavailable):
             return dict(available=False, message=message, reason=error.reason)
