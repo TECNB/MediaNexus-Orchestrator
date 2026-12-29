@@ -38,8 +38,7 @@ class JavdbFollowedActorTest {
     private final JavdbActorProperties actors = defaults();
     private final JavdbAutomationService service = new JavdbAutomationService(mock(AuthService.class), settings, client,
             emby, ingest, tasks, runs, items, ledger, mock(JavdbAutomationRunLogMapper.class),
-            mock(JavdbPlaylistMembershipMapper.class), mock(JavdbPlaylistSyncRunMapper.class),
-            mock(JavdbPlaylistHistoryMapper.class), mock(IngestExceptionNotifier.class), json, actors);
+            mock(IngestExceptionNotifier.class), json, actors);
     private final List<JavdbAutomationRunItem> saved = new ArrayList<>();
 
     @BeforeEach void setUp() {

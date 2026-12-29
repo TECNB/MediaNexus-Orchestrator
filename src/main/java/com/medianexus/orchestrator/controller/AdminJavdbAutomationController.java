@@ -8,7 +8,6 @@ import com.medianexus.orchestrator.dto.javdb.response.JavdbAutomationOverviewRes
 import com.medianexus.orchestrator.dto.javdb.response.JavdbAutomationRunListResponse;
 import com.medianexus.orchestrator.dto.javdb.response.JavdbAutomationRunResponse;
 import com.medianexus.orchestrator.dto.javdb.response.JavdbCredentialStatusResponse;
-import com.medianexus.orchestrator.dto.javdb.response.JavdbPlaylistSyncRunResponse;
 import com.medianexus.orchestrator.service.JavdbAutomationService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -84,11 +83,13 @@ public class AdminJavdbAutomationController {
         return ApiResponse.success(automationService.requestExecution(request));
     }
 
+    /* 禁止恢复。创建播放列表会重新暴露旧公共清单和 Adult 封面，详见 JavdbAutomationService。
     @PostMapping("/playlists/sync")
     @Operation(summary = "同步 JAVDB 播放列表", description = "将已进入 Adult-JAV 的 Top 250、破解和字幕影片增量加入对应播放列表。")
     public ApiResponse<JavdbPlaylistSyncRunResponse> syncPlaylists() {
         return ApiResponse.success(automationService.syncPlaylistsManually());
     }
+    */
 
     @GetMapping("/runs")
     @Operation(summary = "分页读取 JAVDB 自动化运行记录")

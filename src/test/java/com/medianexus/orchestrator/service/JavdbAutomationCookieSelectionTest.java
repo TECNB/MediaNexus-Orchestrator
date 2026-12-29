@@ -20,9 +20,6 @@ import com.medianexus.orchestrator.mapper.JavdbAutomationLedgerMapper;
 import com.medianexus.orchestrator.mapper.JavdbAutomationRunItemMapper;
 import com.medianexus.orchestrator.mapper.JavdbAutomationRunLogMapper;
 import com.medianexus.orchestrator.mapper.JavdbAutomationRunMapper;
-import com.medianexus.orchestrator.mapper.JavdbPlaylistHistoryMapper;
-import com.medianexus.orchestrator.mapper.JavdbPlaylistMembershipMapper;
-import com.medianexus.orchestrator.mapper.JavdbPlaylistSyncRunMapper;
 import com.medianexus.orchestrator.mapper.SystemSettingMapper;
 import java.util.HashMap;
 import java.util.Map;
@@ -83,8 +80,7 @@ class JavdbAutomationCookieSelectionTest {
                 mock(AdultMagnetIngestService.class), mock(AdultMagnetIngestTaskMapper.class),
                 mock(JavdbAutomationRunMapper.class), mock(JavdbAutomationRunItemMapper.class),
                 mock(JavdbAutomationLedgerMapper.class), mock(JavdbAutomationRunLogMapper.class),
-                mock(JavdbPlaylistMembershipMapper.class), mock(JavdbPlaylistSyncRunMapper.class),
-                mock(JavdbPlaylistHistoryMapper.class), notifier, new ObjectMapper(), new com.medianexus.orchestrator.config.JavdbActorProperties()
+                notifier, new ObjectMapper(), new com.medianexus.orchestrator.config.JavdbActorProperties()
         );
     }
 }
