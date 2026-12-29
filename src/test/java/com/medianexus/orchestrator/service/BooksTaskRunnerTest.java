@@ -139,4 +139,17 @@ class BooksTaskRunnerTest {
         verify(tasks, times(2)).finish(any(), eq(Stage.REFRESH), eq(State.QUEUED), eq("book.epub"), eq(42L), anyLong(), anyLong());
         verify(worker, never()).call(anyString(), eq("publish"), anyMap(), any());
     }
+
+    @Test void novelReplaceExistingPropagatesToInspectionPublish() {
+        var item = "nov_" + "a".repeat(32);
+        var novelPublish = new Row("task-n", 1, 1, "key-n", Source.ZLIBRARY, item, true, 100, Stage.PUBLISH, State.QUEUED,
+                item + ".epub", 2048L, 10, 10, 0, 0, 2, 0, 100, "a".repeat(64), 0);
+        Map<String, Object> expected = Map.of("taskId", "task-n", "itemId", item, "source", "ZLIBRARY",
+                "artifactId", item + ".epub", "replaceExisting", true);
+        when(worker.call("inspection", "publish", expected, Receipt.class))
+                .thenReturn(new Receipt("PUBLISHED", item + ".epub", null));
+        tick(novelPublish);
+        verify(worker).call("inspection", "publish", expected, Receipt.class);
+        verify(tasks).finish(eq(novelPublish), eq(Stage.REFRESH), eq(State.QUEUED), eq(item + ".epub"), eq(2048L), eq(0L), anyLong());
+    }
 }

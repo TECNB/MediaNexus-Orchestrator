@@ -113,6 +113,11 @@ def staged(payload):
     return folder / (item + '.epub')
 
 
+def reset_attempt(task, item):
+    with closing(database()) as connection, connection:
+        connection.execute('DELETE FROM attempts WHERE task=? AND item=?', (task, item))
+
+
 def receipt(payload):
     artifact = staged(payload)
     with closing(database()) as connection:

@@ -41,6 +41,21 @@ public interface BooksTaskMapper {
     void insert(String taskId, int ordinal, long ownerId, String key, Source source, String itemId, boolean replace,
                 long now, String selectionKey);
 
+    @Select("""
+            SELECT COUNT(*) FROM books_task_items
+            WHERE source=#{source} AND selection_key=#{selectionKey}
+              AND (state IN ('QUEUED','RUNNING') OR (state='VERIFY' AND due < 9223372036854775807))
+            """)
+    int countActiveSelection(Source source, String selectionKey);
+
+    @Update("""
+            UPDATE books_task_items
+            SET selection_key=SHA2(CONCAT(task_id, ':', ordinal, ':', selection_key), 256)
+            WHERE source=#{source} AND selection_key=#{selectionKey}
+              AND (state IN ('FAILED','DONE','REVIEW','BLOCKED') OR (state='VERIFY' AND due=9223372036854775807))
+            """)
+    int releaseInactiveSelection(Source source, String selectionKey);
+
     @Select("SELECT * FROM books_task_items WHERE owner_id=#{owner} AND request_key=#{key} ORDER BY ordinal")
     List<Row> byRequest(long owner, String key);
 

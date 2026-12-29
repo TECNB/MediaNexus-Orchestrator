@@ -58,7 +58,7 @@ public class BooksTaskQueue {
         List<String> ids = selection.itemIds();
         if (key == null || !key.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
                 || ids.isEmpty() || ids.size() > 200 || ids.stream().distinct().count() != ids.size()
-                || (source == Source.ZLIBRARY && (ids.size() != 1 || selection.replacing()))
+                || (source == Source.ZLIBRARY && ids.size() != 1)
                 || !ids.stream().allMatch(source::accepts)) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请选择有效且不重复的书目");
         }
@@ -76,7 +76,14 @@ public class BooksTaskQueue {
         try {
             transaction.executeWithoutResult(status -> {
                 for (int index = 0; index < ids.size(); index++) {
-                    tasks.insert(taskId, index + 1, owner, key, source, ids.get(index), selection.replacing(), now, keys.get(index));
+                    String selectionKey = keys.get(index);
+                    if (selection.replacing()) {
+                        if (tasks.countActiveSelection(source, selectionKey) > 0) {
+                            throw conflict("所选版本已有正在进行中的任务，请到任务页查看");
+                        }
+                        tasks.releaseInactiveSelection(source, selectionKey);
+                    }
+                    tasks.insert(taskId, index + 1, owner, key, source, ids.get(index), selection.replacing(), now, selectionKey);
                 }
             });
         } catch (DuplicateKeyException concurrent) {
@@ -86,7 +93,15 @@ public class BooksTaskQueue {
     }
 
     private BooksTask replay(List<Row> rows, Selection selection) {
-        if (rows.isEmpty()) throw conflict("所选版本已有任务，请到任务页查看或继续");
+        if (rows.isEmpty()) {
+            if (selection.replacing()) {
+                throw conflict("所选版本已有正在进行中的任务，请到任务页查看");
+            }
+            if (selection.source() == Source.ZLIBRARY) {
+                throw conflict("所选版本已有任务，请到任务页查看或重新下载，或在当前页勾选「允许替换已有版本或忽略旧任务重下」后重新提交");
+            }
+            throw conflict("所选版本已有任务，请到任务页查看或继续");
+        }
         if (rows.get(0).source() != selection.source() || rows.get(0).replaceExisting() != selection.replacing()
                 || !rows.stream().map(Row::itemId).toList().equals(selection.itemIds())) {
             throw conflict("本次请求与原选择不同，请重新确认");
@@ -117,12 +132,27 @@ public class BooksTaskQueue {
         return view(rows, null);
     }
 
+    private Redownload retryableNovelOrQuark(Row row) {
+        if ((row.source() != Source.ZLIBRARY && row.source() != Source.QUARK)
+                || row.stage() != Stage.DOWNLOAD
+                || (row.state() != State.VERIFY && row.state() != State.FAILED)
+                || row.due() != Long.MAX_VALUE
+                || row.started() != 0
+                || row.version() <= 0
+                || !row.source().accepts(row.itemId())
+                || !worker.sourceEnabled(row.source())) {
+            return null;
+        }
+        return new Redownload(row.itemId(), row.version(), RedownloadState.AVAILABLE);
+    }
+
     private BooksTask view(List<Row> rows, Redownload redownload) {
         Row first = rows.get(0);
         return new BooksTask(first.taskId(), first.source(), first.createdAt(), first.replaceExisting(),
                 rows.stream().map(row -> new BooksTask.Item(row.ordinal(), row.stage(), row.state(), row.due() != Long.MAX_VALUE,
                         Map.of(Stage.DOWNLOAD, row.downloadMs(), Stage.INSPECT, row.inspectMs(),
-                                Stage.PUBLISH, row.publishMs(), Stage.REFRESH, row.refreshMs()), row.sizeBytes())).toList(), redownload);
+                                Stage.PUBLISH, row.publishMs(), Stage.REFRESH, row.refreshMs()),
+                        row.sizeBytes(), retryableNovelOrQuark(row))).toList(), redownload);
     }
 
     record RetryStatus(RedownloadState status) {}
@@ -151,6 +181,14 @@ public class BooksTaskQueue {
 
     public BooksTask redownload(long admin, String taskId, RedownloadConsent consent) {
         var rows = rowsFor(taskId);
+        Row first = rows.get(0);
+        if (first.source() == Source.ZLIBRARY || first.source() == Source.QUARK) {
+            return redownloadNovelOrQuark(admin, taskId, rows, consent);
+        }
+        return redownloadKxo(admin, taskId, rows, consent);
+    }
+
+    private BooksTask redownloadKxo(long admin, String taskId, List<Row> rows, RedownloadConsent consent) {
         Row row = rows.get(0);
         if (!pausedSingleKxoVolume(admin, rows) || !row.itemId().equals(consent.itemId())
                 || !Long.valueOf(row.version()).equals(consent.version()) || !Boolean.TRUE.equals(consent.acceptDuplicateCharge())) {
@@ -165,6 +203,45 @@ public class BooksTaskQueue {
         } finally {
             long now = System.currentTimeMillis();
             tasks.finish(row, Stage.DOWNLOAD, State.VERIFY, null, null, now, Math.max(0, now - start));
+        }
+        return detail(taskId);
+    }
+
+    private BooksTask redownloadNovelOrQuark(long admin, String taskId, List<Row> rows, RedownloadConsent consent) {
+        if (!Boolean.TRUE.equals(consent.acceptDuplicateCharge()) || tasks.adminCount(admin) != 1) {
+            throw conflict("重下授权或任务状态已变化，请重新核实");
+        }
+        Row row = rows.stream()
+                .filter(candidate -> candidate.itemId().equals(consent.itemId())
+                        && Long.valueOf(candidate.version()).equals(consent.version())
+                        && retryableNovelOrQuark(candidate) != null)
+                .findFirst()
+                .orElseThrow(() -> conflict("重下授权或任务状态已变化，请重新核实"));
+        long start = System.currentTimeMillis();
+        if (tasks.claim(row, start, start + worker.stageLeaseMs()) != 1) throw conflict("任务状态已变化，请核实结果");
+        BooksTaskRunner.Receipt result;
+        try {
+            result = worker.call(row.source().module, "redownload", Map.of(
+                    "source", row.source().name(),
+                    "taskId", taskId,
+                    "itemId", row.itemId(),
+                    "replaceExisting", row.replaceExisting()), BooksTaskRunner.Receipt.class);
+        } catch (RuntimeException failure) {
+            long now = System.currentTimeMillis();
+            tasks.finish(row, Stage.DOWNLOAD, row.state(), row.artifactId(), row.sizeBytes(), Long.MAX_VALUE, Math.max(0, now - start));
+            throw failure;
+        }
+        long now = System.currentTimeMillis();
+        long elapsed = Math.max(0, now - start);
+        if ("RECOVER".equals(result.status())
+                && result.artifactId() != null && result.artifactId().matches("[A-Za-z0-9_-]{1,180}\\.epub")
+                && result.sizeBytes() != null && result.sizeBytes() > 0) {
+            tasks.finish(row, Stage.INSPECT, State.QUEUED, result.artifactId(), result.sizeBytes(), now, elapsed);
+        } else if ("RESET".equals(result.status())) {
+            tasks.finish(row, Stage.DOWNLOAD, State.QUEUED, null, null, now, elapsed);
+        } else {
+            tasks.finish(row, Stage.DOWNLOAD, row.state(), row.artifactId(), row.sizeBytes(), Long.MAX_VALUE, elapsed);
+            throw conflict("重下准备未完成，请核实结果后再试");
         }
         return detail(taskId);
     }

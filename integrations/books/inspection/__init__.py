@@ -100,7 +100,7 @@ def advance(action, payload, folder, record):
         file = folder / artifact
         if shelf.fingerprint(file) != state['sha256']:
             state.update(status='FAILED', message='检查后文件已变化，请重新检查')
-        elif state['replaceExisting']:
+        elif state['replaceExisting'] and state.get('library') != 'novels':
             state.update(status='REVIEW', message='无法确认进度、书签和批注能保留，已停止升级')
         else:
             try:

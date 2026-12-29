@@ -56,7 +56,7 @@ public class BooksTaskController {
     }
 
     @PostMapping("/tasks/{taskId}/redownload")
-    @Operation(summary = "原管理员明确接受重复扣额风险后，仅为暂停的单卷 KXO 任务重新下载一次")
+    @Operation(summary = "经管理员明确确认后，为暂停的单卷 KXO 或失败/待核实的小说/夸克任务项触发重新下载")
     public ApiResponse<BooksTask> redownload(@PathVariable UUID taskId,
                                              @Valid @RequestBody BooksTask.RedownloadConsent consent) {
         return ApiResponse.success(queue.redownload(auth.requireAdminUser().getId(), taskId.toString(), consent));

@@ -138,15 +138,33 @@ class InspectionTest(unittest.TestCase):
         existing = self.root / 'NOVEL' / 'existing.epub'
         book(existing, (2, 3, 4))
         original = existing.read_bytes()
-        for replace in (False, True):
-            item = 'other' if replace else self.item
-            request = dict(self.request, replaceExisting=replace, itemId=item, artifactId=item + '.epub')
-            book(self.folder / request['artifactId'])
-            self.assertEqual('READY', handle('inspect', request)['status'])
-            result = handle('publish', request)
-            self.assertEqual('REVIEW', result['status'])
-            self.assertIn('进度' if replace else '未覆盖', result['message'])
+        # 小说 replaceExisting=False 严守不覆盖底线
+        self.assertEqual('READY', handle('inspect', self.request)['status'])
+        rejected = handle('publish', self.request)
+        self.assertEqual('REVIEW', rejected['status'])
+        self.assertIn('未覆盖', rejected['message'])
         self.assertEqual(original, existing.read_bytes())
+
+        # 小说 replaceExisting=True 原子替换书库已有同书 EPUB
+        replace_item = 'nov_' + 'b' * 32
+        replace_file = self.folder / (replace_item + '.epub')
+        book(replace_file, (1, 2, 3))
+        new_bytes = replace_file.read_bytes()
+        replace_request = dict(self.request, replaceExisting=True, itemId=replace_item, artifactId=replace_file.name)
+        self.assertEqual('READY', handle('inspect', replace_request)['status'])
+        replaced = handle('publish', replace_request)
+        self.assertEqual('PUBLISHED', replaced['status'])
+        self.assertEqual(new_bytes, existing.read_bytes())
+        self.assertEqual([], list((self.root / 'NOVEL').rglob('*.part')))
+
+        # 漫画 replaceExisting=True 仍拒绝覆盖升级
+        manga_request = dict(self.request, source='KXO', replaceExisting=True,
+                             itemId='KXO:1:1001', artifactId='KXO-1-1001.epub')
+        book(self.folder / manga_request['artifactId'], image=True)
+        self.assertEqual('READY', handle('inspect', manga_request)['status'])
+        manga_result = handle('publish', manga_request)
+        self.assertEqual('REVIEW', manga_result['status'])
+        self.assertIn('进度', manga_result['message'])
 
     def test_reject_tampering_broken_links_and_traversal(self):
         book(self.file, broken=True)

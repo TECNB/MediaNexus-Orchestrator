@@ -50,6 +50,33 @@ def shelf(target):
     return root
 
 
+def _novel_matches(book, old):
+    return (book['title'] == old['title'] or book['identifier'] == old['identifier']
+            or (book['series'] and book['volume'] and book['series'] == old['series']
+                and book['volume'] == old['volume']))
+
+
+def locate_novel_replacement(root, book):
+    matches = []
+    for folder, dirs, files in os.walk(root, onerror=raise_error):
+        require(not any((Path(folder) / name).is_symlink() for name in dirs))
+        for name in files:
+            path = Path(folder) / name
+            if path.suffix.lower() != '.epub':
+                continue
+            require(not path.is_symlink() and path.is_file())
+            old = metadata(path)
+            require(old['title'])
+            if _novel_matches(book, old):
+                matches.append(path)
+    if len(matches) > 1:
+        return None, None
+    if len(matches) == 1:
+        return matches[0].parent, matches[0]
+    folder = root / digest(book['title'])
+    return folder, folder / (digest(book['title']) + '.epub')
+
+
 def locate(root, book, state):
     folders = set()
     manga = state['library'] == 'manga'
@@ -73,9 +100,7 @@ def locate(root, book, state):
                 continue
             old = metadata(path)
             require(old['title'])
-            if (book['title'] == old['title'] or book['identifier'] == old['identifier']
-                    or (book['series'] and book['volume'] and book['series'] == old['series']
-                        and book['volume'] == old['volume'])):
+            if _novel_matches(book, old):
                 return None
     if len(folders) > 1:
         return None
@@ -107,6 +132,33 @@ def publish(file, state, save):
             current = inventory(series)
             if current is None or current.get(volume, 'MISSING') != 'MISSING':
                 return False
+        replace_novel = state['library'] == 'novels' and state.get('replaceExisting') is True
+        if replace_novel:
+            folder, target = locate_novel_replacement(root, book)
+            if folder is None:
+                return False
+            require(not folder.is_symlink() and not target.is_symlink())
+            if not folder.exists():
+                folder.mkdir()
+                folder.chmod(0o755)
+            state['destination'] = str(target)
+            save()
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=folder, suffix='.part', delete=False) as temp:
+                    temp_path = Path(temp.name)
+                    with file.open('rb') as stream:
+                        shutil.copyfileobj(stream, temp)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                require(fingerprint(temp_path) == state['sha256'])
+                os.chmod(temp_path, 0o644)
+                os.replace(temp_path, target)
+                temp_path = None
+            finally:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+            return True
         folder = locate(root, book, state)
         if folder is None:
             return False

@@ -12,6 +12,7 @@ import socketserver
 import stat
 import tempfile
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -19,8 +20,8 @@ from pathlib import Path
 ACTIONS = {
     'manga': {'status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt', 'redownloadStatus', 'redownload',
               'onlineSources', 'onlineSearch', 'onlineCover', 'onlineInspect', 'onlineSubscribe'},
-    'novels': {'status', 'search', 'cover', 'validate', 'download', 'receipt'},
-    'quark': {'status', 'browse', 'validate', 'download', 'receipt'},
+    'novels': {'status', 'search', 'cover', 'validate', 'download', 'receipt', 'redownload'},
+    'quark': {'status', 'browse', 'validate', 'download', 'receipt', 'redownload'},
     'inspection': {'status', 'detail', 'inspect', 'publish', 'refresh', 'receipt'},
 }
 SOURCES = {'KXO': 'manga', 'ZLIBRARY': 'novels', 'LIGHT_NOVEL': 'novels', 'QUARK': 'quark'}
@@ -195,6 +196,34 @@ def inspect_stage(adapter, action, payload, folder):
     return result
 
 
+def reset_download(module, payload, root):
+    require(set(payload) == {'taskId', 'itemId', 'source', 'replaceExisting'}
+            and module in ('novels', 'quark')
+            and SOURCES.get(payload.get('source')) == module
+            and type(payload.get('replaceExisting')) is bool
+            and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload.get('taskId', ''))
+            and re.fullmatch(IDENTIFIERS[module], payload.get('itemId', '')))
+    folder = root / payload['taskId']
+    expected = payload['itemId'].replace(':', '-') + '.epub'
+    if folder.exists() or folder.is_symlink():
+        require(not folder.is_symlink() and folder.resolve(strict=True).parent == root and folder.is_dir())
+        target = folder / expected
+        if target.exists() and not target.is_symlink() and target.is_file() and target.stat().st_size > 0 and zipfile.is_zipfile(target):
+            return {'status': 'RECOVER', 'artifactId': target.name, 'sizeBytes': target.stat().st_size}
+        if target.exists() and not target.is_symlink():
+            target.unlink()
+        intent = folder / ('.intent-' + digest(payload['itemId']))
+        if intent.exists() and not intent.is_symlink():
+            intent.unlink()
+        for part in folder.glob('*.part'):
+            if not part.is_symlink() and part.is_file():
+                part.unlink()
+    if module == 'novels':
+        from . import novels
+        novels.reset_attempt(payload['taskId'], payload['itemId'])
+    return {'status': 'RESET'}
+
+
 def execute(module, action, payload):
     require(action in ACTIONS.get(module, ()) and isinstance(payload, dict))
     root = directory('BOOKS_STAGING_ROOT')
@@ -205,6 +234,8 @@ def execute(module, action, payload):
     if module == 'manga' and action in ('onlineSources', 'onlineSearch', 'onlineCover', 'onlineInspect', 'onlineSubscribe'):
         from .manga import online
         return online.handle(action, payload)
+    if action == 'redownload' and module in ('novels', 'quark'):
+        return reset_download(module, payload, root)
     if action in ('redownloadStatus', 'redownload'):
         require(module == 'manga' and payload.get('source') == 'KXO' and payload.get('replaceExisting') is False
                 and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload.get('taskId', ''))

@@ -36,7 +36,7 @@ public record BooksTask(String taskId, Source source, long createdAt, boolean re
                              @Schema(description = "AVAILABLE 可确认、RECOVER 已有文件、USED 已占用唯一机会")
                              RedownloadState status) {}
 
-    @Schema(description = "确认原卷可能重复扣额，仅授权这一次，不允许替换或批量")
+    @Schema(description = "确认可能重复扣额或重新拉取，仅授权当前版本这一次")
     public record RedownloadConsent(@NotNull String itemId, @NotNull @Positive Long version,
                                     @NotNull @AssertTrue Boolean acceptDuplicateCharge) {
         @JsonAnySetter public void rejectUnknown(String key, Object value) {
@@ -59,7 +59,8 @@ public record BooksTask(String taskId, Source source, long createdAt, boolean re
                        @Schema(description = "QUEUED、RUNNING、VERIFY、REVIEW、FAILED、BLOCKED、DONE") State state,
                        @Schema(description = "仍有排队、执行或自动核实中的操作") boolean pending,
                        Map<Stage, Long> elapsedMs,
-                       @Schema(description = "未确认下载时为 null", nullable = true) Long sizeBytes) {}
+                       @Schema(description = "未确认下载时为 null", nullable = true) Long sizeBytes,
+                       @Schema(description = "小说或夸克任务项处于可重下状态时返回，其余为 null", nullable = true) Redownload redownload) {}
 
     @Schema(description = "来源或书架的实时连接状态")
     public record Status(String source, boolean available, String message) {}

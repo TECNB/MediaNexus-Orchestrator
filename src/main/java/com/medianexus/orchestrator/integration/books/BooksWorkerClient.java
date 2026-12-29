@@ -23,8 +23,8 @@ public class BooksWorkerClient {
     private static final Map<String, Set<String>> ACTIONS = Map.of(
             "manga", Set.of("status", "search", "cover", "volumes", "validate", "download", "receipt", "redownloadStatus", "redownload",
                     "onlineSources", "onlineSearch", "onlineCover", "onlineInspect", "onlineSubscribe"),
-            "novels", Set.of("status", "search", "cover", "validate", "download", "receipt"),
-            "quark", Set.of("status", "browse", "validate", "download", "receipt"),
+            "novels", Set.of("status", "search", "cover", "validate", "download", "receipt", "redownload"),
+            "quark", Set.of("status", "browse", "validate", "download", "receipt", "redownload"),
             "inspection", Set.of("status", "inspect", "publish", "refresh", "detail", "receipt"));
     private static final Set<String> STAGES = Set.of("download", "redownload", "inspect", "publish", "refresh");
     private final BooksProperties settings;

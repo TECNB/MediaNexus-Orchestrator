@@ -110,18 +110,101 @@ class BooksTaskQueueTest {
         verify(worker).call(eq("manga"), eq("validate"), anyMap(), eq(BooksTaskQueue.Validation.class));
     }
 
-    @Test void zlibraryAcceptsOnlySingleNonReplacingNovel() {
+    @Test void zlibraryAllowsSingleReplaceExistingAndBlocksActiveSelection() {
         var item = "nov_" + "a".repeat(32);
+        var selKey = "b".repeat(64);
         var valid = new Selection(Source.ZLIBRARY, List.of(item), false);
+        var replace = new Selection(Source.ZLIBRARY, List.of(item), true);
         var row = new Row(key, 1, 1, key, Source.ZLIBRARY, item, false, 100, Stage.DOWNLOAD, State.QUEUED,
-                null, null, 0, 0, 0, 0, 1, 0, 100, "b".repeat(64), 0);
+                null, null, 0, 0, 0, 0, 1, 0, 100, selKey, 0);
         when(tasks.byRequest(1, key)).thenReturn(List.of());
         when(tasks.find(anyString())).thenReturn(List.of(row));
         when(worker.call(eq("novels"), eq("validate"), anyMap(), eq(BooksTaskQueue.Validation.class)))
-                .thenReturn(new BooksTaskQueue.Validation(true, List.of("b".repeat(64))));
+                .thenReturn(new BooksTaskQueue.Validation(true, List.of(selKey)));
         assertEquals(Source.ZLIBRARY, queue.submit(1, key, valid).source());
-        assertThrows(BusinessException.class, () -> queue.submit(1, key, new Selection(Source.ZLIBRARY, List.of(item), true)));
+
+        // replaceExisting=true 放行历史非活跃任务，释放旧 selection_key 后插入
+        var replaceKey = UUID.randomUUID().toString();
+        when(tasks.byRequest(1, replaceKey)).thenReturn(List.of());
+        when(tasks.countActiveSelection(Source.ZLIBRARY, selKey)).thenReturn(0);
+        assertEquals(Source.ZLIBRARY, queue.submit(1, replaceKey, replace).source());
+        verify(tasks).releaseInactiveSelection(Source.ZLIBRARY, selKey);
+        verify(tasks).insert(anyString(), eq(1), eq(1L), eq(replaceKey), eq(Source.ZLIBRARY), eq(item), eq(true), anyLong(), eq(selKey));
+
+        // replaceExisting=true 仍拦截在途活跃任务
+        var blockedKey = UUID.randomUUID().toString();
+        when(tasks.byRequest(1, blockedKey)).thenReturn(List.of());
+        when(tasks.countActiveSelection(Source.ZLIBRARY, selKey)).thenReturn(1);
+        var activeConflict = assertThrows(BusinessException.class, () -> queue.submit(1, blockedKey, replace));
+        assertEquals(409, activeConflict.getCode());
+        assertTrue(activeConflict.getMessage().contains("正在进行中"));
+
+        // 仍拒绝多本批量
         assertThrows(BusinessException.class, () -> queue.submit(1, key, new Selection(Source.ZLIBRARY, List.of(item, "nov_" + "b".repeat(32)), false)));
+    }
+
+    @Test void zlibraryDefaultDuplicateGivesRetryAndReplaceGuidance() {
+        var item = "nov_" + "a".repeat(32);
+        var selKey = "b".repeat(64);
+        var selection = new Selection(Source.ZLIBRARY, List.of(item), false);
+        when(tasks.byRequest(1, key)).thenReturn(List.of());
+        when(worker.call(eq("novels"), eq("validate"), anyMap(), eq(BooksTaskQueue.Validation.class)))
+                .thenReturn(new BooksTaskQueue.Validation(true, List.of(selKey)));
+        doThrow(new org.springframework.dao.DuplicateKeyException("dup"))
+                .when(tasks).insert(anyString(), eq(1), eq(1L), eq(key), eq(Source.ZLIBRARY), eq(item), eq(false), anyLong(), eq(selKey));
+        var conflict = assertThrows(BusinessException.class, () -> queue.submit(1, key, selection));
+        assertEquals(409, conflict.getCode());
+        assertTrue(conflict.getMessage().contains("重新下载"));
+        assertTrue(conflict.getMessage().contains("替换"));
+    }
+
+    @Test void zlibraryAndQuarkRedownloadResetsOrRecoversValidArtifact() {
+        var novelItem = "nov_" + "c".repeat(32);
+        var pausedNovel = new Row(key, 1, 1, "req", Source.ZLIBRARY, novelItem, false, 100, Stage.DOWNLOAD,
+                State.VERIFY, null, null, 10, 0, 0, 0, 2, Long.MAX_VALUE, 0, "c".repeat(64), 0);
+        when(tasks.find(key)).thenReturn(List.of(pausedNovel));
+        when(tasks.adminCount(1)).thenReturn(1);
+        when(worker.sourceEnabled(Source.ZLIBRARY)).thenReturn(true);
+        when(worker.stageLeaseMs()).thenReturn(120000L);
+
+        var detail = queue.detailForAdmin(1, key);
+        assertEquals(new Redownload(novelItem, 2, RedownloadState.AVAILABLE), detail.items().get(0).redownload());
+
+        when(tasks.claim(eq(pausedNovel), anyLong(), anyLong())).thenReturn(1);
+        var req = Map.<String, Object>of("source", "ZLIBRARY", "taskId", key, "itemId", novelItem, "replaceExisting", false);
+        when(worker.call("novels", "redownload", req, BooksTaskRunner.Receipt.class))
+                .thenReturn(new BooksTaskRunner.Receipt("RESET", null, null));
+        queue.redownload(1, key, new RedownloadConsent(novelItem, 2L, true));
+        verify(tasks).finish(eq(pausedNovel), eq(Stage.DOWNLOAD), eq(State.QUEUED), isNull(), isNull(),
+                longThat(due -> due < Long.MAX_VALUE), anyLong());
+
+        // 若 worker 发现已有完整有效 EPUB，直接恢复进入 INSPECT / QUEUED
+        when(worker.call("novels", "redownload", req, BooksTaskRunner.Receipt.class))
+                .thenReturn(new BooksTaskRunner.Receipt("RECOVER", novelItem + ".epub", 4096L));
+        queue.redownload(1, key, new RedownloadConsent(novelItem, 2L, true));
+        verify(tasks).finish(eq(pausedNovel), eq(Stage.INSPECT), eq(State.QUEUED), eq(novelItem + ".epub"), eq(4096L),
+                longThat(due -> due < Long.MAX_VALUE), anyLong());
+
+        // QUARK 处于 DOWNLOAD / FAILED 同样支持重下，DONE 状态则不允许
+        var quarkKey = UUID.randomUUID().toString();
+        var quarkItem = "d".repeat(64);
+        var failedQuark = new Row(quarkKey, 1, 1, "req2", Source.QUARK, quarkItem, false, 100, Stage.DOWNLOAD,
+                State.FAILED, null, null, 10, 0, 0, 0, 3, Long.MAX_VALUE, 0, "e".repeat(64), 0);
+        when(tasks.find(quarkKey)).thenReturn(List.of(failedQuark));
+        when(worker.sourceEnabled(Source.QUARK)).thenReturn(true);
+        when(tasks.claim(eq(failedQuark), anyLong(), anyLong())).thenReturn(1);
+        var quarkReq = Map.<String, Object>of("source", "QUARK", "taskId", quarkKey, "itemId", quarkItem, "replaceExisting", false);
+        when(worker.call("quark", "redownload", quarkReq, BooksTaskRunner.Receipt.class))
+                .thenReturn(new BooksTaskRunner.Receipt("RESET", null, null));
+        queue.redownload(1, quarkKey, new RedownloadConsent(quarkItem, 3L, true));
+        verify(tasks).finish(eq(failedQuark), eq(Stage.DOWNLOAD), eq(State.QUEUED), isNull(), isNull(),
+                longThat(due -> due < Long.MAX_VALUE), anyLong());
+
+        var doneNovel = new Row(key, 1, 1, "req", Source.ZLIBRARY, novelItem, false, 100, Stage.REFRESH,
+                State.DONE, novelItem + ".epub", 4096L, 10, 10, 10, 10, 5, Long.MAX_VALUE, 0, "c".repeat(64), 0);
+        when(tasks.find(key)).thenReturn(List.of(doneNovel));
+        assertNull(queue.detailForAdmin(1, key).items().get(0).redownload());
+        assertThrows(BusinessException.class, () -> queue.redownload(1, key, new RedownloadConsent(novelItem, 5L, true)));
     }
 
     @Test void disabledBooksBlocksSubmissionAndResumeBeforeDatabaseAccess() {

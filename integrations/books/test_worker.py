@@ -109,6 +109,56 @@ class WorkerTest(unittest.TestCase):
         (self.stage / 'task-n1').mkdir(mode=0o700)
         self.assertEqual(worker.execute('novels', 'receipt', payload), {'status': 'NOT_STARTED'})
 
+    def test_novels_redownload_clears_invalid_staging_and_attempts(self):
+        item = 'nov_' + 'b' * 32
+        payload = {'source': 'ZLIBRARY', 'taskId': 'task-n2', 'itemId': item, 'replaceExisting': False}
+        folder = self.stage / 'task-n2'
+        folder.mkdir(mode=0o700)
+        intent = folder / ('.intent-' + worker.digest(item))
+        intent.write_text(worker.digest(payload), encoding='ascii')
+        part = folder / 'stale.part'
+        part.write_bytes(b'')
+        broken = folder / (item + '.epub')
+        broken.write_bytes(b'')
+        with novels.database() as connection:
+            connection.execute('INSERT INTO attempts VALUES (?,?,?)', ('task-n2', item, 'ZLIBRARY'))
+
+        result = worker.execute('novels', 'redownload', payload)
+        self.assertEqual(result, {'status': 'RESET'})
+        self.assertFalse(intent.exists())
+        self.assertFalse(part.exists())
+        self.assertFalse(broken.exists())
+        with novels.database() as connection:
+            row = connection.execute('SELECT * FROM attempts WHERE task=? AND item=?', ('task-n2', item)).fetchone()
+        self.assertIsNone(row)
+
+    def test_novels_redownload_recovers_valid_epub_without_clearing(self):
+        item = 'nov_' + 'c' * 32
+        payload = {'source': 'ZLIBRARY', 'taskId': 'task-n3', 'itemId': item, 'replaceExisting': False}
+        folder = self.stage / 'task-n3'
+        folder.mkdir(mode=0o700)
+        valid = folder / (item + '.epub')
+        with zipfile.ZipFile(valid, 'w') as archive:
+            archive.writestr('mimetype', b'application/epub+zip')
+
+        result = worker.execute('novels', 'redownload', payload)
+        self.assertEqual(result['status'], 'RECOVER')
+        self.assertEqual(result['artifactId'], valid.name)
+        self.assertEqual(result['sizeBytes'], valid.stat().st_size)
+        self.assertTrue(valid.is_file())
+
+    def test_quark_redownload_clears_stale_intent_and_returns_reset(self):
+        item = 'd' * 64
+        payload = {'source': 'QUARK', 'taskId': 'task-q1', 'itemId': item, 'replaceExisting': False}
+        folder = self.stage / 'task-q1'
+        folder.mkdir(mode=0o700)
+        intent = folder / ('.intent-' + worker.digest(item))
+        intent.write_text(worker.digest(payload), encoding='ascii')
+
+        result = worker.execute('quark', 'redownload', payload)
+        self.assertEqual(result, {'status': 'RESET'})
+        self.assertFalse(intent.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
