@@ -10,14 +10,14 @@ from . import epub, handle, shelf
 
 
 def book(file, numbers=(1, 2, 3), menu=None, packaged=True, missing=False, broken=False, image=False, stale=False,
-         cover=False, identified=True):
+         cover=False, identified=True, decorated=False, image_only_indices=()):
     with zipfile.ZipFile(file, 'w') as archive:
         if packaged:
             archive.writestr('mimetype', epub.MIME)
         archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>')
         fields = '' if missing else '<title>合成测试书</title><language>zh</language>'
         manifest = '<item id="nav" href="nav.xhtml" properties="nav"/>'
-        if image or cover:
+        if image or cover or decorated or image_only_indices:
             archive.writestr('OPS/page.jpg', b'fixture')
         if image and identified:
             fields += '<identifier id="KSBN">2000000110010</identifier>'
@@ -28,8 +28,8 @@ def book(file, numbers=(1, 2, 3), menu=None, packaged=True, missing=False, broke
             anchor = 'lost' if broken else 'here'
             target = 'old' if stale and index == 1 else index
             links.append(f'<a href="{target}.xhtml#{anchor}">第{(menu or numbers)[index]}章 标题{index}</a>')
-            content = '<img src="page.jpg"/>' if image else f'<p>独立正文{index}</p>'
-            if cover and index == 0:
+            content = '<img src="page.jpg"/>' if (image or index in image_only_indices) else f'<p>独立正文{index}</p>'
+            if (cover and index == 0) or (decorated and not image and index not in image_only_indices):
                 content = '<img src="page.jpg"/>' + content
             archive.writestr(f'OPS/{index}.xhtml', f'<html><body><h2 id="here">第{value}章 标题{index}</h2>{content}</body></html>')
         archive.writestr('OPS/nav.xhtml', '<html><body><nav role="doc-toc">' + ''.join(links) + '</nav></body></html>')
@@ -193,3 +193,21 @@ class InspectionTest(unittest.TestCase):
         book(self.folder / other['artifactId'], image=True)
         self.assertEqual('REVIEW', handle('inspect', other)['status'])
         self.assertEqual('REVIEW', handle('publish', other)['status'])
+
+    def test_decorated_novel_passes_and_image_only_majority_rejected(self):
+        # 每章含正文和装饰图 <img> 的精排小说应识别为 novels 并通过验书
+        book(self.file, numbers=(1, 2, 3), decorated=True)
+        passed = handle('inspect', self.request)
+        self.assertEqual('READY', passed['status'])
+        self.assertIn('小说库', str(passed['details']['checks']))
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
+        self.assertEqual(1, len(list((self.root / 'NOVEL').rglob('*.epub'))))
+
+        # 纯图无正文页面占比过半（即使仍有 >=2 章节含正文）应被拒绝进入 novels
+        mixed_item = 'nov_' + 'c' * 32
+        mixed_file = self.folder / (mixed_item + '.epub')
+        book(mixed_file, numbers=(1, 2, 3, 4, 5), identified=False, image_only_indices=(0, 1, 2))
+        mixed_request = dict(self.request, itemId=mixed_item, artifactId=mixed_file.name)
+        rejected = handle('inspect', mixed_request)
+        self.assertEqual('REVIEW', rejected['status'])
+        self.assertIn('无法确认书库类型', str(rejected['details']['issues']))

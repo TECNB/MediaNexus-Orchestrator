@@ -241,6 +241,7 @@ def classify(archive, opf, pages, menus, state, report):
     metadata = xml(archive, opf).find('{*}metadata')
     content = [page for path, page in pages.items() if path not in menus]
     illustrated = sum(bool(page[3]) for page in content)
+    image_only = sum(bool(page[3]) and not page[4] for page in content)
     has_identity = (any(node.get('id') == 'KSBN' for node in metadata.findall('{*}identifier'))
                     or any('kxo.moe' in text(node).lower() for node in metadata.findall('{*}source')))
     fixed = any(node.get('property') == 'rendition:layout' and text(node) == 'pre-paginated'
@@ -262,7 +263,7 @@ def classify(archive, opf, pages, menus, state, report):
     chapters = [page for page in content if page[4] and page[0]]
     novel = any(re.search('小说|小說|novel|fiction', text(node), re.I)
                 for node in metadata.findall('{*}subject') + metadata.findall('{*}type'))
-    if (not fixed and not comic and menus and illustrated * 2 < len(content)
+    if (not fixed and not comic and menus and image_only * 2 < len(content)
             and (len(chapters) >= 2 or (novel and any(page[4] for page in content)))):
         report['checks'].append('小说库：已核对文字章节或小说分类、目录和阅读顺序')
         return 'novels', None
