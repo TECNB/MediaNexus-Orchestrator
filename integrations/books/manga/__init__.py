@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -526,19 +526,38 @@ def receipt(payload):
 
 
 def authorize(page, payload, check_gate):
-    book, volume = selection(page, payload, for_charge=True)
-    require(re.search('登出|退出登录|退出登錄', page.locator('body').inner_text()))
-    guard_results(page)
-    check_gate()
-    response = page.request.get(f'{ORIGIN}/getdownurl.php?b={book}&v={volume}&mobi=2&vip=0&json=1',
-                                max_redirects=0, max_retries=0, timeout=35000)
+    stage = 'LOGIN'
     try:
-        require(response.status == 200 and len(response.body()) <= 32768)
-        url = json.loads(response.body())['url']
-        require(isinstance(url, str) and 0 < len(url) <= 32768)
-        return url
-    finally:
+        check_login(page)
+        stage = 'SELECTION'
+        book, volume = selection(page, payload, for_charge=True)
+        guard_results(page)
+        stage = 'GRANT'
+        check_gate()
+        stage = 'RESPONSE_UNKNOWN'
+        response = page.request.get(f'{ORIGIN}/getdownurl.php?b={book}&v={volume}&mobi=2&vip=0&json=1',
+                                    max_redirects=0, max_retries=0, timeout=35000)
+        try:
+            status = response.status
+            stage = 'HTTP_REJECTED'
+            require(status == 200)
+            stage = 'RESPONSE_UNKNOWN'
+            body = response.body()
+            stage = 'RESPONSE_INVALID'
+            require(len(body) <= 32768)
+            url = json.loads(body)['url']
+            require(isinstance(url, str) and 0 < len(url) <= 32768)
+        except Exception:
+            with suppress(Exception):
+                response.dispose()
+            raise
+        stage = 'CLEANUP'
         response.dispose()
+        print('KXO_AUTHORIZE RESPONSE_VALID', file=sys.stderr, flush=True)
+        return url
+    except Exception:
+        print('KXO_AUTHORIZE_FAILED', stage, file=sys.stderr, flush=True)
+        raise
 
 
 def sync_directory(directory):

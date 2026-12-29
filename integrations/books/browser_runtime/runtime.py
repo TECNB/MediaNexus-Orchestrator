@@ -198,6 +198,7 @@ def kxo_dispatch(stream, context=None, *, gate=None):
     else:
         if action == 'authorize':
             from .bridge import ingest_approved
+            print('KXO_AUTHORIZE PRECHECK', file=sys.stderr, flush=True)
             require(context is not None and gate is not None and os.environ.get('BOOKS_BROWSER_SOURCE') == 'KXO'
                     and os.environ.get('BOOKS_READ_ONLY') == 'true' and isinstance(value, str)
                     and re.fullmatch(r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', value) and ingest_approved())
@@ -213,11 +214,11 @@ def kxo_dispatch(stream, context=None, *, gate=None):
             with (manga.session() if context is None else kxo_request_page(context)) as page:
                 if action == 'search':
                     return manga.search(page, payload['query'])
+                if action == 'authorize':
+                    return manga.authorize(page, payload, check_grant)
                 manga.check_login(page)
                 if action == 'volumes' and 'candidateId' in payload:
                     return manga.candidate_detail(page, payload['candidateId'])
-                if action == 'authorize':
-                    return manga.authorize(page, payload, check_grant)
                 return {'available': True} if action == 'status' else manga.detail(page, payload['bookId'])
 
         try:

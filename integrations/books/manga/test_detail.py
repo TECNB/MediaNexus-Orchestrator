@@ -147,6 +147,6 @@ class DetailTest(unittest.TestCase):
         with patch.object(manga, 'visit'), self.assertRaises(ValueError) as caught:
             manga.authorize(self.page, dict(source='KXO', itemId='KXO:42:7054'), grant)
         self.assertNotIsInstance(caught.exception, checks.Failure)
-        self.login.assert_not_called()
+        self.login.assert_called_once_with(self.page)
         grant.assert_not_called()
         self.page.request.get.assert_not_called()

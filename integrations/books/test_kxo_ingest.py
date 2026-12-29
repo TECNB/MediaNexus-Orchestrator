@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from . import manga, worker
-from .browser_runtime import bridge, runtime
+from .browser_runtime import bridge, checks, runtime
 from .inspection import epub, test_inspection, test_refresh
 from .manga.inventory import Snapshot
 from .manga.test_detail import DOUBLE_ROW
@@ -17,6 +17,19 @@ from .manga.test_search import SearchPage, card
 
 
 class CandidateIngestTest(unittest.TestCase):
+    def test_login_conflict_stops_before_selection_and_request(self):
+        page = SearchPage()
+        page.controls['/my.php'] = '登入'
+        page.request = Mock()
+        grant = Mock()
+        with patch('sys.stderr', new_callable=io.StringIO) as log, self.assertRaises(checks.Failure) as caught:
+            manga.authorize(page, dict(source='KXO', itemId='KXO:42:7054'), grant)
+        self.assertEqual(caught.exception.code, 'LOGIN_REQUIRED')
+        self.assertEqual([path for path, _ in page.visits], ['/my.php'])
+        self.assertIn('KXO_AUTHORIZE_FAILED LOGIN\n', log.getvalue())
+        grant.assert_not_called()
+        page.request.get.assert_not_called()
+
     def test_candidate_double_row_to_one_resident_authorization(self):
         gate = runtime.KxoGate(lambda ticket: (True, True))
         ticket = gate.begin()
@@ -33,13 +46,20 @@ class CandidateIngestTest(unittest.TestCase):
             page = SearchPage(card('A1', '合成一'), card('B2', '合成二'))
             page.visits = visits
             page.identity = dict(ids=['42', '42'], references=['42'])
-            page.bodies['/my.php'] = '登出 VIP開通日期 未知 VIP期限至 未知 VIP額度：每月 本月已用VIP額度：1.0M VIP每月額度：31.0M 剩餘：30.0M'
+            page.bodies['/my.php'] = '退出登錄 VIP開通日期 未知 VIP期限至 未知 VIP額度：每月 本月已用VIP額度：1.0M VIP每月額度：31.0M 剩餘：30.0M'
             page.request = request
             page.set_default_timeout = Mock()
             page.close = Mock()
-            locator = page.locator
-            page.locator = lambda selector: (Mock(evaluate_all=extract) if selector == 'input[name="checkbox_vol"]:visible'
-                                             else locator(selector))
+            original_locator = page.locator
+
+            def locator(selector):
+                if selector == 'body' and page.url.startswith(manga.ORIGIN + '/c/'):
+                    return Mock(inner_text=lambda: 'EPUB 卷列表 剩餘：30.0M')
+                if selector == 'input[name="checkbox_vol"]:visible':
+                    return Mock(evaluate_all=extract)
+                return original_locator(selector)
+
+            page.locator = locator
             return page
 
         context = Mock()
@@ -75,8 +95,11 @@ class CandidateIngestTest(unittest.TestCase):
                 self.assertTrue(worker.execute('manga', 'validate', choice)['available'])
                 request.get.assert_not_called()
                 task = dict(source='KXO', taskId='synthetic', itemId=item, replaceExisting=False)
-                with self.assertRaisesRegex(TimeoutError, 'synthetic stop'):
+                start = len(visits)
+                with patch('sys.stderr', new_callable=io.StringIO) as log, self.assertRaisesRegex(TimeoutError, 'synthetic stop'):
                     worker.execute('manga', 'download', task)
+                self.assertEqual([path for path, _ in visits[start:]], ['/my.php', '/c/42.htm'])
+                self.assertEqual(log.getvalue(), 'KXO_AUTHORIZE PRECHECK\nKXO_AUTHORIZE RESPONSE_VALID\n')
                 with self.assertRaises(ValueError):
                     worker.execute('manga', 'download', task)
                 self.assertEqual(actions[-3:], [('volumes', {'candidateId': 'B2'}), ('volumes', '42'), ('authorize', item)])
@@ -100,7 +123,7 @@ class ManualKxoTest(unittest.TestCase):
         self.catalog = dict(remainingBytes=5000, volumes=[dict(itemId=self.item, stock='MISSING', sizeBytes=4000)])
         self.context = Mock()
         self.page = self.context.new_page.return_value
-        self.page.locator.return_value.inner_text.return_value = '登出'
+        self.page.locator.return_value.inner_text.return_value = 'EPUB 卷列表 剩餘：30.0M'
         response = self.page.request.get.return_value
         response.status = 200
         response.body.return_value = b'{"url":"https://assets.invalid/private"}'
@@ -180,13 +203,37 @@ class ManualKxoTest(unittest.TestCase):
         with patch.object(bridge, 'ingest_approved', return_value=False), self.assertRaises(ValueError):
             self.dispatch('KXO', 'authorize', self.item)
         self.context.new_page.assert_not_called()
-        self.page.request.get.side_effect = TimeoutError
-        with self.assertRaises(TimeoutError):
+        self.page.request.get.side_effect = TimeoutError('synthetic private error')
+        with patch('sys.stderr', new_callable=io.StringIO) as log, self.assertRaises(TimeoutError):
             worker.execute('manga', 'download', self.request)
+        self.assertEqual(log.getvalue(), 'KXO_AUTHORIZE PRECHECK\nKXO_AUTHORIZE_FAILED RESPONSE_UNKNOWN\n')
+        self.assertEqual(self.gate.phase, 'paused')
         for action in ('receipt', 'download'):
             with self.assertRaises(ValueError):
                 worker.execute('manga', action, self.request)
         self.assertEqual(self.page.request.get.call_count, 1)
+
+    def test_revoked_grant_stops_before_request(self):
+        with patch.object(bridge, 'ingest_approved', side_effect=[True, False]), \
+                patch('sys.stderr', new_callable=io.StringIO) as log, self.assertRaises(ValueError):
+            self.dispatch('KXO', 'authorize', self.item)
+        self.assertEqual(log.getvalue(), 'KXO_AUTHORIZE PRECHECK\nKXO_AUTHORIZE_FAILED GRANT\n')
+        self.assertEqual(self.gate.phase, 'paused')
+        self.page.request.get.assert_not_called()
+
+    def test_invalid_response_cannot_recharge_or_leak(self):
+        response = self.page.request.get.return_value
+        response.body.return_value = b'not-json synthetic private body'
+        response.dispose.side_effect = RuntimeError('synthetic cleanup error')
+        with patch('sys.stderr', new_callable=io.StringIO) as log, self.assertRaises(json.JSONDecodeError):
+            worker.execute('manga', 'download', self.request)
+        self.assertEqual(log.getvalue(), 'KXO_AUTHORIZE PRECHECK\nKXO_AUTHORIZE_FAILED RESPONSE_INVALID\n')
+        self.assertEqual(self.gate.phase, 'paused')
+        response.dispose.assert_called_once_with()
+        for action in ('receipt', 'download'):
+            with self.assertRaises(ValueError):
+                worker.execute('manga', action, self.request)
+        self.page.request.get.assert_called_once()
 
     def test_wrong_ksbn_stops_before_inspection_and_cannot_recharge(self):
         sample = self.root / 'other.epub'
