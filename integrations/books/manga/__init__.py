@@ -28,7 +28,9 @@ except ModuleNotFoundError as missing:
 
 
 ORIGIN = 'https://kxo.moe'
-COVER_URL = re.compile(r'https://kmimg\.moex\.ink/cover/sigl/[0-9]{3}/[0-9]{3}/[a-zA-Z0-9]{32}\.jpg!cover_l')
+COVER_URL = re.compile(
+    r'https://kmimg\.moex\.ink/cover/sigl/[0-9a-fA-F]{3}/[0-9a-fA-F]{3}/[a-zA-Z0-9]{32}\.(?:jpg|jpeg|png|webp)!cover_l(?:\?sign=[A-Za-z0-9_-]{1,128})?'
+)
 
 
 def _route_kxo(route):
@@ -205,10 +207,10 @@ def search(page, query):
                 if (!covers) continue;
                 [box.style.backgroundImage, getComputedStyle(box).backgroundImage,
                     box.src, box.dataset?.original, box.dataset?.src, box.dataset?.background, box.dataset?.bg]
-                    .filter(value => value && value.length <= 140)
+                    .filter(value => value && value.length <= 260)
                     .map(value => /^url\(["']?([^"'()]+)["']?\)$/.exec(value)?.[1] ?? value)
                     .map(value => value.startsWith('//') ? 'https:' + value : value)
-                    .filter(value => value.endsWith('!cover_l') && value.length <= 128)
+                    .filter(value => value.split('?', 1)[0].endsWith('!cover_l') && value.length <= 240)
                     .forEach(value => covers.add(value));
             }
             return {empty, anchors: links.map(link => {
@@ -378,7 +380,8 @@ def detail_covers(page):
     try:
         values = page.evaluate('''() => Array.from(document.querySelectorAll('meta[property="og:image"], img.img_book'),
             element => element.getAttribute(element.tagName === 'META' ? 'content' : 'src'))
-            .filter(value => value?.endsWith('!cover_l') && value.length <= 128)''')
+            .map(value => value?.startsWith('//') ? 'https:' + value : value)
+            .filter(value => value && value.split('?', 1)[0].endsWith('!cover_l') && value.length <= 240)''')
     except PlaywrightError:
         return set()
     return cover_urls(values)
@@ -469,13 +472,15 @@ def cover(url):
     resolved = ipaddress.ip_address(address)
     require(resolved.is_global and not resolved.is_multicast)
     limit = 1024**2
+    target = parts.path + ('?' + parts.query if parts.query else '')
     connection = http.client.HTTPSConnection(parts.hostname, timeout=4)
     try:
         with socket.create_connection((address, 443), timeout=4) as raw:
             connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=parts.hostname)
-            connection.request('GET', parts.path, headers={'Accept': 'image/jpeg'})
+            connection.request('GET', target, headers={'Accept': 'image/jpeg, image/png, image/webp'})
             with connection.getresponse() as response:
-                require(response.status == 200 and response.headers.get_content_type() == 'image/jpeg'
+                content_type = response.headers.get_content_type()
+                require(response.status == 200 and content_type in ('image/jpeg', 'image/png', 'image/webp')
                         and response.headers.get('Content-Encoding', 'identity') == 'identity')
                 length = response.length
                 require(length is None or 0 < length <= limit)
@@ -483,7 +488,12 @@ def cover(url):
                 require(0 < len(image) <= limit and (length is None or length == len(image)))
     finally:
         connection.close()
-    require(image.startswith(b'\xff\xd8\xff') and image.endswith(b'\xff\xd9'))
+    if content_type == 'image/jpeg':
+        require(image.startswith(b'\xff\xd8\xff') and image.endswith(b'\xff\xd9'))
+    elif content_type == 'image/png':
+        require(image.startswith(b'\x89PNG\r\n\x1a\n') and image.endswith(b'IEND\xaeB`\x82'))
+    else:
+        require(len(image) >= 12 and image.startswith(b'RIFF') and image[8:12] == b'WEBP')
     return {'base64': base64.b64encode(image).decode('ascii')}
 
 

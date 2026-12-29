@@ -11,6 +11,7 @@ from ..browser import checks
 
 
 FIRST = 'https://kmimg.moex.ink/cover/sigl/001/002/' + 'a' * 32 + '.jpg!cover_l'
+SIGNED = 'https://kmimg.moex.ink/cover/sigl/b55/ec4/b55ec410f5231c16f80fb11d7f9c6a28.jpg!cover_l?sign=d93bbfa75b211304-2066832000-kmoe-0-0'
 SECOND = FIRST.replace('aaaa', 'bbbb')
 BACKGROUND = FIRST.replace('!cover_l', '!bgimg')
 
@@ -184,6 +185,28 @@ class CoversAndSearchTest(unittest.TestCase):
             self.assertEqual(manga.cover(FIRST), {'base64': base64.b64encode(image).decode('ascii')})
             connect.assert_called_once_with(('1.1.1.1', 443), timeout=4)
             tls.return_value.wrap_socket.assert_called_once()
+
+    def test_signed_hex_path_and_png_cover_are_supported(self):
+        page = SearchPage(dict(card('25834', '爆笑校園'), covers=[SIGNED]))
+        books = query(page, 'search', {'query': '爆笑校园'})['books']
+        self.assertEqual(books, [dict(bookId='25834', title='爆笑校園', coverUrl=SIGNED)])
+
+        png = b'\x89PNG\r\n\x1a\n' + b'fixture' + b'IEND\xaeB`\x82'
+        with patch.object(manga.socket, 'gethostbyname', return_value='1.1.1.1'), \
+                patch.object(manga.socket, 'create_connection'), patch.object(manga.ssl, 'create_default_context'), \
+                patch.object(manga.http.client, 'HTTPSConnection') as http:
+            connection = http.return_value
+            reply = connection.getresponse.return_value.__enter__.return_value
+            reply.status, reply.length = 200, len(png)
+            reply.headers.get_content_type.return_value = 'image/png'
+            reply.headers.get.return_value = 'identity'
+            reply.read.return_value = png
+            self.assertEqual(manga.cover(SIGNED), {'base64': base64.b64encode(png).decode('ascii')})
+            requested_target = connection.request.call_args.args[1]
+            self.assertEqual(
+                requested_target,
+                '/cover/sigl/b55/ec4/b55ec410f5231c16f80fb11d7f9c6a28.jpg!cover_l?sign=d93bbfa75b211304-2066832000-kmoe-0-0',
+            )
 
 
 if __name__ == '__main__':
