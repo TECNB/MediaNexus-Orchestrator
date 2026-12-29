@@ -15,10 +15,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 if __package__:
-    from . import java_upgrade, maintenance
+    from . import frozen, java_upgrade, maintenance
     from .browser_runtime import handoff, resident
 else:
-    import java_upgrade, maintenance
+    import frozen, java_upgrade, maintenance
     from browser_runtime import handoff, resident
 
 
@@ -584,10 +584,13 @@ def ingest_plan(mode, owners, previous):
     if manual:
         write_capability(owner)
         check_stage(initialize=not previous, preview=True)
+        if not previous and not frozen.task() and KXO_STAGE.exists():
+            require(not any(entry.is_dir() or entry.is_symlink() for entry in KXO_STAGE.iterdir()),
+                    'unresolved stage requires explicit frozen maintenance')
     return owner, manual
 
 
-def verify_consumers(owners):
+def verify_consumers(owners, *, released=False):
     selected = source_list(owners)
     java = live(JAVA)['Config']['Env']
     require([item for item in java if item.startswith('BOOKS_BROWSER_SOURCES=')] == ['BOOKS_BROWSER_SOURCES=' + selected],
@@ -600,7 +603,9 @@ def verify_consumers(owners):
     manual = label == 'kxo-manual'
     require(label in ('readonly', 'kxo-manual') and (not manual or 'KXO' in selected.split(',')), 'unknown worker')
     for env in (java, worker['Config']['Env']):
-        require([item for item in env if item.startswith(MANUAL + '=')] == ([MANUAL + '=true'] if manual else []),
+        frozen_java = env is java and not released and frozen.task() and (os.path.lexists(SITE / frozen.RECORD)
+                      or os.path.lexists(SITE / java_upgrade.PENDING))
+        require([item for item in env if item.startswith(MANUAL + '=')] == ([MANUAL + '=true'] if manual and not frozen_java else []),
                 'manual worker configuration drift')
     if manual:
         require([item for item in java if item.startswith('BOOKS_MANGA_CRON=')] == ['BOOKS_MANGA_CRON=-'],
@@ -647,6 +652,7 @@ def check_owners(mode):
 
 
 def release_plan(mode):
+    frozen.guard(sys.modules[__name__], mode)
     if mode in maintenance.MODES:
         return maintenance.plan(sys.modules[__name__], mode)
     maintenance.unlocked(SITE)
@@ -746,6 +752,7 @@ def install(backend, frontend, mode, owner_revision=None):
 
 def install_guarded(backend, frontend, mode, owner_revision, guards):
     require(mode == os.environ.get('BOOKS_HANDOFF'), 'browser selection mismatch')
+    frozen.guard(sys.modules[__name__], mode)
     require(mode not in ('true', 'KXO'), 'KXO requires explicit resident preparation')
     permanent = mode in ('KXO_SMOKE', 'KXO_PREPARE', 'KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK')
     maintaining = mode in maintenance.MODES
@@ -771,6 +778,8 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
         maintenance.unlocked(SITE)
     if mode == 'JAVA_UPGRADE':
         require(owner_revision is None, 'unexpected transition')
+        if frozen.task():
+            return java_upgrade.upgrade(sys.modules[__name__], backend, frontend, guards=guards)
         return java_upgrade.upgrade(sys.modules[__name__], backend, frontend)
     if mode == 'KXO_SMOKE':
         with tempfile.TemporaryDirectory(dir='/run') as assets:
@@ -871,6 +880,10 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
     token = secrets.token_hex(32)
     approvals = ExitStack()
     created_grant = None
+    thaw = bool(frozen.task() and mode == 'INGEST_ENABLE')
+    committing = False
+    if thaw:
+        frozen.guard(sys.modules[__name__], mode)
     if was_manual:
         recheck(kept)
         guards.enter_context(maintenance.admission(sys.modules[__name__], kept))
@@ -948,14 +961,22 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
             run('docker', 'exec', current_worker['Id'], 'python', '-B', '-c',
                 'from integrations.books import worker; from integrations.books.browser_runtime import bridge; '
                 'raise SystemExit(0 if callable(worker.manual_kxo) and callable(bridge.authorize_volume) else 1)', timeout=10)
+            if thaw:
+                run('docker', 'exec', current_worker['Id'], 'python', '-B', '-c',
+                    'from integrations.books import worker; '
+                    'raise SystemExit(not (callable(worker.redownload) and callable(worker.redownload_status) '
+                    'and {"redownload", "redownloadStatus"} <= worker.ACTIONS["manga"]))', timeout=10)
         configuring = True
         capability = 'BOOKS_KXO_MANUAL_INGEST=true\nBOOKS_STAGE_SECONDS=310\n' if manual else ''
+        initial = '' if thaw else capability
         atomic(SITE / 'books.env', (f'BOOKS_WORKER_TOKEN={token}\nBOOKS_READ_ONLY=true\nBOOKS_MANGA_CRON=-\n'
-                                    f'BOOKS_BROWSER_SOURCES={sources}\nBOOKS_QUERY_SECONDS=50\n{capability}').encode())
+                                    f'BOOKS_BROWSER_SOURCES={sources}\nBOOKS_QUERY_SECONDS=50\n{initial}').encode())
         atomic(SITE / 'compose.yaml', config)
         images = before['images.env'].replace(old[JAVA].encode(), java.encode()).replace(old[WEB].encode(), web.encode())
         atomic(SITE / 'images.env', images)
         run(*COMPOSE, 'config', '--quiet')
+        if frozen.task():
+            frozen.check_config(sys.modules[__name__])
         if maintaining:
             operation.stage_target(java, web, worker)
         for service, image in [(JAVA, java), (WEB, web)]:
@@ -965,6 +986,8 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
             switch(service, image)
         healthy(JAVA, java)
         require(verify_consumers(active) == manual, 'manual capability drift')
+        if frozen.task():
+            frozen.verify(sys.modules[__name__], live(JAVA))
         if owners:
             confirm_admin(folder, owners, backend)
         recheck(kept)
@@ -981,13 +1004,22 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
                     os.fchmod(stream.fileno(), 0o444)
                     os.fsync(stream.fileno())
             require(grant_present(grant_owner), 'manual grant revoked')
+        if frozen.task() and mode == 'KXO_FINISH':
+            committing = True
         approvals.close()
+        if committing:
+            frozen.finish_verified(sys.modules[__name__])
+        if thaw:
+            maintenance.sync_directory(grant_owner.directory)
+            decision = frozen.prepare_release(sys.modules[__name__], java)
+            committing = True
+            frozen.release(sys.modules[__name__], decision, capability)
         if was_manual and not manual and grant_present(grant_owner):
             (grant_owner.directory / 'manual-ingest').unlink()
         if maintaining:
             operation.switched(active)
     except BaseException:
-        if (maintaining and operation.committing) or isinstance(sys.exc_info()[1], subprocess.TimeoutExpired):
+        if committing or (maintaining and operation.committing) or isinstance(sys.exc_info()[1], subprocess.TimeoutExpired):
             print('KXO_MAINTENANCE_RECONCILE_REQUIRED', flush=True)
             raise
         if created_grant is not None:

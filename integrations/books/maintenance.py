@@ -11,9 +11,11 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 if __package__:
+    from . import frozen
     from .maintenance_db import check_database, java_process
     from .browser_runtime import manual_control, resident
 else:
+    import frozen
     from maintenance_db import check_database, java_process
     from browser_runtime import manual_control, resident
 
@@ -37,8 +39,17 @@ def digest(value):
 
 
 @contextmanager
-def admission(api, owners, *, preview=False):
+def admission(api, owners, *, preview=False, image=None):
     java = api.live(api.JAVA)
+    if frozen.task() and image is None:
+        record = frozen.read(api)
+        owner, = owners
+        require(record['new'] == generation(java) and record['owner'] == owner.accepted
+                and api.grant_present(owner) and record['dependencies'] == api.java_upgrade.dependencies(api, owner),
+                'frozen Java baseline changed')
+        check_work(api, owners, manual=True)
+        yield
+        return
     process = java_process(api, java)
     gate = process / 'root/tmp/books-kxo-admission-v1'
     info = gate.lstat()
@@ -50,12 +61,18 @@ def admission(api, owners, *, preview=False):
         require(os.path.samestat(info, os.fstat(lease.fileno())), 'admission gate changed')
         if not preview:
             fcntl.lockf(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        worker = check_work(api, owners, manual=True)
+        proof = None
+        if image is not None:
+            require(frozen.task() and not preview, 'explicit frozen task required')
+            proof = frozen.snapshot(api, java, image)
+            worker = idle_worker(api)
+        else:
+            worker = check_work(api, owners, manual=True)
         current = api.live(api.JAVA)
         require(current['Id'] == java['Id'] and current['State']['StartedAt'] == java['State']['StartedAt']
                 and os.path.samestat(info, gate.lstat()) and api.docker('inspect', api.WORKER)['Id'] == worker,
                 'admission generation changed')
-        yield
+        yield proof
 
 
 def check_work(api, owners, *, manual=False):
@@ -69,6 +86,9 @@ def check_work(api, owners, *, manual=False):
         expected = 'true' if manual and key == 'BOOKS_KOMGA_ALLOW_SCAN' else 'false'
         require([item for item in broker['Config']['Env'] if item.startswith(key + '=')] == [key + '=' + expected],
                 'shelf capability drift')
+    if frozen.task():
+        frozen.verify(api, java)
+        return idle_worker(api)
     api.check_stage()
     for entry in api.KXO_STAGE.iterdir():
         info = entry.lstat()
@@ -77,6 +97,10 @@ def check_work(api, owners, *, manual=False):
                 and info.st_uid == info.st_gid == 1001 and stat.S_IMODE(info.st_mode) == 0o600,
                 'reconcile persistent intents before maintenance')
     check_database(api, java)
+    return idle_worker(api)
+
+
+def idle_worker(api):
     worker = api.docker('inspect', api.WORKER)
     net = Path('/proc') / str(worker['State']['Pid']) / 'net'
     states = [row.split()[3] for table in ('tcp', 'tcp6') for row in (net / table).read_text().splitlines()[1:]

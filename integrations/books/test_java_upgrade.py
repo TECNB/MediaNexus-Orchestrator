@@ -1,8 +1,9 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -94,3 +95,56 @@ class UpgradeTests(unittest.TestCase):
             self.upgrade()
         self.assertEqual(json.loads((self.site / upgrade.PENDING).read_bytes())['phase'], 'SWITCHING')
         self.assertEqual(self.api.run.call_count, 3)
+
+    def frozen_setup(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, BOOKS_PRESERVE_TASK='11111111-1111-4111-8111-111111111111'))
+        stack.enter_context(patch.object(upgrade.frozen, 'BASE', upgrade.BASE))
+        stack.enter_context(patch.object(upgrade.frozen, 'WEB_BASE', upgrade.BASE))
+        self.owner.revision = upgrade.BASE
+        self.books = self.site / 'books.env'
+        self.books.write_text('BOOKS_READ_ONLY=true\nBOOKS_MANGA_CRON=-\nBOOKS_KXO_MANUAL_INGEST=true\n')
+        for item in (self.new, self.restored):
+            item['Config']['Env'] = ['BOOKS_READ_ONLY=true', 'BOOKS_MANGA_CRON=-']
+        stack.enter_context(patch.object(upgrade.maintenance, 'versions', return_value=['new', upgrade.BASE]))
+        stack.enter_context(patch.object(upgrade, 'dependencies', side_effect=lambda *args: [
+            upgrade.hashlib.sha256(self.books.read_bytes()).hexdigest(), 'compose']))
+        self.admit = stack.enter_context(patch.object(upgrade.maintenance, 'admission', return_value=nullcontext('proof')))
+        stack.enter_context(patch.object(upgrade.maintenance, 'idle_worker'))
+        stack.enter_context(patch.object(upgrade.frozen, 'check_config'))
+        self.snapshot = stack.enter_context(patch.object(upgrade.frozen, 'snapshot', return_value='proof'))
+        return stack
+
+    def test_frozen_switch_and_late_submission(self):
+        guards = self.frozen_setup()
+        self.admit.side_effect = RuntimeError('late submit')
+        with self.assertRaisesRegex(RuntimeError, 'late submit'):
+            upgrade.upgrade(self.api, 'new', upgrade.BASE, guards=guards)
+        self.assertFalse(any(call.args[0] == 'docker' for call in self.api.run.call_args_list))
+        self.assertIn('MANUAL_INGEST', self.books.read_text())
+        self.admit.side_effect = None
+        upgrade.upgrade(self.api, 'new', upgrade.BASE, guards=guards)
+        self.assertNotIn('MANUAL_INGEST', self.books.read_text())
+        record = json.loads((self.site / upgrade.frozen.RECORD).read_bytes())
+        self.assertEqual((record['phase'], record['proof']), ('ACTIVE', 'proof'))
+        self.assertTrue(record['old_exited'])
+        self.assertIn('MANUAL_INGEST', (self.site / record['backup'] / 'books.env').read_text())
+
+    def test_frozen_health_failure_restores_only_readonly(self):
+        guards = self.frozen_setup()
+        self.api.healthy.side_effect = [None, RuntimeError('health'), None]
+        with self.assertRaisesRegex(RuntimeError, 'health'):
+            upgrade.upgrade(self.api, 'new', upgrade.BASE, guards=guards)
+        self.assertIs(self.current, self.restored)
+        self.assertNotIn('MANUAL_INGEST', self.books.read_text())
+        self.assertEqual(json.loads((self.site / upgrade.PENDING).read_bytes())['phase'], 'RESTORED')
+
+    def test_changed_proof_stays_readonly_reconcile(self):
+        guards = self.frozen_setup()
+        self.snapshot.return_value = 'drift'
+        with self.assertRaisesRegex(RuntimeError, 'evidence drift'):
+            upgrade.upgrade(self.api, 'new', upgrade.BASE, guards=guards)
+        self.assertNotIn('MANUAL_INGEST', self.books.read_text())
+        self.assertFalse((self.site / upgrade.frozen.RECORD).exists())
+        self.assertEqual(json.loads((self.site / upgrade.PENDING).read_bytes())['phase'], 'VERIFYING')

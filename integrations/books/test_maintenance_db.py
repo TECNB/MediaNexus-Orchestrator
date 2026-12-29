@@ -50,6 +50,25 @@ class DatabaseTests(unittest.TestCase):
         self.assertNotIn('jdbc:', str(command))
         self.assertNotIn('SELECT', str(command))
 
+    def test_frozen_bootstrap_uses_target_image_and_rejects_legacy_clear(self):
+        self.api.COMPOSE = ['docker', 'compose']
+        self.api.JAVA = 'java-service'
+        image = 'sha256:' + 'a' * 64
+        scope = ('11111111-1111-4111-8111-111111111111', 'KXO:12:34')
+        with self.assertRaises(RuntimeError):
+            database.check_database(self.api, self.java, frozen=scope, image=image)
+        self.reply = 'BOOKS_FROZEN_V1 ' + 'b' * 64
+        self.assertEqual(database.check_database(self.api, self.java, frozen=scope, image=image), 'b' * 64)
+        command = self.launches[-1]
+        self.assertIn('--no-deps', command)
+        self.assertIn('--rm', command)
+        self.assertEqual(command[-2:], scope)
+        self.assertNotIn('jdbc:', str(command))
+        self.assertEqual(database.check_database(self.api, self.java, frozen=scope), 'b' * 64)
+        self.assertEqual(self.launches[-1][:3], ('docker', 'exec', 'site'))
+        with self.assertRaises(RuntimeError):
+            database.check_database(self.api, self.java)
+
     def test_duplicate_alias_and_override_rejected_before_exec(self):
         self.java['NetworkSettings']['Networks'][database.NETWORK]['Aliases'].append(self.alias)
         with self.assertRaises(RuntimeError):

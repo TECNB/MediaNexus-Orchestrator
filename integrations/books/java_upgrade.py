@@ -7,9 +7,9 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from . import maintenance, maintenance_db
+    from . import frozen, maintenance, maintenance_db
 else:
-    import maintenance, maintenance_db
+    import frozen, maintenance, maintenance_db
 
 
 BASE = 'f2193afb442fcf9bbdc64ec74f77ac3963236974'
@@ -77,20 +77,39 @@ def verify_baseline(api, owners):
     unique(api, java)
 
 
-def upgrade(api, backend, frontend):
+def compatible_client(before, after):
+    actions = '"validate", "download", "receipt", "redownloadStatus", "redownload")'
+    stages = 'Set.of("download", "redownload", "inspect", "publish", "refresh")'
+    lease = '    public long stageLeaseMs() { return (settings.stageSeconds() + settings.querySeconds() + 10) * 1000L; }\n\n'
+    require(after.count(actions) == after.count(stages) == after.count(lease) == 1
+            and after.replace(actions, '"validate", "download", "receipt")').replace(stages,
+                'Set.of("download", "inspect", "publish", "refresh")').replace(lease, '') == before,
+            'unreviewed worker client protocol')
+
+
+def upgrade(api, backend, frontend, *, guards=None):
+    task = frozen.task()
+    base = frozen.BASE if task else BASE
+    baseline = api.SITE / (frozen.RECORD if task else BASELINE)
     pending = api.SITE / PENDING
-    require(not os.path.lexists(pending) and not os.path.lexists(api.SITE / BASELINE), 'prior Java transition')
+    require(not os.path.lexists(pending) and not os.path.lexists(baseline), 'prior Java transition')
     owner, = api.check_owners('false')
-    require(owner.source == 'KXO' and owner.revision == maintenance.LEGACY, 'unexpected KXO generation')
+    require(owner.source == 'KXO' and owner.revision == (base if task else maintenance.LEGACY), 'unexpected KXO generation')
     java = api.live(api.JAVA)
-    require(all(item['Config']['Labels'][LABEL] == BASE for item in (java, api.docker('inspect', api.WORKER),
-            api.docker('inspect', api.BROKER))) and api.live(api.WEB)['Config']['Labels'][LABEL] == frontend,
+    require(all(item['Config']['Labels'][LABEL] == base for item in (java, api.docker('inspect', api.WORKER),
+            api.docker('inspect', api.BROKER))) and api.live(api.WEB)['Config']['Labels'][LABEL] == (frozen.WEB_BASE if task else frontend),
             'unexpected Java baseline')
     repo = api.ROOT / 'MediaNexus-Orchestrator'
-    require(not api.run('git', '--no-replace-objects', '-C', str(repo), 'diff', '--name-only', BASE, backend, '--',
-            'integrations/books/worker.py', 'integrations/books/inspection', 'integrations/books/browser_runtime/bridge.py',
+    worker_files = [] if task else ['integrations/books/worker.py']
+    git = ('git', '--no-replace-objects', '-C', str(repo))
+    changed = api.run(*git, 'diff', '--name-only', base, backend, '--',
+            *worker_files, 'integrations/books/inspection', 'integrations/books/browser_runtime/bridge.py',
             'src/main/java/com/medianexus/orchestrator/integration/books', 'src/main/java/com/medianexus/orchestrator/mapper/BooksTaskMapper.java',
-            'src/main/java/com/medianexus/orchestrator/service/BooksTaskRunner.java', 'src/main/resources'), 'worker protocol drift')
+            'src/main/java/com/medianexus/orchestrator/service/BooksTaskRunner.java', 'src/main/resources')
+    if changed:
+        require(task and changed == 'src/main/java/com/medianexus/orchestrator/integration/books/BooksWorkerClient.java',
+                'worker protocol drift')
+        compatible_client(*(api.run(*git, 'cat-file', 'blob', revision + ':' + changed) for revision in (base, backend)))
     api.write_capability(owner)
     shared, private = api.bindings()
     require(api.existing_shelf(backend, {**shared, **private}, True), 'shelf drift')
@@ -106,10 +125,22 @@ def upgrade(api, backend, frontend):
     record = dict(old=maintenance.generation(java), owner=owner.accepted, dependencies=dependencies(api, owner),
                   versions=[backend, frontend], database=list(database[2:]))
     image = api.build('medianexus-orchestrator', backend, repo)
+    if task:
+        require(guards is not None and maintenance.versions(api) == [backend, frontend], 'frozen versions drift')
+        books = api.SITE / 'books.env'
+        require(not books.is_symlink() and books.is_file(), 'invalid books config')
+        original = books.read_bytes()
+        flag = b'BOOKS_KXO_MANUAL_INGEST=true\n'
+        require(original.splitlines(keepends=True).count(flag) == 1 and original.count(flag) == 1, 'manual config drift')
+        readonly = original.replace(flag, b'')
+        record['task'] = task
+        record['proof'] = guards.enter_context(maintenance.admission(api, [owner], image=image))
     require(dependencies(api, owner) == record['dependencies'] and path.read_bytes() == before
             and maintenance_db.target(api, api.live(api.JAVA)) == database, 'prebuild drift')
     backup = Path(tempfile.mkdtemp(prefix='before-books-java-', dir=api.SITE))
     api.atomic(backup / 'images.env', before)
+    if task:
+        api.atomic(backup / 'books.env', original)
     maintenance.sync_directory(backup)
     record.update(backup=backup.name, target=image)
 
@@ -124,19 +155,30 @@ def upgrade(api, backend, frontend):
         api.run(*api.COMPOSE, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never', api.JAVA, timeout=100)
         current = api.live(api.JAVA)
         require(current['Image'] == expected and current['Id'] != java['Id'], 'unexpected Java replacement')
+        if task:
+            frozen.readonly(current)
         return current
 
     save('STOPPING')
     stop(api, java, process)
     record['old_exited'] = True
     save('EXITED')
+    if task:
+        require(books.read_bytes() == original, 'books config changed')
+        api.atomic(books, readonly)
+        maintenance.sync_directory(api.SITE)
+        record['dependencies'][-2] = hashlib.sha256(readonly).hexdigest()
+        frozen.check_config(api)
     database_container = api.docker('inspect', 'oracle-mysql')
     require(maintenance.generation(database_container)[:2] == list(database[2:4]), 'database drift')
     try:
         no_connections(database_container, address)
     except RuntimeError:
         save('RESTORING')
-        api.run('docker', 'start', java['Id'], timeout=45)
+        if task:
+            start(before, java['Image'])
+        else:
+            api.run('docker', 'start', java['Id'], timeout=45)
         api.healthy(api.JAVA, java['Image'])
         require(dependencies(api, owner) == record['dependencies'], 'restoration drift')
         save('RESTORED')
@@ -158,6 +200,9 @@ def upgrade(api, backend, frontend):
     require(dependencies(api, owner) == record['dependencies'] and maintenance_db.target(api, api.live(api.JAVA))[2:] == database[2:]
             and maintenance.generation(api.live(api.JAVA)) == record['new'], 'unexpected Java or dependency change')
     unique(api, current)
+    if task:
+        require(frozen.snapshot(api, current) == record['proof'], 'frozen evidence drift after switch')
+        maintenance.idle_worker(api)
     save('ACTIVE')
-    pending.rename(api.SITE / BASELINE)
+    pending.rename(baseline)
     maintenance.sync_directory(api.SITE)

@@ -70,6 +70,27 @@ class BooksMaintenanceCheckTest {
     }
 
     @Test
+    void frozenOnlyAcceptsOneMatchingRowAndAlwaysRollsBack() throws Exception {
+        setup();
+        var query = mock(PreparedStatement.class);
+        when(connection.prepareStatement(BooksMaintenanceCheck.FROZEN)).thenReturn(query);
+        when(query.executeQuery()).thenReturn(rows);
+        String task = "11111111-1111-4111-8111-111111111111";
+        String item = "KXO:12:34";
+        when(rows.next()).thenReturn(true, false, false, true, true);
+        for (int column = 5; column <= 9; column++) when(rows.getString(column)).thenReturn("1");
+        assertTrue(BooksMaintenanceCheck.frozen(connection, "db-host", "service", task, item).matches("[a-f0-9]{64}"));
+        verify(query).setString(1, task);
+        verify(query).setString(2, item);
+        verify(query).setString(eq(3), matches("[a-f0-9]{64}"));
+        for (int count = 0; count < 2; count++) {
+            assertThrows(IllegalStateException.class, () -> BooksMaintenanceCheck.frozen(connection, "db-host", "service", task, item));
+        }
+        verify(statement, times(3)).execute("START TRANSACTION READ ONLY");
+        verify(statement, times(3)).execute("ROLLBACK");
+    }
+
+    @Test
     void rejectsOtherSchemasAndDriverOverrides() {
         String base = "jdbc:mysql://project-db.internal:3306/medianexus";
         assertEquals("project-db.internal", BooksMaintenanceCheck.host(base + "?useUnicode=true&serverTimezone=Asia/Shanghai"));

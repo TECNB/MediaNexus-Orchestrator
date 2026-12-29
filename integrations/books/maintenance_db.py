@@ -89,17 +89,28 @@ def database_ports(process, address):
     return ','.join(map(str, sorted(ports)))
 
 
-def check_database(api, java):
+def check_database(api, java, *, frozen=None, image=None):
     identity = target(api, java)
     process = java_process(api, java)
     ports = database_ports(process, identity[-2])
+    command = ['docker', 'exec', java['Id'], 'java']
+    options = {}
+    if image is not None:
+        require(frozen and re.fullmatch('sha256:[a-f0-9]{64}', image))
+        command = [*api.COMPOSE, '-f', '-', 'run', '--rm', '--no-deps', '--pull', 'never', '-T',
+                   '--entrypoint', 'java', api.JAVA]
+        options['input'] = json.dumps({'services': {api.JAVA: {'image': image}}})
     try:
-        result = api.run('docker', 'exec', java['Id'], 'java', '-XX:-UsePerfData', '-Xmx64m', '-Dloader.main=' + CHECK,
+        result = api.run(*command, '-XX:-UsePerfData', '-Xmx64m', '-Dloader.main=' + CHECK,
                          '-cp', '/app/medianexus-orchestrator.jar', 'org.springframework.boot.loader.launch.PropertiesLauncher',
-                         *identity[-2:], ports, timeout=15, stderr=subprocess.DEVNULL)
+                         *identity[-2:], ports, *(frozen or ()), timeout=25, stderr=subprocess.DEVNULL, **options)
     except subprocess.CalledProcessError:
         raise RuntimeError('Java books check unavailable or blocked; verify readonly baseline') from None
-    if result != 'BOOKS_MAINTENANCE_V1 CLEAR':
+    if frozen:
+        require(re.fullmatch(r'BOOKS_FROZEN_V1 [a-f0-9]{64}', result))
+    elif result != 'BOOKS_MAINTENANCE_V1 CLEAR':
         raise RuntimeError('unresolved tasks, grants or subscriptions; require reviewed Java probe')
     require(target(api, api.live(api.JAVA)) == identity)
     require(java_process(api, java) == process and database_ports(process, identity[-2]) == ports)
+    if frozen:
+        return result.split()[1]
