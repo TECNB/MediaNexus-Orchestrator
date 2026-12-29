@@ -3,7 +3,7 @@ package com.medianexus.orchestrator.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
-import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
+import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import com.medianexus.orchestrator.controller.BooksMangaController;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
@@ -153,7 +153,7 @@ class BooksMangaTest {
         var details = controller.volumes(null, search.books().get(0).candidateId()).data();
         assertEquals(auto, details.preference());
         assertEquals(List.of(fresh), details.catalog().volumes());
-        verify(worker).requireBrowser(BrowserSource.KXO);
+        verify(worker).requireSource(Source.KXO);
         verify(worker).call("manga", "volumes", payload, ResolvedCatalog.class);
         verify(subscriptions).get(7, "42");
         verifyNoMoreInteractions(worker, subscriptions);

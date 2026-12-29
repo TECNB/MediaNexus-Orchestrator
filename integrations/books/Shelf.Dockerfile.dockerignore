@@ -1,7 +1,0 @@
-**
-!inspection/__init__.py
-!inspection/epub.py
-!inspection/shelf.py
-!inspection/refresh.py
-!inspection/authorization.py
-!inspection/broker.py

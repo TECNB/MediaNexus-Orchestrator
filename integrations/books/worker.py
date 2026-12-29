@@ -27,17 +27,19 @@ IDENTIFIERS = {'manga': r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', 'novels': r'no
                'quark': r'[a-f0-9]{64}'}
 NETWORKS = tuple(map(ipaddress.ip_network, ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 MODULE_ENV = {
-    'manga': {'BOOKS_MANGA_ROOT', 'BOOKS_KXO_SOCKET_DIR', 'BOOKS_KXO_MANUAL_INGEST'},
-    'novels': {'BOOKS_NOVELS_PROFILE_ROOT', 'BOOKS_NOVELS_ASSET_HOSTS', 'BOOKS_ZLIBRARY_SOCKET_DIR'},
-    'quark': {'MEDIANEXUS_SMARTSTRM_USERNAME', 'MEDIANEXUS_SMARTSTRM_PASSWORD', 'BOOKS_QUARK_STATE_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_SMARTSTRM_HOST'},
-    'inspection': {'BOOKS_MANGA_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_EVIDENCE_ROOT', 'BOOKS_REFRESH_ROOT', 'BOOKS_KXO_MANUAL_INGEST',
-                   'BOOKS_KOMGA_HOST', 'BOOKS_KOMGA_LIBRARY_ID', 'BOOKS_KOMGA_LIBRARY_ROOT',
-                   'BOOKS_GRIMMORY_HOST', 'BOOKS_GRIMMORY_LIBRARY_ID', 'BOOKS_GRIMMORY_LIBRARY_ROOT'},
+    'manga': {'BOOKS_MANGA_ROOT', 'BOOKS_KXO_CDP_URL'},
+    'novels': {'BOOKS_NOVELS_STATE_ROOT', 'BOOKS_NOVELS_PROFILE_ROOT', 'BOOKS_NOVELS_ASSET_HOSTS', 'BOOKS_ZLIBRARY_CDP_URL'},
+    'quark': {'MEDIANEXUS_SMARTSTRM_USERNAME', 'MEDIANEXUS_SMARTSTRM_PASSWORD', 'BOOKS_QUARK_STATE_ROOT',
+              'BOOKS_NOVEL_ROOT', 'BOOKS_SMARTSTRM_HOST'},
+    'inspection': {'BOOKS_MANGA_ROOT', 'BOOKS_NOVEL_ROOT', 'BOOKS_REFRESH_ROOT', 'BOOKS_AUTH_ROOT',
+                   'BOOKS_KOMGA_HOST', 'BOOKS_KOMGA_LIBRARY_ID', 'BOOKS_KOMGA_LIBRARY_ROOT', 'BOOKS_KOMGA_ALLOW_SCAN',
+                   'BOOKS_GRIMMORY_HOST', 'BOOKS_GRIMMORY_LIBRARY_ID', 'BOOKS_GRIMMORY_LIBRARY_ROOT', 'BOOKS_GRIMMORY_ALLOW_SCAN',
+                   'BOOKS_SUWAYOMI_HOST'},
 }
 
 
 def isolate_environment(module):
-    allowed = MODULE_ENV[module] | {'BOOKS_STAGING_ROOT', 'BOOKS_READ_ONLY'}
+    allowed = MODULE_ENV[module] | {'BOOKS_STAGING_ROOT'}
     for key in tuple(os.environ):
         if key.startswith(('BOOKS_', 'MEDIANEXUS_SMARTSTRM_', 'KXO_')) and key not in allowed:
             os.environ.pop(key)
@@ -76,11 +78,10 @@ def check_selection(adapter, module, payload):
             matches = [entry for entry in catalog['volumes'] if entry['itemId'] == item]
             if len(matches) != 1 or matches[0]['stock'] != expected:
                 return {'available': False}
-            if os.environ.get('BOOKS_KXO_MANUAL_INGEST') == 'true':
-                size = matches[0].get('sizeBytes')
-                if type(size) is not int or type(balance) is not int or not 0 < size <= balance:
-                    return {'available': False}
-                balance -= size
+            size = matches[0].get('sizeBytes')
+            if type(size) is not int or type(balance) is not int or not 0 < size <= balance:
+                return {'available': False}
+            balance -= size
             keys.append(digest(item))
     else:
         for item in items:
@@ -117,7 +118,7 @@ def acquire(adapter, module, action, payload, folder):
         return {'artifactId': path.name, 'sizeBytes': path.stat().st_size}
     require(not (folder / expected).exists() and not (folder / expected).is_symlink())
     if module == 'manga':
-        require(os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK) and adapter.ingest_approved())
+        require(os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK))
     with marker.open('x', encoding='ascii') as stream:
         stream.write(digest(payload))
         stream.flush()
@@ -132,8 +133,7 @@ def acquire(adapter, module, action, payload, folder):
 
 def redownload_status(original, folder):
     from . import manga
-    from .browser_runtime import bridge
-    require(bridge.ingest_approved() and os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK))
+    require(os.access(directory('BOOKS_MANGA_ROOT'), os.W_OK | os.X_OK))
     directory_info = folder.lstat()
     require(stat.S_ISDIR(directory_info.st_mode) and directory_info.st_uid == os.geteuid()
             and stat.S_IMODE(directory_info.st_mode) == 0o700)
@@ -160,14 +160,13 @@ def redownload_status(original, folder):
 
 def redownload(payload, folder):
     from . import manga
-    from .browser_runtime import bridge
     original = {key: payload[key] for key in ('taskId', 'itemId', 'source', 'replaceExisting')}
     require(set(payload) == set(original) | {'ownerId', 'version', 'acceptDuplicateCharge'}
             and payload['acceptDuplicateCharge'] is True and type(payload['ownerId']) is int and payload['ownerId'] > 0
             and type(payload['version']) is int and payload['version'] > 0)
     state = redownload_status(original, folder)
     if state == 'RECOVER':
-        return acquire(bridge, 'manga', 'receipt', original, folder)
+        return acquire(manga, 'manga', 'receipt', original, folder)
     require(state == 'AVAILABLE')
     audit = dict(intent=digest(original), actor=digest([original['taskId'], payload['ownerId']]),
                  version=payload['version'], acceptDuplicateCharge=True, confirmedAtMs=time.time_ns() // 1_000_000)
@@ -178,8 +177,7 @@ def redownload(payload, folder):
             stream.flush()
             os.fsync(stream.fileno())
         manga.sync_directory(folder)
-        require(bridge.ingest_approved())
-        return manga.fetch_volume(original, bridge.authorize_volume, target)
+        return manga.fetch_volume(original, manga.authorize_volume_for(original), target)
 
 
 def inspect_stage(adapter, action, payload, folder):
@@ -196,56 +194,24 @@ def inspect_stage(adapter, action, payload, folder):
     return result
 
 
-def manual_kxo(module, action, payload):
-    if os.environ.get('BOOKS_KXO_MANUAL_INGEST') != 'true' or os.environ.get('BOOKS_READ_ONLY') != 'true':
-        return False
-    if payload.get('source') != 'KXO' or payload.get('replaceExisting') is not False:
-        return False
-    if module == 'manga':
-        return bool(os.environ.get('BOOKS_KXO_SOCKET_DIR')) and action in (
-            'validate', 'download', 'receipt', 'redownloadStatus', 'redownload')
-    return module == 'inspection' and action in ('inspect', 'publish', 'refresh', 'receipt')
-
-
 def execute(module, action, payload):
     require(action in ACTIONS.get(module, ()) and isinstance(payload, dict))
     root = directory('BOOKS_STAGING_ROOT')
     if (module, action) == ('manga', 'cover'):
-        require(set(payload) == {'coverUrl'} and os.environ.get('BOOKS_KXO_SOCKET_DIR'))
+        require(set(payload) == {'coverUrl'})
         from .manga import cover
         return cover(payload['coverUrl'])
-    manual = manual_kxo(module, action, payload)
     if action in ('redownloadStatus', 'redownload'):
-        require(manual and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload['taskId'])
-                and re.fullmatch(IDENTIFIERS['manga'], payload['itemId']))
+        require(module == 'manga' and payload.get('source') == 'KXO' and payload.get('replaceExisting') is False
+                and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload.get('taskId', ''))
+                and re.fullmatch(IDENTIFIERS['manga'], payload.get('itemId', '')))
         folder = root / payload['taskId']
         require(not folder.is_symlink() and folder.resolve(strict=True).parent == root)
         if action == 'redownloadStatus':
             require(set(payload) == {'taskId', 'itemId', 'source', 'replaceExisting'})
             return {'status': redownload_status(payload, folder)}
         return redownload(payload, folder)
-    if not manual and os.environ.get('BOOKS_READ_ONLY') != 'false':
-        if module == 'novels' and payload.get('source') == 'LIGHT_NOVEL':
-            from .novels import public_catalog
-            return public_catalog.handle(action, payload)
-        if module == 'manga' and os.environ.get('BOOKS_KXO_SOCKET_DIR'):
-            from .browser_runtime.bridge import manga_request
-            return manga_request(action, payload)
-        if module == 'novels' and payload.get('source') == 'ZLIBRARY' and os.environ.get('BOOKS_ZLIBRARY_SOCKET_DIR'):
-            require(action in ('status', 'search'))
-            require(set(payload) == ({'source'} if action == 'status' else {'source', 'query'}))
-            from . import novels
-            return novels.handle(action, payload)
-        if module in ('manga', 'novels') and action == 'status':
-            return dict(available=False, message='专用浏览器未交接')
-        require((module, action) in {('quark', 'status'), ('quark', 'browse'),
-                                    ('inspection', 'status'), ('inspection', 'detail')})
-    if module == 'manga':
-        from .browser_runtime import bridge as adapter
-        require(os.environ.get('BOOKS_KXO_SOCKET_DIR'))
-        require(manual or action in ('status', 'search', 'volumes'))
-    else:
-        adapter = importlib.import_module('.' + module, __package__)
+    adapter = importlib.import_module('.' + module, __package__)
     if action in ('download', 'receipt', 'inspect', 'publish', 'refresh'):
         if module != 'inspection' and 'replaceExisting' not in payload:
             payload = dict(payload, replaceExisting=False)
@@ -257,10 +223,6 @@ def execute(module, action, payload):
             folder.mkdir(mode=0o700, exist_ok=True)
         require(not folder.is_symlink() and folder.resolve().parent == root)
         if module == 'inspection':
-            if manual:
-                from .browser_runtime import bridge
-                original = {key: value for key, value in payload.items() if key != 'artifactId'}
-                require(acquire(bridge, 'manga', 'receipt', original, folder).get('artifactId'))
             return inspect_stage(adapter, action, payload, folder)
         return acquire(adapter, module, action, payload, folder)
     if action == 'validate':
@@ -314,8 +276,7 @@ class Request(BaseHTTPRequestHandler):
                          else self.server.query_timeout)
             root = directory('BOOKS_STAGING_ROOT')
             if (module, action) == ('manga', 'cover') or (
-                    module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'
-                    and os.environ.get('BOOKS_READ_ONLY', 'false') != 'false'):
+                    module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'):
                 response = execute(module, action, request['payload'])
             else:
                 with os.fdopen(os.open(root / ('.lock-' + module), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'w') as lock:
@@ -340,7 +301,7 @@ def main():
     if address == 'books-ingress':
         address = socket.gethostbyname(address)
     token = os.environ.get('BOOKS_WORKER_TOKEN', '')
-    require(private(address) and re.fullmatch('[!-~]{32,512}', token))
+    require((address == '0.0.0.0' or private(address)) and re.fullmatch('[!-~]{32,512}', token))
     directory('BOOKS_STAGING_ROOT')
     os.umask(0o077)
     with InternalServer((address, int(os.environ.get('BOOKS_WORKER_PORT', '8786'))), Request) as server:

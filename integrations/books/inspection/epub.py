@@ -235,7 +235,7 @@ def replace_text(archive, edits, path, old, new, tags):
 
 
 def classify(archive, opf, pages, menus, state, report):
-    if state['source'] not in ('QUARK', 'KXO'):
+    if state['source'] not in ('QUARK', 'KXO', 'ZLIBRARY'):
         return 'novels', None
     from ..manga.inventory import identifiers
     metadata = xml(archive, opf).find('{*}metadata')
@@ -248,6 +248,8 @@ def classify(archive, opf, pages, menus, state, report):
     comic = any(re.search('漫画|漫畫|comic|manga', text(node), re.I)
                 for node in metadata.findall('{*}subject') + metadata.findall('{*}type'))
     if has_identity or state['source'] == 'KXO':
+        if state['source'] == 'ZLIBRARY':
+            return None, None
         try:
             (series, volume), kind = identifiers(archive)
         except (KeyError, ValueError, ET.ParseError):

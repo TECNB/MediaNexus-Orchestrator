@@ -3,29 +3,18 @@ from urllib.parse import urlsplit
 
 
 REASONS = {
-    'NAVIGATION': '来源页面未能打开，请检查受限出口和站点响应。',
+    'NAVIGATION': '来源页面未能打开，请检查网络或站点响应。',
     'NO_RESPONSE': '页面导航未返回响应。',
     'HTTP_REJECTED': '来源未返回成功响应。',
     'ORIGIN_REJECTED': '页面离开了允许的站点，已停止。',
-    'CHALLENGE': '来源要求人工验证，已停止。',
-    'LOGIN_REQUIRED': '来源显示登录页面，请检查专属浏览器登录。',
-    'LOGIN_TIMEOUT': '规定时间内未能确认登录。',
+    'CHALLENGE': '来源要求人机验证，请通过 SSH 转发 noVNC 完成验证后重试。',
+    'LOGIN_REQUIRED': '来源未登录，请通过 SSH 转发 noVNC 完成登录后重试。',
+    'LOGIN_TIMEOUT': '规定时间内未能确认登录，请通过 SSH 转发 noVNC 核实登录状态。',
     'LOGIN_UNKNOWN': '无法确认来源登录状态。',
     'SEARCH_EMPTY': '检索没有返回可用书目。',
     'SEARCH_PARSE': '未能识别检索页面或书目格式。',
-    'IPC_TIMEOUT': '专属浏览器未在规定时间内响应。',
-    'IPC_FAILED': '专属浏览器通信失败。',
-    'OWNER_FAILED': '专属浏览器未能完成本次操作。',
+    'OWNER_FAILED': '常驻浏览器未能完成本次操作。',
 }
-
-
-def kxo_detail(source, stage, code, value):
-    if source != 'KXO' or code != 'LOGIN_REQUIRED' or stage not in ('LOGIN', 'SEARCH') or type(value) is not str:
-        return None
-    scopes = ('ACCOUNT',) if stage == 'LOGIN' else ('ACCOUNT', 'HOME')
-    branches = ('FORM_SUBMIT', 'CONTROL', 'CONTROL_CONFLICT', 'GUARD_PATH', 'GUARD_URL_ONLY', 'GUARD_PASSWORD', 'GUARD_UNCONFIRMED')
-    scope, _, branch = value.partition('_')
-    return value if scope in scopes and branch in branches else None
 
 
 class Failure(ValueError):
@@ -59,17 +48,9 @@ def guard(page, origin):
         raise Failure('CHALLENGE')
     url = page.url.lower()
     path = urlsplit(url).path
-    if '/login' in path or path.startswith(('/signin', '/sign-in')):
-        branch = 'GUARD_PATH'
-    elif '/login' in url:
-        branch = 'GUARD_URL_ONLY'
-    elif page.locator('input[type="password"]:visible').count():
-        branch = 'GUARD_PASSWORD'
-    else:
-        return
-    failure = Failure('LOGIN_REQUIRED')
-    failure.branch = branch
-    raise failure
+    if ('/login' in path or path.startswith(('/signin', '/sign-in'))
+            or '/login' in url or page.locator('input[type="password"]:visible').count()):
+        raise Failure('LOGIN_REQUIRED')
 
 
 def authenticated(page, origin, path, budget_ms, signed_in, *, diagnose=False):

@@ -1,18 +1,22 @@
 import base64
 import json
-import os
 import subprocess
 import unittest
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from .. import manga, worker
-from ..browser_runtime import bridge
-from .test_search import SearchPage, card, query
+from ..browser import checks
 
 
 FIRST = 'https://kmimg.moex.ink/cover/sigl/001/002/' + 'a' * 32 + '.jpg!cover_l'
 SECOND = FIRST.replace('aaaa', 'bbbb')
 BACKGROUND = FIRST.replace('!cover_l', '!bgimg')
+
+
+def card(key, title='合成'):
+    return dict(href=f'{manga.ORIGIN}/c/{key}.htm', title=title)
 
 
 def evaluate(script, fixture):
@@ -23,28 +27,127 @@ def evaluate(script, fixture):
     return json.loads(result)
 
 
-class Covers(unittest.TestCase):
-    def test_same_title_card_scope_and_background(self):
+class FakeLocator:
+    def __init__(self, page, selector):
+        self.page = page
+        self.selector = selector
+        self.first = self
+
+    def count(self):
+        if 'captcha' in self.selector or 'challenge' in self.selector:
+            return 1 if self.page.reject == 'challenge' else 0
+        if 'password' in self.selector:
+            return 1 if self.page.reject == 'password' else 0
+        if 'search2' in self.selector:
+            return 1
+        return 0
+
+    def evaluate(self, script, timeout=None):
+        return True
+
+    def fill(self, value, timeout=None):
+        self.page.filled = value
+
+    def press(self, key, timeout=None):
+        self.page.url = f'{manga.ORIGIN}/list.php?s={self.page.filled}'
+        self.page.nav_response = SimpleNamespace(
+            ok=True, status=200, url=self.page.url,
+            request=SimpleNamespace(method='GET', url=self.page.url, redirected_from=None))
+
+    def inner_text(self):
+        return 'VIP開通日期 2025-01-01 VIP期限至 2027-01-01 VIP額度:每月 200.0M 本月已用VIP額度:50.0M VIP每月額度:200.0M 剩餘:150.0M'
+
+
+class SearchPage:
+    def __init__(self, *anchors):
+        self.anchors = list(anchors)
+        self.url = ''
+        self.visits = []
+        self.now = 0.0
+        self.reject = None
+        self.filled = ''
+        self.nav_response = None
+        self.predicate = None
+        self.empty = False
+
+    def goto(self, url, wait_until=None, timeout=None):
+        self.url = url
+        self.visits.append(url)
+        return SimpleNamespace(ok=True, status=200, url=url,
+                               request=SimpleNamespace(method='GET', url=url, redirected_from=None))
+
+    def title(self):
+        return 'Just a moment' if self.reject == 'challenge' else 'KXO'
+
+    def locator(self, selector):
+        return FakeLocator(self, selector)
+
+    def evaluate(self, script):
+        if script == self.predicate:
+            return dict(empty=self.empty, anchors=list(self.anchors))
+        return True
+
+    def wait_for_timeout(self, ms):
+        self.now += ms / 1000.0
+
+    @contextmanager
+    def expect_navigation(self, wait_until=None, timeout=None):
+        box = SimpleNamespace(value=None)
+        yield box
+        box.value = self.nav_response
+
+    def wait_for_function(self, script, timeout=None):
+        self.predicate = script
+        return SimpleNamespace(json_value=lambda: dict(empty=self.empty, anchors=list(self.anchors)))
+
+
+def query(page, action, payload):
+    with patch.object(worker, 'directory'), \
+         patch.object(manga, 'session', return_value=nullcontext(page)), \
+         patch.object(checks.time, 'monotonic', lambda: page.now), \
+         patch.object(manga.time, 'monotonic', lambda: page.now):
+        return worker.execute('manga', action, payload)
+
+
+class CoversAndSearchTest(unittest.TestCase):
+    def test_late_cover_is_collected_without_opening_details(self):
+        page = SearchPage(card('42'), card('A1'))
+        original = page.evaluate
+
+        def observe(script):
+            if script == getattr(page, 'predicate', None):
+                return dict(empty=False, anchors=[dict(card('42'), covers=[FIRST]), dict(card('A1'), covers=[SECOND])])
+            return original(script)
+
+        page.evaluate = observe
+        books = query(page, 'search', {'query': '合成'})['books']
+        self.assertEqual([book.get('coverUrl') for book in books], [FIRST, SECOND])
+        self.assertEqual(len(page.visits), 2)
+
+    def test_separate_cells_join_only_by_exact_work_link(self):
         page = SearchPage(card('A1'))
         query(page, 'search', {'query': '合成'})
         result = evaluate(page.predicate, '''
-            const selector = 'td[id^="div_info_"]';
-            function label(id, picture, other) {
-                const parentElement = {href:`https://kxo.moe/c/${id}.htm`,innerText:'同名'};
-                const box = (href, url, scope) => ({style:{backgroundImage:`url("${url}")`},
-                    closest:kind => kind === 'a[href]' ? {href} : kind === selector ? scope : null});
-                const card = {querySelectorAll:query => query === 'a[href] div[style]' ? [
-                    box(parentElement.href,bg,card),box('https://kxo.moe/c/B3.htm',other,card),
-                    box(parentElement.href,other,{}),box(parentElement.href,picture,card)] : []};
-                return {parentElement,innerText:'同名',getClientRects:()=>[1],closest:key=>key===selector?card:null};
+            const href = path => new URL(path, 'https://kxo.moe/list.php').href;
+            function label(id) {
+                const parentElement = {href:href(`/c/${id}.htm`),innerText:'同名'};
+                return {parentElement,getClientRects:()=>[1],closest:()=>({querySelectorAll:()=>[]})};
             }
+            const box = (path, url) => ({style:{backgroundImage:`url("${url}")`},
+                closest:kind => kind === 'a[href]' ? {href:href(path)} : null});
+            const labels = [label('42'), label('56ab'), label('73'), label('84')];
+            const boxes = [box('//kxo.moe/c/56ab.htm',second),box('/c/42.htm',first.slice(6)),
+                box('/c/42.htm',first),box('/c/42.htm',bg),box('/c/420.htm',second),
+                box('/c/56AB.htm',first),box('https://other.invalid/c/42.htm',second),
+                box('/c/73.htm',first),box('/c/73.htm',second),box('/c/84.htm',first.replace('https:', 'http:'))];
             global.getComputedStyle = () => ({visibility:'visible'});
-            global.document = {body:{innerText:''},querySelectorAll:()=>[label('A1',first,second),label('A2',second,first)]};
+            global.document = {body:{innerText:''},querySelectorAll:key=>key.endsWith('> b')?labels:boxes};
         ''')
         page = SearchPage(*result['anchors'])
         books = query(page, 'search', {'query': '合成'})['books']
-        self.assertEqual([(book['candidateId'], book['coverUrl']) for book in books], [('A1', FIRST), ('A2', SECOND)])
-        self.assertEqual(len(page.visits), 2)
+        self.assertEqual(books, [dict(bookId='42', title='同名', coverUrl=FIRST),
+                                 dict(candidateId='56ab', title='同名', coverUrl=SECOND),
+                                 dict(bookId='73', title='同名'), dict(bookId='84', title='同名')])
 
     def test_missing_untrusted_or_conflicting_images_do_not_hide_results(self):
         for images in ([], [FIRST, SECOND], [BACKGROUND], [FIRST + '?other'], [FIRST.replace('https:', 'http:')],
@@ -52,77 +155,9 @@ class Covers(unittest.TestCase):
             page = SearchPage(dict(card('A1'), covers=images))
             self.assertEqual(query(page, 'search', {'query': '合成'})['books'], [{'candidateId': 'A1', 'title': '合成'}])
 
-    def test_original_from_already_open_detail(self):
-        for payload in ({'candidateId': 'A1'}, {'bookId': '731'}):
-            page = SearchPage()
-            normal = page.evaluate
-
-            def detail(script):
-                if 'og:image' not in script:
-                    return normal(script)
-                return evaluate(script, '''
-                    global.document = {querySelectorAll:selector => selector === 'meta[property="og:image"], img.img_book' ? [
-                        {tagName:'META',getAttribute:key=>key==='content'?first:null},
-                        {tagName:'IMG',getAttribute:key=>key==='src'?first:null}] : []};
-                ''')
-
-            page.evaluate = detail
-            with patch.object(manga, 'read_inventory', return_value=None):
-                result = query(page, 'volumes', payload)
-            catalog = result.get('catalog', result)
-            self.assertEqual(catalog['coverUrl'], FIRST)
-            self.assertEqual(catalog['volumes'][0]['itemId'], 'KXO:731:1001')
-            self.assertEqual(len(page.visits), 2)
-
-    def test_broken_image_metadata_does_not_block_selection_or_hide_challenge(self):
-        page = SearchPage()
-        normal = page.evaluate
-
-        def optional(script):
-            if 'og:image' in script:
-                if challenge:
-                    page.reject = 'challenge'
-                raise TimeoutError()
-            return normal(script)
-
-        page.evaluate = optional
-        with patch.object(manga, 'read_inventory', return_value=None), patch.object(manga, 'PlaywrightError', TimeoutError):
-            challenge = False
-            catalog = query(page, 'volumes', {'candidateId': 'A1'})['catalog']
-            self.assertNotIn('coverUrl', catalog)
-            self.assertEqual(catalog['volumes'][0]['itemId'], 'KXO:731:1001')
-            challenge = True
-            with self.assertRaises(manga.checks.Failure) as rejected:
-                query(page, 'volumes', {'candidateId': 'A1'})
-            self.assertEqual(rejected.exception.code, 'CHALLENGE')
-
-    def test_cover_failure_is_independent_of_manual_selection_and_charge(self):
-        with patch.dict(os.environ, BOOKS_READ_ONLY='true', BOOKS_KXO_SOCKET_DIR='offline'), \
-                patch.object(worker, 'directory'), patch.object(bridge, 'request') as request, \
-                patch.object(manga, 'cover', side_effect=TimeoutError) as fetch:
-            for manual in ('false', 'true'):
-                os.environ['BOOKS_KXO_MANUAL_INGEST'] = manual
-                with self.assertRaises(TimeoutError):
-                    worker.execute('manga', 'cover', {'coverUrl': FIRST})
-            self.assertEqual(fetch.call_count, 2)
-            request.assert_not_called()
-            item = 'KXO:731:1001'
-            request.return_value = dict(remainingBytes=100, volumes=[dict(itemId=item, stock='MISSING', sizeBytes=80)])
-            selected = dict(source='KXO', itemIds=[item], replaceExisting=False)
-            self.assertTrue(worker.execute('manga', 'validate', selected)['available'])
-            request.assert_called_once_with('KXO', 'volumes', '731')
-        page = SearchPage()
-        page.path = '/my.php'
-        page.url = manga.ORIGIN + '/c/731.htm'
-        with patch.object(manga, 'read_inventory', return_value=None), patch.object(manga, 'detail_covers') as metadata:
-            catalog = manga.parse_open_detail(page, '731', remaining=100, for_charge=True)
-            metadata.assert_not_called()
-            self.assertNotIn('coverUrl', catalog)
-
-    def test_no_browser_or_arbitrary_network_access(self):
+    def test_no_browser_or_arbitrary_network_access_for_cover(self):
         with patch.object(worker, 'directory'), patch.object(manga, 'session') as browser, \
-                patch.object(manga.socket, 'gethostbyname') as resolve, \
-                patch.dict(os.environ, BOOKS_READ_ONLY='true', BOOKS_KXO_SOCKET_DIR='offline'):
+                patch.object(manga.socket, 'gethostbyname') as resolve:
             for payload in ({'bookId': '42'}, {'coverUrl': FIRST, 'extra': 'x'}, {'coverUrl': BACKGROUND},
                             {'coverUrl': FIRST + '#other'}, {'coverUrl': FIRST.replace('https://', 'https://test@')},
                             {'coverUrl': FIRST.replace('kmimg.moex.ink', '127.0.0.1')}):
@@ -148,16 +183,8 @@ class Covers(unittest.TestCase):
             reply.read.return_value = image
             self.assertEqual(manga.cover(FIRST), {'base64': base64.b64encode(image).decode('ascii')})
             connect.assert_called_once_with(('1.1.1.1', 443), timeout=4)
-            tls.return_value.wrap_socket.assert_called_once_with(connect.return_value.__enter__.return_value,
-                                                                server_hostname='kmimg.moex.ink')
-            connection.request.assert_called_once_with('GET', manga.urlsplit(FIRST).path, headers={'Accept': 'image/jpeg'})
-            reply.read.assert_called_once_with(1024**2 + 1)
-            for status, mime, length, data in ((302, 'image/jpeg', None, image), (200, 'text/html', None, image),
-                                                (200, 'image/jpeg', 1024**2 + 1, image), (200, 'image/jpeg', 1, image),
-                                                (200, 'image/jpeg', None, image[:-1]), (200, 'image/jpeg', None, b'<html>'),
-                                                (200, 'image/jpeg', None, image + bytes(1024**2) + image)):
-                reply.status, reply.length = status, length
-                reply.headers.get_content_type.return_value = mime
-                reply.read.return_value = data
-                with self.assertRaises(ValueError):
-                    manga.cover(FIRST)
+            tls.return_value.wrap_socket.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

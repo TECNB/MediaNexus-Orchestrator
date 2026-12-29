@@ -130,16 +130,13 @@ def handle(action, payload):
         root = shelf.directory('BOOKS_STAGING_ROOT')
         if action == 'status':
             roots = [root, shelf.shelf('manga'), shelf.shelf('novels'), shelf.directory('BOOKS_REFRESH_ROOT')]
-            read_only = os.environ.get('BOOKS_READ_ONLY') == 'true'
-            epub.require(all(os.access(path, os.R_OK | os.X_OK) for path in roots))
-            writable = (root,) if read_only else roots
-            if read_only and os.environ.get('BOOKS_KXO_MANUAL_INGEST') == 'true':
-                writable = (root, roots[1], roots[3])
-                epub.require(not os.access(roots[2], os.W_OK))
-            epub.require(all(os.access(path, os.W_OK) for path in writable))
+            epub.require(all(os.access(path, os.R_OK | os.W_OK | os.X_OK) for path in roots))
             epub.require(all(not path.is_relative_to(other) for index, path in enumerate(roots)
                              for position, other in enumerate(roots) if index != position))
-            return dict(available=True, message='书架目录只读可用' if read_only else '暂存、书库和刷新目录可用')
+            if 'BOOKS_AUTH_ROOT' in os.environ:
+                auth = shelf.directory('BOOKS_AUTH_ROOT')
+                epub.require(os.access(auth, os.R_OK | os.X_OK))
+            return dict(available=True, message='暂存、书库和刷新目录可用')
         task = payload['taskId']
         epub.require(re.fullmatch('[A-Za-z0-9_-]{1,128}', task))
         folder = root / task

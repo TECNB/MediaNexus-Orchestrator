@@ -35,8 +35,9 @@ class BooksNovelsControllerTest {
     }
 
     @Test
-    void readOnlyAllowsOnlyPublicCatalog() {
-        var settings = new BooksProperties("127.0.0.1", 8786, "", 15, 180, 1000, true, java.util.Set.of());
+    void disabledSourceIsRejectedBeforeWorkerCall() {
+        var settings = new BooksProperties("127.0.0.1", 8786, "x".repeat(32), 15, 180, 1000, true,
+                java.util.Set.of(com.medianexus.orchestrator.dto.books.BooksTask.Source.LIGHT_NOVEL));
         var client = spy(new BooksWorkerClient(settings, new ObjectMapper()));
         var restricted = new BooksNovelsController(auth, client);
         var catalog = new BooksNovelsController.Catalog(true, "仅供浏览", List.of());

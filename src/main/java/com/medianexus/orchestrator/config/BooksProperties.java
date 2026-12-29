@@ -1,5 +1,6 @@
 package com.medianexus.orchestrator.config;
 
+import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -12,21 +13,13 @@ import java.util.Set;
 @ConfigurationProperties("medianexus.books")
 public record BooksProperties(String workerHost, @Min(1) @Max(65535) int workerPort, String workerToken,
                               @Min(1) @Max(120) int querySeconds, @Min(1) @Max(1800) int stageSeconds,
-                              @Min(500) int pollMs, boolean readOnly, Set<BrowserSource> browserSources,
-                              boolean kxoManualIngest) {
-    public enum BrowserSource { KXO, ZLIBRARY }
-
+                              @Min(500) int pollMs, boolean enabled, Set<Source> sources) {
     @ConstructorBinding public BooksProperties {
-        browserSources = browserSources == null ? Set.of() : Set.copyOf(browserSources);
+        sources = sources == null ? Set.of() : Set.copyOf(sources);
     }
 
-    public BooksProperties(String workerHost, int workerPort, String workerToken, int querySeconds, int stageSeconds,
-                           int pollMs, boolean readOnly, Set<BrowserSource> browserSources) {
-        this(workerHost, workerPort, workerToken, querySeconds, stageSeconds, pollMs, readOnly, browserSources, false);
-    }
-
-    public boolean manualMangaEnabled() {
-        return readOnly && kxoManualIngest && configured() && browserSources.contains(BrowserSource.KXO);
+    public boolean sourceEnabled(Source source) {
+        return enabled && configured() && source != null && sources.contains(source);
     }
 
     public boolean configured() {
@@ -34,5 +27,5 @@ public record BooksProperties(String workerHost, @Min(1) @Max(65535) int workerP
                 && workerToken != null && workerToken.matches("[!-~]{32,512}");
     }
 
-    @Override public String toString() { return "BooksProperties[configured=" + configured() + "]"; }
+    @Override public String toString() { return "BooksProperties[configured=" + configured() + ", enabled=" + enabled + "]"; }
 }

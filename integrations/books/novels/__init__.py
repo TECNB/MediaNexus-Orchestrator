@@ -8,21 +8,20 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 
-from . import browser
+from . import browser, public_catalog
 from .browser import LIGHT, ZLIB, Unavailable
 
 
 def database():
-    root = os.environ.get('BOOKS_NOVELS_PROFILE_ROOT', '')
-    if not Path(root).is_absolute() or not Path(root).is_dir():
-        raise Unavailable('未配置小说来源的独立浏览器。')
+    root = os.environ.get('BOOKS_NOVELS_STATE_ROOT') or os.environ.get('BOOKS_NOVELS_PROFILE_ROOT') or os.environ.get('BOOKS_STAGING_ROOT', '')
+    if not root or not Path(root).is_absolute() or not Path(root).is_dir():
+        raise Unavailable('未配置小说状态目录。')
     connection = sqlite3.connect(Path(root) / 'selections.sqlite')
     connection.execute('''CREATE TABLE IF NOT EXISTS choices (
         item TEXT PRIMARY KEY, source TEXT, ref TEXT, title TEXT, author TEXT, label TEXT,
         cover TEXT, expires INTEGER)''')
     connection.execute('''CREATE TABLE IF NOT EXISTS attempts (
         task TEXT, item TEXT, source TEXT, PRIMARY KEY(task, item))''')
-    connection.execute('CREATE TABLE IF NOT EXISTS light_catalog (nid TEXT PRIMARY KEY, title TEXT, author TEXT)')
     return connection
 
 
@@ -42,46 +41,33 @@ def rank(edition):
 
 def search(payload):
     source, query = payload['source'], payload['query']
+    if source == LIGHT:
+        return public_catalog.handle('search', payload)
+    if source != ZLIB:
+        raise ValueError('未知小说来源')
     if not isinstance(query, str) or not re.fullmatch(r'[^/\\\x00-\x1f]{1,100}', query) or query.strip() in ('', '.', '..'):
         raise ValueError('无效书名')
-    with browser.session(source) as page:
-        if source == LIGHT:
-            with closing(database()) as connection:
-                indexed = connection.execute('SELECT nid,title,author FROM light_catalog ORDER BY rowid DESC').fetchall()
-            results, message = browser.light_books(page, query.strip(), indexed)
-        elif source == ZLIB:
-            results = browser.z_books(page, query.strip())
-            message = '仅列出前 30 条结果中的 EPUB。'
-        else:
-            raise ValueError('未知小说来源')
+    with browser.session(ZLIB) as page:
+        results = browser.z_books(page, query.strip())
+    message = '仅列出前 30 条结果中的 EPUB。'
     books = []
-    if source == ZLIB and os.environ.get('BOOKS_READ_ONLY', 'false') != 'false':
-        for index, (title, author, rows) in enumerate(results):
-            editions = [dict(itemId=f'catalog:z:{index}:{ordinal}', label=row['label'], language=row['language'],
-                             size=row['size'], hasCover=False, claims=claims(row['label']), recommended=False)
-                        for ordinal, row in enumerate(rows)]
-            if editions:
-                books.append(dict(title=title, author=author, editions=editions))
-        return dict(available=True, books=books, message=message)
     now = int(time.time())
     with closing(database()) as connection, connection:
         connection.execute('DELETE FROM choices WHERE expires < ?', (now,))
+        connection.execute('DELETE FROM choices WHERE rowid NOT IN (SELECT rowid FROM choices ORDER BY rowid DESC LIMIT 200)')
         for title, author, rows in results:
-            if source == LIGHT:
-                connection.execute('INSERT OR REPLACE INTO light_catalog VALUES (?,?,?)',
-                                   (rows[0]['ref'].split(':')[0], title, author))
             editions = []
             for row in rows:
                 item = 'nov_' + uuid.uuid4().hex
                 connection.execute('INSERT INTO choices VALUES (?,?,?,?,?,?,?,?)',
-                                   (item, source, row['ref'], title, author, row['label'], row['cover'], now + 86400))
+                                   (item, ZLIB, row['ref'], title, author, row['label'], row['cover'], now + 86400))
                 editions.append(dict(itemId=item, label=row['label'], language=row['language'], size=row['size'],
                                      hasCover=bool(row['cover']), claims=claims(row['label']), recommended=False))
-            if source == ZLIB:
-                editions.sort(key=rank, reverse=True)
-                if editions[0]['claims'] and (len(editions) == 1 or rank(editions[0]) > rank(editions[1])):
-                    editions[0]['recommended'] = True
-            books.append(dict(title=title, author=author, editions=editions))
+            editions.sort(key=rank, reverse=True)
+            if editions and editions[0]['claims'] and (len(editions) == 1 or rank(editions[0]) > rank(editions[1])):
+                editions[0]['recommended'] = True
+            if editions:
+                books.append(dict(title=title, author=author, editions=editions))
     return dict(available=True, books=books, message=message)
 
 
@@ -95,19 +81,13 @@ def choice(connection, item, source):
 
 def validate(payload):
     source, items = payload['source'], payload['itemIds']
-    if (not isinstance(items, list) or not 1 <= len(items) <= 200 or len(set(items)) != len(items)
-            or (source == ZLIB and len(items) != 1) or source not in (LIGHT, ZLIB)):
-        raise Unavailable('请选择一个版本或同一部作品的分卷。')
+    if (not isinstance(items, list) or len(items) != 1 or source != ZLIB):
+        raise Unavailable('当前仅支持从 Z-Library 选择单个 EPUB 版本。')
     with closing(database()) as connection:
         selections = [choice(connection, item, source) for item in items]
     keys = [hashlib.sha256(f'{source}:{row[0]}'.encode()).hexdigest() for row in selections]
-    if len(set(keys)) != len(items):
-        raise Unavailable('请勿重复选择同一卷。')
     with browser.session(source) as page:
-        if source == LIGHT:
-            browser.verify_volumes(page, selections)
-        else:
-            browser.verify_edition(page, selections[0])
+        browser.verify_edition(page, selections[0])
     return dict(available=True, selectionKeys=keys)
 
 
@@ -141,38 +121,32 @@ def download(payload):
         existing = connection.execute('SELECT source FROM attempts WHERE task=? AND item=?', (task, item)).fetchone()
         if existing:
             return receipt(payload)
-        else:
-            selection = choice(connection, item, source)
-            if artifact.exists() or artifact.is_symlink():
-                raise Unavailable('暂存中已有同名文件，未覆盖。')
-            def register():
-                with connection:
-                    connection.execute('INSERT INTO attempts VALUES (?,?,?)', (task, item, source))
+        selection = choice(connection, item, source)
+        if artifact.exists() or artifact.is_symlink():
+            raise Unavailable('暂存中已有同名文件，未覆盖。')
 
-            with browser.session(source) as page:
-                temporary = folder / (uuid.uuid4().hex + '.part')
-                browser.acquire(page, source, selection, temporary, register)
-                if temporary.is_symlink() or not zipfile.is_zipfile(temporary):
-                    raise Unavailable('下载文件不是有效的 EPUB 压缩包。')
-                os.link(temporary, artifact)
-                temporary.unlink()
+        def register():
+            with connection:
+                connection.execute('INSERT INTO attempts VALUES (?,?,?)', (task, item, source))
+
+        with browser.session(source) as page:
+            temporary = folder / (uuid.uuid4().hex + '.part')
+            browser.acquire(page, source, selection, temporary, register)
+            if temporary.is_symlink() or not zipfile.is_zipfile(temporary):
+                raise Unavailable('下载文件不是有效的 EPUB 压缩包。')
+            os.link(temporary, artifact)
+            temporary.unlink()
     return dict(artifactId=artifact.name, sizeBytes=artifact.stat().st_size)
 
 
 def status(source):
-    with browser.session(source) as page:
-        if source == ZLIB:
-            browser.check_library(page)
-        else:
-            for kind in browser.RANKINGS:
-                try:
-                    browser.ranking(page, kind)
-                    break
-                except Exception:
-                    continue
-            else:
-                raise Unavailable('榜单不可用，可尝试输入书目编号直查。')
-    return dict(available=True, message='可查书目，获取时会再核对版本和权限。')
+    if source == LIGHT:
+        return public_catalog.handle('status', {'source': LIGHT})
+    if source != ZLIB:
+        raise ValueError('未知小说来源')
+    with browser.session(ZLIB) as page:
+        browser.check_library(page)
+    return dict(available=True, message='已连接，获取时会再次核对版本和权限。')
 
 
 def handle(action, payload):
@@ -197,11 +171,11 @@ def handle(action, payload):
         if action == 'receipt':
             return receipt(payload)
         with closing(database()) as connection:
-            row = connection.execute('SELECT cover FROM choices WHERE item=? AND expires>=?',
-                                     (payload['itemId'], time.time())).fetchone()
+            row = connection.execute('SELECT cover FROM choices WHERE item=? AND expires>=? AND source=?',
+                                     (payload['itemId'], time.time(), ZLIB)).fetchone()
             return dict(image=row[0] if row else None)
     except Exception as error:
-        message = str(error) if isinstance(error, Unavailable) else '小说来源暂时不可用，请检查独立浏览器或稍后再试。'
+        message = str(error) if isinstance(error, Unavailable) else '小说来源暂时不可用，请检查常驻浏览器或稍后再试。'
         if action == 'status' and isinstance(error, browser.LibraryUnavailable):
             return dict(available=False, message=message, reason=error.reason)
         if action in ('status', 'search', 'validate'):

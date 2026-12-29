@@ -48,8 +48,11 @@ class NovelTests(unittest.TestCase):
 
     def test_http_failure_and_unknown_actions(self):
         page = Mock()
+        page.url = browser.ORIGINS[ZLIB] + '/s/test'
         page.goto.return_value.ok = False
         page.goto.return_value.status = 517
+        page.goto.return_value.request.url = page.url
+        page.goto.return_value.request.redirected_from = None
         with patch.object(browser, 'session', return_value=nullcontext(page)):
             self.assertFalse(handle('status', dict(source=ZLIB))['available'])
             result = handle('search', dict(source=ZLIB, query='星 河'))
@@ -62,9 +65,12 @@ class NovelTests(unittest.TestCase):
         page = Mock()
         page.url = browser.ORIGINS[ZLIB] + '/s/test'
         normal = Mock()
-        challenge = Mock()
-        challenge.count.return_value = 0
-        page.locator.side_effect = lambda selector: challenge if 'captcha' in selector else normal
+        empty_loc = Mock()
+        empty_loc.count.return_value = 0
+        page.locator.side_effect = lambda selector: empty_loc if any(k in selector for k in ('captcha', 'challenge', 'password')) else normal
+        page.title.return_value = 'Z-Library'
+        page.goto.return_value = Mock(ok=True, status=200, request=Mock(url=page.url, redirected_from=None))
+        page.get_by_text.return_value = empty_loc
         cards = []
         for number, title in enumerate(['星河【完本】', '星河【完本 插画】'], 1):
             card = Mock()
@@ -80,18 +86,12 @@ class NovelTests(unittest.TestCase):
         self.assertEqual('星河【完本 插画】', editions[0]['label'])
         self.assertEqual('data:image/jpeg;base64,/9j/2Q==', handle('cover', dict(itemId=editions[0]['itemId']))['image'])
 
-    def test_volume_identity_not_numbering(self):
-        data = dict(name='星河', volumes=[dict(vid=3, name='第一卷 上'), dict(vid=4, name='第一卷 下')])
-        with patch.object(browser, 'catalog', return_value=data):
-            with patch.object(browser, 'visit'):
-                result = handle('search', dict(source=LIGHT, query='123'))
-            rows = result['books'][0]['editions']
-            self.assertEqual(['第一卷 上', '第一卷 下'], [row['label'] for row in rows])
-            self.assertNotEqual(rows[0]['itemId'], rows[1]['itemId'])
-            with self.assertRaises(browser.Unavailable):
-                browser.verify_volumes(Mock(), [('123:4', '星河', '', '第一卷 上')])
-            checked = handle('validate', dict(source=LIGHT, itemIds=[row['itemId'] for row in rows]))
-            self.assertEqual(2, len(set(checked['selectionKeys'])))
+    def test_light_novel_uses_public_catalog(self):
+        with patch.object(browser, 'session', side_effect=AssertionError('should not open browser')), \
+             patch('integrations.books.novels.public_catalog.handle', return_value=dict(available=True, message='ok', books=[])) as pub:
+            result = handle('search', dict(source=LIGHT, query='123'))
+        self.assertTrue(result['available'])
+        pub.assert_called_once()
 
     def test_receipt_and_no_overwrite(self):
         def save(page, source, selection, target, register):

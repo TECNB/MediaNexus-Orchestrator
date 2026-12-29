@@ -51,7 +51,7 @@ public class BooksMangaSubscriptions {
 
     @Scheduled(cron = "${BOOKS_MANGA_CRON:-}")
     public void checkSubscriptions() {
-        if (worker.readOnly()) return;
+        if (!worker.sourceEnabled(Source.KXO)) return;
         var active = jdbc.query("""
                 SELECT admin_id, book_id FROM books_manga_subscription JOIN users ON users.id = admin_id
                 WHERE users.user_role = 'ADMIN' AND (follow_enabled OR auto_download)
@@ -113,7 +113,7 @@ public class BooksMangaSubscriptions {
     }
 
     public void save(long adminId, Preference preference, Catalog catalog) {
-        worker.requireWritable();
+        worker.requireSource(Source.KXO);
         String baseline = catalog.volumes().stream().filter(volume -> volume.group() == Group.VOLUME)
                 .map(Volume::itemId).collect(Collectors.joining(","));
         jdbc.update("""

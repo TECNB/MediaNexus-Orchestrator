@@ -14,10 +14,9 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from ..browser_runtime import checks
+from ..browser import BrowserUnavailable, checks, novnc_hint, open_tab
 from .catalog import apply_stock, book_id, parse_volumes, remaining_bytes, require, text
 from .inventory import identifiers, inventory as read_inventory
-from .ownership import exclusive_profile
 
 try:
     from playwright.sync_api import Error as PlaywrightError
@@ -32,30 +31,19 @@ ORIGIN = 'https://kxo.moe'
 COVER_URL = re.compile(r'https://kmimg\.moex\.ink/cover/sigl/[0-9]{3}/[0-9]{3}/[a-zA-Z0-9]{32}\.jpg!cover_l')
 
 
+def _route_kxo(route):
+    request = route.request
+    parts = urlsplit(request.url)
+    if (parts.scheme == 'https' and parts.netloc == 'kxo.moe'
+            and parts.path != '/getdownurl.php' and request.resource_type not in ('image', 'media')):
+        route.continue_()
+    else:
+        route.abort()
+
+
 @contextmanager
 def session():
-    with exclusive_profile() as profile:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as engine, browser_page(engine, profile) as page:
-            yield page
-
-
-@contextmanager
-def browser_page(engine, profile):
-    proxy = {'server': 'http://books-egress:3128'} if os.environ.get('BOOKS_BROWSER_SOURCE') == 'KXO' else None
-    with engine.chromium.launch_persistent_context(str(profile), accept_downloads=False,
-                                                    service_workers='block', chromium_sandbox=True, proxy=proxy) as context:
-        def route_request(route):
-            request = route.request
-            parts = urlsplit(request.url)
-            if (parts.scheme == 'https' and parts.netloc == 'kxo.moe'
-                    and parts.path != '/getdownurl.php' and request.resource_type not in ('image', 'media')):
-                route.continue_()
-            else:
-                route.abort()
-        context.route('**/*', route_request)
-        page = context.new_page()
-        page.set_default_timeout(10000)
+    with open_tab('KXO', timeout_ms=10000, route_filter=_route_kxo) as page:
         yield page
 
 
@@ -123,9 +111,7 @@ def page_ready(page, path, script):
         raise checks.Failure('LOGIN_UNKNOWN')
     state = page.evaluate(script)
     if state in ('login', 'conflict', 'form'):
-        failure = checks.Failure('LOGIN_REQUIRED')
-        failure.branch = {'form': 'FORM_SUBMIT', 'conflict': 'CONTROL_CONFLICT', 'login': 'CONTROL'}[state]
-        raise failure
+        raise checks.Failure('LOGIN_REQUIRED')
     if state == 'ambiguous' or page.url != ORIGIN + path:
         raise checks.Failure('LOGIN_UNKNOWN')
     return state is True
@@ -144,22 +130,8 @@ def guard_results(page):
         raise checks.Failure('LOGIN_REQUIRED')
 
 
-@contextmanager
-def login_receipt(scope):
-    try:
-        yield
-    except checks.Failure as failure:
-        if failure.code == 'LOGIN_REQUIRED' and os.environ.get('BOOKS_READ_ONLY') == 'true':
-            branch = getattr(failure, 'branch', None)
-            detail = checks.kxo_detail('KXO', 'SEARCH', failure.code, f'{scope}_{branch}')
-            failure.kxo_detail = detail or scope + '_GUARD_UNCONFIRMED'
-            print('KXO_LOGIN_REJECTED', *failure.kxo_detail.split('_', 1), file=sys.stderr, flush=True)
-        raise
-
-
 def probe_page(page, path, budget, script):
-    with login_receipt('ACCOUNT' if path == '/my.php' else 'HOME'):
-        checks.authenticated(page, ORIGIN, path, budget, lambda current: page_ready(current, path, script))
+    checks.authenticated(page, ORIGIN, path, budget, lambda current: page_ready(current, path, script))
 
 
 def check_login(page):
@@ -206,10 +178,9 @@ def search(page, query):
             raise checks.Failure('SEARCH_PARSE')
     with query_wait(page, deadline, 'SEARCH_PARSE', lambda url: url == ORIGIN + '/') as timeout:
         field.fill(query, timeout=timeout)
-    with login_receipt('HOME'):
-        checks.guard(page, ORIGIN)
-        if not page_ready(page, '/', HOME_STATE):
-            raise checks.Failure('LOGIN_UNKNOWN')
+    checks.guard(page, ORIGIN)
+    if not page_ready(page, '/', HOME_STATE):
+        raise checks.Failure('LOGIN_UNKNOWN')
     with query_wait(page, deadline, 'NAVIGATION', lambda url: url == ORIGIN + '/' or is_result_url(url, query)) as timeout:
         with page.expect_navigation(wait_until='domcontentloaded', timeout=timeout) as navigation:
             field.press('Enter', timeout=timeout)
@@ -222,23 +193,51 @@ def search(page, query):
     if response.request.method != 'GET' or not is_result_url(result_url, query):
         raise checks.Failure('SEARCH_PARSE')
     with query_wait(page, deadline, 'SEARCH_PARSE', lambda url: url == result_url) as timeout:
-        results = page.wait_for_function(r'''() => {
+        snapshot = r'''() => {
             const titles = Array.from(document.querySelectorAll('div > a[href*="/c/"][href$=".htm"] > b'))
                 .filter(title => title.getClientRects().length && getComputedStyle(title).visibility === 'visible');
             const empty = /沒有找到|没有找到|查無結果/.test(document.body.innerText);
             if (!titles.length && !empty) return false;
-            return {empty, anchors: titles.map(title => {
-                const link = title.parentElement;
+            const links = titles.map(title => title.parentElement);
+            const byWork = new Map(links.map(link => [link.href, new Set()]));
+            for (const box of document.querySelectorAll('a[href*="/c/"] div, a[href*="/c/"] img')) {
+                const covers = byWork.get(box.closest('a[href]')?.href);
+                if (!covers) continue;
+                [box.style.backgroundImage, getComputedStyle(box).backgroundImage,
+                    box.src, box.dataset?.original, box.dataset?.src, box.dataset?.background, box.dataset?.bg]
+                    .filter(value => value && value.length <= 140)
+                    .map(value => /^url\(["']?([^"'()]+)["']?\)$/.exec(value)?.[1] ?? value)
+                    .map(value => value.startsWith('//') ? 'https:' + value : value)
+                    .filter(value => value.endsWith('!cover_l') && value.length <= 128)
+                    .forEach(value => covers.add(value));
+            }
+            return {empty, anchors: links.map(link => {
                 const anchor = {href: link.href, title: link.innerText.trim()};
-                const card = title.closest('td[id^="div_info_"]');
-                if (!card) return anchor;
-                anchor.covers = Array.from(card.querySelectorAll('a[href] div[style]'))
-                    .filter(box => box.closest('a[href]')?.href === anchor.href && box.closest('td[id^="div_info_"]') === card)
-                    .map(box => /^url\(["']?([^"'()]+)["']?\)$/.exec(box.style.backgroundImage)?.[1])
-                    .filter(value => value?.endsWith('!cover_l') && value.length <= 128);
+                const covers = byWork.get(link.href);
+                if (covers.size) anchor.covers = Array.from(covers);
                 return anchor;
             })};
-        }''', timeout=timeout).json_value()
+        }'''
+        results = page.wait_for_function(snapshot, timeout=timeout).json_value()
+    known = {(row['href'], row['title']) for row in results['anchors']}
+    pending = known.difference((row['href'], row['title']) for row in results['anchors'] if cover_urls(row.get('covers')))
+    for delay in (150, 300, 500):
+        if not pending or time.monotonic() + delay / 1000 >= deadline:
+            break
+        page.wait_for_timeout(delay)
+        guard_results(page)
+        if page.url != result_url:
+            raise checks.Failure('LOGIN_UNKNOWN')
+        try:
+            current = page.evaluate(snapshot)
+        except PlaywrightError:
+            break
+        if not current:
+            continue
+        found = [row for row in current['anchors']
+                 if (row['href'], row['title']) in known and cover_urls(row.get('covers'))]
+        results['anchors'].extend(found)
+        pending.difference_update((row['href'], row['title']) for row in found)
     guard_results(page)
     anchors = results['anchors']
     if page.url != result_url:
@@ -601,11 +600,24 @@ def fetch_volume(payload, authorize_volume, target):
     return dict(artifactId=artifact.name, sizeBytes=artifact.stat().st_size)
 
 
+def authorize_volume_for(payload):
+    def _authorize(item_id):
+        require(item_id == payload['itemId'])
+        with session() as page:
+            return authorize(page, payload, lambda: None)
+    return _authorize
+
+
 def handle(action, payload):
-    require(action in ('status', 'search', 'volumes', 'validate', 'receipt'))
+    require(action in ('status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt'))
     try:
+        if action == 'cover':
+            require(set(payload) == {'coverUrl'})
+            return cover(payload['coverUrl'])
         if action == 'receipt':
             return receipt(payload)
+        if action == 'download':
+            return download(payload, authorize_volume_for(payload))
         with session() as page:
             if action == 'status':
                 check_login(page)
@@ -621,7 +633,16 @@ def handle(action, payload):
             if action == 'validate':
                 selection(page, payload, for_charge=True)
                 return dict(available=True, message='已核实卷次和库存')
+    except BrowserUnavailable as error:
+        if action in ('status', 'validate'):
+            return dict(available=False, message=str(error), reason=error.reason)
+        raise ValueError(str(error)) from None
+    except checks.Failure as error:
+        message = f'{error}（{novnc_hint("KXO")}）' if error.code in ('LOGIN_REQUIRED', 'LOGIN_TIMEOUT', 'CHALLENGE') else str(error)
+        if action in ('status', 'validate'):
+            return dict(available=False, message=message, reason=error.code)
+        raise ValueError(message) from None
     except Exception:
         if action in ('status', 'validate'):
-            return dict(available=False, message='请检查漫画来源、登录状态和库存')
-        raise ValueError('漫画来源暂不可用，请检查登录状态或稍后重试') from None
+            return dict(available=False, message=f'请检查漫画来源、登录状态和库存。{novnc_hint("KXO")}')
+        raise ValueError(f'漫画来源暂不可用，请检查登录状态或稍后重试。{novnc_hint("KXO")}') from None

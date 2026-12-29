@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from .. import manga
-from ..browser_runtime import checks
+from ..browser import checks
 from .inventory import Snapshot
 
 

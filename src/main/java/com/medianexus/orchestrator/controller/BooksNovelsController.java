@@ -2,7 +2,7 @@ package com.medianexus.orchestrator.controller;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.medianexus.orchestrator.common.response.ApiResponse;
-import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
+import com.medianexus.orchestrator.dto.books.BooksTask;
 import com.medianexus.orchestrator.integration.books.BooksWorkerClient;
 import com.medianexus.orchestrator.service.AuthService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -36,7 +36,7 @@ public class BooksNovelsController {
     @Operation(summary = "按书名、作者或轻小说编号查找版本")
     public ApiResponse<Catalog> search(@Valid @RequestBody Search request) {
         auth.requireAdminUser();
-        if (request.source() == Source.ZLIBRARY) worker.requireBrowser(BrowserSource.ZLIBRARY);
+        worker.requireSource(request.source() == Source.ZLIBRARY ? BooksTask.Source.ZLIBRARY : BooksTask.Source.LIGHT_NOVEL);
         return ApiResponse.success(worker.call("novels", "search",
                 Map.of("source", request.source().name(), "query", request.query().strip()), Catalog.class));
     }
@@ -45,7 +45,7 @@ public class BooksNovelsController {
     @Operation(summary = "读取所选版本的原封面")
     public ApiResponse<Cover> cover(@Valid @RequestBody Selection request) {
         auth.requireAdminUser();
-        worker.requireWritable();
+        worker.requireSource(BooksTask.Source.ZLIBRARY);
         return ApiResponse.success(worker.call("novels", "cover", Map.of("itemId", request.itemId()), Cover.class));
     }
 

@@ -40,6 +40,7 @@ public class BooksQuarkController {
                 || UNSAFE.matcher(query).find()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请从我的网盘选择文件夹，只输入书名或文件名");
         }
+        worker.requireSource(com.medianexus.orchestrator.dto.books.BooksTask.Source.QUARK);
         Listing listing = worker.call("quark", "browse", Map.copyOf(request), Listing.class);
         if (listing == null || listing.folders() == null || listing.files() == null) {
             throw new BusinessException(ErrorCode.BAD_GATEWAY, "网盘目录读取失败，请重试");

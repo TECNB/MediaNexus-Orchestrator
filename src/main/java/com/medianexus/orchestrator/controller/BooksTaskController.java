@@ -1,8 +1,8 @@
 package com.medianexus.orchestrator.controller;
 
 import com.medianexus.orchestrator.common.response.ApiResponse;
-import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
 import com.medianexus.orchestrator.dto.books.BooksTask;
+import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import com.medianexus.orchestrator.service.AuthService;
 import com.medianexus.orchestrator.service.BooksTaskQueue;
 import io.swagger.v3.oas.annotations.Operation;
@@ -26,25 +26,13 @@ public class BooksTaskController {
         this.queue = queue;
     }
 
-    @GetMapping("/read-only")
-    @Operation(summary = "查看书库是否仅开放只读浏览")
-    public ApiResponse<Boolean> readOnly() {
-        auth.requireAdminUser();
-        return ApiResponse.success(queue.readOnly());
-    }
+    public record Config(boolean enabled, Set<Source> sources) {}
 
-    @GetMapping("/manual-manga")
-    @Operation(summary = "查看管理员是否可手动下载缺少的漫画卷次")
-    public ApiResponse<Boolean> manualManga() {
+    @GetMapping("/config")
+    @Operation(summary = "查看书库总开关与已启用来源列表，不触发登录检查")
+    public ApiResponse<Config> config() {
         auth.requireAdminUser();
-        return ApiResponse.success(queue.manualMangaEnabled());
-    }
-
-    @GetMapping("/browser-sources")
-    @Operation(summary = "查看已交接的专属浏览器来源，不触发登录检查")
-    public ApiResponse<Set<BrowserSource>> browserSources() {
-        auth.requireAdminUser();
-        return ApiResponse.success(queue.browserSources());
+        return ApiResponse.success(new Config(queue.enabled(), queue.enabledSources()));
     }
 
     @PostMapping("/tasks")

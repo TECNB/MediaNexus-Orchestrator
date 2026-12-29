@@ -7,7 +7,22 @@ from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
 from .catalog import book_id, require
-from .ownership import mount_identity
+
+
+def mount_identity(root):
+    require(root.is_absolute() and root != Path('/') and root.resolve(strict=True) == root and root.is_dir())
+    info = root.stat()
+    mountinfo = Path('/proc/self/mountinfo')
+    if mountinfo.is_file():
+        mounts = []
+        for line in mountinfo.read_text('utf-8').splitlines():
+            fields = line.split()
+            path = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields[4])
+            if path == str(root):
+                mounts.append(fields[0])
+        if len(mounts) == 1:
+            return mounts[0], info.st_dev, info.st_ino
+    return info.st_dev, info.st_ino
 
 
 OPF = '{http://www.idpf.org/2007/opf}'

@@ -8,8 +8,7 @@ from unittest.mock import Mock, patch
 
 from . import ORIGIN, detail, handle, parse_open_detail, selection
 from .catalog import parse_rows, remaining_bytes
-from .inventory import census, inventory
-from .ownership import exclusive_profile, mount_identity
+from .inventory import census, inventory, mount_identity
 from ..worker import check_selection
 
 
@@ -99,8 +98,10 @@ class MangaTest(unittest.TestCase):
         self.mount.side_effect = None
         self.marker.unlink()
         self.assertIsNone(inventory('42'))
-        with patch.object(Path, 'read_text', return_value='1 0 8:1 / / rw - ext4 disk rw'), self.assertRaises(ValueError):
-            mount_identity(self.root)
+        link = self.root.parent / 'symlink-shelf'
+        link.symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            mount_identity(link)
 
     def test_other_series_and_structured_index_limit_conflicts(self):
         epub(self.root / 'random.epub', source='https://kxo.moe/c/43.htm')
@@ -122,30 +123,10 @@ class MangaTest(unittest.TestCase):
         epub(self.root / 'one.epub', '2000004210019', 'https://kxo.moe/c/43.htm')
         self.assertIsNone(inventory('42'))
 
-    def test_profile_requires_handoff_and_refuses_concurrent_or_stale_owner(self):
-        profile = self.root.parent / 'profile'
-        profile.mkdir(mode=0o700)
-        staging = self.root.parent / 'stage'
-        staging.mkdir()
-        os.environ.update(KXO_PROFILE=str(profile), BOOKS_STAGING_ROOT=str(staging))
-        (profile / 'Local State').touch()
-        (profile / 'Default').mkdir()
-        with patch(__package__ + '.ownership.mount_identity', return_value=('4', 2, 5)):
-            self.assertFalse(handle('status', {})['available'])
-            marker = profile / '.kxo-worker-owner'
-            marker.write_bytes(b'kxo-worker-exclusive-v1\n')
-            marker.chmod(0o600)
-            with exclusive_profile() as owned:
-                self.assertEqual(owned, profile)
-                with self.assertRaises(BlockingIOError), exclusive_profile():
-                    self.fail('不允许并发打开专用目录')
-            for name in ('SingletonLock', 'SingletonSocket', 'SingletonCookie', 'DevToolsActivePort'):
-                lock = profile / name
-                lock.symlink_to('absent')
-                with self.assertRaises(ValueError), exclusive_profile():
-                    self.fail('不允许抢占浏览器')
-                self.assertTrue(lock.is_symlink())
-                lock.unlink()
+    def test_unconfigured_cdp_fails_closed_with_novnc_hint(self):
+        result = handle('status', {})
+        self.assertFalse(result['available'])
+        self.assertIn('16086', result['message'])
 
     def test_explicit_other_version_only_accepts_upgrade(self):
         epub(self.root / 'other.epub', source='https://kxo.moe/getdownurl.php?b=42&amp;v=1001')
@@ -167,7 +148,7 @@ class MangaTest(unittest.TestCase):
     def test_queue_rechecks_snapshot_on_submission(self):
         def catalog(action, payload):
             self.assertEqual(action, 'volumes')
-            return {'volumes': parse_rows('42', [row(1002, '卷02')], inventory(payload['bookId']))}
+            return {'remainingBytes': 100 * 1024**2, 'volumes': parse_rows('42', [row(1002, '卷02')], inventory(payload['bookId']))}
         adapter = SimpleNamespace(handle=catalog)
         request = dict(source='KXO', itemIds=['KXO:42:1002'], replaceExisting=False)
         epub(self.root / 'one.epub', '2000004210019')

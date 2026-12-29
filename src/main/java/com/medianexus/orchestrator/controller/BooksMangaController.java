@@ -3,7 +3,7 @@ package com.medianexus.orchestrator.controller;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.common.response.ApiResponse;
-import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
+import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
 import com.medianexus.orchestrator.dto.BooksManga.Details;
@@ -55,7 +55,7 @@ public class BooksMangaController {
     public ApiResponse<Search> search(@RequestParam @NotBlank @Size(max = 80)
                                       @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query) {
         long adminId = auth.requireAdminUser().getId();
-        worker.requireBrowser(BrowserSource.KXO);
+        worker.requireSource(Source.KXO);
         var results = worker.call("manga", "search", Map.of("query", query.strip()), Search.class);
         for (var book : results.books()) {
             covers.remember(adminId, book.bookId() != null ? book.bookId() : book.candidateId(), book.coverUrl());
@@ -69,7 +69,7 @@ public class BooksMangaController {
                                     @RequestParam(required = false) String candidateId) {
         long adminId = auth.requireAdminUser().getId();
         requireWork(bookId, candidateId);
-        worker.requireBrowser(BrowserSource.KXO);
+        worker.requireSource(Source.KXO);
         return ApiResponse.success(covers.read(worker, adminId, bookId != null ? bookId : candidateId));
     }
 
@@ -86,7 +86,7 @@ public class BooksMangaController {
                                         @RequestParam(required = false) String candidateId) {
         long adminId = auth.requireAdminUser().getId();
         requireWork(bookId, candidateId);
-        worker.requireBrowser(BrowserSource.KXO);
+        worker.requireSource(Source.KXO);
         var resolved = candidateId == null ? new ResolvedCatalog(bookId, catalog(bookId))
                 : worker.call("manga", "volumes", Map.of("candidateId", candidateId), ResolvedCatalog.class);
         var catalog = resolved.catalog();
@@ -105,7 +105,7 @@ public class BooksMangaController {
     @Operation(summary = "独立设置追更和高清自动下载，不立即补旧卷")
     public ApiResponse<Preference> subscription(@Valid @RequestBody Preference preference) {
         long adminId = auth.requireAdminUser().getId();
-        worker.requireWritable();
+        worker.requireSource(Source.KXO);
         var catalog = preference.autoDownload() || preference.follow()
                 ? catalog(preference.bookId()) : new Catalog(List.of(), false, null);
         subscriptions.save(adminId, preference, catalog);

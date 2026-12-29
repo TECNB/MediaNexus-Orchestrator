@@ -36,8 +36,7 @@ public class BooksTaskRunner {
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
         tasks.initialize();
-        if (settings.manualMangaEnabled()) tasks.initializeManualKxo();
-        if (settings.configured() && (!settings.readOnly() || settings.manualMangaEnabled())) scheduler.scheduleWithFixedDelay(() -> {
+        if (settings.configured() && settings.enabled()) scheduler.scheduleWithFixedDelay(() -> {
             try {
                 tick();
             } catch (RuntimeException failure) {
@@ -54,8 +53,8 @@ public class BooksTaskRunner {
 
     void tick() {
         long now = System.currentTimeMillis();
-        if (settings.readOnly() && !settings.manualMangaEnabled()) return;
-        Row row = settings.manualMangaEnabled() ? tasks.nextManualKxo(now) : tasks.next(now);
+        if (!settings.enabled()) return;
+        Row row = tasks.next(now);
         if (row == null || tasks.claim(row, now, now + (settings.stageSeconds() + settings.querySeconds() + 10) * 1000L) != 1) return;
         Checkpoint next;
         try {

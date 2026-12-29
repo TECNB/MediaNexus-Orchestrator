@@ -6,7 +6,10 @@ import sys
 
 
 def check(module, authenticated=True, payload=None):
-    connection = http.client.HTTPConnection(socket.gethostbyname('books-ingress'), 8786, timeout=15)
+    bind = os.environ.get('BOOKS_WORKER_BIND', '127.0.0.1')
+    host = '127.0.0.1' if bind == '0.0.0.0' else (socket.gethostbyname(bind) if bind == 'books-ingress' else bind)
+    port = int(os.environ.get('BOOKS_WORKER_PORT', '8786'))
+    connection = http.client.HTTPConnection(host, port, timeout=15)
     try:
         headers = {'Authorization': 'Bearer ' + os.environ['BOOKS_WORKER_TOKEN']} if authenticated else {}
         connection.request('POST', '/execute', json.dumps(dict(module=module, action='status', payload=payload or {})), headers)
@@ -23,12 +26,6 @@ if __name__ == '__main__':
         ready = check('inspection', False) and check('inspection')
         if '--source' in sys.argv:
             ready = ready and check('quark')
-        if '--shelf' in sys.argv:
-            with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(3)
-                client.connect('/run/books-shelf/confirm.sock')
-                client.shutdown(socket.SHUT_WR)
-                ready = ready and client.recv(1) == b'0'
     except Exception:
         ready = False
     sys.exit(0 if ready else 1)

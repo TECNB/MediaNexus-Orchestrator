@@ -24,9 +24,8 @@ spring:
 
 medianexus:
   books:
-    read-only: ${BOOKS_READ_ONLY:true}
-    kxo-manual-ingest: ${BOOKS_KXO_MANUAL_INGEST:false}
-    browser-sources: ${BOOKS_BROWSER_SOURCES:}
+    enabled: ${BOOKS_ENABLED:false}
+    sources: ${BOOKS_SOURCES:KXO,ZLIBRARY,LIGHT_NOVEL,QUARK}
     worker-host: ${BOOKS_WORKER_HOST:books-worker}
     worker-port: ${BOOKS_WORKER_PORT:8786}
     worker-token: ${BOOKS_WORKER_TOKEN:}

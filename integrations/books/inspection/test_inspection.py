@@ -45,6 +45,8 @@ class InspectionTest(unittest.TestCase):
         keys = ('STAGING', 'MANGA', 'NOVEL', 'REFRESH', 'EVIDENCE')
         for key in keys:
             (self.root / key).mkdir()
+        (self.root / 'MANGA' / '.books-manga-root').write_bytes(b'medianexus-manga-v1\n')
+        (self.root / 'MANGA' / '.books-manga-root').chmod(0o600)
         environment = patch.dict(os.environ, {f'BOOKS_{key}_ROOT': str(self.root / key) for key in keys}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -124,15 +126,11 @@ class InspectionTest(unittest.TestCase):
         detail = handle('detail', {'taskId': 'task'})
         self.assertEqual('PUBLISHED', detail['items'][0]['status'])
         self.assertNotIn(str(self.root), str(detail))
-        self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
-        request, = (self.root / 'REFRESH').glob('*.attempt.json')
-        receipt = request.with_name(request.name.replace('attempt', 'visible'))
-        data = json.loads(request.read_text())
-        receipt.write_text(json.dumps(dict(data, sha256='wrong', visible=True)))
         with patch.object(shelf, 'publish', side_effect=AssertionError()):
             self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
-            receipt.write_text(json.dumps(dict(data, visible=True)))
-            self.assertEqual('PUBLISHED', handle('refresh', self.request)['status'])
+            with patch.dict(os.environ, BOOKS_GRIMMORY_LIBRARY_ID='7', BOOKS_GRIMMORY_LIBRARY_ROOT='/novels'), \
+                 patch.object(shelf.refresh, 'confirm', return_value=True):
+                self.assertEqual('DONE', handle('refresh', self.request)['status'])
         self.assertEqual(1, len(list((self.root / 'NOVEL').rglob('*.epub'))))
 
     def test_no_overwrite_or_unsafe_upgrade(self):

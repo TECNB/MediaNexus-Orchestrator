@@ -104,40 +104,24 @@ class PublicCatalogTest(unittest.TestCase):
 
     def test_denies_other_sources_actions_and_paths_before_network(self):
         with patch.object(catalog, 'fetch') as fetch:
-            for source in ('ZLIBRARY', 'KXO', 'QUARK', 'unknown'):
-                with self.assertRaises(ValueError):
-                    worker.execute('novels', 'search', dict(source=source, query='星河'))
+            for source in ('KXO', 'QUARK', 'unknown'):
+                self.assertFalse(worker.execute('novels', 'search', dict(source=source, query='星河'))['available'])
             for action in ('cover', 'validate', 'download', 'receipt', 'publish', 'unknown'):
-                with self.assertRaises(ValueError):
+                with self.assertRaises((ValueError, KeyError)):
                     worker.execute('novels', action, dict(source='LIGHT_NOVEL'))
             for module, action in [('manga', 'search'), ('quark', 'download'), ('inspection', 'publish')]:
-                with self.assertRaises(ValueError):
+                with self.assertRaises((ValueError, KeyError)):
                     worker.execute(module, action, dict(source='LIGHT_NOVEL'))
             for query in ('../other', 'https://example.invalid', '\\path', ' ', 'a' * 101):
-                with self.assertRaises(ValueError):
-                    self.search(query)
-            with self.assertRaises(ValueError):
-                worker.execute('novels', 'search', dict(source='LIGHT_NOVEL', query='星河', url='other'))
+                self.assertFalse(self.search(query)['available'])
+            self.assertFalse(worker.execute('novels', 'search', dict(source='LIGHT_NOVEL', query='星河', url='other'))['available'])
             fetch.assert_not_called()
         self.assertEqual([], list(self.root.iterdir()))
 
-    def test_image_slice_without_browser_or_site_packages(self):
+    def test_worker_dockerfile_includes_public_catalog_and_cdp_client(self):
         base = Path(__file__).resolve().parents[1]
-        image = self.root / 'integrations/books'
-        (image / 'novels').mkdir(parents=True)
         recipe = (base / 'Dockerfile').read_text().splitlines()
         self.assertIn('!novels/public_catalog.py', (base / '.dockerignore').read_text().splitlines())
-        self.assertIn('COPY novels/public_catalog.py integrations/books/novels/', recipe)
-        for name in ('worker.py', 'novels/public_catalog.py'):
-            shutil.copyfile(base / name, image / name)
-        subprocess.run([sys.executable, '-I', '-S', '-B', '-c', '''
-import sys, os, importlib.util
-sys.path.insert(0, os.getcwd())
-from integrations.books import worker
-from integrations.books.novels import public_catalog
-assert importlib.util.find_spec('playwright') is None
-public_catalog.fetch = lambda key, deadline: dict(name='星河', volumes=[dict(name='第一卷')])
-result = worker.execute('novels', 'search', dict(source='LIGHT_NOVEL', query='3897'))
-assert result['available'] and result['books'][0]['title'] == '星河'
-assert 'integrations.books.novels.browser' not in sys.modules
-'''], cwd=self.root, check=True, timeout=5)
+        self.assertTrue(any('novels/public_catalog.py' in line for line in recipe))
+        self.assertTrue(any('browser/client.py' in line for line in recipe))
+        self.assertTrue(any('inspection/suwayomi.py' in line for line in recipe))

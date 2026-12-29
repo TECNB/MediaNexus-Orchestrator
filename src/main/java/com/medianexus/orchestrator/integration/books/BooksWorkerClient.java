@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.medianexus.orchestrator.common.exception.BusinessException;
 import com.medianexus.orchestrator.common.exception.ErrorCode;
 import com.medianexus.orchestrator.config.BooksProperties;
-import com.medianexus.orchestrator.config.BooksProperties.BrowserSource;
+import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -38,22 +38,24 @@ public class BooksWorkerClient {
                 .followRedirects(HttpClient.Redirect.NEVER).build();
     }
 
-    public boolean readOnly() { return settings.readOnly(); }
+    public boolean enabled() { return settings.enabled() && settings.configured(); }
 
-    public boolean manualMangaEnabled() { return settings.manualMangaEnabled(); }
+    public Set<Source> enabledSources() { return enabled() ? settings.sources() : Set.of(); }
+
+    public boolean sourceEnabled(Source source) { return settings.sourceEnabled(source); }
 
     public long stageLeaseMs() { return (settings.stageSeconds() + settings.querySeconds() + 10) * 1000L; }
 
-    public Set<BrowserSource> browserSources() { return settings.browserSources(); }
-
-    public void requireBrowser(BrowserSource source) {
-        if (readOnly() && !browserSources().contains(source)) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "此来源尚未交接专属浏览器", HttpStatus.FORBIDDEN);
+    public void requireEnabled() {
+        if (!enabled()) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "书库功能未启用", HttpStatus.FORBIDDEN);
         }
     }
 
-    public void requireWritable() {
-        if (readOnly()) throw new BusinessException(ErrorCode.FORBIDDEN, "书库当前只读，尚未开放入库与订阅", HttpStatus.FORBIDDEN);
+    public void requireSource(Source source) {
+        if (!sourceEnabled(source)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "该书库来源未启用", HttpStatus.FORBIDDEN);
+        }
     }
 
     public <T> T call(String module, String action, Map<String, Object> payload, Class<T> responseType) {
