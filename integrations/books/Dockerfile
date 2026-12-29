@@ -19,7 +19,7 @@ COPY browser/__init__.py browser/client.py browser/checks.py integrations/books/
 COPY novels/__init__.py novels/browser.py novels/public_catalog.py integrations/books/novels/
 COPY quark/__init__.py quark/inventory.py quark/smartstrm.py integrations/books/quark/
 COPY inspection/__init__.py inspection/epub.py inspection/refresh.py inspection/shelf.py inspection/suwayomi.py integrations/books/inspection/
-COPY manga/__init__.py manga/inventory.py manga/catalog.py integrations/books/manga/
+COPY manga/__init__.py manga/inventory.py manga/catalog.py manga/online.py integrations/books/manga/
 USER 1001:1001
 HEALTHCHECK --interval=30s --timeout=6s --start-period=10s --retries=3 CMD ["python", "-m", "integrations.books.probe"]
 ENTRYPOINT ["python", "-m", "integrations.books.worker"]

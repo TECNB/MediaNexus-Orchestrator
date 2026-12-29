@@ -8,6 +8,14 @@ import com.medianexus.orchestrator.controller.BooksMangaController;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
 import com.medianexus.orchestrator.dto.BooksManga.Group;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineCover;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineInspect;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineMangaItem;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSearch;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSource;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSources;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSubscribeRequest;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSubscribeResult;
 import com.medianexus.orchestrator.dto.BooksManga.Preference;
 import com.medianexus.orchestrator.dto.BooksManga.ResolvedCatalog;
 import com.medianexus.orchestrator.dto.BooksManga.Search;
@@ -49,7 +57,55 @@ class BooksMangaTest {
         assertThrows(BusinessException.class, () -> controller.volumes(null, "a12B9"));
         assertThrows(BusinessException.class, () -> controller.subscription(auto));
         assertThrows(BusinessException.class, controller::subscriptions);
+        assertThrows(BusinessException.class, controller::onlineSources);
+        assertThrows(BusinessException.class, () -> controller.onlineSearch("异人之下", null));
+        assertThrows(BusinessException.class, () -> controller.onlineCover(12L));
+        assertThrows(BusinessException.class, () -> controller.onlineInspect(12L));
+        assertThrows(BusinessException.class, () -> controller.onlineSubscribe(new OnlineSubscribeRequest(12L, true)));
         verifyNoInteractions(worker, subscriptions);
+    }
+
+    @Test
+    void onlineEndpointsRequireEnabledBooksWithoutKxoAndDelegateToWorker() {
+        when(auth.requireAdminUser()).thenReturn(mockAdmin());
+        var sources = new OnlineSources(List.of(new OnlineSource("101", "Komiic", "zh", "Komiic (ZH)")));
+        when(worker.call("manga", "onlineSources", Map.of(), OnlineSources.class)).thenReturn(sources);
+        assertEquals(sources, controller.onlineSources().data());
+        verify(worker).requireEnabled();
+
+        var search = new OnlineSearch(List.of(new OnlineMangaItem(501L, "101", "Komiic (ZH)", "异人之下", true, false, List.of())), List.of());
+        when(worker.call("manga", "onlineSearch", Map.of("query", "异人之下", "sourceIds", List.of("101")), OnlineSearch.class))
+                .thenReturn(search);
+        assertEquals(search, controller.onlineSearch(" 异人之下 ", List.of("101")).data());
+
+        var cover = new OnlineCover("abc", "image/jpeg");
+        when(worker.call("manga", "onlineCover", Map.of("mangaId", 501L), OnlineCover.class)).thenReturn(cover);
+        assertEquals(cover, controller.onlineCover(501L).data());
+
+        var inspect = new OnlineInspect(501L, "异人之下", "米二", "ONGOING", 700, "第700话", false, List.of(),
+                true, 1080, 1536, 147456L, "JPEG", null);
+        when(worker.call("manga", "onlineInspect", Map.of("mangaId", 501L), OnlineInspect.class)).thenReturn(inspect);
+        assertEquals(inspect, controller.onlineInspect(501L).data());
+
+        var subscribed = new OnlineSubscribeResult(501L, true, List.of("在线追更"));
+        when(worker.call("manga", "onlineSubscribe", Map.of("mangaId", 501L, "subscribe", true), OnlineSubscribeResult.class))
+                .thenReturn(subscribed);
+        assertEquals(subscribed, controller.onlineSubscribe(new OnlineSubscribeRequest(501L, true)).data());
+
+        verifyNoInteractions(subscriptions);
+    }
+
+    @Test
+    void onlineEndpointsValidateParametersBeforeCallingWorker() {
+        when(auth.requireAdminUser()).thenReturn(mockAdmin());
+        assertThrows(BusinessException.class, () -> controller.onlineCover(0L));
+        assertThrows(BusinessException.class, () -> controller.onlineCover(-5L));
+        assertThrows(BusinessException.class, () -> controller.onlineInspect(0L));
+        assertThrows(BusinessException.class, () -> controller.onlineSubscribe(new OnlineSubscribeRequest(0L, true)));
+        assertThrows(BusinessException.class, () -> controller.onlineSubscribe(new OnlineSubscribeRequest(10L, null)));
+        assertThrows(BusinessException.class, () -> controller.onlineSearch("   ", null));
+        assertThrows(BusinessException.class, () -> controller.onlineSearch("异人之下", List.of("bad/source")));
+        verifyNoMoreInteractions(subscriptions);
     }
 
     @Test

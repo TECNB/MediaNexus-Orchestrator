@@ -7,6 +7,12 @@ import com.medianexus.orchestrator.dto.books.BooksTask.Source;
 import com.medianexus.orchestrator.dto.BooksManga.Catalog;
 import com.medianexus.orchestrator.dto.BooksManga.Cover;
 import com.medianexus.orchestrator.dto.BooksManga.Details;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineCover;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineInspect;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSearch;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSources;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSubscribeRequest;
+import com.medianexus.orchestrator.dto.BooksManga.OnlineSubscribeResult;
 import com.medianexus.orchestrator.dto.BooksManga.Preference;
 import com.medianexus.orchestrator.dto.BooksManga.ResolvedCatalog;
 import com.medianexus.orchestrator.dto.BooksManga.Search;
@@ -29,6 +35,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -39,6 +46,7 @@ import java.util.Map;
 public class BooksMangaController {
     private static final String BOOK_ID = "[1-9][0-9]{0,11}";
     private static final String CANDIDATE_ID = "(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,128}";
+    private static final String ONLINE_SOURCE_ID = "[A-Za-z0-9_-]{1,64}";
     private final AuthService auth;
     private final BooksWorkerClient worker;
     private final BooksMangaSubscriptions subscriptions;
@@ -116,6 +124,78 @@ public class BooksMangaController {
     @Operation(summary = "查看本人的漫画追更提醒和自动下载状态")
     public ApiResponse<List<BooksMangaSubscriptions.Reminder>> subscriptions() {
         return ApiResponse.success(subscriptions.reminders(auth.requireAdminUser().getId()));
+    }
+
+    @GetMapping("/online/sources")
+    @Operation(summary = "查询 Suwayomi 已安装的在线漫画源")
+    public ApiResponse<OnlineSources> onlineSources() {
+        auth.requireAdminUser();
+        worker.requireEnabled();
+        return ApiResponse.success(worker.call("manga", "onlineSources", Map.of(), OnlineSources.class));
+    }
+
+    @GetMapping("/online/search")
+    @Operation(summary = "并发搜索 Suwayomi 在线漫画源")
+    public ApiResponse<OnlineSearch> onlineSearch(
+            @RequestParam @NotBlank @Size(max = 80) @Pattern(regexp = "[^/\\\\\\p{Cntrl}]+") String query,
+            @RequestParam(required = false) List<String> sourceIds) {
+        auth.requireAdminUser();
+        worker.requireEnabled();
+        String cleaned = query == null ? "" : query.strip();
+        if (cleaned.isEmpty() || cleaned.length() > 80) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "请输入有效的漫画搜索关键词");
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("query", cleaned);
+        if (sourceIds != null) {
+            List<String> validIds = sourceIds.stream()
+                    .filter(id -> id != null && !id.isBlank())
+                    .map(String::strip)
+                    .toList();
+            if (validIds.size() > 20 || validIds.stream().anyMatch(id -> !id.matches(ONLINE_SOURCE_ID))) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "在线漫画源参数无效");
+            }
+            if (!validIds.isEmpty()) {
+                payload.put("sourceIds", validIds);
+            }
+        }
+        return ApiResponse.success(worker.call("manga", "onlineSearch", payload, OnlineSearch.class));
+    }
+
+    @GetMapping("/online/cover")
+    @Operation(summary = "读取 Suwayomi 在线漫画封面")
+    public ApiResponse<OnlineCover> onlineCover(@RequestParam long mangaId) {
+        auth.requireAdminUser();
+        requirePositiveMangaId(mangaId);
+        worker.requireEnabled();
+        return ApiResponse.success(worker.call("manga", "onlineCover", Map.of("mangaId", mangaId), OnlineCover.class));
+    }
+
+    @GetMapping("/online/inspect")
+    @Operation(summary = "按需查看在线漫画章节概况与轻量画质抽检")
+    public ApiResponse<OnlineInspect> onlineInspect(@RequestParam long mangaId) {
+        auth.requireAdminUser();
+        requirePositiveMangaId(mangaId);
+        worker.requireEnabled();
+        return ApiResponse.success(worker.call("manga", "onlineInspect", Map.of("mangaId", mangaId), OnlineInspect.class));
+    }
+
+    @PutMapping("/online/subscribe")
+    @Operation(summary = "订阅到在线追更或取消订阅")
+    public ApiResponse<OnlineSubscribeResult> onlineSubscribe(@Valid @RequestBody OnlineSubscribeRequest request) {
+        auth.requireAdminUser();
+        if (request == null || request.mangaId() == null || request.mangaId() <= 0 || request.subscribe() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "在线漫画订阅参数无效");
+        }
+        worker.requireEnabled();
+        return ApiResponse.success(worker.call("manga", "onlineSubscribe",
+                Map.of("mangaId", request.mangaId(), "subscribe", request.subscribe()), OnlineSubscribeResult.class));
+    }
+
+    private static void requirePositiveMangaId(long mangaId) {
+        if (mangaId <= 0) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "无效的在线漫画编号");
+        }
     }
 
     private Catalog catalog(String bookId) {

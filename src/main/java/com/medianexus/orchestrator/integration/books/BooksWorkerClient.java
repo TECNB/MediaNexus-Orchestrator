@@ -21,7 +21,8 @@ import java.util.Set;
 @Component
 public class BooksWorkerClient {
     private static final Map<String, Set<String>> ACTIONS = Map.of(
-            "manga", Set.of("status", "search", "cover", "volumes", "validate", "download", "receipt", "redownloadStatus", "redownload"),
+            "manga", Set.of("status", "search", "cover", "volumes", "validate", "download", "receipt", "redownloadStatus", "redownload",
+                    "onlineSources", "onlineSearch", "onlineCover", "onlineInspect", "onlineSubscribe"),
             "novels", Set.of("status", "search", "cover", "validate", "download", "receipt"),
             "quark", Set.of("status", "browse", "validate", "download", "receipt"),
             "inspection", Set.of("status", "inspect", "publish", "refresh", "detail", "receipt"));

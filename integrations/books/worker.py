@@ -17,7 +17,8 @@ from pathlib import Path
 
 
 ACTIONS = {
-    'manga': {'status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt', 'redownloadStatus', 'redownload'},
+    'manga': {'status', 'search', 'cover', 'volumes', 'validate', 'download', 'receipt', 'redownloadStatus', 'redownload',
+              'onlineSources', 'onlineSearch', 'onlineCover', 'onlineInspect', 'onlineSubscribe'},
     'novels': {'status', 'search', 'cover', 'validate', 'download', 'receipt'},
     'quark': {'status', 'browse', 'validate', 'download', 'receipt'},
     'inspection': {'status', 'detail', 'inspect', 'publish', 'refresh', 'receipt'},
@@ -27,7 +28,7 @@ IDENTIFIERS = {'manga': r'KXO:[1-9][0-9]{0,11}:[1-9][0-9]{0,11}', 'novels': r'no
                'quark': r'[a-f0-9]{64}'}
 NETWORKS = tuple(map(ipaddress.ip_network, ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 MODULE_ENV = {
-    'manga': {'BOOKS_MANGA_ROOT', 'BOOKS_KXO_CDP_URL'},
+    'manga': {'BOOKS_MANGA_ROOT', 'BOOKS_KXO_CDP_URL', 'BOOKS_AUTH_ROOT', 'BOOKS_SUWAYOMI_HOST'},
     'novels': {'BOOKS_NOVELS_STATE_ROOT', 'BOOKS_NOVELS_PROFILE_ROOT', 'BOOKS_NOVELS_ASSET_HOSTS', 'BOOKS_ZLIBRARY_CDP_URL'},
     'quark': {'MEDIANEXUS_SMARTSTRM_USERNAME', 'MEDIANEXUS_SMARTSTRM_PASSWORD', 'BOOKS_QUARK_STATE_ROOT',
               'BOOKS_NOVEL_ROOT', 'BOOKS_SMARTSTRM_HOST'},
@@ -201,6 +202,9 @@ def execute(module, action, payload):
         require(set(payload) == {'coverUrl'})
         from .manga import cover
         return cover(payload['coverUrl'])
+    if module == 'manga' and action in ('onlineSources', 'onlineSearch', 'onlineCover', 'onlineInspect', 'onlineSubscribe'):
+        from .manga import online
+        return online.handle(action, payload)
     if action in ('redownloadStatus', 'redownload'):
         require(module == 'manga' and payload.get('source') == 'KXO' and payload.get('replaceExisting') is False
                 and re.fullmatch('[A-Za-z0-9_-]{1,80}', payload.get('taskId', ''))
@@ -275,7 +279,7 @@ class Request(BaseHTTPRequestHandler):
             signal.alarm(self.server.stage_timeout if action in ('download', 'redownload', 'inspect', 'publish', 'refresh')
                          else self.server.query_timeout)
             root = directory('BOOKS_STAGING_ROOT')
-            if (module, action) == ('manga', 'cover') or (
+            if (module == 'manga' and action in ('cover', 'onlineSources', 'onlineSearch', 'onlineCover', 'onlineInspect', 'onlineSubscribe')) or (
                     module == 'novels' and isinstance(request['payload'], dict) and request['payload'].get('source') == 'LIGHT_NOVEL'):
                 response = execute(module, action, request['payload'])
             else:

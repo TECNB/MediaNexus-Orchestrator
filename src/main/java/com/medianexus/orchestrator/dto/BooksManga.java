@@ -2,6 +2,7 @@ package com.medianexus.orchestrator.dto;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 
@@ -45,4 +46,32 @@ public final class BooksManga {
                              @NotNull Boolean follow, @NotNull Boolean autoDownload) {}
     @Schema(description = "分卷与当前管理员的订阅设置")
     public record Details(Catalog catalog, Preference preference, String automaticMessage) {}
+
+    @Schema(description = "Suwayomi 已安装的在线漫画源")
+    public record OnlineSource(String id, String name, String lang, String displayName) {}
+    @Schema(description = "在线漫画源列表")
+    public record OnlineSources(List<OnlineSource> sources) {}
+    @Schema(description = "在线漫画搜索单条结果")
+    public record OnlineMangaItem(long mangaId, String sourceId, String sourceName, String title,
+                                  boolean hasCover, boolean inLibrary, List<String> categories) {}
+    @Schema(description = "在线漫画搜索单源告警")
+    public record OnlineSearchWarning(String sourceId, String sourceName, String message) {}
+    @Schema(description = "在线漫画多源并发搜索结果")
+    public record OnlineSearch(List<OnlineMangaItem> items, List<OnlineSearchWarning> warnings) {}
+    @Schema(description = "在线漫画原封面（Base64）")
+    public record OnlineCover(String base64, String contentType) {}
+    @Schema(description = "在线漫画章节概况与轻量画质抽检")
+    public record OnlineInspect(long mangaId, String title, String author, String status,
+                                int chapterCount, @Schema(nullable = true) String latestChapter,
+                                boolean inLibrary, List<String> categories,
+                                boolean qualityAvailable,
+                                @Schema(nullable = true) Integer sampleWidth,
+                                @Schema(nullable = true) Integer sampleHeight,
+                                @Schema(nullable = true) Long sampleBytes,
+                                @Schema(nullable = true) String sampleFormat,
+                                @Schema(nullable = true) String qualityNote) {}
+    @Schema(description = "在线漫画订阅/退订请求")
+    public record OnlineSubscribeRequest(@NotNull @Min(1) Long mangaId, @NotNull Boolean subscribe) {}
+    @Schema(description = "在线漫画订阅状态结果")
+    public record OnlineSubscribeResult(long mangaId, boolean inLibrary, List<String> categories) {}
 }
