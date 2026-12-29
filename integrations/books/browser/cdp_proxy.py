@@ -105,13 +105,12 @@ class Handler(socketserver.BaseRequestHandler):
                     pipe(self.request, upstream)
                     return
                 upstream.settimeout(15)
-                chunks = []
-                while True:
-                    chunk = upstream.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                raw = b''.join(chunks)
+                headers, body = read_head(upstream)
+                length = next((int(line.split(b':', 1)[1]) for line in headers.splitlines()
+                               if line.lower().startswith(b'content-length:')), None)
+                with upstream.makefile('rb') as stream:
+                    body += stream.read() if length is None else stream.read(max(0, length - len(body)))
+                raw = headers + b'\r\n\r\n' + body
                 self.request.sendall(rewrite_json_response(raw, client_host, target_host, target_port))
         except OSError:
             pass
