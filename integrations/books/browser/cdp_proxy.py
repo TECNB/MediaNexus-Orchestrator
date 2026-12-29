@@ -66,7 +66,8 @@ def rewrite_json_response(raw, client_host, target_host, target_port):
     for needle in (f'ws://{target_host}:{target_port}/'.encode('ascii'),
                    f'ws://localhost:{target_port}/'.encode('ascii')):
         body = body.replace(needle, b'ws://' + client_host + b'/')
-    lines = [l for l in head.split(b'\r\n') if not l.lower().startswith(b'content-length:')]
+    lines = [line for line in head.split(b'\r\n') if not line.lower().startswith((b'content-length:', b'connection:'))]
+    lines.append(b'Connection: close')
     lines.append(f'Content-Length: {len(body)}'.encode('ascii'))
     return b'\r\n'.join(lines) + b'\r\n\r\n' + body
 
