@@ -247,22 +247,54 @@ class NovelTests(unittest.TestCase):
             archive.writestr('mimetype', 'application/epub+zip')
         return buffer.getvalue()
 
-    def _mock_acquire_page(self, dl_path='/dl/owR9g3NeBl'):
+    def _mock_acquire_page(self, dl_path='/dl/owR9g3NeBl', *, status=200, headers=None, body=None):
         page = Mock()
         page.url = browser.ORIGINS[ZLIB] + '/book/8vl15G8DOe/slug.html'
-        page.evaluate.return_value = 'Mozilla/5.0 TestAgent'
         button = Mock()
         button.count.return_value = 1
         button.is_enabled.return_value = True
         button.get_attribute.return_value = dl_path
         page.locator.return_value.filter.return_value = button
+
+        cdp = Mock()
+        listeners = {}
+        cdp.on.side_effect = lambda event, fn: listeners.__setitem__(event, fn)
+        body_calls = []
+
+        def fake_send(method, params=None):
+            if method == 'Fetch.getResponseBody':
+                body_calls.append(params)
+                raw = body if isinstance(body, bytes) else b''
+                return {'body': base64.b64encode(raw).decode('ascii'), 'base64Encoded': True}
+            return {}
+
+        cdp.send.side_effect = fake_send
+        page.context.new_cdp_session.return_value = cdp
+        page._cdp = cdp
+        page._body_calls = body_calls
+
+        def fake_evaluate(script, *args):
+            if 'navigator.userAgent' in script:
+                return 'Mozilla/5.0 TestAgent'
+            handler = listeners.get('Fetch.requestPaused')
+            if handler is not None:
+                resp_headers = [{'name': k, 'value': v} for k, v in (headers or {}).items()]
+                handler({
+                    'requestId': 'req-1',
+                    'responseStatusCode': status,
+                    'responseHeaders': resp_headers,
+                })
+            return None
+
+        page.evaluate.side_effect = fake_evaluate
         return page
 
     def test_acquire_302_signed_redirect_streams_without_cookie(self):
         epub = self._epub_bytes()
-        page = self._mock_acquire_page()
-        redirect_resp = Mock(status=302, headers={'location': 'https://cdn.example.com/signed/book.epub?sig=abc'})
-        page.request.get.return_value = redirect_resp
+        page = self._mock_acquire_page(
+            status=302,
+            headers={'Location': 'https://cdn.example.com/signed/book.epub?sig=abc'},
+        )
 
         sent_headers = []
 
@@ -311,7 +343,7 @@ class NovelTests(unittest.TestCase):
 
         self.assertEqual([1], registered)
         self.assertEqual(epub, dest.read_bytes())
-        redirect_resp.dispose.assert_called_once()
+        page._cdp.detach.assert_called_once()
         self.assertEqual(1, len(sent_headers))
         host, ip, method, target, hdrs = sent_headers[0]
         self.assertEqual(('cdn.example.com', '93.184.216.34', 'GET', '/signed/book.epub?sig=abc'), (host, ip, method, target))
@@ -319,14 +351,74 @@ class NovelTests(unittest.TestCase):
         self.assertNotIn('cookie', {k.lower() for k in hdrs})
         self.assertEqual('Mozilla/5.0 TestAgent', hdrs.get('User-Agent'))
 
+    def test_acquire_302_location_with_spaces_and_chinese_encodes_safely(self):
+        epub = self._epub_bytes()
+        location = 'https://cdl.ncdn.ec/dl/全职高手 精校.epub?filename=全职高手 完本 %E7%B2%BE%E6%A0%A1.epub&sig=abc+1=='
+        page = self._mock_acquire_page(status=302, headers={'Location': location})
+        sent_targets = []
+
+        class FakeResponse:
+            status = 200
+
+            def __init__(self):
+                self._stream = io.BytesIO(epub)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def getheader(self, name):
+                return None
+
+            def getheaders(self):
+                return [('Content-Type', 'application/epub+zip'), ('Content-Length', str(len(epub)))]
+
+            def read(self, size):
+                return self._stream.read(size)
+
+        class FakeConnection:
+            def __init__(self, host, resolved_ip, timeout=60):
+                self.host = host
+                self.resolved_ip = resolved_ip
+
+            def request(self, method, target, headers=None):
+                target.encode('ascii')
+                sent_targets.append((self.host, target, dict(headers or {})))
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                pass
+
+        dest = self.root / 'cn.part'
+        with patch.object(browser, 'verify_edition'), \
+             patch.object(browser.socket, 'getaddrinfo',
+                          return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('104.21.10.2', 443))]), \
+             patch.object(browser, '_PublicHTTPSConnection', FakeConnection):
+            browser.acquire(page, ZLIB, ('/book/8vl15G8DOe', '全职高手', '蝴蝶蓝', '全职高手'), dest, lambda: None)
+
+        self.assertEqual(epub, dest.read_bytes())
+        self.assertEqual(1, len(sent_targets))
+        host, target, hdrs = sent_targets[0]
+        self.assertEqual('cdl.ncdn.ec', host)
+        self.assertNotIn(' ', target)
+        self.assertIn('%E5%85%A8%E8%81%8C%E9%AB%98%E6%89%8B%20%E7%B2%BE%E6%A0%A1.epub', target)
+        self.assertIn('%E7%B2%BE%E6%A0%A1.epub&sig=abc+1==', target)
+        self.assertNotIn('%25E7', target)
+        self.assertNotIn('cookie', {k.lower() for k in hdrs})
+        with self.assertRaises(browser.Unavailable):
+            browser._validate_https_url('https://cdl.ncdn.ec/bad\r\nheader')
+
     def test_acquire_rejects_private_and_loopback_redirect_ssrf(self):
         selection = ('/book/8vl15G8DOe', '龙族Ⅰ', '江南', '龙族Ⅰ')
         for target_url, resolved in [
             ('https://127.0.0.1/secret.epub', None),
             ('https://rebind.example.com/secret.epub', [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.8', 443))]),
         ]:
-            page = self._mock_acquire_page()
-            page.request.get.return_value = Mock(status=302, headers={'location': target_url})
+            page = self._mock_acquire_page(status=302, headers={'Location': target_url})
             dest = self.root / 'ssrf.part'
             with patch.object(browser, 'verify_edition'), \
                  patch.object(browser.socket, 'getaddrinfo', return_value=resolved or []):
@@ -338,23 +430,24 @@ class NovelTests(unittest.TestCase):
     def test_acquire_rejects_html_non_epub_and_oversized(self):
         selection = ('/book/8vl15G8DOe', '龙族Ⅰ', '江南', '龙族Ⅰ')
         # HTML response on direct 200
-        page = self._mock_acquire_page()
-        page.request.get.return_value = Mock(
-            status=200, headers={'content-type': 'text/html; charset=utf-8'},
-            body=Mock(return_value=b'<html>limit reached</html>'),
+        page = self._mock_acquire_page(
+            status=200,
+            headers={'Content-Type': 'text/html; charset=utf-8'},
+            body=b'<html>limit reached</html>',
         )
         dest = self.root / 'html.part'
         with patch.object(browser, 'verify_edition'):
             with self.assertRaises(browser.Unavailable) as raised:
                 browser.acquire(page, ZLIB, selection, dest, lambda: None)
         self.assertIn('网页', str(raised.exception))
+        self.assertEqual([], page._body_calls)
         self.assertFalse(dest.exists())
 
         # Non-ZIP bytes on direct 200
-        page = self._mock_acquire_page()
-        page.request.get.return_value = Mock(
-            status=200, headers={'content-type': 'application/octet-stream'},
-            body=Mock(return_value=b'not a zip archive'),
+        page = self._mock_acquire_page(
+            status=200,
+            headers={'Content-Type': 'application/octet-stream'},
+            body=b'not a zip archive',
         )
         with patch.object(browser, 'verify_edition'):
             with self.assertRaises(browser.Unavailable) as raised:
@@ -363,27 +456,25 @@ class NovelTests(unittest.TestCase):
         self.assertFalse(dest.exists())
 
         # Oversized Content-Length (> 150 MiB)
-        page = self._mock_acquire_page()
-        page.request.get.return_value = Mock(
+        page = self._mock_acquire_page(
             status=200,
-            headers={'content-type': 'application/epub+zip', 'content-length': str(browser.MAX_EPUB_BYTES + 1)},
-            body=Mock(side_effect=AssertionError('should not read oversized body')),
+            headers={'Content-Type': 'application/epub+zip', 'Content-Length': str(browser.MAX_EPUB_BYTES + 1)},
+            body=b'should-not-read',
         )
         with patch.object(browser, 'verify_edition'):
             with self.assertRaises(browser.Unavailable) as raised:
                 browser.acquire(page, ZLIB, selection, dest, lambda: None)
         self.assertIn('150 MiB', str(raised.exception))
+        self.assertEqual([], page._body_calls)
         self.assertFalse(dest.exists())
 
     def test_acquire_direct_200_epub_writes_destination(self):
         epub = self._epub_bytes()
-        page = self._mock_acquire_page()
-        resp = Mock(
+        page = self._mock_acquire_page(
             status=200,
-            headers={'content-type': 'application/epub+zip', 'content-length': str(len(epub))},
-            body=Mock(return_value=epub),
+            headers={'Content-Type': 'application/epub+zip', 'Content-Length': str(len(epub))},
+            body=epub,
         )
-        page.request.get.return_value = resp
         dest = self.root / 'direct.part'
         registered = []
         with patch.object(browser, 'verify_edition'):
@@ -391,7 +482,7 @@ class NovelTests(unittest.TestCase):
         self.assertEqual([1], registered)
         self.assertEqual(epub, dest.read_bytes())
         self.assertTrue(zipfile.is_zipfile(dest))
-        resp.dispose.assert_called_once()
+        page._cdp.detach.assert_called_once()
 
     def test_unexpected_error_logs_sanitized_warning(self):
         payload = dict(taskId='task3', itemId=self.search()[0]['itemId'], source=ZLIB)
@@ -405,3 +496,17 @@ class NovelTests(unittest.TestCase):
         self.assertIn('error=RuntimeError', log_line)
         self.assertNotIn('supersecret', log_line)
         self.assertNotIn('sid=abcdef', log_line)
+
+    def test_unavailable_download_error_logs_sanitized_warning(self):
+        payload = dict(taskId='task4', itemId=self.search()[0]['itemId'], source=ZLIB)
+        msg = '来源下载失败 https://zh.z-library.sk/dl/secret?token=supersecret12345678901234567890'
+        with patch.object(browser, 'acquire', side_effect=browser.Unavailable(msg)), \
+             self.assertLogs('integrations.books.novels', level='WARNING') as captured:
+            with self.assertRaises(ValueError):
+                handle('download', payload)
+        log_line = '\n'.join(captured.output)
+        self.assertIn('action=download', log_line)
+        self.assertIn('error=Unavailable', log_line)
+        self.assertIn('<url>', log_line)
+        self.assertNotIn('supersecret', log_line)
+        self.assertNotIn('zh.z-library.sk', log_line)

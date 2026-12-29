@@ -191,8 +191,8 @@ def handle(action, payload):
                                      (payload['itemId'], time.time(), ZLIB)).fetchone()
             return dict(image=row[0] if row else None)
     except Exception as error:
-        if not isinstance(error, Unavailable):
-            logger.warning('novels handle unexpected error action=%s error=%s reason=%s',
+        if action == 'download' or not isinstance(error, Unavailable):
+            logger.warning('novels handle error action=%s error=%s reason=%s',
                            action, type(error).__name__, _sanitize_error(error))
         message = str(error) if isinstance(error, Unavailable) else '小说来源暂时不可用，请检查常驻浏览器或稍后再试。'
         if action == 'status' and isinstance(error, browser.LibraryUnavailable):

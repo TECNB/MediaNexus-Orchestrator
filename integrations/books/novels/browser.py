@@ -232,7 +232,7 @@ def _dl_path_valid(ref, path):
 
 
 def _validate_https_url(url):
-    if not isinstance(url, str) or re.search(r'[\x00-\x20"\\\x7f]', url):
+    if not isinstance(url, str) or re.search(r'[\x00-\x1f"\\\x7f]', url):
         raise Unavailable('下载目标地址无效或不安全，已拒绝下载。')
     parts = urlsplit(url)
     if (parts.scheme != 'https' or not parts.hostname or parts.port not in (None, 443)
@@ -240,6 +240,12 @@ def _validate_https_url(url):
             or not parts.path.startswith('/') or parts.path.startswith('//')):
         raise Unavailable('下载目标地址无效或不安全，已拒绝下载。')
     return parts
+
+
+def _encode_http_target(parts):
+    path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = quote(parts.query, safe="=&+/:@!$'()*,;-._~%?")
+    return path + ('?' + query if query else '')
 
 
 class _PublicHTTPSConnection(http.client.HTTPSConnection):
@@ -305,7 +311,7 @@ def _stream_epub_https(url, destination, *, user_agent='', max_redirects=MAX_DOW
         headers = {'Accept': 'application/epub+zip, application/octet-stream;q=0.9, */*;q=0.8'}
         if user_agent:
             headers['User-Agent'] = user_agent
-        target = parts.path + ('?' + parts.query if parts.query else '')
+        target = _encode_http_target(parts)
         connection = _PublicHTTPSConnection(parts.hostname, resolved_ip, timeout=60)
         try:
             connection.request('GET', target, headers=headers)
@@ -362,42 +368,87 @@ def _browser_user_agent(page):
     return ''
 
 
-def _download_epub(page, dl_url, referer, user_agent, destination):
-    zlib_host = urlsplit(ORIGINS[ZLIB]).netloc
-    req_headers = {'Referer': referer}
-    if user_agent:
-        req_headers['User-Agent'] = user_agent
-    current_url = dl_url
-    for hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
-        handoff_url = None
-        remaining_redirects = 0
-        response = page.request.get(current_url, max_redirects=0, max_retries=0, headers=req_headers, timeout=30000)
+def _fetch_zlib_hop(page, url):
+    cdp = page.context.new_cdp_session(page)
+    captured = {}
+
+    def on_paused(event):
+        request_id = event['requestId']
         try:
-            status = response.status
-            headers = {key.lower(): value for key, value in (response.headers or {}).items()}
-            if status in (301, 302, 303, 307, 308):
-                location = (headers.get('location') or '').strip()
-                if not location:
-                    raise Unavailable('下载跳转缺少目标地址。')
-                if hop >= MAX_DOWNLOAD_REDIRECTS:
-                    raise Unavailable('下载跳转次数过多，已中止下载。')
-                next_url = urljoin(current_url, location)
-                parts = _validate_https_url(next_url)
-                if parts.netloc == zlib_host:
-                    current_url = next_url
-                    continue
-                handoff_url = next_url
-                remaining_redirects = MAX_DOWNLOAD_REDIRECTS - hop - 1
-            else:
-                _check_epub_headers(status, headers)
-                _write_bytes_to_destination(response.body(), destination)
-                return
+            status = event.get('responseStatusCode')
+            headers = {
+                item['name'].lower(): item['value']
+                for item in (event.get('responseHeaders') or [])
+                if isinstance(item, dict) and 'name' in item
+            }
+            body = None
+            if status == 200:
+                content_type = (headers.get('content-type') or '').split(';')[0].strip().lower()
+                raw_length = headers.get('content-length')
+                within_limit = True
+                if raw_length is not None:
+                    try:
+                        length = int(raw_length)
+                        within_limit = 0 < length <= MAX_EPUB_BYTES
+                    except ValueError:
+                        within_limit = False
+                if content_type not in HTML_CONTENT_TYPES and within_limit:
+                    payload = cdp.send('Fetch.getResponseBody', {'requestId': request_id})
+                    raw = payload.get('body', '')
+                    body = base64.b64decode(raw) if payload.get('base64Encoded') else raw.encode('utf-8')
+            captured['result'] = (status, headers, body)
+        except Exception as error:
+            captured['error'] = error
         finally:
             with suppress(Exception):
-                response.dispose()
-        if handoff_url is not None:
-            _stream_epub_https(handoff_url, destination, user_agent=user_agent, max_redirects=remaining_redirects)
+                cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'Aborted'})
+
+    url_pattern = re.sub(r'([\\*?])', r'\\\1', url)
+    cdp.on('Fetch.requestPaused', on_paused)
+    try:
+        cdp.send('Fetch.enable', {'patterns': [{'urlPattern': url_pattern, 'requestStage': 'Response'}]})
+        page.evaluate(
+            """async (target) => {
+                try {
+                    await fetch(target, {method: 'GET', credentials: 'include', redirect: 'manual'});
+                } catch {}
+            }""",
+            url,
+        )
+    finally:
+        with suppress(Exception):
+            cdp.send('Fetch.disable')
+        with suppress(Exception):
+            cdp.detach()
+
+    if 'error' in captured:
+        raise captured['error']
+    if 'result' not in captured or captured['result'][0] is None:
+        raise Unavailable('未能从书库获取下载响应，请稍后重试。')
+    return captured['result']
+
+
+def _download_epub(page, dl_url, referer, user_agent, destination):
+    zlib_host = urlsplit(ORIGINS[ZLIB]).netloc
+    current_url = dl_url
+    for hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
+        status, headers, body = _fetch_zlib_hop(page, current_url)
+        if status in (301, 302, 303, 307, 308):
+            location = (headers.get('location') or '').strip()
+            if not location:
+                raise Unavailable('下载跳转缺少目标地址。')
+            if hop >= MAX_DOWNLOAD_REDIRECTS:
+                raise Unavailable('下载跳转次数过多，已中止下载。')
+            next_url = urljoin(current_url, location)
+            parts = _validate_https_url(next_url)
+            if parts.netloc == zlib_host:
+                current_url = next_url
+                continue
+            _stream_epub_https(next_url, destination, user_agent=user_agent, max_redirects=MAX_DOWNLOAD_REDIRECTS - hop - 1)
             return
+        _check_epub_headers(status, headers)
+        _write_bytes_to_destination(body, destination)
+        return
     raise Unavailable('下载跳转次数过多，已中止下载。')
 
 
