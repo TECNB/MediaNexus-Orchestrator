@@ -1,8 +1,10 @@
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+from datetime import datetime
 from uuid import UUID
 
 if __package__:
@@ -16,6 +18,7 @@ FORWARD = '.books-kxo-forward-v1'
 PRESERVED = '420cb00f-cef6-4e02-9c0e-36f7b0538d39'
 ORIGIN = ['4dc1ccaef754d82ed9f2edee76661a48f6a5cac6', 'efcad19f9dd00326415ff872a07f64c81a6da0e6']
 PRIVACY = ['3dad980546fb219af094a914d9844ca05bdb4332', 'ee4f9ca57526d7291d65bd8e9f50876287677fd2']
+RUNNING = ['0f53b55aa05a16e24ac3b097357858327754423b', PRIVACY[1]]
 BASE = 'ef98da5615ee63e200f84ab26958a514124a3cdd'
 WEB_BASE = 'd0e2cd681062f2a27b8448d6237353a42b4e13d4'
 MODES = ('INGEST_DISABLE', 'MAINT_DETACH', 'MAINT_RECOVER', 'MAINT_RETIRE', 'KXO_SMOKE',
@@ -103,11 +106,28 @@ def check_forward_tree(api, target):
         'integrations/books/' + path for path in ('frozen.py', 'install.py', 'test_frozen.py', 'browser_runtime/README.md')})
 
 
+def compare_original(original, record):
+    require(original['phase'] == 'ACTIVE' and original['task'] == PRESERVED and original['old_exited'] is True
+            and not {'verified', 'readonly_java', 'gate', 'enabled_java'}.intersection(original))
+    expected = original.copy()
+    if 'verified' in record:
+        require(re.fullmatch('[a-f0-9]{64}', record['verified']))
+        expected['verified'] = record['verified']
+    if record['phase'] == 'RELEASING':
+        prior = record['readonly_java']
+        require('verified' in expected and re.fullmatch('[a-f0-9]{64}', record['gate'])
+                and isinstance(prior, list) and len(prior) == 3 and re.fullmatch('[a-f0-9]{64}', prior[0])
+                and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{1,9}Z', prior[1])
+                and re.fullmatch('sha256:[a-f0-9]{64}', prior[2]))
+        expected.update(phase='RELEASING', readonly_java=prior, gate=record['gate'])
+    require(digest(record) == digest(expected))
+
+
 def forward(api, record):
     receipt = protected(api.SITE / FORWARD)
     target = api.maintenance.versions(api)
+    compare_original(receipt['original'], record)
     require(task() == PRESERVED and record['versions'] == ORIGIN and receipt['target'] == target
-            and receipt['original'] == {key: value for key, value in record.items() if key != 'verified'}
             and evidence(api.KXO_STAGE, PRESERVED)[0] == 'KXO:20246:1001')
     check_forward_tree(api, target)
     return receipt
@@ -253,6 +273,14 @@ def release(api, record, capability):
     api.maintenance.sync_directory(api.SITE)
     check_config(api, generation=generation)
     api.switch(api.JAVA, java_image)
+    finish_release(api, record)
+
+
+def finish_release(api, record, *, preview=False, pin=None):
+    require(record['phase'] == 'RELEASING' and not os.path.lexists(archive(api))
+            and protected(api.SITE / RECORD) == record)
+    generation = record['gate']
+    previous, _, java_image = record['readonly_java']
     enabled = api.live(api.JAVA)
     readonly(enabled, manual=True)
     process = api.java_upgrade.unique(api, enabled)
@@ -264,12 +292,24 @@ def release(api, record, capability):
             and not os.path.lexists(marker) and [value for value in enabled['Config']['Env']
             if value.startswith('BOOKS_KXO_THAW=')] == ['BOOKS_KXO_THAW=' + generation])
     owner = api.retained_owner('KXO', phase=b'READY')
-    require(enabled['Id'] != current['Id'] and enabled['Image'] == java_image
+    if pin is not None:
+        check_generation(api, record, enabled, owner, process, info, pin)
+    require(enabled['Id'] != previous and enabled['Image'] == java_image
             and api.verify_consumers([owner], released=True) and api.grant_present(owner)
             and digest(owner.accepted) == record['verified'] and api.maintenance.versions(api) == target_versions(api, record)
             and list(maintenance_db.target(api, enabled)[2:]) == record['database']
             and snapshot(api, enabled) == record['proof'])
     api.maintenance.idle_worker(api)
+    if pin is not None:
+        rows = [api.live(api.JAVA), api.live(api.WEB), api.docker('inspect', api.WORKER), api.docker('inspect', api.BROKER)]
+        require(generation_pin(api, rows, api.java_upgrade.unique(api, rows[0]), waiting.lstat()) == pin
+                and digest(api.retained_owner('KXO', phase=b'READY').accepted) == record['verified']
+                and api.verify_consumers([owner], released=True) and api.grant_present(owner))
+    require(protected(api.SITE / RECORD) == record and not os.path.lexists(archive(api))
+            and not os.path.lexists(marker) and os.path.samestat(info, waiting.lstat()))
+    if preview:
+        print('KXO_THAW_PREVIEW_OK', flush=True)
+        return
     record.update(phase='CHECKED', enabled_java=api.maintenance.generation(enabled))
     save(api, record)
     require(api.maintenance.generation(api.live(api.JAVA)) == record['enabled_java']
@@ -282,3 +322,66 @@ def release(api, record, capability):
     (api.SITE / RECORD).rename(archive(api))
     api.maintenance.sync_directory(api.SITE)
     print('KXO_MANUAL_RESTORED_TASK_STILL_PAUSED', flush=True)
+
+
+def generation_pin(api, rows, process, info):
+    identity = digest([[api.maintenance.generation(row) for row in rows], process.name,
+                       (process / 'stat').read_text().split()[21], info.st_dev, info.st_ino, info.st_ctime_ns])
+    return digest([identity, protected(api.SITE / RECORD), protected(api.SITE / FORWARD)])
+
+
+def check_generation(api, record, enabled, owner, process, info, pin):
+    require(target_versions(api, record) == RUNNING and owner.revision == RUNNING[0]
+            and owner.old_id == record['owner']['old'] and owner.identity == record['owner']['profile']
+            and api.inventory('INGEST_COMPLETE', api.run('docker', 'ps', '-a', '--format', '{{.Names}}').splitlines()) == ['KXO'])
+    rows = [enabled, api.live(api.WEB), api.docker('inspect', api.WORKER), api.docker('inspect', api.BROKER)]
+    require(generation_pin(api, rows, process, info) == pin and enabled['RestartCount'] == 0
+            and not enabled['State']['OOMKilled'] and not enabled['State']['Error'])
+    stamp = (api.SITE / RECORD).lstat().st_ctime
+    prior, created, started = [datetime.fromisoformat(value[:26] + '+00:00').timestamp()
+                               for value in (record['readonly_java'][1], enabled['Created'], enabled['State']['StartedAt'])]
+    require(prior < stamp <= created <= started <= info.st_ctime < stamp + 20
+            and info.st_ctime_ns == info.st_mtime_ns and all((api.SITE / name).lstat().st_ctime_ns < info.st_ctime_ns
+            for name in (FORWARD, 'compose.yaml', 'books.env', 'images.env')))
+    for row, version in zip(rows, [*RUNNING, RUNNING[0], RUNNING[0]]):
+        require(row['Config']['Labels'][api.java_upgrade.LABEL] == version
+                and api.docker('image', 'inspect', row['Image'])['Config']['Labels'][api.java_upgrade.LABEL] == version)
+    require(all(row['State']['Health']['Status'] == 'healthy' for row in rows[2:]))
+    check_config(api, generation=record['gate'])
+    shared, private = api.bindings()
+    require(api.existing_shelf(RUNNING[0], {**shared, **private}, True))
+    api.healthy(api.JAVA, enabled['Image'])
+    api.healthy(api.WEB, rows[1]['Image'])
+    api.write_capability(owner)
+    api.maintenance.idle_owner(api, owner)
+
+
+def complete(api, action, pin):
+    require(action in ('preview', 'complete') and task() == PRESERVED and re.fullmatch('[a-f0-9]{64}', pin))
+    with (api.SITE / '.books-release.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(os.path.samestat(os.fstat(lock.fileno()), (api.SITE / '.books-release.lock').lstat())
+                and not os.path.lexists(api.SITE / api.java_upgrade.PENDING))
+        api.maintenance.unlocked(api.SITE)
+        record = protected(api.SITE / RECORD)
+        require(record['phase'] == 'RELEASING' and target_versions(api, record) == RUNNING)
+        receipt = protected(api.SITE / FORWARD)
+        require(set(receipt) == {'original', 'target', 'running', 'config'} and set(receipt['original']) == {
+            'backup', 'database', 'dependencies', 'new', 'old', 'old_exited', 'owner', 'phase', 'proof', 'target', 'task', 'versions'})
+        process = api.java_upgrade.unique(api, api.live(api.JAVA))
+        admission = process / 'root/tmp/books-kxo-admission-v1'
+        with os.fdopen(os.open(admission, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as lease:
+            info = os.fstat(lease.fileno())
+            require(os.path.samestat(info, admission.lstat()) and info.st_mode == stat.S_IFREG | 0o600
+                    and info.st_uid == process.stat().st_uid and info.st_size == 0 and info.st_nlink == 1
+                    and any(os.readlink(entry) == '/tmp/books-kxo-admission-v1' and os.path.samestat(info, entry.stat())
+                            for entry in (process / 'fd').iterdir()))
+            fcntl.lockf(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finish_release(api, record, preview=action == 'preview', pin=pin)
+
+
+if __name__ == '__main__':
+    import sys
+    import install
+    os.umask(0o077)
+    complete(install, *sys.argv[1:])

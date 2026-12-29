@@ -2,8 +2,10 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -244,6 +246,138 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(result, {'images.env': b'WEBSITE_JAVA_IMAGE=c\nWEBSITE_WEB_IMAGE=d\n', 'books.env': b'detached'})
         with self.assertRaises(RuntimeError):
             frozen.forward_recovery(before, {'JAVA':'wrong', 'WEB':'b'}, 'c', 'd')
+
+
+class CompleteTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        site = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        stack.enter_context(patch.dict(os.environ, BOOKS_PRESERVE_TASK=frozen.PRESERVED))
+        self.api = api = Mock(SITE=site, JAVA='java', WEB='web', WORKER='worker', BROKER='broker', atomic=install.atomic)
+        api.java_upgrade.PENDING = '.books-java-transition'
+        api.java_upgrade.LABEL = 'org.opencontainers.image.revision'
+        api.maintenance.generation = maintenance.generation
+        api.maintenance.versions.return_value = frozen.RUNNING
+        api.inventory.return_value = ['KXO']
+        api.verify_consumers.return_value = api.grant_present.return_value = True
+        api.bindings.return_value = ({}, {})
+        self.owner = owner = api.retained_owner.return_value
+        owner.revision, owner.old_id, owner.identity = frozen.RUNNING[0], 'desktop', 'profile'
+        owner.accepted = dict(revision=owner.revision, containers=['resident'])
+        self.original = dict(versions=frozen.ORIGIN, task=frozen.PRESERVED, phase='ACTIVE', old_exited=True,
+                             backup='backup', dependencies=[], new=[], old=[], target='target', database=['db'],
+                             owner=dict(old=owner.old_id, profile=owner.identity, revision=frozen.BASE), proof='proof')
+        self.audit = dict(original=self.original.copy(), target=frozen.RUNNING, config=[], running=[])
+        self.path = site / frozen.RECORD
+        self.process = process = site / '123'
+        api.java_upgrade.unique.return_value = process
+        (process / 'root/tmp').mkdir(parents=True)
+        (process / 'fd').mkdir()
+        (process / 'stat').write_text('1 ' * 22)
+        lease = process / 'root/tmp/books-kxo-admission-v1'
+        lease.touch(mode=0o600)
+        (process / 'fd/1').symlink_to(lease)
+        stack.enter_context(patch.object(os, 'readlink', return_value='/tmp/books-kxo-admission-v1'))
+        for name in ('.books-release.lock', 'books.env', 'compose.yaml', 'images.env'):
+            (site / name).touch()
+        install.atomic(site / frozen.FORWARD, json.dumps(self.audit).encode())
+        def iso(stamp):
+            return datetime.fromtimestamp(stamp, timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f000Z')
+        prior = ['b' * 64, iso(time.time()-45), 'sha256:' + 'a'*64]
+        self.record = dict(self.original, phase='RELEASING', verified=frozen.digest(owner.accepted),
+                           readonly_java=prior, gate='d'*64)
+        frozen.save(api, self.record)
+        time.sleep(0.01)
+        now = iso(time.time())
+        self.rows = [dict(Id=str(index)*64, Image=prior[2], RestartCount=0, Created=now,
+                          State=dict(StartedAt=now, Running=True, Error='', OOMKilled=False, Health=dict(Status='healthy')),
+                          Config=dict(Labels={api.java_upgrade.LABEL: version}, Env=[]))
+                     for index, version in enumerate([*frozen.RUNNING, frozen.RUNNING[0], frozen.RUNNING[0]])]
+        for index, row in enumerate(self.rows[1:], 1):
+            row['Image'] = 'sha256:' + str(index)*64
+        self.rows[0]['Config']['Env'] = ['BOOKS_READ_ONLY=true','BOOKS_MANGA_CRON=-','BOOKS_KXO_MANUAL_INGEST=true',
+                                         'BOOKS_KXO_THAW=' + self.record['gate']]
+        api.live.side_effect = lambda name: self.rows[int(name == api.WEB)]
+        api.docker.side_effect = lambda *args: (next(row for row in self.rows if row['Image'] == args[-1])
+                                                if args[0] == 'image' else self.rows[2 + int(args[-1] == api.BROKER)])
+        self.marker = process / 'root/tmp' / ('books-thaw-' + self.record['gate'])
+        self.waiting = self.marker.with_suffix('.waiting')
+        time.sleep(0.01)
+        self.waiting.touch(mode=0o600)
+        stack.enter_context(patch.object(frozen, 'check_forward_tree'))
+        stack.enter_context(patch.object(frozen, 'check_config'))
+        stack.enter_context(patch.object(frozen, 'evidence', return_value=('KXO:20246:1001','stamp')))
+        self.proof = stack.enter_context(patch.object(frozen, 'snapshot', return_value='proof'))
+        stack.enter_context(patch.object(frozen.maintenance_db, 'target', return_value=('id','start','db')))
+        original_lstat = Path.lstat
+        def owned(path):
+            info = original_lstat(path)
+            if path == self.waiting:
+                return Mock(st_mode=info.st_mode, st_uid=info.st_uid, st_nlink=info.st_nlink, st_size=info.st_size,
+                            st_dev=info.st_dev, st_ino=info.st_ino, st_ctime=info.st_ctime,
+                            st_ctime_ns=info.st_ctime_ns, st_mtime_ns=info.st_ctime_ns)
+            if path not in (self.path, site / frozen.FORWARD):
+                return info
+            return Mock(st_mode=info.st_mode, st_uid=0, st_nlink=1, st_size=info.st_size,
+                        st_ctime=info.st_ctime, st_ctime_ns=info.st_ctime_ns)
+        stack.enter_context(patch.object(Path, 'lstat', owned))
+        self.pin = frozen.generation_pin(api, self.rows, process, self.waiting.lstat())
+
+    def test_preview_complete_archive_once(self):
+        original = self.path.read_bytes()
+        frozen.complete(self.api, 'preview', self.pin)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertTrue(self.waiting.exists())
+        phases = []
+        def save(path, data):
+            phases.append(json.loads(data)['phase'])
+            install.atomic(path, data)
+        self.api.atomic = save
+        frozen.complete(self.api, 'complete', self.pin)
+        self.assertEqual(phases, ['CHECKED','THAWED'])
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.waiting.exists() or self.path.exists())
+        self.assertEqual(json.loads(frozen.archive(self.api).read_bytes()),
+                         dict(self.record, phase='THAWED', enabled_java=maintenance.generation(self.rows[0])))
+        with self.assertRaises(FileNotFoundError):
+            frozen.complete(self.api, 'complete', self.pin)
+        self.api.switch.assert_not_called()
+
+    def test_unknown_field_or_wrong_phase(self):
+        for change in (dict(extra=True), dict(phase='CHECKED'), dict(phase='ACTIVE'), dict(gate='bad'),
+                       dict(verified='bad'), dict(proof='other'), dict(readonly_java=['bad']), dict(enabled_java=[])):
+            with self.assertRaises(RuntimeError):
+                frozen.compare_original(self.original, dict(self.record, **change))
+
+    def test_process_and_waiting_drift(self):
+        (self.process / 'stat').write_text('2 ' * 22)
+        with self.assertRaises(RuntimeError):
+            frozen.complete(self.api, 'complete', self.pin)
+        (self.process / 'stat').write_text('1 ' * 22)
+        self.waiting.rename(self.waiting.with_suffix('.old'))
+        self.waiting.touch(mode=0o600)
+        with self.assertRaises(RuntimeError):
+            frozen.complete(self.api, 'complete', self.pin)
+        self.assertFalse(self.marker.exists())
+
+    def test_changed_database_or_verified_owner(self):
+        self.proof.return_value = 'changed'
+        with self.assertRaises(RuntimeError):
+            frozen.complete(self.api, 'complete', self.pin)
+        self.proof.assert_called_once_with(self.api, self.rows[0])
+        self.proof.return_value = 'proof'
+        self.owner.accepted['containers'] = ['other']
+        with self.assertRaises(RuntimeError):
+            frozen.complete(self.api, 'complete', self.pin)
+        self.assertEqual(json.loads(self.path.read_bytes()), self.record)
+        self.assertFalse(self.marker.exists())
+
+    def test_changed_forward_receipt(self):
+        install.atomic(self.api.SITE / frozen.FORWARD, json.dumps(dict(self.audit, config=['other'])).encode())
+        with self.assertRaises(RuntimeError):
+            frozen.complete(self.api, 'complete', self.pin)
+        self.assertTrue(self.waiting.exists())
 
 
 class QueryTests(unittest.TestCase):

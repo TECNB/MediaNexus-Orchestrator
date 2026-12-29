@@ -23,6 +23,8 @@
 
 遇到 RELEASING、CHECKED、未归档 THAWED、Java 重建后临时放行凭据缺失或任何不明结果，先查同代、原记录、门状态和任务，停止自动续发。禁止删改冻结文件、补造临时凭据或重放。历史核销不在此路径内。
 
+仅本次 0f53b55/ee4f9ca 已核实的 RELEASING 中断，可经根 `./deploy.sh --dry-run --books --backend --frontend --books-kxo-ingest complete --preserve-kxo-task 420cb00f-cef6-4e02-9c0e-36f7b0538d39` 复核，再仅去掉 `--dry-run` 执行一次。维护提交与运行版本分开校验，不同步检出、不切服务。发布锁及 Java 准入锁内绑定原始前向记录、完整冻结记录、服务启动代、进程和原 waiting 文件；复查授权、数据库、暂存、空闲和健康后才沿用 CHECKED、原文件原子改名、THAWED、归档。任何漂移、其他阶段或不明结果均停止，禁止重跑 enable 或收尾；归档不领取任务。
+
 唯一未决卷的前向例外仅限已退役且原桌面恢复后的 4dc1cca/efcad19，经过 3dad980/ee4f9ca 隐私修复与单笔维护适配。根门禁按完整目标版本锁定，仅正式 prepare 在发布锁内以独占创建的 `.books-kxo-forward-v1` 留存原冻结证据、运行代和配置摘要。预演不写。同步中断、漏代、配置或运行变化均停下复核，禁止补写。prepare/manual/rollback 期间原只读网站保持整体不变，不挂新浏览器；finish 才验证目标网站与 worker，未变的书架按原契约保留。finish 已开始网站切换后失败，只用新隐私版本恢复业务解绑配置，不重启旧 Java 或旧网页；出现 KXO_FORWARD_RECONCILE_REQUIRED 须核实现场另审恢复，不自动续发。原 versions 始终指原冻结版本，正式验收绑定及后续 enable 按独立目标核对。
 
 ## KXO 同实例接入（隔离候选，缺可信桌面资源时禁止准备）
