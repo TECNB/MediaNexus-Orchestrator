@@ -17,6 +17,7 @@ for dir in /srv/media/books/library/manga /srv/media/books/library/novels /srv/m
   [[ -d "$dir" ]] || { echo "ERROR: missing host directory $dir" >&2; exit 1; }
 done
 mkdir -p /srv/media/books/stage /srv/media/books/refresh /srv/media/books/catalog /srv/media/books/novel-catalog
+chown -R 1001:1001 /srv/media/books/stage /srv/media/books/refresh /srv/media/books/catalog /srv/media/books/novel-catalog
 
 echo "[books-worker] Building $IMAGE ($PLATFORM)"
 docker build --platform "$PLATFORM" \
@@ -44,7 +45,7 @@ docker run -d \
   "$IMAGE" >/dev/null
 
 docker network connect oracle-services "$CONTAINER" >/dev/null 2>&1 || true
-docker network connect oracle-website-stage1 "$CONTAINER" >/dev/null 2>&1 || true
+docker network connect --alias books-worker oracle-website-stage1 "$CONTAINER" >/dev/null 2>&1 || true
 
 for i in $(seq 1 20); do
   if docker exec "$CONTAINER" python -m integrations.books.probe >/dev/null 2>&1; then

@@ -74,7 +74,7 @@ def rewrite_json_response(raw, client_host, target_host, target_port):
 def pipe(a, b):
     sockets = (a, b)
     while True:
-        readable, _, _ = select.select(sockets, (), (), 60)
+        readable, _, _ = select.select(sockets, (), (), 300)
         if not readable:
             break
         for src in readable:

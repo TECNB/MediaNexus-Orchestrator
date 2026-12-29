@@ -44,7 +44,7 @@ start_browser() {
     "$IMAGE" >/dev/null
 
   for _ in $(seq 1 20); do
-    if docker exec "$name" python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=2).read()" >/dev/null 2>&1; then
+    if docker exec "$name" python3 -c "import urllib.request; [urllib.request.urlopen(f'http://127.0.0.1:{port}/json/version', timeout=2).read() for port in (9222, 9223)]" >/dev/null 2>&1; then
       echo "[books-browser] $name ready (CDP internal :9223, noVNC 127.0.0.1:${novnc_port})"
       return 0
     fi

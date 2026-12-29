@@ -28,6 +28,10 @@ exec "$CHROMIUM_BIN" \
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port="$CDP_PORT" \
   --no-first-run \
+  --no-sandbox \
+  --disable-sync \
+  --disable-background-networking \
+  --disable-session-crashed-bubble \
   --no-default-browser-check \
   --disable-dev-shm-usage \
   --window-size=1560,920 \
