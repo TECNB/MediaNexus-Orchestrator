@@ -1,10 +1,13 @@
 """Shared CDP client for connecting oracle-books-worker to resident browsers."""
 
+import logging
 import os
 import threading
 from contextlib import contextmanager, suppress
 from urllib.parse import urlsplit
 
+
+logger = logging.getLogger(__name__)
 
 BROWSER_CONFIG = {
     'KXO': ('BOOKS_KXO_CDP_URL', 'http://oracle-kxo-browser:9223', 16086),
@@ -45,27 +48,50 @@ def open_tab(source, *, timeout_ms=12000, route_filter=None):
     lock = _LOCKS[source]
     with lock:
         from playwright.sync_api import sync_playwright
+        playwright_cm = sync_playwright()
+        engine = None
+        browser = None
+        page = None
         try:
-            with sync_playwright() as engine:
-                browser = engine.chromium.connect_over_cdp(url, timeout=8000)
-                try:
-                    contexts = browser.contexts
-                    if not contexts:
-                        raise BrowserUnavailable(f'常驻浏览器缺少默认登录上下文，{novnc_hint(source)}', 'CDP_NO_CONTEXT')
-                    context = contexts[0]
-                    page = context.new_page()
-                    page.set_default_timeout(timeout_ms)
-                    if route_filter is not None:
-                        page.route('**/*', route_filter)
-                    try:
-                        yield page
-                    finally:
-                        with suppress(Exception):
-                            page.close()
-                finally:
-                    with suppress(Exception):
-                        browser.close()
+            engine = playwright_cm.__enter__()
+            browser = engine.chromium.connect_over_cdp(url, timeout=8000)
+            contexts = browser.contexts
+            if not contexts:
+                raise BrowserUnavailable(f'常驻浏览器缺少默认登录上下文，{novnc_hint(source)}', 'CDP_NO_CONTEXT')
+            page = contexts[0].new_page()
+            page.set_default_timeout(timeout_ms)
+            if route_filter is not None:
+                page.route('**/*', route_filter)
         except BrowserUnavailable:
+            with suppress(Exception):
+                if page is not None:
+                    page.close()
+            with suppress(Exception):
+                if browser is not None:
+                    browser.close()
+            if engine is not None:
+                with suppress(Exception):
+                    playwright_cm.__exit__(None, None, None)
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning('books CDP connect failed source=%s error=%s', source, type(exc).__name__)
+            with suppress(Exception):
+                if page is not None:
+                    page.close()
+            with suppress(Exception):
+                if browser is not None:
+                    browser.close()
+            if engine is not None:
+                with suppress(Exception):
+                    playwright_cm.__exit__(None, None, None)
             raise BrowserUnavailable(f'无法连接 {source} 常驻浏览器，请检查浏览器容器状态。{novnc_hint(source)}', 'CDP_UNAVAILABLE') from None
+
+        try:
+            yield page
+        finally:
+            with suppress(Exception):
+                page.close()
+            with suppress(Exception):
+                browser.close()
+            with suppress(Exception):
+                playwright_cm.__exit__(None, None, None)

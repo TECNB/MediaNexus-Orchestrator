@@ -1,8 +1,10 @@
 import base64
+import ipaddress
 import os
 import re
+import socket
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from urllib.parse import quote, urlsplit
 
 from ..browser import BrowserUnavailable, checks, novnc_hint, open_tab
@@ -11,6 +13,8 @@ from ..browser import BrowserUnavailable, checks, novnc_hint, open_tab
 ZLIB = 'ZLIBRARY'
 LIGHT = 'LIGHT_NOVEL'
 ORIGINS = {ZLIB: 'https://zh.z-library.sk', LIGHT: 'https://lnovel.animes.garden'}
+ZLIB_ASSET_SUFFIXES = ('.cdn-zlib.sk', '.z-library.sk', '.zlibcdn.com')
+ALLOWED_IMAGE_TYPES = ('image/jpeg', 'image/png', 'image/webp')
 
 
 class Unavailable(Exception):
@@ -29,15 +33,66 @@ class LibraryUnavailable(Unavailable):
         super().__init__(message)
 
 
+def _is_public_host(hostname, cache=None):
+    if not hostname:
+        return False
+    host = hostname.rstrip('.').lower()
+    if cache is not None and host in cache:
+        return cache[host]
+
+    def remember(value):
+        if cache is not None:
+            cache[host] = value
+        return value
+
+    if host == 'localhost' or host.endswith(('.local', '.internal', '.localhost')):
+        return remember(False)
+    try:
+        ip = ipaddress.ip_address(host)
+        return remember(ip.is_global and not ip.is_multicast)
+    except ValueError:
+        pass
+    if '.' not in host:
+        return remember(False)
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return remember(False)
+    if not infos:
+        return remember(False)
+    for *_, sockaddr in infos:
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return remember(False)
+        if not (ip.is_global and not ip.is_multicast):
+            return remember(False)
+    return remember(True)
+
+
+def _is_zlib_asset_host(hostname):
+    host = (hostname or '').rstrip('.').lower()
+    return host == 'cdn-zlib.sk' or host.endswith(ZLIB_ASSET_SUFFIXES)
+
+
 def _route_filter(source):
     host = urlsplit(ORIGINS[source]).netloc
-    assets = set(os.environ.get('BOOKS_NOVELS_ASSET_HOSTS', '').split(',')) - {''}
+    assets = {entry.strip().lower() for entry in os.environ.get('BOOKS_NOVELS_ASSET_HOSTS', '').split(',') if entry.strip()}
+    public_cache = {}
 
     def restrict(route):
         request = route.request
         url = urlsplit(request.url)
-        if url.scheme == 'https' and (
-                url.netloc == host or (url.netloc in assets and request.resource_type in ('image', 'font', 'stylesheet'))):
+        if url.scheme != 'https' or url.port not in (None, 443):
+            route.abort()
+            return
+        if url.netloc == host:
+            route.continue_()
+            return
+        hostname = (url.hostname or '').lower()
+        if (request.resource_type in ('image', 'font', 'stylesheet', 'script')
+                and (url.netloc.lower() in assets or (source == ZLIB and _is_zlib_asset_host(hostname)))
+                and _is_public_host(hostname, public_cache)):
             route.continue_()
         else:
             route.abort()
@@ -89,13 +144,31 @@ def loaded_images(page):
     return responses
 
 
+def _valid_image_bytes(content_type, pixels):
+    if content_type == 'image/jpeg':
+        return pixels.startswith(b'\xff\xd8') and pixels.endswith(b'\xff\xd9')
+    if content_type == 'image/png':
+        return pixels.startswith(b'\x89PNG\r\n\x1a\n') and pixels.endswith(b'IEND\xaeB`\x82')
+    if content_type == 'image/webp':
+        return len(pixels) >= 12 and pixels.startswith(b'RIFF') and pixels[8:12] == b'WEBP'
+    return False
+
+
 def image(locator, responses):
     if not locator.count():
         return None
     try:
         element = locator.first
         value = element.evaluate('''async img => {
-            if (!img.currentSrc || !img.currentSrc.startsWith('https://')) return null
+            let src = img.currentSrc || ''
+            if (!src) {
+                const lazy = img.getAttribute('data-src') || ''
+                if (lazy.startsWith('https://') && !lazy.includes('cover-not-exists')) {
+                    img.src = lazy
+                    src = lazy
+                }
+            }
+            if (!src.startsWith('https://') || src.includes('cover-not-exists')) return null
             await img.decode()
             if (img.naturalWidth < 60 || img.naturalHeight < 80) return null
             const canvas = document.createElement('canvas')
@@ -103,16 +176,17 @@ def image(locator, responses):
             canvas.width = img.naturalWidth * scale
             canvas.height = img.naturalHeight * scale
             canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
-            try { return canvas.toDataURL('image/jpeg', .88) } catch { return img.currentSrc }
-        }''', timeout=2000)
+            try { return canvas.toDataURL('image/jpeg', .88) } catch { return img.currentSrc || src }
+        }''', timeout=3000)
         if value in responses:
             response = responses[value]
-            if response.headers.get('content-type', '').split(';')[0] != 'image/jpeg':
+            content_type = response.headers.get('content-type', '').split(';')[0].strip().lower()
+            if content_type not in ALLOWED_IMAGE_TYPES:
                 return None
             pixels = response.body()
-            if len(pixels) <= 300000 and pixels.startswith(b'\xff\xd8') and pixels.endswith(b'\xff\xd9'):
-                return 'data:image/jpeg;base64,' + base64.b64encode(pixels).decode('ascii')
-        if value and re.fullmatch(r'data:image/jpeg;base64,[A-Za-z0-9+/=]{1,400000}', value):
+            if 0 < len(pixels) <= 300000 and _valid_image_bytes(content_type, pixels):
+                return f'data:{content_type};base64,' + base64.b64encode(pixels).decode('ascii')
+        if value and re.fullmatch(r'data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{1,400000}', value):
             return value
     except Exception:
         return None
@@ -124,6 +198,46 @@ def text(value):
     if re.search(r'[/\\@]|https?:|cookie|token|signature|password|[a-z0-9]{28,}', result, re.I):
         return ''
     return result
+
+
+def _book_identity(path):
+    legacy = re.fullmatch(r'/book/(\d+)/([a-zA-Z0-9]+)(?:/[^?#/]*)?/?', path or '')
+    if legacy:
+        return '/book/' + '/'.join(legacy.groups())
+    modern = re.fullmatch(r'/book/([a-zA-Z0-9_-]{4,64})(?:/[^?#/]*)?/?', path or '')
+    if modern:
+        return '/book/' + modern.group(1)
+    return None
+
+
+def _dl_path_valid(ref, path):
+    if re.fullmatch(r'/dl/[a-zA-Z0-9_-]{4,64}', path or ''):
+        return True
+    parts = (ref or '').split('/')
+    return len(parts) >= 3 and bool(re.fullmatch('/dl/' + re.escape(parts[2]) + '/[a-zA-Z0-9_-]+', path or ''))
+
+
+def _download_route_filter(initial_url):
+    public_cache = {}
+
+    def allow_download(route):
+        request = route.request
+        if request.resource_type not in ('document', 'other'):
+            route.fallback()
+            return
+        if request.method != 'GET':
+            route.abort()
+            return
+        url = urlsplit(request.url)
+        if request.url == initial_url:
+            route.continue_()
+            return
+        if url.scheme == 'https' and url.port in (None, 443) and _is_public_host(url.hostname, public_cache):
+            route.continue_()
+        else:
+            route.abort()
+
+    return allow_download
 
 
 def z_books(page, query):
@@ -145,6 +259,24 @@ def z_books(page, query):
             if remaining <= 0:
                 raise checks.Failure('SEARCH_PARSE')
             page.wait_for_timeout(min(100, remaining * 1000))
+        with suppress(Exception):
+            page.evaluate('''async () => {
+                const imgs = []
+                for (const card of Array.from(document.querySelectorAll('z-bookcard')).slice(0, 30)) {
+                    if ((card.getAttribute('extension') || '').trim().toLowerCase() !== 'epub') continue
+                    const img = card.querySelector('img')
+                    if (!img || img.currentSrc) continue
+                    const lazy = img.getAttribute('data-src') || ''
+                    if (lazy.startsWith('https://') && !lazy.includes('cover-not-exists')) {
+                        img.src = lazy
+                        imgs.push(img)
+                    }
+                }
+                await Promise.race([
+                    Promise.allSettled(imgs.map(item => item.decode ? item.decode() : Promise.resolve())),
+                    new Promise(resolve => setTimeout(resolve, 4000)),
+                ])
+            }''')
         grouped = {}
         recognized = False
         for card in cards.all()[:30]:
@@ -154,11 +286,10 @@ def z_books(page, query):
             }''')
             title, author, extension, path, language, size = fields
             title, author = text(title), text(author)
-            match = re.fullmatch(r'/book/(\d+)/([a-zA-Z0-9]+)(?:/[^?#/]*)?/?', path)
-            recognized |= bool(title and extension.strip() and match)
-            if not title or extension.strip().lower() != 'epub' or not match:
+            identity = _book_identity(path)
+            recognized |= bool(title and extension.strip() and identity)
+            if not title or extension.strip().lower() != 'epub' or not identity:
                 continue
-            identity = '/book/' + '/'.join(match.groups())
             name = re.sub(r'[【（\[(](?:精校|精排|完本|完结|全本|插画|插图|彩插|设定集?|完整版|含|版|[ ·+，、])+[】）\])]', '', title).strip()
             key = (name or title, author, '' if author else identity)
             editions = grouped.setdefault(key, [])
@@ -195,13 +326,17 @@ def acquire(page, source, selection, destination, register):
     if button.count() != 1 or not button.is_enabled():
         raise Unavailable('未能确认唯一可用的 EPUB 下载入口。')
     path = button.get_attribute('href') or ''
-    if not re.fullmatch('/dl/' + re.escape(selection[0].split('/')[2]) + '/[a-zA-Z0-9_-]+', path):
+    if not _dl_path_valid(selection[0], path):
         raise Unavailable('无法确认当前版本的 EPUB 入口。')
-    with page.expect_download(timeout=90000) as pending:
-        register()
-        page.route(ORIGINS[ZLIB] + path,
-                   lambda route: route.continue_() if route.request.method == 'GET' else route.abort(), times=1)
-        button.click()
+    dl_handler = _download_route_filter(ORIGINS[ZLIB] + path)
+    page.route('**/*', dl_handler)
+    try:
+        with page.expect_download(timeout=90000) as pending:
+            register()
+            button.click()
+    finally:
+        with suppress(Exception):
+            page.unroute('**/*', dl_handler)
     download = pending.value
     if not download.suggested_filename.lower().endswith('.epub'):
         raise Unavailable('来源未返回 EPUB。')

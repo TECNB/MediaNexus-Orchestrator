@@ -1,12 +1,14 @@
 import json
 import os
 import socket
+import sys
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
-from . import cdp_proxy, client
+from . import cdp_proxy, checks, client
 
 
 class CdpProxyAndClientTest(unittest.TestCase):
@@ -71,6 +73,54 @@ class CdpProxyAndClientTest(unittest.TestCase):
             with self.assertRaises(client.BrowserUnavailable) as ctx:
                 client.cdp_url('KXO')
             self.assertEqual(ctx.exception.reason, 'CDP_CONFIG')
+
+    def test_open_tab_propagates_business_exceptions_without_rewriting_to_cdp_unavailable(self):
+        page = Mock()
+        context = Mock()
+        context.new_page.return_value = page
+        browser = Mock(contexts=[context])
+        engine = Mock()
+        engine.chromium.connect_over_cdp.return_value = browser
+        playwright_cm = MagicMock()
+        playwright_cm.__enter__.return_value = engine
+
+        fake_sync_api = types.ModuleType('playwright.sync_api')
+        fake_sync_api.sync_playwright = Mock(return_value=playwright_cm)
+        fake_playwright = types.ModuleType('playwright')
+        fake_playwright.sync_api = fake_sync_api
+
+        with patch.dict(os.environ, BOOKS_ZLIBRARY_CDP_URL='http://oracle-zlibrary-browser:9223', clear=True), \
+             patch.dict(sys.modules, {'playwright': fake_playwright, 'playwright.sync_api': fake_sync_api}):
+            for exc in (checks.Failure('SEARCH_PARSE'), ValueError('bad input'), RuntimeError('boom')):
+                page.close.reset_mock()
+                browser.close.reset_mock()
+                with self.assertRaises(type(exc)) as ctx:
+                    with client.open_tab('ZLIBRARY'):
+                        raise exc
+                self.assertIs(ctx.exception, exc)
+                page.close.assert_called_once()
+                browser.close.assert_called_once()
+
+    def test_open_tab_wraps_real_cdp_connect_failure_and_logs_sanitized_warning(self):
+        engine = Mock()
+        engine.chromium.connect_over_cdp.side_effect = ConnectionRefusedError('secret-token-should-not-leak')
+        playwright_cm = MagicMock()
+        playwright_cm.__enter__.return_value = engine
+
+        fake_sync_api = types.ModuleType('playwright.sync_api')
+        fake_sync_api.sync_playwright = Mock(return_value=playwright_cm)
+        fake_playwright = types.ModuleType('playwright')
+        fake_playwright.sync_api = fake_sync_api
+
+        with patch.dict(os.environ, BOOKS_ZLIBRARY_CDP_URL='http://oracle-zlibrary-browser:9223', clear=True), \
+             patch.dict(sys.modules, {'playwright': fake_playwright, 'playwright.sync_api': fake_sync_api}), \
+             self.assertLogs(client.logger, level='WARNING') as logs:
+            with self.assertRaises(client.BrowserUnavailable) as ctx:
+                with client.open_tab('ZLIBRARY'):
+                    self.fail('should not enter body')
+            self.assertEqual(ctx.exception.reason, 'CDP_UNAVAILABLE')
+            self.assertTrue(any('ZLIBRARY' in line and 'ConnectionRefusedError' in line for line in logs.output))
+            self.assertFalse(any('secret-token-should-not-leak' in line for line in logs.output))
 
 
 if __name__ == '__main__':

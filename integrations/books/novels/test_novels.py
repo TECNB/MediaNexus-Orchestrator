@@ -1,4 +1,6 @@
+import base64
 import os
+import socket
 import tempfile
 import unittest
 import zipfile
@@ -144,3 +146,99 @@ class NovelTests(unittest.TestCase):
             receipt = worker.execute('novels', 'download', request)
             self.assertEqual(receipt, worker.execute('novels', 'receipt', request))
             transfer.assert_called_once()
+
+    def test_modern_zlibrary_book_href_and_png_webp_covers(self):
+        page = Mock()
+        page.url = browser.ORIGINS[ZLIB] + '/s/%E9%BE%99%E6%97%8F'
+        normal = Mock()
+        empty_loc = Mock()
+        empty_loc.count.return_value = 0
+        page.locator.side_effect = lambda selector: empty_loc if any(k in selector for k in ('captcha', 'challenge', 'password')) else normal
+        page.title.return_value = '龙族：在 Z-Library 上搜索'
+        page.goto.return_value = Mock(ok=True, status=200, request=Mock(url=page.url, redirected_from=None))
+        page.get_by_text.return_value = empty_loc
+
+        png = b'\x89PNG\r\n\x1a\n' + b'fixture' + b'IEND\xaeB`\x82'
+        webp = b'RIFF\x10\x00\x00\x00WEBP' + b'fixture'
+        png_url = 'https://s3proxy-alp2-covers.cdn-zlib.sk/covers100/a.png'
+        webp_url = 'https://s3proxy-alp2-covers.cdn-zlib.sk/covers100/b.webp'
+
+        listeners = {}
+        page.on.side_effect = lambda event, fn: listeners.__setitem__(event, fn)
+
+        card1 = Mock()
+        card1.evaluate.return_value = ['龙族Ⅰ', '江南', 'epub', '/book/8vl15G8DOe/%E9%BE%99%E6%97%8F.html', '中文', '5.63 MB']
+        card1.locator.return_value.count.return_value = 1
+        card1.locator.return_value.first.evaluate.return_value = png_url
+
+        card2 = Mock()
+        card2.evaluate.return_value = ['龙族Ⅱ', '江南', 'epub', '/book/5R0W4rn7Op/%E9%BE%99%E6%97%8F2.html', '中文', '6.27 MB']
+        card2.locator.return_value.count.return_value = 1
+        card2.locator.return_value.first.evaluate.return_value = webp_url
+
+        normal.all.return_value = [card1, card2]
+
+        def fake_visit(p, source, path):
+            listeners['response'](Mock(
+                url=png_url, ok=True, headers={'content-type': 'image/png; charset=binary'},
+                body=Mock(return_value=png), request=Mock(resource_type='image'),
+            ))
+            listeners['response'](Mock(
+                url=webp_url, ok=True, headers={'content-type': 'image/webp'},
+                body=Mock(return_value=webp), request=Mock(resource_type='image'),
+            ))
+
+        with patch.object(browser, 'visit', side_effect=fake_visit), \
+             patch.object(browser, 'session', return_value=nullcontext(page)):
+            result = handle('search', dict(source=ZLIB, query='龙族'))
+
+        self.assertTrue(result['available'])
+        self.assertEqual(2, len(result['books']))
+        item1 = result['books'][0]['editions'][0]['itemId']
+        item2 = result['books'][1]['editions'][0]['itemId']
+        self.assertEqual('data:image/png;base64,' + base64.b64encode(png).decode('ascii'),
+                         handle('cover', dict(itemId=item1))['image'])
+        self.assertEqual('data:image/webp;base64,' + base64.b64encode(webp).decode('ascii'),
+                         handle('cover', dict(itemId=item2))['image'])
+
+    def test_route_filter_allows_zlib_cdn_and_blocks_private_ssrf(self):
+        def fake_getaddrinfo(host, port, type=0):
+            mapping = {
+                's3proxy-alp2-covers.cdn-zlib.sk': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('104.21.10.1', 443))],
+                'rebind.cdn-zlib.sk': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.5', 443))],
+                'cdn.example.com': [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+            }
+            if host in mapping:
+                return mapping[host]
+            raise OSError('unresolvable')
+
+        def run_route(filter_fn, url, resource_type='image', method='GET'):
+            route = Mock()
+            route.request = Mock(url=url, resource_type=resource_type, method=method)
+            filter_fn(route)
+            return route
+
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(browser.socket, 'getaddrinfo', side_effect=fake_getaddrinfo):
+            filt = browser._route_filter(ZLIB)
+            self.assertEqual(1, run_route(filt, 'https://zh.z-library.sk/s/test', 'document').continue_.call_count)
+            self.assertEqual(1, run_route(filt, 'https://s3proxy-alp2-covers.cdn-zlib.sk/covers100/x.jpg', 'image').continue_.call_count)
+            self.assertEqual(1, run_route(filt, 'https://s3proxy-alp2-covers.cdn-zlib.sk/app.js', 'script').continue_.call_count)
+            # SSRF / private / non-https / unrelated third-party tracker must be aborted
+            self.assertEqual(1, run_route(filt, 'https://rebind.cdn-zlib.sk/a.jpg', 'image').abort.call_count)
+            self.assertEqual(1, run_route(filt, 'http://s3proxy-alp2-covers.cdn-zlib.sk/a.jpg', 'image').abort.call_count)
+            self.assertEqual(1, run_route(filt, 'https://127.0.0.1/a.jpg', 'image').abort.call_count)
+            self.assertEqual(1, run_route(filt, 'https://oracle-books-worker/health', 'image').abort.call_count)
+            self.assertEqual(1, run_route(filt, 'https://counter.yadro.ru/hit', 'image').abort.call_count)
+
+            # Download redirect filter allows public HTTPS CDN redirects, aborts private/HTTP
+            dl_filt = browser._download_route_filter('https://zh.z-library.sk/dl/owR9g3NeBl')
+            self.assertEqual(1, run_route(dl_filt, 'https://zh.z-library.sk/dl/owR9g3NeBl', 'document').continue_.call_count)
+            self.assertEqual(1, run_route(dl_filt, 'https://cdn.example.com/signed.epub?sig=1', 'document').continue_.call_count)
+            self.assertEqual(1, run_route(dl_filt, 'https://rebind.cdn-zlib.sk/signed.epub', 'document').abort.call_count)
+            self.assertEqual(1, run_route(dl_filt, 'http://cdn.example.com/signed.epub', 'document').abort.call_count)
+            self.assertEqual(1, run_route(dl_filt, 'https://cdn.example.com/signed.epub', 'document', method='POST').abort.call_count)
+
+        self.assertTrue(browser._dl_path_valid('/book/8vl15G8DOe', '/dl/owR9g3NeBl'))
+        self.assertTrue(browser._dl_path_valid('/book/16740993/abc123', '/dl/16740993/xyz_9'))
+        self.assertFalse(browser._dl_path_valid('/book/8vl15G8DOe', '/dl/../etc/passwd'))
