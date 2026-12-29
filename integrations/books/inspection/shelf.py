@@ -51,7 +51,7 @@ def shelf(target):
 
 
 def _novel_matches(book, old):
-    return (book['title'] == old['title'] or book['identifier'] == old['identifier']
+    return (book['title'] == old['title']
             or (book['series'] and book['volume'] and book['series'] == old['series']
                 and book['volume'] == old['volume']))
 

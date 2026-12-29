@@ -10,12 +10,12 @@ from . import epub, handle, shelf
 
 
 def book(file, numbers=(1, 2, 3), menu=None, packaged=True, missing=False, broken=False, image=False, stale=False,
-         cover=False, identified=True, decorated=False, image_only_indices=()):
+         cover=False, identified=True, decorated=False, image_only_indices=(), title='合成测试书', identifier='edition'):
     with zipfile.ZipFile(file, 'w') as archive:
         if packaged:
             archive.writestr('mimetype', epub.MIME)
         archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>')
-        fields = '' if missing else '<title>合成测试书</title><language>zh</language>'
+        fields = '' if missing else f'<title>{title}</title><language>zh</language>'
         manifest = '<item id="nav" href="nav.xhtml" properties="nav"/>'
         if image or cover or decorated or image_only_indices:
             archive.writestr('OPS/page.jpg', b'fixture')
@@ -33,7 +33,7 @@ def book(file, numbers=(1, 2, 3), menu=None, packaged=True, missing=False, broke
                 content = '<img src="page.jpg"/>' + content
             archive.writestr(f'OPS/{index}.xhtml', f'<html><body><h2 id="here">第{value}章 标题{index}</h2>{content}</body></html>')
         archive.writestr('OPS/nav.xhtml', '<html><body><nav role="doc-toc">' + ''.join(links) + '</nav></body></html>')
-        archive.writestr('OPS/book.opf', '<package><metadata><identifier>edition</identifier>' + fields +
+        archive.writestr('OPS/book.opf', f'<package><metadata><identifier>{identifier}</identifier>' + fields +
                          '</metadata><manifest>' + manifest + '</manifest><spine>' + ''.join(spine) + '</spine></package>')
 
 
@@ -211,3 +211,27 @@ class InspectionTest(unittest.TestCase):
         rejected = handle('inspect', mixed_request)
         self.assertEqual('REVIEW', rejected['status'])
         self.assertIn('无法确认书库类型', str(rejected['details']['issues']))
+
+    def test_shared_template_identifier_does_not_collide_or_overwrite(self):
+        shared_uuid = 'a3c85622-8363-4481-8734-620bc2811080'
+        existing = self.root / 'NOVEL' / 'existing.epub'
+        book(existing, (2, 3, 4), title='灵境行者', identifier=shared_uuid)
+        original = existing.read_bytes()
+
+        # replaceExisting=False：不同书名复用同一模板 UUID 不误报冲突
+        book(self.file, (1, 2, 3), title='全职高手', identifier=shared_uuid)
+        self.assertEqual('READY', handle('inspect', self.request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
+        self.assertEqual(original, existing.read_bytes())
+        self.assertEqual(2, len(list((self.root / 'NOVEL').rglob('*.epub'))))
+
+        # replaceExisting=True：不同书名复用同一模板 UUID 不误覆盖已有小说
+        other_item = 'nov_' + 'd' * 32
+        other_file = self.folder / (other_item + '.epub')
+        book(other_file, (4, 5, 6), title='诡秘之主', identifier=shared_uuid)
+        replace_request = dict(self.request, replaceExisting=True, itemId=other_item, artifactId=other_file.name)
+        self.assertEqual('READY', handle('inspect', replace_request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', replace_request)['status'])
+        self.assertEqual(original, existing.read_bytes())
+        self.assertEqual(3, len(list((self.root / 'NOVEL').rglob('*.epub'))))
+        self.assertEqual([], list((self.root / 'NOVEL').rglob('*.part')))
