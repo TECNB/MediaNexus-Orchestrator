@@ -864,6 +864,10 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
     java = build('medianexus-orchestrator', backend, ROOT / 'MediaNexus-Orchestrator')
     web = old[WEB] if live(WEB)['Config']['Labels'].get('org.opencontainers.image.revision') == frontend else build(
         'medianexus-web', frontend, ROOT / 'MediaNexus')
+    forward = mode == 'KXO_FINISH' and frozen.task() == frozen.PRESERVED
+    if forward:
+        frozen.guard(sys.modules[__name__], mode)
+        recovery = frozen.forward_recovery(before, {'JAVA': old[JAVA], 'WEB': old[WEB]}, java, web)
     require(all((SITE / name).read_bytes() == data for name, data in before.items()) and
             all(live(service)['Image'] == image for service, image in old.items()), 'concurrent website change')
     backup = Path(tempfile.mkdtemp(prefix='before-books-', dir=SITE))
@@ -1028,6 +1032,11 @@ def install_guarded(backend, frontend, mode, owner_revision, guards):
         for path in registered:
             path.unlink()
         print('RESTORING_PREVIOUS_SITE', flush=True)
+        if forward and switched:
+            before = recovery
+            old = {JAVA: java, WEB: web}
+            switched = [JAVA, WEB]
+            print('KXO_FORWARD_RECONCILE_REQUIRED', flush=True)
         if configuring:
             for name in files:
                 if name in before:

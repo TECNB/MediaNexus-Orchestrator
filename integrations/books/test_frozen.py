@@ -176,6 +176,76 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('MANUAL', self.config.read_text())
 
 
+class ForwardTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        site = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, BOOKS_PRESERVE_TASK=frozen.PRESERVED))
+        self.api = api = Mock(SITE=site, ROOT=site)
+        self.target = ['a' * 40, frozen.PRIVACY[1]]
+        api.maintenance.versions.return_value = self.target
+        api.maintenance.generation.side_effect = lambda row: row['Id']
+        api.verify_consumers.return_value = False
+        self.record = dict(versions=frozen.ORIGIN, task=frozen.PRESERVED, proof='proof', old_exited=True, phase='ACTIVE')
+        self.receipt = dict(original=self.record.copy(), target=self.target.copy(), running=list(range(4)), config=[])
+        for name in ('compose.yaml', 'books.env', 'images.env'):
+            (site / name).write_bytes(b'')
+            self.receipt['config'].append(frozen.hashlib.sha256(b'').hexdigest())
+        stack.enter_context(patch.object(frozen, 'protected', side_effect=lambda path: self.receipt if path.name == frozen.FORWARD else self.record))
+        stack.enter_context(patch.object(frozen, 'evidence', return_value=('KXO:20246:1001', 'stamp')))
+        self.tree = stack.enter_context(patch.object(frozen, 'check_forward_tree'))
+        self.label = 'org.opencontainers.image.revision'
+        self.rows = [dict(Id=index, Config=dict(Labels={self.label: sha}, Env=['BOOKS_KOMGA_ALLOW_SCAN=false',
+                     'BOOKS_GRIMMORY_ALLOW_SCAN=false']), State=dict(Health=dict(Status='healthy')))
+                     for index, sha in enumerate([*frozen.ORIGIN, frozen.ORIGIN[0], frozen.ORIGIN[0]])]
+        api.live.return_value = self.rows[1]
+        api.docker.side_effect = lambda action, name: self.rows[2 if name == api.WORKER else 3]
+
+    def test_only_whole_baseline_or_whole_target(self):
+        check = lambda baseline: frozen.check_run(self.api, self.record, self.rows[0], baseline=baseline)
+        check(True)
+        self.rows[0]['Config']['Labels'][self.label] = self.target[0]
+        for baseline in (True, False):
+            with self.assertRaises(RuntimeError):
+                check(baseline)
+        self.rows[1]['Config']['Labels'][self.label] = self.target[1]
+        self.rows[2]['Config']['Labels'][self.label] = self.target[0]
+        check(False)
+        self.rows[3]['Id'] = 9
+        with self.assertRaises(RuntimeError):
+            check(False)
+
+    def test_partial_sync_and_mutated_proof(self):
+        self.assertEqual(frozen.read(self.api)['versions'], frozen.ORIGIN)
+        for index in (0, 1):
+            versions = self.target.copy()
+            versions[index] = frozen.ORIGIN[index]
+            self.api.maintenance.versions.return_value = versions
+            with self.assertRaises(RuntimeError):
+                frozen.read(self.api)
+        self.api.maintenance.versions.return_value = self.target
+        self.record['proof'] = 'other'
+        with self.assertRaises(RuntimeError):
+            frozen.read(self.api)
+
+    def test_restart_and_config_drift(self):
+        self.rows[0]['Id'] = 7
+        with self.assertRaises(RuntimeError):
+            frozen.check_run(self.api, self.record, self.rows[0], baseline=True)
+        self.rows[0]['Id'] = 0
+        (self.api.SITE / 'books.env').write_bytes(b'changed')
+        with self.assertRaises(RuntimeError):
+            frozen.check_run(self.api, self.record, self.rows[0], baseline=True)
+
+    def test_no_privacy_downgrade_on_recovery(self):
+        before = {'images.env': b'WEBSITE_JAVA_IMAGE=a\nWEBSITE_WEB_IMAGE=b\n', 'books.env': b'detached'}
+        result = frozen.forward_recovery(before, {'JAVA':'a', 'WEB':'b'}, 'c', 'd')
+        self.assertEqual(result, {'images.env': b'WEBSITE_JAVA_IMAGE=c\nWEBSITE_WEB_IMAGE=d\n', 'books.env': b'detached'})
+        with self.assertRaises(RuntimeError):
+            frozen.forward_recovery(before, {'JAVA':'wrong', 'WEB':'b'}, 'c', 'd')
+
+
 class QueryTests(unittest.TestCase):
     def test_fixed_predicate_and_late_changes(self):
         source = Path(__file__).resolve().parents[2] / 'src/main/java/com/medianexus/orchestrator/maintenance/BooksMaintenanceCheck.java'

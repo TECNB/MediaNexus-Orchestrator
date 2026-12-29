@@ -12,6 +12,10 @@ else:
 
 
 RECORD = '.books-kxo-frozen'
+FORWARD = '.books-kxo-forward-v1'
+PRESERVED = '420cb00f-cef6-4e02-9c0e-36f7b0538d39'
+ORIGIN = ['4dc1ccaef754d82ed9f2edee76661a48f6a5cac6', 'efcad19f9dd00326415ff872a07f64c81a6da0e6']
+PRIVACY = ['3dad980546fb219af094a914d9844ca05bdb4332', 'ee4f9ca57526d7291d65bd8e9f50876287677fd2']
 BASE = 'ef98da5615ee63e200f84ab26958a514124a3cdd'
 WEB_BASE = 'd0e2cd681062f2a27b8448d6237353a42b4e13d4'
 MODES = ('INGEST_DISABLE', 'MAINT_DETACH', 'MAINT_RECOVER', 'MAINT_RETIRE', 'KXO_SMOKE',
@@ -79,14 +83,47 @@ def snapshot(api, java, image=None):
     return digest([proof, database])
 
 
-def read(api):
-    path = api.SITE / RECORD
+def protected(path):
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
-            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size < 16384)
-    record = json.loads(path.read_bytes())
-    require(record['phase'] == 'ACTIVE' and record['old_exited'] is True and record['task'] == task()
-            and record['versions'] == api.maintenance.versions(api))
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size < (32768 if path.name == FORWARD else 16384))
+    return json.loads(path.read_bytes())
+
+
+def check_forward_tree(api, target):
+    require(target[1] == PRIVACY[1] and re.fullmatch('[0-9a-f]{40}', target[0]))
+    for index, name in enumerate(('MediaNexus-Orchestrator', 'MediaNexus')):
+        git = ('git', '--no-replace-objects', '-C', str(api.ROOT / name))
+        require(api.run(*git, 'rev-list', '-1', '--parents', PRIVACY[index]).split() == [PRIVACY[index], ORIGIN[index]])
+        require(api.run(*git, 'rev-parse', 'origin/main') == target[index]
+                and not api.run(*git, 'status', '--porcelain', '--ignored'))
+    git = ('git', '--no-replace-objects', '-C', str(api.ROOT / 'MediaNexus-Orchestrator'))
+    require(api.run(*git, 'rev-list', '-1', '--parents', target[0]).split() == [target[0], PRIVACY[0]])
+    require(set(api.run(*git, 'diff', '--no-renames', '--name-only', PRIVACY[0], target[0]).splitlines()) == {
+        'integrations/books/' + path for path in ('frozen.py', 'install.py', 'test_frozen.py', 'browser_runtime/README.md')})
+
+
+def forward(api, record):
+    receipt = protected(api.SITE / FORWARD)
+    target = api.maintenance.versions(api)
+    require(task() == PRESERVED and record['versions'] == ORIGIN and receipt['target'] == target
+            and receipt['original'] == {key: value for key, value in record.items() if key != 'verified'}
+            and evidence(api.KXO_STAGE, PRESERVED)[0] == 'KXO:20246:1001')
+    check_forward_tree(api, target)
+    return receipt
+
+
+def target_versions(api, record):
+    if task() == PRESERVED:
+        return forward(api, record)['target']
+    require(record['versions'] == api.maintenance.versions(api))
+    return record['versions']
+
+
+def read(api):
+    record = protected(api.SITE / RECORD)
+    require(record['phase'] == 'ACTIVE' and record['old_exited'] is True and record['task'] == task())
+    target_versions(api, record)
     return record
 
 
@@ -105,11 +142,33 @@ def check_config(api, *, generation=None):
     readonly({'Config': {'Env': [key + '=' + str(value) for key, value in env.items()]}}, manual=generation is not None)
 
 
-def verify(api, java):
+def check_run(api, record, java, *, baseline=False):
+    if record['versions'] != ORIGIN or task() != PRESERVED:
+        require(java['Config']['Labels']['org.opencontainers.image.revision'] == record['versions'][0])
+        return
+    receipt = forward(api, record)
+    rows = [java, api.live(api.WEB), api.docker('inspect', api.WORKER), api.docker('inspect', api.BROKER)]
+    revisions = [row['Config']['Labels']['org.opencontainers.image.revision'] for row in rows]
+    generations = [api.maintenance.generation(row) for row in rows]
+    if baseline:
+        require(revisions == [*ORIGIN, ORIGIN[0], ORIGIN[0]] and generations == receipt['running'])
+        require('verified' not in record and not api.verify_consumers([]))
+        require(all(row['State']['Health']['Status'] == 'healthy' for row in rows[2:]))
+        require(all('BOOKS_' + name + '_ALLOW_SCAN=false' in rows[3]['Config']['Env'] for name in ('KOMGA', 'GRIMMORY')))
+        require(receipt['config'] == [hashlib.sha256((api.SITE / name).read_bytes()).hexdigest()
+                                      for name in ('compose.yaml', 'books.env', 'images.env')])
+        api.maintenance.idle_worker(api)
+    else:
+        backend, web = receipt['target']
+        require(revisions[:3] == [backend, web, backend])
+        require(revisions[3] == backend or (revisions[3] == ORIGIN[0] and generations[3] == receipt['running'][3]))
+
+
+def verify(api, java, *, baseline=False):
     record = read(api)
     readonly(java)
-    require(java['Config']['Labels']['org.opencontainers.image.revision'] == record['versions'][0]
-            and list(maintenance_db.target(api, java)[2:]) == record['database']
+    check_run(api, record, java, baseline=baseline)
+    require(list(maintenance_db.target(api, java)[2:]) == record['database']
             and snapshot(api, java) == record['proof'])
     return record
 
@@ -122,11 +181,23 @@ def guard(api, mode):
         require(not os.path.lexists(api.SITE / RECORD))
         return
     require(mode in MODES)
-    record = verify(api, api.live(api.JAVA))
+    if task() == PRESERVED:
+        require(mode in ('KXO_PREPARE', 'KXO_MANUAL', 'KXO_FINISH', 'KXO_ROLLBACK', 'INGEST_ENABLE'))
+    record = verify(api, api.live(api.JAVA), baseline=mode != 'INGEST_ENABLE')
     require(('verified' in record) == (mode == 'INGEST_ENABLE'))
     if mode == 'INGEST_ENABLE':
         require(not os.path.lexists(archive(api)))
         check_owner(api, record, manual=False)
+
+
+def forward_recovery(before, old, java, web):
+    images = before['images.env']
+    for service, image in (('JAVA', java), ('WEB', web)):
+        key = ('WEBSITE_' + service + '_IMAGE=').encode()
+        current = key + old[service].encode()
+        require(images.splitlines().count(current) == 1 and images.count(current) == 1)
+        images = images.replace(current, key + image.encode())
+    return {**before, 'images.env': images}
 
 
 def archive(api):
@@ -142,7 +213,7 @@ def check_owner(api, record, *, manual):
     owner = api.retained_owner('KXO', phase=b'READY')
     ready = owner.accepted
     old = record['owner']
-    require(old['revision'] == BASE and ready['revision'] == record['versions'][0] != BASE
+    require(old['revision'] == BASE and ready['revision'] == target_versions(api, record)[0] != BASE
             and ready['profile'] == old['profile'] and ready['old'] == old['old']
             and not set(ready['containers']).intersection(old['containers'])
             and ready['handoff'] == 'login-only-v1' and api.grant_present(owner) is manual)
@@ -195,7 +266,7 @@ def release(api, record, capability):
     owner = api.retained_owner('KXO', phase=b'READY')
     require(enabled['Id'] != current['Id'] and enabled['Image'] == java_image
             and api.verify_consumers([owner], released=True) and api.grant_present(owner)
-            and digest(owner.accepted) == record['verified'] and api.maintenance.versions(api) == record['versions']
+            and digest(owner.accepted) == record['verified'] and api.maintenance.versions(api) == target_versions(api, record)
             and list(maintenance_db.target(api, enabled)[2:]) == record['database']
             and snapshot(api, enabled) == record['proof'])
     api.maintenance.idle_worker(api)
