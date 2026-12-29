@@ -17,7 +17,7 @@ def book_id(value):
 
 def text(value):
     value = ' '.join(value.split())
-    require(0 < len(value) <= 180 and not re.search(r'://|[?&=]|[/\\]|@|cookie|token', value, re.I))
+    require(0 < len(value) <= 180 and not re.search(r'://|//|[?&=\\]|[\x00-\x1f\x7f]|@|cookie|token', value, re.I))
     return value
 
 
@@ -91,14 +91,15 @@ def parse_volumes(book, rows):
         require(isinstance(row.get('label'), str) and isinstance(row.get('description'), str))
         label = text(row['label'])
         normalized = unicodedata.normalize('NFKC', label)
-        if re.search('番外|特別篇|特别篇|外傳|外传', normalized):
+        classified = re.sub(r'(?:\s*[\[【（(][^\]】）)]{1,24}[\]】）)])+\s*$', '', normalized).strip() or normalized
+        if re.search('番外|特別篇|特别篇|外傳|外传', classified):
             group = 'EXTRA'
-        elif re.search('[話话]|章節包', normalized):
+        elif re.search('[話话]|章節包|章节包', classified):
             group = 'CHAPTER'
-        elif re.fullmatch(r'(?:第\s*\d+\s*卷|卷\s*\d+|\d+\s*卷)', normalized):
+        elif re.fullmatch(r'(?:第\s*\d+(?:\.\d+)?\s*卷|卷\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*卷|全\s*一?\s*[卷冊册])', classified):
             group = 'VOLUME'
         else:
-            raise ValueError('无法核实分卷类型')
+            group = 'EXTRA'
         sizes = re.findall(r'(?<![\d.])(\d{1,4}(?:\.\d{1,3})?)\s*M(?:B)?\b', row['description'], re.I)
         size = int(Decimal(sizes[0]) * 1024**2) if len(sizes) == 1 else None
         volumes[volume] = dict(itemId=f'KXO:{book}:{volume}', label=label, group=group, sizeBytes=size or None)
@@ -107,8 +108,12 @@ def parse_volumes(book, rows):
 
 
 def apply_stock(volumes, stock):
-    positions = {volume: int(re.search(r'\d+', unicodedata.normalize('NFKC', entry['label']))[0])
-                 for volume, entry in volumes.items() if entry['group'] == 'VOLUME'}
+    positions = {}
+    for volume, entry in volumes.items():
+        if entry['group'] == 'VOLUME':
+            match = re.search(r'\d+', unicodedata.normalize('NFKC', entry['label']))
+            if match:
+                positions[volume] = int(match[0])
     numbers = Counter(positions.values())
     for volume, entry in volumes.items():
         entry['stock'] = 'UNKNOWN' if stock is None else stock.get(volume, 'MISSING')

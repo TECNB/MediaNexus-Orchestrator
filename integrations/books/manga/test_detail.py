@@ -150,3 +150,29 @@ class DetailTest(unittest.TestCase):
         self.login.assert_called_once_with(self.page)
         grant.assert_not_called()
         self.page.request.get.assert_not_called()
+
+    def test_detail_extractor_handles_completed_tag_and_nonstandard_extra(self):
+        script = DOUBLE_ROW.replace(
+            "addCell('卷 01 13.0M (107頁)', null, '7054');",
+            "addCell('卷 10 109.6M (181頁) [完結]', null, '1010');"
+        ).replace(
+            "addCell('', '7054');",
+            "addCell('', '1010');"
+        ).replace(
+            "addCell('卷 02\\n 8.5M (96頁)');",
+            "addCell('可愛繪本 0.8M (15頁)');"
+        ).replace(
+            "addCell('', '3186', '3186');",
+            "addCell('', '2001', '2001');"
+        )
+
+        def extract(source):
+            return json.loads(subprocess.check_output(
+                ['node', '-e', script], input=source, text=True, timeout=5))[0]
+
+        self.boxes.evaluate_all.side_effect = extract
+        items = self.parse()['volumes']
+        self.assertEqual([(item['itemId'], item['label'], item['group']) for item in items], [
+            ('KXO:42:1010', '卷 10', 'VOLUME'),
+            ('KXO:42:2001', '可愛繪本', 'EXTRA'),
+        ])

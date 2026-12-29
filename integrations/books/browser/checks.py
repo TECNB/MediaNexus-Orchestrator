@@ -25,6 +25,24 @@ class Failure(ValueError):
         super().__init__(REASONS[self.code])
 
 
+CHALLENGE_TITLES = ('diamwall', 'just a moment', '驗證碼', '验证码', '人機驗證', '人机验证')
+CHALLENGE_SELECTOR = 'iframe[src*="captcha"], #challenge-form'
+
+
+def is_challenge(page):
+    try:
+        title = page.title()
+    except Exception:
+        title = ''
+    if isinstance(title, str) and any(word in title.lower() for word in CHALLENGE_TITLES):
+        return True
+    try:
+        count = page.locator(CHALLENGE_SELECTOR).count()
+    except Exception:
+        return False
+    return isinstance(count, int) and count > 0
+
+
 def response_ok(page, response, origin, *, diagnose=False):
     if not page.url.startswith(origin + '/'):
         raise Failure('ORIGIN_REJECTED')
@@ -34,6 +52,8 @@ def response_ok(page, response, origin, *, diagnose=False):
             raise Failure('ORIGIN_REJECTED')
         request = request.redirected_from
     if not response or not response.ok:
+        if response is not None and is_challenge(page):
+            raise Failure('CHALLENGE')
         if diagnose and response is None:
             raise Failure('NO_RESPONSE')
         raise Failure('HTTP_REJECTED', getattr(response, 'status', None) if diagnose else None)
@@ -42,9 +62,7 @@ def response_ok(page, response, origin, *, diagnose=False):
 def guard(page, origin):
     if not page.url.startswith(origin + '/'):
         raise Failure('ORIGIN_REJECTED')
-    title = page.title().lower()
-    if (page.locator('iframe[src*="captcha"], #challenge-form').count()
-            or any(word in title for word in ('just a moment', '驗證碼', '验证码', '人機驗證', '人机验证'))):
+    if is_challenge(page):
         raise Failure('CHALLENGE')
     url = page.url.lower()
     path = urlsplit(url).path

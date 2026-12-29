@@ -160,3 +160,27 @@ class MangaTest(unittest.TestCase):
             parse_rows('42', [dict(row(1002, '卷03'), volume='7054')], {})
         with self.assertRaises(ValueError):
             parse_rows('42', [row(7054, '卷03'), row(7054, '卷04')], {})
+
+    def test_completed_tags_nonstandard_extras_single_volume_and_slash_titles(self):
+        from .catalog import text
+
+        rows = [
+            row(1010, '卷 10 [完結]'),
+            row(1011, '全一卷'),
+            row(2001, '可愛繪本'),
+            row(2002, 'Fate/stay night 特典'),
+            row(2003, '乱马1/2 公式書'),
+        ]
+        items = parse_rows('42', rows, {})
+        self.assertEqual([(item['label'], item['group'], item['stock']) for item in items], [
+            ('卷 10 [完結]', 'VOLUME', 'MISSING'),
+            ('全一卷', 'VOLUME', 'MISSING'),
+            ('可愛繪本', 'EXTRA', 'MISSING'),
+            ('Fate/stay night 特典', 'EXTRA', 'MISSING'),
+            ('乱马1/2 公式書', 'EXTRA', 'MISSING'),
+        ])
+        self.assertEqual(text('乱马1/2'), '乱马1/2')
+        self.assertEqual(text('Fate/stay night'), 'Fate/stay night')
+        for bad in ('https://kxo.moe/c/42.htm', '//kxo.moe/c/42.htm', r'bad\path', 'user@host', 'my_cookie', 'bad_token', 'a\x00b'):
+            with self.assertRaises(ValueError):
+                text(bad)

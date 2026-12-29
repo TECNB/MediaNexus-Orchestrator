@@ -345,7 +345,7 @@ def detail_snapshot(page):
             if (title?.matches('td')) {
                 if (cell.querySelectorAll(selector).length !== 1 || title.querySelectorAll(selector).length) return null;
                 const description = title.innerText.trim().replace(/\s+/g, ' ');
-                const label = description.replace(/\s+\d{1,4}(?:\.\d{1,3})?\s*MB?(?:\s*[（(]\s*\d+\s*[頁页]\s*[）)])?$/i, '');
+                const label = description.replace(/(?:^|\s+)\d{1,4}(?:\.\d{1,3})?\s*M(?:B)?(?:\s*[（(]\s*\d+\s*[頁页]\s*[）)])?(?:\s*[\[【（(][^\]】）)]{1,24}[\]】）)])*\s*$/i, '');
                 const links = [title, cell].flatMap(part => Array.from(part.querySelectorAll(download), link => link.href));
                 return {volume:box.value, label, description, links, disabled:box.matches(':disabled')};
             }

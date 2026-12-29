@@ -122,6 +122,28 @@ class CdpProxyAndClientTest(unittest.TestCase):
             self.assertTrue(any('ZLIBRARY' in line and 'ConnectionRefusedError' in line for line in logs.output))
             self.assertFalse(any('secret-token-should-not-leak' in line for line in logs.output))
 
+    def test_diamwall_http_513_raises_challenge_with_novnc_hint(self):
+        origin = 'https://zh.z-library.sk'
+        page = Mock(url=origin + '/')
+        page.title.return_value = 'Opening zh.z-library.sk | DiamWall'
+        page.locator.return_value.count.return_value = 0
+        response = Mock(ok=False, status=513, request=Mock(url=origin + '/', redirected_from=None))
+
+        with self.assertRaises(checks.Failure) as ctx:
+            checks.response_ok(page, response, origin, diagnose=True)
+        self.assertEqual(ctx.exception.code, 'CHALLENGE')
+        self.assertIn('noVNC', str(ctx.exception))
+
+        with self.assertRaises(checks.Failure) as guard_ctx:
+            checks.guard(page, origin)
+        self.assertEqual(guard_ctx.exception.code, 'CHALLENGE')
+
+        page.title.return_value = 'Server Error'
+        with self.assertRaises(checks.Failure) as rejected_ctx:
+            checks.response_ok(page, response, origin, diagnose=True)
+        self.assertEqual(rejected_ctx.exception.code, 'HTTP_REJECTED')
+        self.assertEqual(rejected_ctx.exception.status, 513)
+
 
 if __name__ == '__main__':
     unittest.main()
