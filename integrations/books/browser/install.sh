@@ -21,9 +21,9 @@ start_browser() {
   local start_url="$4"
 
   mkdir -p "$profile_dir"
-  if docker inspect "$name" >/dev/null 2>&1; then
+  if docker container inspect "$name" >/dev/null 2>&1; then
     local running
-    running="$(docker inspect -f '{{.State.Running}}' "$name")"
+    running="$(docker container inspect -f '{{.State.Running}}' "$name")"
     if [[ "$running" == "true" ]]; then
       echo "[books-browser] $name is already running (preserving login session); skipping recreate."
       return 0
