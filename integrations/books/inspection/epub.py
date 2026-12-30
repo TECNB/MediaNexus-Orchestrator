@@ -270,6 +270,17 @@ def classify(archive, opf, pages, menus, state, report):
     return None, None
 
 
+def summarize_warning(checks, label, items, limit=5):
+    unique = list(dict.fromkeys(items))
+    if not unique:
+        return
+    preview = '、'.join(unique[:limit])
+    if len(unique) > limit:
+        checks.append(f'{label}（共 {len(unique)} 处，示例：{preview} 等）')
+    else:
+        checks.append(f'{label}（共 {len(unique)} 处：{preview}）')
+
+
 def inspect(archive, state, report):
     packaged, opf, info, pages, menus = read_book(archive)
     checks, changes, issues = report['checks'], report['changes'], report['issues']
@@ -306,17 +317,21 @@ def inspect(archive, state, report):
             edits[opf] = raw.replace(closing[0], field.encode() + closing[0])
             changes.append(f'缺失{name} → 按已核对的同版资料补齐')
             info[key] = proof[key]
-    if not info['identifier'] or not info['title'] or not info['language']:
-        issues.append('书名、语言或版本标识不全，无法确认版本')
+    if not info['title']:
+        issues.append('缺少书名，无法入库')
+    missing_meta = [name for key, name in (('language', '语言'), ('identifier', '版本标识')) if not info[key]]
+    if missing_meta:
+        checks.append(f'元数据缺少{"、".join(missing_meta)}（不阻断入库）')
     positions = {path: index for index, path in enumerate(pages)}
     labels = [page[0] for page in pages.values()]
     numbers = [number(label) for label in labels]
     seen = set()
+    duplicate_prose, chapter_jumps = [], []
     for index, (path, page) in enumerate(pages.items()):
         if numbers[index] is None:
             continue
         if page[1] in seen and page[4]:
-            issues.append(f'第 {index + 1} 项章节文字重复，已保留两项')
+            duplicate_prose.append(f'第 {index + 1} 项')
         seen.add(page[1])
         if not index or numbers[index - 1] is None or numbers[index] == numbers[index - 1] + 1:
             continue
@@ -330,15 +345,19 @@ def inspect(archive, state, report):
             changes.append(f'第 {index + 1} 项标题编号 {numbers[index]} → {expected}（同版逐页文字、标题和前后顺序吻合）')
             numbers[index], labels[index] = expected, peers[index]
         else:
-            issues.append(f'第 {index + 1} 项编号 {numbers[index - 1]} → {numbers[index]}，无法确认编号，未删章或推断缺文')
+            chapter_jumps.append(f'第 {index + 1} 项（{numbers[index - 1]} → {numbers[index]}）')
+    summarize_warning(checks, '章节文字重复（已保留两项）', duplicate_prose)
+    summarize_warning(checks, '正文章节编号跳号（未删章）', chapter_jumps)
     by_label = {}
     for path, page in pages.items():
         if page[0]:
             by_label[page[0]] = path if page[0] not in by_label else None
+    broken_links, order_or_dup, title_mismatch, toc_jumps, uncovered_pages = [], [], [], [], []
     for menu in menus:
         previous = -1
         previous_number = None
         targets = set()
+        menu_broken = []
         entries = list(links(archive, menu))
         for offset, (caption, (path, anchor), _) in enumerate(entries):
             if path not in pages:
@@ -346,12 +365,12 @@ def inspect(archive, state, report):
                 if path:
                     changes.append(f'目录失效链接 → 第 {positions[path] + 1} 项（唯一标题、相邻跳转和阅读顺序吻合）')
             if path not in pages or (anchor and anchor not in pages[path][2]):
-                issues.append('目录跳转位置不存在或不在阅读顺序中')
+                menu_broken.append(caption or f'第 {offset + 1} 项')
                 continue
             index = positions[path]
             current = number(caption)
             if index < previous or (path, anchor) in targets:
-                issues.append(f'第 {index + 1} 项目录顺序或跳转重复')
+                order_or_dup.append(f'第 {index + 1} 项')
             targets.add((path, anchor))
             previous = index
             if current is not None and numbers[index] is not None and current != numbers[index]:
@@ -362,15 +381,23 @@ def inspect(archive, state, report):
                     changes.append(f'第 {index + 1} 项目录编号 {current} → {numbers[index]}（跳转、正文标题与前后顺序吻合）')
                     current = numbers[index]
                 else:
-                    issues.append(f'第 {index + 1} 项目录和正文标题不一致')
+                    title_mismatch.append(f'第 {index + 1} 项（目录 {current} / 正文 {numbers[index]}）')
             if current is not None and previous_number is not None and current != previous_number + 1 and (current != 1 or previous_number == 1):
-                issues.append(f'目录第 {index + 1} 项编号 {previous_number} → {current}，需核对同版目录')
+                toc_jumps.append(f'第 {index + 1} 项（{previous_number} → {current}）')
             previous_number = current
         if not targets:
             issues.append('目录没有有效跳转')
-        covered = {path for path, _ in targets}
-        if any(page[0] and path not in covered for path, page in pages.items()):
-            issues.append('有带章节标题的文档未列入目录，请核对')
+        else:
+            broken_links.extend(menu_broken)
+            covered = {path for path, _ in targets}
+            for path, page in pages.items():
+                if page[0] and path not in covered:
+                    uncovered_pages.append(page[0])
+    summarize_warning(checks, '目录个别失效条目', broken_links)
+    summarize_warning(checks, '目录顺序或重复跳转', order_or_dup)
+    summarize_warning(checks, '目录与正文标题编号不一致', title_mismatch)
+    summarize_warning(checks, '目录编号跳号', toc_jumps)
+    summarize_warning(checks, '部分带章节标题的文档未列入目录', uncovered_pages)
     return edits, [page[1] for page in pages.values()]
 
 

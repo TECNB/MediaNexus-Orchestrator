@@ -77,13 +77,14 @@ class InspectionTest(unittest.TestCase):
         for path in (self.file, self.reference):
             book(path, numbers)
         result = handle('inspect', self.request)
-        self.assertEqual('REVIEW', result['status'])
+        self.assertEqual('READY', result['status'])
         self.assertEqual(1394, result['details']['documents'])
         self.assertEqual([], result['details']['changes'])
-        self.assertIn('230 → 230', str(result['details']['issues']))
-        self.assertIn('6 → 6', str(result['details']['issues']))
+        self.assertEqual([], result['details']['issues'])
+        self.assertIn('230 → 230', str(result['details']['checks']))
+        self.assertIn('6 → 6', str(result['details']['checks']))
         self.assertIn('同版副本', str(result['details']['checks']))
-        self.assertEqual('FAILED', handle('publish', self.request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
 
     def test_link_repair_requires_adjacent_evidence(self):
         book(self.file, stale=True)
@@ -235,3 +236,39 @@ class InspectionTest(unittest.TestCase):
         self.assertEqual(original, existing.read_bytes())
         self.assertEqual(3, len(list((self.root / 'NOVEL').rglob('*.epub'))))
         self.assertEqual([], list((self.root / 'NOVEL').rglob('*.part')))
+
+    def test_chapter_jumps_pass_as_soft_warnings_while_hard_blocks_remain(self):
+        # 连载长篇网文常见章节/目录跳号应放行入库，并在 checks 中保留清晰跳号提示
+        book(self.file, numbers=(1759, 1760, 1762, 1833, 1835, 1875, 1877), title='凡人修仙传', identifier='')
+        passed = handle('inspect', self.request)
+        self.assertEqual('READY', passed['status'])
+        self.assertEqual([], passed['details']['issues'])
+        checks_text = str(passed['details']['checks'])
+        self.assertIn('1760 → 1762', checks_text)
+        self.assertIn('1833 → 1835', checks_text)
+        self.assertIn('1875 → 1877', checks_text)
+        self.assertIn('版本标识', checks_text)
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
+
+        # 缺少书名仍严格拦截为 REVIEW
+        no_title_item = 'nov_' + 'e' * 32
+        no_title_file = self.folder / (no_title_item + '.epub')
+        book(no_title_file, missing=True)
+        no_title = handle('inspect', dict(self.request, itemId=no_title_item, artifactId=no_title_file.name))
+        self.assertEqual('REVIEW', no_title['status'])
+        self.assertIn('缺少书名，无法入库', str(no_title['details']['issues']))
+
+        # 目录完全失效仍严格拦截为 REVIEW
+        no_toc_item = 'nov_' + 'f' * 32
+        no_toc_file = self.folder / (no_toc_item + '.epub')
+        book(no_toc_file, broken=True)
+        no_toc = handle('inspect', dict(self.request, itemId=no_toc_item, artifactId=no_toc_file.name))
+        self.assertEqual('REVIEW', no_toc['status'])
+        self.assertIn('目录没有有效跳转', str(no_toc['details']['issues']))
+
+        # 真正损坏的 EPUB 仍严格拦截为 FAILED
+        corrupt_item = 'nov_' + '0' * 32
+        corrupt_file = self.folder / (corrupt_item + '.epub')
+        corrupt_file.write_bytes(b'not-a-zip')
+        corrupt = handle('inspect', dict(self.request, itemId=corrupt_item, artifactId=corrupt_file.name))
+        self.assertEqual('FAILED', corrupt['status'])
