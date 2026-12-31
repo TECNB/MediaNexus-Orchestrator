@@ -1,3 +1,4 @@
+from contextlib import suppress
 import json
 import os
 import posixpath
@@ -105,7 +106,8 @@ def convert_to_cbz(epub_path, output_cbz, meta):
         pages = _extract_pages(archive)
 
     output_cbz.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(output_cbz.parent, 0o775)
+    with suppress(PermissionError):
+        os.chmod(output_cbz.parent, 0o775)
 
     meta_payload = {
         'source': meta['source'],

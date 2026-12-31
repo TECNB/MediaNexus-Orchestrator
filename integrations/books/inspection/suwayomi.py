@@ -98,7 +98,6 @@ def confirm_local(state, client=None):
             if isinstance(ch, dict)
             and ch.get('name') in (chapter_name, chapter_name + '.cbz')
             and type(ch.get('id')) is int and ch['id'] > 0
-            and type(ch.get('pageCount')) is int and ch['pageCount'] > 0
         ]
         if not matched:
             return False

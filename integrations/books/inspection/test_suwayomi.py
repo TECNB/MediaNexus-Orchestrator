@@ -9,7 +9,7 @@ from . import suwayomi
 
 class FakeLocalSuwayomi:
     def __init__(self, *, in_library=False, categories=None, chapter_name='卷01', page_count=180,
-                 category_nodes=None, image_ok=True, page2=False):
+                 category_nodes=None, image_ok=True, page2=False, pages=None):
         self.in_library = in_library
         self.categories = list(categories or [])
         self.chapter_name = chapter_name
@@ -20,6 +20,7 @@ class FakeLocalSuwayomi:
         ])
         self.image_ok = image_ok
         self.page2 = page2
+        self.pages = ['/api/v1/manga/77/chapter/901/page/0'] if pages is None else list(pages)
         self.queries = []
         self.image_paths = []
 
@@ -51,7 +52,7 @@ class FakeLocalSuwayomi:
             self.categories = [self.category_nodes[-1]]
             return {'updateMangaCategories': {'manga': {'id': 77, 'categories': {'nodes': list(self.categories)}}}}
         if 'fetchChapterPages' in query:
-            return {'fetchChapterPages': {'pages': ['/api/v1/manga/77/chapter/901/page/0']}}
+            return {'fetchChapterPages': {'pages': list(self.pages)}}
         raise AssertionError(f'unexpected query: {query}')
 
     def get_image(self, path):
@@ -87,8 +88,14 @@ class SuwayomiLocalTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertFalse(any('updateManga' in q for q in fake.queries))
 
-    def test_returns_false_when_chapter_empty_or_image_unreadable(self):
-        empty = FakeLocalSuwayomi(page_count=0)
+    def test_confirms_when_fetch_chapters_reports_negative_page_count(self):
+        fake = FakeLocalSuwayomi(in_library=True, categories=[{'id': 1, 'name': '高清本地'}], page_count=-1)
+        ok = suwayomi.confirm_local({'seriesFolder': '葬送的芙莉莲', 'chapterName': '卷01'}, client=fake)
+        self.assertTrue(ok)
+        self.assertEqual(fake.image_paths, ['/api/v1/manga/77/chapter/901/page/0'])
+
+    def test_returns_false_when_chapter_pages_empty_or_image_unreadable(self):
+        empty = FakeLocalSuwayomi(pages=[])
         self.assertFalse(suwayomi.confirm_local({'seriesFolder': '葬送的芙莉莲', 'chapterName': '卷01'}, client=empty))
 
         bad_img = FakeLocalSuwayomi(image_ok=False)
