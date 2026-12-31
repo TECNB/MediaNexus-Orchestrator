@@ -5,6 +5,7 @@
 !browser/start.sh
 !quark/*.py
 !inspection/__init__.py
+!inspection/cbz.py
 !inspection/epub.py
 !inspection/refresh.py
 !inspection/shelf.py
