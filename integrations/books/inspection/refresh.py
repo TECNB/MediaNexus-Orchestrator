@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from .epub import require
 
 
-SERVICES = {'manga': ('KOMGA', 'oracle-komga', 25600), 'novels': ('GRIMMORY', 'oracle-grimmory', 6060)}
+SERVICES = {'novels': ('GRIMMORY', 'oracle-grimmory', 6060)}
 PRIVATE = tuple(map(ipaddress.ip_network, ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
 
@@ -87,18 +87,27 @@ def service_address(name, host):
     return address
 
 
+def is_valid_image(data, content_type=''):
+    if not isinstance(data, (bytes, bytearray)) or not (32 <= len(data) <= 32 * 1024**2):
+        return False
+    ctype = (content_type or '').split(';')[0].strip().lower()
+    if ctype and ctype not in ('image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/octet-stream'):
+        return False
+    if data.startswith(b'\xff\xd8\xff') and (data.endswith(b'\xff\xd9') or b'\xff\xd9' in data[-16:]):
+        return ctype in ('', 'image/jpeg', 'image/jpg', 'application/octet-stream')
+    if data.startswith(b'\x89PNG\r\n\x1a\n') and data.endswith(b'IEND\xaeB`\x82'):
+        return ctype in ('', 'image/png', 'application/octet-stream')
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP' and int.from_bytes(data[4:8], 'little') == len(data) - 8:
+        return ctype in ('', 'image/webp', 'application/octet-stream')
+    return False
+
+
 def readable_page(response):
-    content_type = response.getheader('Content-Type', '').split(';')[0].lower()
+    content_type = response.getheader('Content-Type', '')
     limit = 32 * 1024**2
     data = response.read(limit + 1)
     require(32 <= len(data) <= limit)
-    if content_type == 'image/jpeg':
-        return data.startswith(b'\xff\xd8\xff') and data.endswith(b'\xff\xd9')
-    if content_type == 'image/png':
-        return data.startswith(b'\x89PNG\r\n\x1a\n') and data.endswith(b'IEND\xaeB`\x82')
-    if content_type == 'image/webp':
-        return data.startswith(b'RIFF') and data[8:12] == b'WEBP' and int.from_bytes(data[4:8], 'little') == len(data) - 8
-    return False
+    return is_valid_image(data, content_type)
 
 
 def exchange(address, port, method, endpoint, headers, expected, body=None):
@@ -170,21 +179,14 @@ class Session:
         self.recovered = False
 
     def request(self, method, endpoint, expected):
-        komga = self.name == 'KOMGA'
-        credential = read_auth('komga.json')['key'] if komga else grimmory_access(self.address, self.port)
+        credential = grimmory_access(self.address, self.port)
         while True:
             require(isinstance(credential, str) and re.fullmatch('[!-~]{1,8192}', credential))
-            headers = {'Accept': 'application/json'}
-            if komga:
-                headers['X-API-Key'] = credential
-            else:
-                headers['Authorization'] = 'Bearer ' + credential
-            if komga and method == 'GET' and re.fullmatch(r'/api/v1/books/[A-Za-z0-9_-]{1,80}/pages/1', endpoint):
-                headers['Accept'] = 'image/*'
+            headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + credential}
             try:
                 return exchange(self.address, self.port, method, endpoint, headers, expected)
             except Denied as error:
-                if komga or method != 'GET' or error.args != (401,) or self.recovered:
+                if method != 'GET' or error.args != (401,) or self.recovered:
                     raise
                 self.recovered = True
                 credential = grimmory_access(self.address, self.port, rejected=credential)
@@ -195,7 +197,7 @@ class Library:
         name, host, self.port = SERVICES[target]
         self.name = name
         self.identifier = os.environ[f'BOOKS_{name}_LIBRARY_ID']
-        require(re.fullmatch('[A-Za-z0-9_-]{1,80}' if name == 'KOMGA' else '[1-9][0-9]{0,17}', self.identifier))
+        require(re.fullmatch('[1-9][0-9]{0,17}', self.identifier))
         self.endpoint = '/api/v1/libraries/' + self.identifier
         root = os.environ[f'BOOKS_{name}_LIBRARY_ROOT']
         self.root = PurePosixPath(root)
@@ -210,39 +212,6 @@ class Library:
 
     def request(self, method, endpoint, expected=200):
         return self.session.request(method, endpoint, expected)
-
-
-class Komga(Library):
-    def verify(self):
-        library = self.request('GET', self.endpoint)
-        require(library['id'] == self.identifier and library['root'] == str(self.root)
-                and library['unavailable'] is False and library['scanEpub'] is True)
-
-    def scan(self):
-        self.request('POST', self.endpoint + '/scan', 202)
-
-    def indexed_book(self):
-        page = self.request('GET', '/api/v1/books?library_id=' + self.identifier + '&unpaged=true')
-        books = page['content']
-        require(isinstance(books, list))
-        matches = [book for book in books if book['libraryId'] == self.identifier and book['url'] == str(self.path)
-                   and book['deleted'] is False]
-        if len(matches) == 1 and matches[0]['sizeBytes'] == self.size and matches[0]['media']['status'] == 'READY':
-            return matches[0]
-        return None
-
-    def indexed(self):
-        return self.indexed_book() is not None
-
-
-class ReadableKomga(Komga):
-    def indexed_book(self):
-        book = super().indexed_book()
-        if not book:
-            return None
-        identifier = book['id']
-        require(isinstance(identifier, str) and re.fullmatch('[A-Za-z0-9_-]{1,80}', identifier))
-        return book if self.request('GET', f'/api/v1/books/{identifier}/pages/1') is True else None
 
 
 class Grimmory(Library):
@@ -273,18 +242,15 @@ class Grimmory(Library):
         return len(matches) == 1
 
 
-def confirm(target, relative, size, *, verify_first_page=False, sync_suwayomi=False):
-    adapter = ReadableKomga if (target == 'manga' and verify_first_page) else (Komga if target == 'manga' else Grimmory)
-    library = adapter(target, relative, size)
+def confirm(target, relative, size):
+    library = Grimmory(target, relative, size)
     address = service_address(library.name, library.host)
     library.session = Session(library.name, address, library.port)
-    indexed_book = None
     with state_lock(library.name + '.lock'):
         library.verify()
-        if target == 'manga':
-            indexed_book = library.indexed_book()
-            visible = indexed_book is not None
-        else:
+        visible = library.indexed()
+        if not visible:
+            time.sleep(1.5)
             visible = library.indexed()
         if not visible:
             cooldown = library.name + '.scan.json'
@@ -300,16 +266,7 @@ def confirm(target, relative, size, *, verify_first_page=False, sync_suwayomi=Fa
     if not visible:
         for delay in (0.25, 0.75, 1.5):
             time.sleep(delay)
-            if target == 'manga':
-                indexed_book = library.indexed_book()
-                visible = indexed_book is not None
-            else:
-                visible = library.indexed()
+            visible = library.indexed()
             if visible:
                 break
-    if not visible:
-        return False
-    if target == 'manga' and sync_suwayomi and (auth_root() / 'suwayomi.json').is_file():
-        from . import suwayomi
-        suwayomi.synchronize(indexed_book, suwayomi.Client())
-    return True
+    return visible

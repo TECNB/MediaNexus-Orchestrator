@@ -272,3 +272,56 @@ class InspectionTest(unittest.TestCase):
         corrupt_file.write_bytes(b'not-a-zip')
         corrupt = handle('inspect', dict(self.request, itemId=corrupt_item, artifactId=corrupt_file.name))
         self.assertEqual('FAILED', corrupt['status'])
+
+    def test_manga_publishes_lossless_cbz_in_chinese_dir_and_refreshes_via_suwayomi(self):
+        auth_dir = self.root / 'AUTH'
+        auth_dir.mkdir()
+        (auth_dir / 'suwayomi.json').write_text(json.dumps({'username': 'admin', 'password': 'secret'}))
+        req1 = dict(self.request, source='KXO', itemId='KXO:1:1001', artifactId='KXO-1-1001.epub')
+        book(self.folder / req1['artifactId'], image=True, title='葬送的芙莉莲 第 1 卷')
+        self.assertEqual('READY', handle('inspect', req1)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', req1)['status'])
+
+        cbz_path = self.root / 'MANGA' / '葬送的芙莉莲' / '卷01.cbz'
+        self.assertTrue(cbz_path.is_file())
+        self.assertTrue((self.root / 'MANGA' / '葬送的芙莉莲' / 'cover.jpg').is_file())
+        with zipfile.ZipFile(cbz_path) as archive:
+            meta = json.loads(archive.read('kxo-meta.json').decode('utf-8'))
+            self.assertEqual(meta['seriesId'], '1')
+            self.assertEqual(meta['volumeId'], '1001')
+            self.assertEqual(meta['pageCount'], 3)
+
+        # Refresh invokes Suwayomi Local source directly without Komga env vars
+        seen_states = []
+        with patch.dict(os.environ, BOOKS_AUTH_ROOT=str(auth_dir)), \
+             patch('integrations.books.inspection.suwayomi.confirm_local',
+                   side_effect=lambda st: (seen_states.append((st['seriesFolder'], st['chapterName'])), True)[1]):
+            refreshed = handle('refresh', req1)
+        self.assertEqual('DONE', refreshed['status'])
+        self.assertEqual(seen_states, [('葬送的芙莉莲', '卷01')])
+
+    def test_novel_readable_chinese_dir_sanitizes_traversal_and_replaces_legacy_hash(self):
+        # Traversal characters in title are stripped safely
+        book(self.file, (1, 2, 3), title='../../全职/高手\\第1部')
+        self.assertEqual('READY', handle('inspect', self.request)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', self.request)['status'])
+        novel_files = list((self.root / 'NOVEL').rglob('*.epub'))
+        self.assertEqual(len(novel_files), 1)
+        self.assertEqual(novel_files[0].parent.name, '全职 高手 第1部')
+        self.assertEqual(novel_files[0].name, '全职 高手 第1部.epub')
+        self.assertTrue(novel_files[0].resolve().is_relative_to(self.root / 'NOVEL'))
+
+        # Existing novel in legacy 64-char hash folder is still matched and replaced in-place
+        legacy_dir = self.root / 'NOVEL' / epub.digest('凡人修仙传')
+        legacy_dir.mkdir()
+        legacy_epub = legacy_dir / (epub.digest('凡人修仙传') + '.epub')
+        book(legacy_epub, (1, 2, 3), title='凡人修仙传')
+
+        rep_item = 'nov_' + '1' * 32
+        rep_file = self.folder / (rep_item + '.epub')
+        book(rep_file, (1, 2, 3, 4), title='凡人修仙传')
+        new_bytes = rep_file.read_bytes()
+        rep_req = dict(self.request, replaceExisting=True, itemId=rep_item, artifactId=rep_file.name)
+        self.assertEqual('READY', handle('inspect', rep_req)['status'])
+        self.assertEqual('PUBLISHED', handle('publish', rep_req)['status'])
+        self.assertEqual(legacy_epub.read_bytes(), new_bytes)

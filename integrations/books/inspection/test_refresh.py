@@ -6,20 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from . import handle, refresh, shelf, suwayomi
-
-
-class MockResponse:
-    def __init__(self, status, body=b'', content_type='application/json'):
-        self.status = status
-        self._body = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self._content_type = content_type
-
-    def getheader(self, name, default=''):
-        return self._content_type if name.lower() == 'content-type' else default
-
-    def read(self, n=-1):
-        return self._body
+from . import refresh
 
 
 class RefreshDirectTest(unittest.TestCase):
@@ -30,7 +17,6 @@ class RefreshDirectTest(unittest.TestCase):
         self.refresh_dir = root / 'refresh'
         self.auth.mkdir()
         self.refresh_dir.mkdir()
-        (self.auth / 'komga.json').write_text(json.dumps({'key': 'komga-secret-key'}))
         now = int(time.time())
         (self.auth / 'grimmory.json').write_text(json.dumps({
             'accessToken': 'tok_access_1',
@@ -42,53 +28,79 @@ class RefreshDirectTest(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             'BOOKS_AUTH_ROOT': str(self.auth),
             'BOOKS_REFRESH_ROOT': str(self.refresh_dir),
-            'BOOKS_KOMGA_HOST': '127.0.0.1',
-            'BOOKS_KOMGA_LIBRARY_ID': 'lib-manga-1',
-            'BOOKS_KOMGA_LIBRARY_ROOT': '/data/manga',
-            'BOOKS_KOMGA_ALLOW_SCAN': 'true',
             'BOOKS_GRIMMORY_HOST': '127.0.0.1',
             'BOOKS_GRIMMORY_LIBRARY_ID': '7',
             'BOOKS_GRIMMORY_LIBRARY_ROOT': '/data/novels',
             'BOOKS_GRIMMORY_ALLOW_SCAN': 'true',
-        })
+        }, clear=True)
         self.env.start()
 
     def tearDown(self):
         self.env.stop()
         self.temp.cleanup()
 
-    def test_komga_scan_readable_first_page_and_suwayomi_sync(self):
-        (self.auth / 'suwayomi.json').write_text(json.dumps({'username': 'admin', 'password': 'secret'}))
+    def test_grimmory_waits_for_auto_index_before_triggering_scan(self):
+        book_calls = 0
         scanned = []
-        synced = []
+        sleeps = []
 
         def fake_exchange(address, port, method, endpoint, headers, expected, body=None):
-            if endpoint == '/api/v1/libraries/lib-manga-1':
-                return {'id': 'lib-manga-1', 'root': '/data/manga', 'unavailable': False, 'scanEpub': True}
-            if endpoint == '/api/v1/libraries/lib-manga-1/scan':
+            nonlocal book_calls
+            if endpoint == '/api/v1/libraries/7':
+                return {'id': 7, 'paths': [{'id': 1, 'path': '/data/novels'}]}
+            if endpoint == '/api/v1/libraries/7/book':
+                book_calls += 1
+                if book_calls == 1:
+                    return []
+                return [{
+                    'libraryId': 7,
+                    'libraryPath': {'id': 1},
+                    'primaryFile': {
+                        'filePath': '/data/novels/全职高手/全职高手.epub',
+                        'fileName': '全职高手.epub',
+                        'bookType': 'EPUB',
+                    },
+                }]
+            if endpoint == '/api/v1/libraries/7/refresh':
                 scanned.append(True)
                 return None
-            if endpoint.startswith('/api/v1/books?'):
-                if not scanned:
-                    return {'content': []}
-                return {'content': [{
-                    'id': 'b-1', 'seriesId': 's-1', 'seriesTitle': '测试漫画',
-                    'libraryId': 'lib-manga-1', 'url': '/data/manga/dir/KXO-1-000000000001.epub',
-                    'deleted': False, 'sizeBytes': 1234, 'media': {'status': 'READY'},
-                }]}
-            if endpoint == '/api/v1/books/b-1/pages/1':
-                return True
             raise AssertionError(f'unexpected {method} {endpoint}')
 
         with patch.object(refresh, 'exchange', side_effect=fake_exchange), \
-             patch.object(refresh.time, 'sleep'), \
-             patch.object(suwayomi, 'Client', return_value=object()), \
-             patch.object(suwayomi, 'synchronize', side_effect=lambda book, client: synced.append(book['id'])):
-            ok = refresh.confirm('manga', Path('dir/KXO-1-000000000001.epub'), 1234,
-                                 verify_first_page=True, sync_suwayomi=True)
+             patch.object(refresh.time, 'sleep', side_effect=sleeps.append):
+            ok = refresh.confirm('novels', Path('全职高手/全职高手.epub'), 1234)
+        self.assertTrue(ok)
+        self.assertEqual(scanned, [])
+        self.assertEqual(sleeps, [1.5])
+
+    def test_grimmory_triggers_scan_only_if_still_unindexed_after_wait(self):
+        scanned = []
+
+        def fake_exchange(address, port, method, endpoint, headers, expected, body=None):
+            if endpoint == '/api/v1/libraries/7':
+                return {'id': 7, 'paths': [{'id': 1, 'path': '/data/novels'}]}
+            if endpoint == '/api/v1/libraries/7/book':
+                if not scanned:
+                    return []
+                return [{
+                    'libraryId': 7,
+                    'libraryPath': {'id': 1},
+                    'primaryFile': {
+                        'filePath': '/data/novels/凡人修仙传/凡人修仙传.epub',
+                        'fileName': '凡人修仙传.epub',
+                        'bookType': 'EPUB',
+                    },
+                }]
+            if endpoint == '/api/v1/libraries/7/refresh':
+                scanned.append(True)
+                return None
+            raise AssertionError(f'unexpected {method} {endpoint}')
+
+        with patch.object(refresh, 'exchange', side_effect=fake_exchange), \
+             patch.object(refresh.time, 'sleep'):
+            ok = refresh.confirm('novels', Path('凡人修仙传/凡人修仙传.epub'), 1234)
         self.assertTrue(ok)
         self.assertEqual(len(scanned), 1)
-        self.assertEqual(synced, ['b-1'])
 
     def test_grimmory_single_root_guard_blocks_multi_path_scan(self):
         def fake_exchange(address, port, method, endpoint, headers, expected, body=None):

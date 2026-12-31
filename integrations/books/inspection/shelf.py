@@ -2,13 +2,68 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 
-from . import refresh
+from . import cbz, refresh
 from .epub import digest, normalized, package, require
+
+
+VOLUME_RE = re.compile(r'^(?:第\s*0*(\d+)\s*卷|卷\s*0*(\d+)|0*(\d+)\s*卷)$')
+TITLE_SPLIT_RE = re.compile(r'^(.+?)\s+((?:第\s*\d+\s*[卷话話]|卷\s*\d+|话\s*\d+[\d-]*))$')
+
+
+def safe_name(text, fallback, max_len=80):
+    raw = str(text or '')
+    cleaned = re.sub(r'[\x00-\x1f\x7f]', '', raw)
+    cleaned = re.sub(r'[\\/:"*?<>|]+', ' ', cleaned)
+    cleaned = re.sub(r'\.{2,}', ' ', cleaned)
+    cleaned = ' '.join(cleaned.split()).strip('. ')
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip('. ')
+    if not cleaned or cleaned in ('.', '..'):
+        return fallback
+    return cleaned
+
+
+def format_volume_name(label, volume_id):
+    cleaned = safe_name(label, '')
+    if cleaned:
+        norm = unicodedata.normalize('NFKC', cleaned)
+        match = VOLUME_RE.fullmatch(norm)
+        if match:
+            num = next(int(group) for group in match.groups() if group is not None)
+            return f'卷{num:02d}'
+        return cleaned
+    return f'卷-{volume_id}'
+
+
+def _manga_names(raw_book, volume_id):
+    raw_series = (raw_book.get('series') or '').strip()
+    raw_title = (raw_book.get('title') or '').strip()
+    raw_volume = (raw_book.get('volume') or '').strip()
+    if raw_series:
+        series_title = raw_series
+        label = raw_title
+        if label.startswith(series_title):
+            suffix = label[len(series_title):].lstrip(' -_·:：')
+            if suffix:
+                label = suffix
+            elif re.fullmatch(r'\d+(?:\.0+)?', raw_volume):
+                label = f'卷{int(float(raw_volume)):02d}'
+    else:
+        match = TITLE_SPLIT_RE.fullmatch(raw_title)
+        if match:
+            series_title, label = match.group(1).strip(), match.group(2).strip()
+        else:
+            series_title = raw_title
+            label = f'卷{int(float(raw_volume)):02d}' if re.fullmatch(r'\d+(?:\.0+)?', raw_volume) else ''
+    volume_name = format_volume_name(label, volume_id)
+    return series_title, volume_name, label or volume_name
 
 
 def fingerprint(path):
@@ -34,9 +89,13 @@ def atomic_json(path, value):
     os.replace(stream.name, path)
 
 
-def metadata(path):
+def raw_metadata(path):
     with zipfile.ZipFile(path) as archive:
-        return {key: normalized(value) for key, value in package(archive)[2].items()}
+        return package(archive)[2]
+
+
+def metadata(path):
+    return {key: normalized(value) for key, value in raw_metadata(path).items()}
 
 
 def shelf(target):
@@ -56,7 +115,20 @@ def _novel_matches(book, old):
                 and book['volume'] == old['volume']))
 
 
-def locate_novel_replacement(root, book):
+def _new_novel_folder(root, book, raw_book=None):
+    raw_title = (raw_book or {}).get('title') or ''
+    raw_creator = (raw_book or {}).get('creator') or ''
+    fallback = digest(book['title'])[:12]
+    base = safe_name(raw_title, fallback)
+    folder = root / base
+    if folder.exists():
+        creator_tag = safe_name(raw_creator, '')
+        suffix = creator_tag if creator_tag else digest(book['title'] + '|' + book.get('creator', ''))[:8]
+        folder = root / f'{base}-{suffix}'
+    return folder, safe_name(raw_title, fallback)
+
+
+def locate_novel_replacement(root, book, raw_book=None):
     matches = []
     for folder, dirs, files in os.walk(root, onerror=raise_error):
         require(not any((Path(folder) / name).is_symlink() for name in dirs))
@@ -73,11 +145,11 @@ def locate_novel_replacement(root, book):
         return None, None
     if len(matches) == 1:
         return matches[0].parent, matches[0]
-    folder = root / digest(book['title'])
-    return folder, folder / (digest(book['title']) + '.epub')
+    folder, filename = _new_novel_folder(root, book, raw_book)
+    return folder, folder / (filename + '.epub')
 
 
-def locate(root, book, state):
+def locate(root, book, state, raw_book=None):
     folders = set()
     manga = state['library'] == 'manga'
     if manga:
@@ -87,10 +159,11 @@ def locate(root, book, state):
         require(not any((Path(folder) / name).is_symlink() for name in dirs))
         for name in files:
             path = Path(folder) / name
-            if path.suffix.lower() != '.epub':
-                continue
-            require(not path.is_symlink() and path.is_file())
+            suffix = path.suffix.lower()
             if manga:
+                if suffix not in ('.cbz', '.epub'):
+                    continue
+                require(not path.is_symlink() and path.is_file())
                 with zipfile.ZipFile(path) as archive:
                     (old_series, old_volume), _ = identifiers(archive)
                 if old_series == series:
@@ -98,6 +171,9 @@ def locate(root, book, state):
                         return None
                     folders.add(path.parent)
                 continue
+            if suffix != '.epub':
+                continue
+            require(not path.is_symlink() and path.is_file())
             old = metadata(path)
             require(old['title'])
             if _novel_matches(book, old):
@@ -106,7 +182,14 @@ def locate(root, book, state):
         return None
     if folders:
         return folders.pop()
-    return root / digest('KXO:' + series if manga else book['title'])
+    if manga:
+        series_title = _manga_names(raw_book or {}, volume)[0]
+        folder_name = safe_name(series_title, digest('KXO:' + series)[:12])
+        candidate = root / folder_name
+        if candidate.exists():
+            candidate = root / f'{folder_name}-{series}'
+        return candidate
+    return _new_novel_folder(root, book, raw_book)[0]
 
 
 def raise_error(error):
@@ -117,14 +200,13 @@ def publish(file, state, save):
     require(state.get('libraryVerified') is True)
     root = shelf(state['library'])
     require(not file.resolve().is_relative_to(root))
-    book = metadata(file)
-    identity = digest(book['title'])
+    raw_book = raw_metadata(file)
+    book = {key: normalized(value) for key, value in raw_book.items()}
     if state['library'] == 'manga':
         from ..manga.inventory import identifiers
         with zipfile.ZipFile(file) as archive:
             (series, volume), stock = identifiers(archive)
         require(stock == 'OWNED' and state['comicIdentity'] == [series, volume])
-        identity = f'KXO-{series}-{int(volume):012d}'
     with os.fdopen(os.open(root / '.books-publish.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if state['source'] == 'KXO':
@@ -132,9 +214,39 @@ def publish(file, state, save):
             current = inventory(series)
             if current is None or current.get(volume, 'MISSING') != 'MISSING':
                 return False
+        if state['library'] == 'manga':
+            folder = locate(root, book, state, raw_book)
+            if folder is None:
+                return False
+            series_title, chapter_name, volume_label = _manga_names(raw_book, volume)
+            target = folder / (chapter_name + '.cbz')
+            if target.exists():
+                chapter_name = f'{chapter_name}-{volume}'
+                target = folder / (chapter_name + '.cbz')
+            require(not folder.is_symlink() and not target.is_symlink())
+            if target.exists():
+                return False
+            if not folder.exists():
+                folder.mkdir(parents=True, exist_ok=True)
+            os.chmod(folder, 0o775)
+            state['destination'] = str(target)
+            state['seriesFolder'] = folder.name
+            state['chapterName'] = chapter_name
+            save()
+            cbz.convert_to_cbz(file, target, {
+                'source': state['source'],
+                'seriesId': series,
+                'volumeId': volume,
+                'title': series_title or folder.name,
+                'label': volume_label,
+                'sourceSha256': state['sha256'],
+            })
+            state['destinationSha256'] = fingerprint(target)
+            save()
+            return True
         replace_novel = state['library'] == 'novels' and state.get('replaceExisting') is True
         if replace_novel:
-            folder, target = locate_novel_replacement(root, book)
+            folder, target = locate_novel_replacement(root, book, raw_book)
             if folder is None:
                 return False
             require(not folder.is_symlink() and not target.is_symlink())
@@ -159,10 +271,11 @@ def publish(file, state, save):
                 if temp_path is not None:
                     temp_path.unlink(missing_ok=True)
             return True
-        folder = locate(root, book, state)
+        folder = locate(root, book, state, raw_book)
         if folder is None:
             return False
-        target = folder / (identity + '.epub')
+        filename = safe_name(raw_book.get('title') or '', digest(book['title'])[:12])
+        target = folder / (filename + '.epub')
         require(not folder.is_symlink() and not target.is_symlink())
         if target.exists():
             return False
@@ -187,7 +300,12 @@ def published(state):
     root = shelf(state['library'])
     path = Path(state['destination'])
     require(path.resolve().is_relative_to(root) and not path.parent.is_symlink())
-    return path.exists() and fingerprint(path) == state['sha256']
+    if not path.exists():
+        return False
+    if path.suffix.lower() == '.cbz':
+        expected = state.get('destinationSha256')
+        return bool(expected) and fingerprint(path) == expected
+    return fingerprint(path) == state['sha256']
 
 
 def visible(state, save):
@@ -197,6 +315,14 @@ def visible(state, save):
     queue = directory('BOOKS_REFRESH_ROOT')
     stage = directory('BOOKS_STAGING_ROOT')
     require(all(not queue.is_relative_to(other) and not other.is_relative_to(queue) for other in (root, stage)))
+    if state['library'] == 'manga':
+        if 'BOOKS_AUTH_ROOT' not in os.environ or not (refresh.auth_root() / 'suwayomi.json').is_file():
+            return False
+        from . import suwayomi
+        if not suwayomi.confirm_local(state):
+            return False
+        require(published(state))
+        return True
     relative = path.relative_to(root)
     service_name = refresh.SERVICES[state['library']][0]
     if f'BOOKS_{service_name}_LIBRARY_ID' not in os.environ:
@@ -205,11 +331,7 @@ def visible(state, save):
     require(state.get('libraryBinding', binding) == binding)
     state['libraryBinding'] = binding
     save()
-    verify_first = state['source'] == 'KXO'
-    if verify_first:
-        require(state['library'] == 'manga')
-    if not refresh.confirm(state['library'], relative, path.stat().st_size,
-                           verify_first_page=verify_first, sync_suwayomi=verify_first):
+    if not refresh.confirm(state['library'], relative, path.stat().st_size):
         return False
     require(published(state))
     return True

@@ -184,3 +184,26 @@ class MangaTest(unittest.TestCase):
         for bad in ('https://kxo.moe/c/42.htm', '//kxo.moe/c/42.htm', r'bad\path', 'user@host', 'my_cookie', 'bad_token', 'a\x00b'):
             with self.assertRaises(ValueError):
                 text(bad)
+
+    def test_cbz_kxo_meta_inventory_deduplication(self):
+        import json
+        series_dir = self.root / '葬送的芙莉莲'
+        series_dir.mkdir()
+        (series_dir / 'cover.jpg').write_bytes(b'\xff\xd8\xff\xe0\xff\xd9')
+        with zipfile.ZipFile(series_dir / '卷01.cbz', 'w', compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr('0001.jpg', b'\xff\xd8\xff\xe0\xff\xd9')
+            archive.writestr('kxo-meta.json', json.dumps({
+                'source': 'KXO', 'seriesId': '42', 'volumeId': '1001',
+                'title': '葬送的芙莉莲', 'label': '卷 01', 'sourceSha256': 'a' * 64, 'pageCount': 1,
+            }))
+        with zipfile.ZipFile(series_dir / '卷02.cbz', 'w', compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr('0001.jpg', b'\xff\xd8\xff\xe0\xff\xd9')
+            archive.writestr('kxo-meta.json', json.dumps({
+                'source': 'KXO', 'seriesId': '42', 'volumeId': '1002',
+                'title': '葬送的芙莉莲', 'label': '卷 02', 'stock': 'OTHER',
+                'sourceSha256': 'b' * 64, 'pageCount': 1,
+            }))
+        stock = inventory('42')
+        self.assertEqual(stock.get('1001'), 'OWNED')
+        self.assertEqual(stock.get('1002'), 'OTHER')
+        self.assertEqual(stock.get('1003', 'MISSING'), 'MISSING')

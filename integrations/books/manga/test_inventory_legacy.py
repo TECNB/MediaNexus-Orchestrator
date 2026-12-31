@@ -59,7 +59,7 @@ class LegacyInventoryTest(unittest.TestCase):
                 state = dict(library='manga', comicIdentity=['43', '1001'])
                 self.assertIsNone(shelf.locate(self.root, {}, state))
                 state['comicIdentity'] = ['42', '1001']
-                self.assertEqual(shelf.locate(self.root, {}, state), self.root / epub.digest('KXO:42'))
+                self.assertEqual(shelf.locate(self.root, {}, state), self.root / epub.digest('KXO:42')[:12])
         fixture(self.root / 'second.epub', code(43, 1001))
         self.assertEqual(inventory('43').get('1001'), 'AMBIGUOUS')
 

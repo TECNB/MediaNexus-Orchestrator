@@ -13,7 +13,7 @@ IMAGE="medianexus-books-worker:${SHORT}"
 CONTAINER="oracle-books-worker"
 
 [[ -f "$ENV_FILE" ]] || { echo "ERROR: missing $ENV_FILE" >&2; exit 1; }
-for dir in /srv/media/books/library/manga /srv/media/books/library/novels /srv/media/books-shelf-auth; do
+for dir in /srv/media/books/suwayomi/data/local /srv/media/books/library/novels /srv/media/books-shelf-auth; do
   [[ -d "$dir" ]] || { echo "ERROR: missing host directory $dir" >&2; exit 1; }
 done
 mkdir -p /srv/media/books/stage /srv/media/books/refresh /srv/media/books/catalog /srv/media/books/novel-catalog
@@ -35,7 +35,7 @@ docker run -d \
   --init \
   --restart unless-stopped \
   --env-file "$ENV_FILE" \
-  -v /srv/media/books/library/manga:/library/manga \
+  -v /srv/media/books/suwayomi/data/local:/library/manga \
   -v /srv/media/books/library/novels:/library/novels \
   -v /srv/media/books/stage:/stage \
   -v /srv/media/books/refresh:/refresh \

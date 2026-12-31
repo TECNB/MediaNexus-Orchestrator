@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import stat
@@ -93,6 +94,19 @@ def legacy_identity(package, metadata, identifiers):
 
 
 def identifiers(archive):
+    try:
+        meta_entry = archive.getinfo('kxo-meta.json')
+    except KeyError:
+        meta_entry = None
+    if meta_entry is not None:
+        require(0 < meta_entry.file_size <= 64 * 1024)
+        data = json.loads(archive.read(meta_entry).decode('utf-8'))
+        require(isinstance(data, dict))
+        series = book_id(str(data.get('seriesId', '')))
+        volume = book_id(str(data.get('volumeId', '')))
+        stock = data.get('stock', 'OWNED')
+        require(stock in ('OWNED', 'OTHER'))
+        return (series, volume), stock
     container = xml(archive, 'META-INF/container.xml')
     rootfile, = container.findall('./{*}rootfiles/{*}rootfile')
     name = rootfile.attrib['full-path']
@@ -149,9 +163,9 @@ def census(root):
             require(stat.S_ISREG(info.st_mode))
             if name in ('.books-publish.lock', '.DS_Store', 'ComicInfo.xml', 'metadata.opf', '.books-manga-root'):
                 continue
-            if name.lower() in ('cover.jpg', 'cover.png', 'cover.webp'):
+            if name.lower() in ('cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp'):
                 continue
-            require(path.suffix.lower() == '.epub')
+            require(path.suffix.lower() in ('.cbz', '.epub'))
             files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return files
 
