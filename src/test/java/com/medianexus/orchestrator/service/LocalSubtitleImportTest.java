@@ -270,6 +270,31 @@ class LocalSubtitleImportTest {
         assertTrue(preview.files().stream().skip(3).allMatch(row -> row.video().isEmpty()));
     }
 
+    @Test void subtitleSeasonLabels() throws Exception {
+        var plan = imports.preview("tv", "2", video, "", "und", List.of(
+                sub("01.th.zh-Hans.srt"), sub("02.zh-Hant.srt"),
+                sub("三月的狮子第一季3gatsu no lion 1-02 NHKG 1280x720 x264 AAC MP4.简体&日文.srt"),
+                sub("三月的狮子第二季 2-01 NHKG.srt"), sub("第一季 2-01.srt"),
+                sub("第一季 1-01-02.srt"), sub("第一季 1-01.5.srt"), sub("第一季 1-01 SP.srt"),
+                sub("第一季 1-01 1-02.srt"), sub("01-02.srt"), sub("第一季 01-02.srt"), sub("01.foo.zh-Hans.srt"),
+                sub("第一季 1-01 E02.srt"), sub("第一季 1-01 第2集.srt")));
+        assertEquals("Show.S01E01.zh-CN.srt", plan.files().get(0).target());
+        assertEquals("Show.S01E02.zh-TW.srt", plan.files().get(1).target());
+        assertEquals("Show.S01E02.zh-CN.srt", plan.files().get(2).target());
+        assertTrue(plan.files().stream().skip(3).allMatch(row -> !row.reason().isEmpty()));
+    }
+
+    @Test void lionSecondSeason() {
+        var parser = new MovieSeriesFileRenameService();
+        for (int episode = 1; episode <= 22; episode++) {
+            String file = "三月的狮子第二季3gatsu no lion 2-%02d NHKG 1280x720 x264 AAC MP4.简体&日文.ass".formatted(episode);
+            assertEquals(episode, parser.episodeNumber(SubtitleEpisodeName.normalize(file, 2), 2).orElseThrow());
+            assertEquals("", SubtitleEpisodeName.normalize(file, 1));
+            assertEquals("%02d.srt".formatted(episode),
+                    SubtitleEpisodeName.normalize("%02d.th.zh-Hans.srt".formatted(episode), 2));
+        }
+    }
+
     @Test void hashEpisodes() throws Exception {
         String ass = "[Script Info]\n[V4+ Styles]\n[Events]\n" +
                 "Dialogue: 0,0:00:01.00,0:00:02.00,Dial_CH,,0,0,0,,这么说，还会再见吗？\n" +

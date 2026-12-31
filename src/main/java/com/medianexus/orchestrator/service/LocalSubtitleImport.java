@@ -214,6 +214,8 @@ public class LocalSubtitleImport {
             "(?i)(?<![a-z0-9])((?:s\\d{1,2}e|ep?)\\s*\\d{1,3}(?:\\.\\d+)?)\\.(?=(?:19|20)\\d{2}[._ -])");
 
     private int episode(String name, int season) {
+        name = SubtitleEpisodeName.normalize(name, season);
+        if (name.isEmpty()) return -1;
         name = EPISODE_YEAR.matcher(name).replaceFirst("$1 ");
         String base = name.replaceFirst("\\.[^.]+$", "").replaceFirst("(?i)([._ -](chs|cht|zh-cn|zh-tw|en|简体|繁体|简中|繁中))+$", "");
         if (base.matches("\\d{1,3}")) return Integer.parseInt(base);
@@ -236,7 +238,7 @@ public class LocalSubtitleImport {
     private static boolean ambiguousLanguage(String name) {
         String text = name.toLowerCase(Locale.ROOT);
         return text.matches(".*(简繁|繁简|簡繁|繁簡).*")
-                || text.matches(".*(chs|zh[-_]cn|简体|简中|簡中|簡體).*") && text.matches(".*(cht|zh[-_]tw|繁体|繁中|繁體).*");
+                || text.matches(".*(chs|zh[-_](?:cn|hans)|简体|简中|簡中|簡體).*") && text.matches(".*(cht|zh[-_](?:tw|hant)|繁体|繁中|繁體).*");
     }
 
     private String detected(ExtractedSubtitleEntry entry) throws IOException {

@@ -24,7 +24,6 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 @Component
 final class AssrtSubtitles {
     private static final String API = "https://api.assrt.net/v1/";
-    private static final Pattern SEASON = Pattern.compile("(?i)(?<![a-z0-9])S(\\d{1,2})(?=E|[^a-z0-9]|$)|第([一二三四五六七八九十0-9]+)[季期]");
     private static final Pattern EPISODE = Pattern.compile("(?i)(?<![a-z])(?:E[P]?\\d{1,3}(?!\\d)|第\\d{1,3}集)");
     private static final Pattern YEAR = Pattern.compile("(?<!\\d)(?:19|20)\\d{2}(?!\\d)");
     private static final List<String> VERSION_TAGS = List.of("bluray", "web-dl", "2160p", "1080p", "uhdtv", ".nf.");
@@ -91,15 +90,6 @@ final class AssrtSubtitles {
         return text.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
     }
 
-    private static int seasonNumber(String s) {
-        if (s.matches("[0-9]+")) return Integer.parseInt(s);
-        if (s.length() == 1) return "〇一二三四五六七八九十".indexOf(s);
-        int split = s.indexOf('十');
-        if (split < 0 || split > 1 || s.length() > split + 2) return -1;
-        return (split == 0 ? 1 : seasonNumber(s.substring(0, split))) * 10
-                + (s.endsWith("十") ? 0 : seasonNumber(s.substring(split + 1)));
-    }
-
     private static final Pattern LIST_EPISODE = Pattern.compile(
             "(?i)(?:^|S[0-9]{1,2}E|(?<![a-z0-9])(?:EP?|#|第))([0-9]{1,3})(?=集|[._ \\]-]|$)(?![.][0-9]{1,2}\\b|[-~至][0-9])");
 
@@ -122,12 +112,12 @@ final class AssrtSubtitles {
             if (q.titles().stream()
                     .map(AssrtSubtitles::normalized).noneMatch(t -> !t.isEmpty() && normalized.contains(t))) continue;
             if (names.matches("(?is).*(幕后花絮|制作纪录片|making[ ._-]+of).*")) continue;
-            var seasons = SEASON.matcher(all);
+            var seasons = SubtitleEpisodeName.SEASON.matcher(all);
             boolean marked = false, wrong = false;
             while (seasons.find()) {
                 marked = true;
                 String value = seasons.group(1) == null ? seasons.group(2) : seasons.group(1);
-                if (value.length() > 3 || seasonNumber(value) != q.season()) wrong = true;
+                if (value.length() > 3 || SubtitleEpisodeName.seasonNumber(value) != q.season()) wrong = true;
             }
             if (wrong || (!marked && q.season() >= 0 && q.season() != 1)) continue;
             if (q.season() < 0 && EPISODE.matcher(all).find()) continue;
@@ -146,7 +136,7 @@ final class AssrtSubtitles {
                     String name = f.path("f").asText().replace('\\', '/');
                     name = name.substring(name.lastIndexOf('/') + 1);
                     if (!name.matches("(?i).*[.](ass|srt|vtt|sup)$")) continue;
-                    var match = LIST_EPISODE.matcher(name);
+                    var match = LIST_EPISODE.matcher(SubtitleEpisodeName.normalize(name, q.season()));
                     if (match.find()) {
                         int number = Integer.parseInt(match.group(1));
                         if (number > 0 && !match.find()) episodes.add(number);
@@ -189,11 +179,11 @@ final class AssrtSubtitles {
             return true;
         }
         if (query.season() == 1 && !query.year().isBlank() && years.find() && !names.contains(query.year())) return false;
-        var seasons = SEASON.matcher(names);
+        var seasons = SubtitleEpisodeName.SEASON.matcher(names);
         if (!seasons.find()) return false;
         do {
             String number = seasons.group(1) == null ? seasons.group(2) : seasons.group(1);
-            if (number.length() > 3 || seasonNumber(number) != query.season()) return false;
+            if (number.length() > 3 || SubtitleEpisodeName.seasonNumber(number) != query.season()) return false;
         } while (seasons.find());
         return true;
     }
