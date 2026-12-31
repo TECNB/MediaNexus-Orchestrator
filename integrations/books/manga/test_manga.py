@@ -190,6 +190,8 @@ class MangaTest(unittest.TestCase):
         series_dir = self.root / '葬送的芙莉莲'
         series_dir.mkdir()
         (series_dir / 'cover.jpg').write_bytes(b'\xff\xd8\xff\xe0\xff\xd9')
+        (series_dir / '.noxml').write_bytes(b'')
+        (series_dir / 'details.json').write_text('{}', encoding='utf-8')
         with zipfile.ZipFile(series_dir / '卷01.cbz', 'w', compression=zipfile.ZIP_STORED) as archive:
             archive.writestr('0001.jpg', b'\xff\xd8\xff\xe0\xff\xd9')
             archive.writestr('kxo-meta.json', json.dumps({

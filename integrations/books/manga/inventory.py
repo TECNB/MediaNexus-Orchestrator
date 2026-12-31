@@ -161,7 +161,8 @@ def census(root):
             path = Path(folder) / name
             info = path.lstat()
             require(stat.S_ISREG(info.st_mode))
-            if name in ('.books-publish.lock', '.DS_Store', 'ComicInfo.xml', 'metadata.opf', '.books-manga-root'):
+            if name in ('.books-publish.lock', '.DS_Store', '.noxml', 'details.json',
+                        'ComicInfo.xml', 'metadata.opf', '.books-manga-root'):
                 continue
             if name.lower() in ('cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp'):
                 continue
