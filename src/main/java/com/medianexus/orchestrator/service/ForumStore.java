@@ -59,6 +59,24 @@ class ForumStore {
           ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""");
     }
 
+    // 原始来源只在内存短暂保留，任务表仅保存一次性引用。
+    private record PendingSource(String link, Instant expires) {}
+    private final Map<String, PendingSource> pendingSources = new HashMap<>();
+
+    synchronized String holdSource(String link) {
+        Instant now = Instant.now();
+        pendingSources.values().removeIf(s -> !s.expires().isAfter(now));
+        if (pendingSources.size() >= 200) throw invalid("等待处理的补榜来源过多");
+        String ticket = UUID.randomUUID().toString();
+        pendingSources.put(ticket, new PendingSource(link, now.plusSeconds(7200)));
+        return ticket;
+    }
+
+    synchronized String takeSource(String ticket) {
+        var source = pendingSources.remove(ticket);
+        return source != null && source.expires().isAfter(Instant.now()) ? source.link() : null;
+    }
+
     String write(Object value) {
         try {return json.writeValueAsString(value);} catch(Exception e){throw new IllegalStateException();}
     }

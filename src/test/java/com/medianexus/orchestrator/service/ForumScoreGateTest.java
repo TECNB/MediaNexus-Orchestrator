@@ -48,4 +48,33 @@ class ForumScoreGateTest {
                 && !sql.contains("LIMIT")), eq("daily"));
         verify(db).update(contains("NOT EXISTS"), eq("高分候选已处理"), eq("daily"), eq("daily"));
     }
+
+    @Test void recoverOnlyFailedDay() {
+        var day = "2026-12-31";
+        var w = new ForumStore.Window("daily", day, day, false, -1, "FAILED", "");
+        var cfg = new ForumStore.Settings(true,"03:00",100,10000);
+        var post = new ForumRanking.Post(1, day, "1V 1GB", 1000, 2);
+        var other = new ForumRanking.Post(2, "2027-01-01", "1V 2GB", 0, 0);
+        assertEquals(10, ForumDailyRecovery.rank(w, List.of(post), cfg).get(0).rating());
+        assertThrows(RuntimeException.class, () -> ForumDailyRecovery.rank(w, List.of(post, post), cfg));
+        assertThrows(RuntimeException.class, () -> ForumDailyRecovery.rank(w, List.of(post, other), cfg));
+        assertThrows(RuntimeException.class, () -> ForumDailyRecovery.rank(daily, List.of(post), cfg));
+        var auth = mock(AuthService.class);
+        var service = new ForumDailyRecovery(auth, store);
+        assertThrows(RuntimeException.class, () -> service.daily(new ForumDailyRecovery.Daily("absent", List.of(post))));
+        verify(auth).requireAdminUser();
+    }
+
+    @Test void recoverSingleUseSource() {
+        var key = store.holdSource("demo");
+        assertEquals("demo", store.takeSource(key));
+        assertNull(store.takeSource(key));
+        var auth = mock(AuthService.class);
+        var service = new ForumDailyRecovery(auth, store);
+        for (List<String> links : List.of(List.of("x"),List.of("a","b"))) {
+            assertThrows(RuntimeException.class, () -> service.source(new ForumDailyRecovery.Source("daily", 1, links)));
+        }
+        verify(auth,times(2)).requireAdminUser();
+        verifyNoInteractions(db);
+    }
 }

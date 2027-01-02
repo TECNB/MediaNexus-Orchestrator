@@ -46,7 +46,7 @@ class ForumDelivery {
     static class Plan {
         public List<Source> sources=new ArrayList<>();
         public List<Video> videos=new ArrayList<>();
-        public String directory,title,stage="";
+        public String directory,title,stage="",sourceTicket;
         public int polls, cd2Errors;
         public boolean registered,published,notified;
         public Set<String> ids=new LinkedHashSet<>();
@@ -140,7 +140,20 @@ class ForumDelivery {
         if(p.sources.isEmpty()){
             stage(j,"主楼资源识别");
             p.title=clean(j.title);
-            var raw=links(j.tid);
+            Map<String,String> raw;
+            if (p.sourceTicket == null) raw=links(j.tid);
+            else {
+                String link=store.takeSource(p.sourceTicket);
+                if (link == null) {
+                    store.db.update("""
+                            UPDATE forum_jobs SET state='MANUAL',payload='{}',stage=?,detail='本机来源已失效，请重新补充'
+                            WHERE tid=? AND batch=? AND state='QUEUED' AND is_manual=0
+                            """,ForumDailyRecovery.WAITING,j.tid,j.batch);
+                    return;
+                }
+                p.sourceTicket=null;
+                raw=Map.of(Ed2kFileLink.parse(link).orElseThrow().downloadKey(),link);
+            }
             if(raw.isEmpty()){save(j,"FAILED","主楼未找到有效 ED2K，不自动购买附件",0);return;}
             if(!j.manual && raw.size()>1){save(j,"MANUAL",ForumRanking.MULTI,0);return;}
             for(var link:raw.values()){
