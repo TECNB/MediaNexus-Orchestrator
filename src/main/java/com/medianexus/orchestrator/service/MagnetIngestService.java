@@ -460,7 +460,15 @@ public class MagnetIngestService {
     }
 
     // 后台调用不能复用他人的任务、继承网页替换许可或跳过整包复核。下载方式只由统一配置决定。
-    private enum Admission { INTERACTIVE, BACKGROUND }
+    private enum Admission { INTERACTIVE, BACKGROUND, TV_FOLLOW }
+
+    SeriesMagnetIngestTaskResponse followEpisodes(SeriesMagnetIngestRequest request, ReleaseIngestMetadata metadata, User owner) {
+        if (!manualEnabled() || request.tmdbId() == null || metadata.selection() == null
+                || metadata.selection().overrideIdentity() || metadata.selection().confirmSeason()
+                || metadata.acceptUnverifiedRisk() || metadata.replacementVersion() != null || metadata.combinationId() != null)
+            throw badRequest("电视剧追更仅允许已核验的独立选集");
+        return createPlannedSeriesTask(owner, buildSeriesPlan(request), metadata, SERIES_PRODUCT_TYPE, Admission.TV_FOLLOW);
+    }
 
     private MovieMagnetIngestTaskResponse createPlannedMovieTask(User user, MovieTaskPlan plan,
             ReleaseIngestMetadata releaseMetadata, Admission admission) {
@@ -692,7 +700,7 @@ public class MagnetIngestService {
         boolean movie = "MOVIE".equals(category);
         String id = UUID.randomUUID().toString();
         String intent = release == null ? null : release.replacementVersion();
-        if (intent != null && (!manualEnabled() || admission == Admission.BACKGROUND))
+        if (intent != null && (!manualEnabled() || admission != Admission.INTERACTIVE))
             throw badRequest("版本操作仅支持手动独立暂存");
         if (!manualEnabled()) {
             String evidence = movie ? submissionSafety.checkMovie(tmdbId, magnet, target, release)

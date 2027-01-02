@@ -195,6 +195,28 @@ class ReleaseCandidateComparisonTest {
         assertThat(result.item()).isNotNull();
     }
 
+    @Test void followSearchRetainsVerifiedFilesWithoutWebSession() throws Exception {
+        var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        when(tmdb.getTvDetails(eq(10), anyString())).thenReturn(json.readTree("""
+                {"id":10,"name":"Show","original_name":"剧名","seasons":[{"season_number":1,"episode_count":3}]}
+                """));
+        var aliases = new SeriesReleaseAliases(tmdb);
+        var safety = new ReleaseSubmissionSafety(tables, new ReleaseFileAssessment(new MovieSeriesFileRenameService(), tags));
+        org.springframework.test.util.ReflectionTestUtils.setField(search, "seriesAliases", aliases);
+        org.springframework.test.util.ReflectionTestUtils.setField(safety, "seriesAliases", aliases);
+        search.shareSubmissionEvidence(safety);
+        when(prowlarr.refreshQueries(any())).thenAnswer(call -> Map.of(((List<?>)call.getArgument(0)).get(0), List.of()));
+        when(client.searchMagnets(any())).thenReturn(new PanSouSearchResult(List.of(entry(1, "Show S01 1080p", null))));
+        when(guangya.resolve(eq(magnet(1)), any())).thenReturn(table(magnet(1), "Show S01 1080p",
+                "Show.S01E01.1080p.中英双字.mp4", "Show.S01E02.1080p.中英双字.mp4"));
+        var result = search.followSeason(new SeriesReleaseSearchRequest(null, 10, null, "Show", "剧名", 1, "1080p"), 1L);
+        var pick = TvFollow.choose(result.items(), Set.of(2), 3);
+        assertThat(pick).isNotNull();
+        assertThat(pick.files().values()).containsExactly(2);
+        verify(auth, never()).requireCurrentUser();
+    }
+
     @Test void interactivePreviewUsesCatalogCountAndTheSameAdmissionAsSubmission() throws Exception {
         var tmdb = mock(com.medianexus.orchestrator.integration.tmdb.TmdbClient.class);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();

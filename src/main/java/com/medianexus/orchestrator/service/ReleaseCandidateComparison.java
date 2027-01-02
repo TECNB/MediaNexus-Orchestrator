@@ -137,6 +137,18 @@ public class ReleaseCandidateComparison implements AutoCloseable {
             String alias, boolean stopOnIdeal, Consumer<ReleaseSearchProgress> progress) {
         var state = interactive(target, false, null, alias);
         state.stopOnIdeal = stopOnIdeal;
+        awaitSearch(state, progress);
+        return recommendation(state);
+    }
+
+    // 追更需要每个正片的选集键；只在服务内部消费完整清单，不产生可复用的交互快照。
+    ProwlarrReleaseSearchResponse followSeason(SeriesReleaseSearchRequest request, long owner) {
+        var state = interactive(series(request), true, owner, null);
+        awaitSearch(state, NO_PROGRESS);
+        return state.view();
+    }
+
+    private void awaitSearch(Comparison state, Consumer<ReleaseSearchProgress> progress) {
         state.events = new LinkedBlockingQueue<>();
         try {
             enqueue(state);
@@ -161,7 +173,6 @@ public class ReleaseCandidateComparison implements AutoCloseable {
                 comparisons.invalidate(state.id);
             }
         }
-        return recommendation(state);
     }
 
     public ProwlarrReleaseSearchResponse comparison(String id) { return owned(id).view(); }

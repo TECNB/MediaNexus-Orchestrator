@@ -269,10 +269,22 @@ public class ProwlarrReleaseIngestService {
         return submitSeries(request, null);
     }
 
+    SeriesMagnetIngestTaskResponse followEpisodes(SeriesReleaseOpenListIngestRequest request, User owner) {
+        var current = stock(request);
+        if (current.blocked() != null || current.owner() != null ||
+                request.selection().files().values().stream().anyMatch(n -> current.reason(n) != null))
+            throw badRequest("季度库存已变化，等待重新检查");
+        return submitSeries(request, null, owner);
+    }
+
     private SeriesMagnetIngestTaskResponse submitSeries(SeriesReleaseOpenListIngestRequest request, String group) {
         if (request != null && request.selection() != null && request.selection().overrideIdentity())
             authService.requireAdminUser();
         authService.requireCurrentUser();
+        return submitSeries(request, group, null);
+    }
+
+    private SeriesMagnetIngestTaskResponse submitSeries(SeriesReleaseOpenListIngestRequest request, String group, User followOwner) {
         String title = requiredText(request == null ? null : request.title(), "剧集标题不能为空");
         String releaseTitle = requiredText(request == null ? null : request.releaseTitle(), "发布标题不能为空");
         int seasonNumber = validateSeasonNumber(request == null ? null : request.seasonNumber());
@@ -300,6 +312,7 @@ public class ProwlarrReleaseIngestService {
         }
         if (group == null && (request.selection() == null || !request.selection().overrideIdentity()))
             releaseMetadata = releaseMetadata.withReplacementVersion(request.replacementVersion());
+        if (followOwner != null) return magnetIngestService.followEpisodes(ingestRequest, releaseMetadata, followOwner);
         if (requiresAnimeSeriesTask(request.taskProductType())) {
             return magnetIngestService.createAnimeSeasonSeriesTask(ingestRequest, releaseMetadata);
         }
