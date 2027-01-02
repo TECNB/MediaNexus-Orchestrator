@@ -85,3 +85,48 @@ class ReaderTest(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
             ui.go.assert_called_once_with(browser.THREAD + '12')
             self.assertEqual(ui.save_txt.call_count, 2)
+
+    @patch('browser.time.sleep')
+    def test_failed_save_does_not_strand_the_reader(self, sleep):
+        ui = Mock()
+        url = browser.urllib.parse.urlparse(browser.ORIGIN + '/forum.php?mod=attachment')
+        ui.find_link.return_value = f'<a href="{url.geturl()}">a.txt</a>'
+        ui.active.return_value = 33
+        ui.save_dialog.return_value = True
+        ui.save_txt.side_effect = RuntimeError()
+        with patch('browser.Path') as path:
+            path.return_value.iterdir.return_value = []
+            for restored, error in [(True, browser.AttachmentError), (False, browser.Login)]:
+                ui.cancel_save.return_value = restored
+                with self.assertRaises(error):
+                    browser.attachment(ui, 'a.txt', url)
+                ui.cancel_save.assert_called_with(33)
+
+    def test_focus_loss_pauses_without_navigation(self):
+        import sys
+        class FocusLost(RuntimeError):
+            pass
+        desktop = Mock(FocusLost=FocusLost)
+        desktop.Desktop.side_effect = FocusLost()
+        with patch.dict(sys.modules, {'desktop': desktop}), self.assertRaises(browser.Login):
+            browser.Browser.run('/list', 1)
+        desktop.Desktop.return_value.go.assert_not_called()
+
+    def test_cancel_only_owned_dialog(self):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location("desktop", Path(__file__).with_name("desktop.py"))
+        module = importlib.util.module_from_spec(spec)
+        with patch('ctypes.CDLL'):
+            spec.loader.exec_module(module)
+        ui = Mock(focus=10)
+        ui.active.return_value = 21
+        self.assertFalse(module.Desktop.cancel_save(ui, 20))
+        ui.save_dialog.return_value = False
+        self.assertFalse(module.Desktop.cancel_save(ui, 21))
+        ui.key.assert_not_called()
+        ui.save_dialog.return_value = True
+        ui.active.side_effect = [21, 10]
+        self.assertTrue(module.Desktop.cancel_save(ui, 21))
+        ui.key.assert_called_once_with('Escape')
+        self.assertEqual(ui.focus, 10)

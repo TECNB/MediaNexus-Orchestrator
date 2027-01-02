@@ -18,6 +18,10 @@ class ClassHint(c.Structure):
     _fields_ = [("name", ptr), ("kind", ptr)]
 
 
+class FocusLost(RuntimeError):
+    """No safe keyboard target. Leave the desktop for operator verification."""
+
+
 class Desktop:
     def __init__(self):
         self.display = ptr(call(x, "XOpenDisplay", ptr, None))
@@ -28,10 +32,12 @@ class Desktop:
         self.focus = self.active()
         hint = ClassHint()
         if self.focus <= 1 or not x.XGetClassHint(self.display, c.c_ulong(self.focus), c.byref(hint)):
-            raise RuntimeError()
+            x.XCloseDisplay(self.display)
+            raise FocusLost()
         try:
             if not hint.kind or b"chrom" not in c.string_at(hint.kind).lower():
-                raise RuntimeError()
+                x.XCloseDisplay(self.display)
+                raise FocusLost()
         finally:
             for value in (hint.name, hint.kind):
                 if value:
@@ -48,7 +54,7 @@ class Desktop:
 
     def key(self, *keys):
         if self.active() != self.focus:
-            raise RuntimeError()
+            raise FocusLost()
         codes = [x.XKeysymToKeycode(self.display, x.XStringToKeysym(k.encode())) for k in keys]
         for code in codes:
             xt.XTestFakeKeyEvent(self.display, code, 1, 0)
@@ -133,6 +139,21 @@ class Desktop:
                 and x.XInternAtom(self.display, b"_NET_WM_WINDOW_TYPE_DIALOG", 0)
                 in (self.property_value(dialog, b"_NET_WM_WINDOW_TYPE") or [])
                 and any(word in title for word in ("save", "另存", "保存")))
+
+    def cancel_save(self, child):
+        owner = self.focus
+        if child <= 1 or child == owner or self.active() != child or not self.save_dialog():
+            return False
+        try:
+            self.focus = child
+            self.key("Escape")
+        finally:
+            self.focus = owner
+        for _ in range(10):
+            if self.active() == owner:
+                return True
+            time.sleep(.1)
+        return False
 
     def save_txt(self, destination):
         if not self.save_dialog() or destination.exists():

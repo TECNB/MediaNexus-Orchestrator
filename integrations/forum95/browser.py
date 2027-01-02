@@ -122,11 +122,19 @@ def attachment(ui, label, url):
         raise AttachmentError(408)
     ui.key("Control_L", "Shift_L", "Return")
     destination = None
+    child = None
     for _ in range(48):
         time.sleep(.25)
         if destination is None and ui.save_dialog():
             destination = directory / (uuid.uuid4().hex + '.txt')
-            ui.save_txt(destination)
+            child = ui.active()
+            try:
+                ui.save_txt(destination)
+            except RuntimeError:
+                # Only dismiss the same Chrome save dialog opened by this attachment.
+                if ui.cancel_save(child):
+                    raise AttachmentError(408) from None
+                raise Login() from None
         files = [p for p in set(directory.iterdir()) - before if p.suffix.lower() == '.txt']
         if not files:
             continue
@@ -141,6 +149,10 @@ def attachment(ui, label, url):
             return LINK.findall(data.decode(encoding, errors='replace'))
         finally:
             file.unlink()
+    if child is not None and ui.active() != ui.focus:
+        if ui.cancel_save(child):
+            raise AttachmentError(408)
+        raise Login()
     # A download can navigate to a challenge even after a successful thread read.
     fragment = ui.read()
     try:
@@ -181,17 +193,21 @@ class Browser:
 
     @staticmethod
     def run(route, value):
-        from desktop import Desktop
+        from desktop import Desktop, FocusLost
         if value <= 0 or (route == '/list' and value > 200):
             raise ValueError()
-        ui = Desktop()
+        ui = None
         try:
+            ui = Desktop()
             if route == '/detail':
                 return detail(ui, value)
             url = ORIGIN + '/forum.php?mod=forumdisplay&fid=95&filter=typeid&typeid=716&orderby=dateline&page='
             return visit(ui, url + str(value), lambda s: listing(s, value))
+        except FocusLost:
+            raise Login() from None
         finally:
-            ui.close()
+            if ui is not None:
+                ui.close()
 
 
 class Reader(http.server.BaseHTTPRequestHandler):
