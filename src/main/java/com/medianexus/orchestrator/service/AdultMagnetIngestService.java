@@ -342,11 +342,11 @@ public class AdultMagnetIngestService {
                 || !StringUtils.hasText(original.getAutomationRunId())
                 || !Integer.valueOf(0).equals(original.getKeptCount())
                 || StringUtils.hasText(original.getOpenlistTaskIds())
-                || !"OpenList 存在未接管离线/传输任务，需人工核实后重启调度".equals(original.getErrorMessage())
                 || !StringUtils.hasText(original.getDateFolder()) || !StringUtils.hasText(original.getTargetPath())
                 || original.getMagnetCount() == null || original.getMagnetCount() < 1
                 || original.getMagnetCount() > MAX_MAGNETS_PER_BATCH
-                || !original.getMagnetCount().equals(original.getFailedCount())) {
+                || !original.getMagnetCount().equals(original.getFailedCount())
+                || !confirmedPreSubmitRefusal(original)) {
             throw badRequest("仅支持证据完整的 JAVDB 提交前拒绝任务");
         }
         LinkedHashMap<String, String> links = exactPersistedMagnets(original);
@@ -390,6 +390,18 @@ public class AdultMagnetIngestService {
         return createTaskRecord(new AdultMagnetIngestTaskCreateRequest(original.getCategory(), exactLinks),
                 new TaskRetryReference(group, "ADULT", original.getId()), original.getCreatedByUserId(),
                 original.getSourceType(), original.getAutomationRunId());
+    }
+
+    private boolean confirmedPreSubmitRefusal(AdultMagnetIngestTask task) {
+        if ("OpenList 存在未接管离线/传输任务，需人工核实后重启调度".equals(task.getErrorMessage())) return true;
+        // 批次错误只保留最后一次异常，不能单凭它判断整批可安全重试。
+        if (!"PAT 请求失败: HTTP 401".equals(task.getErrorMessage())) return false;
+        var failures = taskLogMapper.selectList(new LambdaQueryWrapper<AdultMagnetIngestTaskLog>()
+                .eq(AdultMagnetIngestTaskLog::getTaskId, task.getId())
+                .eq(AdultMagnetIngestTaskLog::getStage, "failed")
+                .eq(AdultMagnetIngestTaskLog::getMessage, "Adult 下载链接未完成"));
+        return failures.size() == task.getMagnetCount()
+                && failures.stream().allMatch(log -> task.getErrorMessage().equals(log.getDetail()));
     }
 
     private LinkedHashMap<String, String> exactPersistedMagnets(AdultMagnetIngestTask task) {

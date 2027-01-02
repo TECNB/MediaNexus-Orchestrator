@@ -17,6 +17,7 @@ import com.medianexus.orchestrator.config.AuthProperties;
 import com.medianexus.orchestrator.integration.openlist.OpenListClient;
 import com.medianexus.orchestrator.integration.openlist.OpenListFileInfo;
 import com.medianexus.orchestrator.mapper.AdultMagnetIngestTaskLogMapper;
+import com.medianexus.orchestrator.model.AdultMagnetIngestTaskLog;
 import com.medianexus.orchestrator.mapper.AdultMagnetIngestTaskMapper;
 import com.medianexus.orchestrator.mapper.UserMapper;
 import com.medianexus.orchestrator.model.AdultMagnetIngestTask;
@@ -168,6 +169,29 @@ class AdultMagnetIngestServiceTest {
                 .map(link -> Map.of("number", "ABC-123", "magnet", link)).toList()));
         when(taskMapper.selectById(task.getId())).thenReturn(task);
         return task;
+    }
+
+    @Test
+    void preSubmitRetryChecksEveryPatRefusal() throws Exception {
+        var original = refusedAutomationTask(2);
+        original.setErrorMessage("PAT 请求失败: HTTP 401");
+        var hashes = original.getMagnetHashes().lines().toList();
+        var refused = new AdultMagnetIngestTaskLog();
+        refused.setDetail(original.getErrorMessage());
+        var unknown = new AdultMagnetIngestTaskLog();
+        unknown.setDetail("OFFLINE_UNRESOLVED");
+        when(taskLogMapper.selectList(any())).thenReturn(List.of(refused))
+                .thenReturn(List.of(unknown, refused)).thenReturn(List.of(refused, refused));
+        assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), hashes))
+                .isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), hashes))
+                .isInstanceOf(BusinessException.class);
+        original.setOpenlistTaskIds("accepted");
+        assertThatThrownBy(() -> service.retryPreSubmitRefusedTask(original.getId(), hashes))
+                .isInstanceOf(BusinessException.class);
+        original.setOpenlistTaskIds("");
+        assertThat(service.retryPreSubmitRefusedTask(original.getId(), hashes).magnetCount()).isEqualTo(2);
+        assertThat(insertedTask.get().getAutomationRunId()).isEqualTo(original.getAutomationRunId());
     }
 
     @Test
